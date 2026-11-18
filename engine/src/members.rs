@@ -642,7 +642,7 @@ impl Groups {
         order.sort_unstable();
         for raw in order {
             let c = &classes[raw];
-            if !c.methods.iter().any(|m| overridable(m)) {
+            if !c.methods.iter().any(&overridable) {
                 continue;
             }
             // Every supertype: app classes, and platform or unknown ones.
