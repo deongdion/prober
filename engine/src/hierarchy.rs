@@ -92,6 +92,13 @@ impl Hierarchy {
         Hierarchy { app, clsp }
     }
 
+    /// True if app class `class` declares a method called `name`.
+    pub fn has_method_named(&self, class: &str, name: &str) -> bool {
+        self.app.get(class).is_some_and(|c| {
+            c.methods.keys().any(|k| k.len() > name.len() && k.starts_with(name) && k.as_bytes()[name.len()] == b'(')
+        })
+    }
+
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`.
     /// Empty when the method overrides nothing.
     pub fn overridden_in<'s>(&'s self, class: &'s str, key: &str, ret: &str, flags: u32) -> Vec<Box<str>> {

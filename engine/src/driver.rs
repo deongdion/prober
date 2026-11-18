@@ -89,13 +89,16 @@ pub fn decompile_fallback(input: &Path, opts: &Options) -> Result<Report> {
     pool.install(|| run(input, opts))
 }
 
+/// First definition of a class: dex index and class_def index.
+type ClassRef = (usize, u32);
+
 fn run(input: &Path, opts: &Options) -> Result<Report> {
     let mut report = Report::default();
     let t0 = Instant::now();
     let dexes = crate::input::load(input)?;
     report.dex_files = dexes.len();
 
-    // Original Java names for every type id, per dex.
+    // Raw Java names (with `$`) for every type id, per dex.
     let orig_types: Vec<Vec<Box<str>>> = dexes
         .par_iter()
         .map(|dex| {
@@ -108,78 +111,68 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         })
         .collect();
 
-    // Valid, unique aliases for app classes (load order), applied to every type table.
-    let mut seen_classes = HashSet::new();
-    let mut class_order: Vec<&str> = Vec::new();
+    // App classes in load order; the first definition wins.
+    let mut first: HashMap<&str, ClassRef> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
     for (di, dex) in dexes.iter().enumerate() {
         for d in 0..dex.class_def_count() {
-            if let Ok(def) = dex.class_def(d) {
-                if let Some(n) = orig_types[di].get(def.class as usize) {
-                    if seen_classes.insert(&**n) {
-                        class_order.push(n);
+            report.class_defs += 1;
+            match dex.class_def(d) {
+                Ok(def) => {
+                    let Some(n) = orig_types[di].get(def.class as usize) else { continue };
+                    if first.contains_key(&**n) {
+                        report.duplicate_classes += 1;
+                    } else {
+                        first.insert(n, (di, d));
+                        order.push(n);
                     }
                 }
+                Err(error) => report.failures.push(ClassFailure { class: format!("{}#{d}", dex.name()), error }),
             }
         }
     }
-    let aliases = crate::rename::plan_class_aliases(class_order.into_iter());
-    let types: Vec<Vec<Box<str>>> = orig_types
-        .par_iter()
-        .map(|list| {
-            list.iter()
-                .map(|n| {
-                    let base = n.trim_end_matches("[]");
-                    match aliases.get(base) {
-                        Some(a) => format!("{a}{}", &n[base.len()..]).into_boxed_str(),
-                        None => n.clone(),
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    report.renamed_classes = aliases.len() as u64;
     report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let th = Instant::now();
-    let hierarchy = crate::hierarchy::Hierarchy::build(&dexes, &types, crate::clsp::Classpath::core()?);
+    let hierarchy = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, crate::clsp::Classpath::core()?);
     report.timings.hierarchy_ms = th.elapsed().as_secs_f64() * 1000.0;
 
-    // Plan: first definition of a class wins (Android load order), unique case-insensitive paths.
+    let names = crate::rename::ClassNames::plan(order.iter().copied(), |c, m| hierarchy.has_method_named(c, m));
+    report.renamed_classes = names.renamed.len() as u64;
+    let types: Vec<Vec<Box<str>>> = orig_types
+        .par_iter()
+        .map(|list| list.iter().map(|n| names.display(n).into_owned().into_boxed_str()).collect())
+        .collect();
+
+
+    // Plan: top-level classes get files with unique case-insensitive paths; inner classes
+    // are written inside their outer class, in load order.
     let t1 = Instant::now();
-    let mut seen = HashSet::new();
-    let mut used_paths: HashMap<String, u32> = HashMap::new();
+    let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
     let mut planned = Vec::new();
-    for (di, dex) in dexes.iter().enumerate() {
-        for def_idx in 0..dex.class_def_count() {
-            report.class_defs += 1;
-            let class = match dex.class_def(def_idx) {
-                Ok(def) => types[di].get(def.class as usize).map(|s| s.to_string()).unwrap_or_default(),
-                Err(error) => {
-                    report.failures.push(ClassFailure { class: format!("{}#{def_idx}", dex.name()), error });
-                    continue;
-                }
-            };
-            if !seen.insert(class.clone()) {
-                report.duplicate_classes += 1;
-                continue;
-            }
-            let mut rel = PathBuf::new();
-            let mut parts = class.split('.').peekable();
-            while let Some(p) = parts.next() {
-                let seg = sanitize_segment(p);
-                if parts.peek().is_some() {
-                    rel.push(seg);
-                } else {
-                    let base = rel.join(&seg);
-                    let key = base.to_string_lossy().to_lowercase();
-                    let n = used_paths.entry(key).or_insert(0);
-                    let file = if *n == 0 { format!("{seg}.java") } else { format!("{seg}_{n}.java") };
-                    *n += 1;
-                    rel.push(file);
-                }
-            }
-            planned.push(Planned { dex: di, def: def_idx, class, rel_path: rel });
+    let mut used_paths: HashMap<String, u32> = HashMap::new();
+    for &raw in &order {
+        if let Some(outer) = names.outer.get(raw) {
+            inner.entry(&**outer).or_default().push(first[raw]);
+            continue;
         }
+        let class = names.display(raw).into_owned();
+        let mut rel = PathBuf::new();
+        let mut parts = class.split('.').peekable();
+        while let Some(p) = parts.next() {
+            let seg = sanitize_segment(p);
+            if parts.peek().is_some() {
+                rel.push(seg);
+            } else {
+                let key = rel.join(&seg).to_string_lossy().to_lowercase();
+                let n = used_paths.entry(key).or_insert(0);
+                let file = if *n == 0 { format!("{seg}.java") } else { format!("{seg}_{n}.java") };
+                *n += 1;
+                rel.push(file);
+            }
+        }
+        let (dex, def) = first[raw];
+        planned.push(Planned { dex, def, class, rel_path: rel });
     }
     let dirs: HashSet<PathBuf> = planned.iter().filter_map(|p| p.rel_path.parent().map(Path::to_path_buf)).collect();
     let root = opts.output_dir.join("sources");
@@ -190,21 +183,23 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let results: Vec<(Stats, Option<ClassFailure>)> = planned
+    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, inner: &inner };
+    let results: Vec<(Stats, Vec<ClassFailure>)> = planned
         .par_iter()
         .map_init(
             || String::with_capacity(64 * 1024),
             |buf, p| {
                 buf.clear();
-                let dex: &DexFile = &dexes[p.dex];
-                let ctx = Ctx { dex, types: &types[p.dex], orig_types: &orig_types[p.dex], hierarchy: &hierarchy };
                 let mut stats = Stats::default();
-                let r = dex.class_def(p.def).and_then(|def| fallback::write_class(&ctx, &def, buf, &mut stats));
-                let r = r.and_then(|_| {
+                let mut failures = Vec::new();
+                let r = prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures).and_then(|_| {
                     let path = root.join(&p.rel_path);
                     fs::write(&path, buf.as_bytes()).map_err(|source| Error::Io { path, source })
                 });
-                (stats, r.err().map(|error| ClassFailure { class: p.class.clone(), error }))
+                if let Err(error) = r {
+                    failures.push(ClassFailure { class: p.class.clone(), error });
+                }
+                (stats, failures)
             },
         )
         .collect();
@@ -214,4 +209,54 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     }
     report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
     Ok(report)
+}
+
+struct Program<'a> {
+    dexes: &'a [DexFile],
+    types: &'a [Vec<Box<str>>],
+    orig_types: &'a [Vec<Box<str>>],
+    hierarchy: &'a crate::hierarchy::Hierarchy,
+    names: &'a crate::rename::ClassNames,
+    inner: &'a HashMap<&'a str, Vec<ClassRef>>,
+}
+
+impl Program<'_> {
+    /// Writes one class with its inner classes nested. A failing inner class is reported
+    /// and left out; its outer class is still written.
+    fn render(
+        &self,
+        di: usize,
+        def_idx: u32,
+        nested: bool,
+        out: &mut String,
+        stats: &mut Stats,
+        failures: &mut Vec<ClassFailure>,
+    ) -> Result<()> {
+        let dex = &self.dexes[di];
+        let def = dex.class_def(def_idx)?;
+        let raw = self.orig_types[di].get(def.class as usize).map(|s| &**s).unwrap_or("");
+        let mut children = Vec::new();
+        for &(cdi, cdef) in self.inner.get(raw).map(Vec::as_slice).unwrap_or(&[]) {
+            let mut s = String::new();
+            match self.render(cdi, cdef, true, &mut s, stats, failures) {
+                Ok(()) => children.push(s),
+                Err(error) => {
+                    let class = self.dexes[cdi]
+                        .class_def(cdef)
+                        .ok()
+                        .and_then(|d| self.types[cdi].get(d.class as usize).map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    failures.push(ClassFailure { class, error });
+                }
+            }
+        }
+        let ctx = Ctx {
+            dex,
+            types: &self.types[di],
+            orig_types: &self.orig_types[di],
+            hierarchy: self.hierarchy,
+            names: self.names,
+        };
+        fallback::write_class(&ctx, &def, nested, &children, out, stats)
+    }
 }

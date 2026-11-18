@@ -1,9 +1,14 @@
-//! Valid-identifier aliases for classes and packages.
+//! Display names for classes and packages.
 //!
-//! Every alias is deterministic (input load order) and unique even on case-insensitive
-//! file systems. The original name stays available for output comments.
+//! App class `a.Outer$Inner` becomes `a.Outer.Inner` and is nested in its outer class
+//! when `a.Outer` is an app class (split at the last `$`, as jadx does). Invalid names get
+//! valid aliases. Top-level names are unique even on case-insensitive file systems.
+//! Planning is deterministic: it follows the input load order.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 const RESERVED: &[&str] = &[
     "_", "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
@@ -33,7 +38,7 @@ pub fn is_valid_identifier(s: &str) -> bool {
 }
 
 /// Keeps identifier characters only.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars().filter(|&c| is_part(c) && !c.is_control()).collect()
 }
 
@@ -64,41 +69,154 @@ pub fn fix_package_segment(seg: &str) -> Option<String> {
     })
 }
 
-/// Plans aliases for `classes` (Java names, load order). Returns only changed names.
-pub fn plan_class_aliases<'a>(classes: impl Iterator<Item = &'a str>) -> HashMap<Box<str>, Box<str>> {
-    let mut aliases = HashMap::new();
-    let mut taken_exact: HashSet<String> = HashSet::new();
-    let mut taken_folded: HashSet<String> = HashSet::new();
-    let mut pkg_cache: HashMap<String, String> = HashMap::new();
-    for name in classes {
-        let (pkg, short) = match name.rfind('.') {
-            Some(i) => (&name[..i], &name[i + 1..]),
-            None => ("", name),
-        };
-        let pkg_alias = pkg_cache
-            .entry(pkg.to_string())
-            .or_insert_with(|| {
-                pkg.split('.')
-                    .map(|s| fix_package_segment(s).unwrap_or_else(|| s.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(".")
-            })
-            .clone();
-        let short_alias = fix_class_name(short).unwrap_or_else(|| short.to_string());
-        let join = |s: &str| if pkg_alias.is_empty() { s.to_string() } else { format!("{pkg_alias}.{s}") };
-        let mut full = join(&short_alias);
-        let mut n = 1;
-        while taken_exact.contains(&full) || taken_folded.contains(&full.to_lowercase()) {
-            full = join(&format!("{short_alias}_{n}"));
-            n += 1;
+/// Splits `pkg.Short` at the last dot.
+fn split(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) => (&name[..i], &name[i + 1..]),
+        None => ("", name),
+    }
+}
+
+/// Outer class candidate (raw) and inner short name, split at the last `$` of the short name.
+fn split_inner(name: &str) -> Option<(String, &str)> {
+    let (pkg, short) = split(name);
+    let sep = short.rfind('$')?;
+    if sep == 0 || sep == short.len() - 1 {
+        return None;
+    }
+    let outer = if pkg.is_empty() { short[..sep].to_string() } else { format!("{pkg}.{}", &short[..sep]) };
+    Some((outer, &short[sep + 1..]))
+}
+
+#[derive(Default)]
+pub struct ClassNames {
+    /// Raw app class name -> display name, only where they differ.
+    display: HashMap<Box<str>, Box<str>>,
+    /// Raw inner app class -> raw outer app class.
+    pub outer: HashMap<Box<str>, Box<str>>,
+    /// Raw app classes whose name was changed beyond `$` nesting.
+    pub renamed: HashSet<Box<str>>,
+    app: HashSet<Box<str>>,
+}
+
+#[derive(Default)]
+struct Planner {
+    memo: HashMap<String, String>,
+    taken_top: HashSet<String>,
+    siblings: HashMap<String, HashSet<String>>,
+    packages: HashMap<String, String>,
+}
+
+impl ClassNames {
+    /// Plans names for app classes given in load order (first definition wins).
+    /// `has_method(class, name)` tells whether app class `class` declares a method `name`;
+    /// it places local classes `Outer$method$1` into `Outer` when `Outer$method` is no class.
+    pub fn plan<'a>(classes: impl Iterator<Item = &'a str>, has_method: impl Fn(&str, &str) -> bool) -> Self {
+        let order: Vec<&str> = classes.collect();
+        let mut names = ClassNames { app: order.iter().map(|&c| c.into()).collect(), ..Default::default() };
+        for &c in &order {
+            if let Some((outer, _)) = split_inner(c) {
+                if names.app.contains(outer.as_str()) {
+                    names.outer.insert(c.into(), outer.into_boxed_str());
+                } else if let Some((upper, method)) = split_inner(&outer) {
+                    if names.app.contains(upper.as_str()) && has_method(&upper, method) {
+                        names.outer.insert(c.into(), upper.into_boxed_str());
+                    }
+                }
+            }
         }
-        taken_folded.insert(full.to_lowercase());
-        taken_exact.insert(full.clone());
-        if full != name {
-            aliases.insert(name.into(), full.into_boxed_str());
+        let mut p = Planner::default();
+        for &c in &order {
+            names.resolve(c, &mut p);
+        }
+        for (raw, disp) in p.memo {
+            if raw != disp {
+                names.display.insert(raw.into_boxed_str(), disp.into_boxed_str());
+            }
+        }
+        names
+    }
+
+    fn resolve(&mut self, raw: &str, p: &mut Planner) -> String {
+        if let Some(d) = p.memo.get(raw) {
+            return d.clone();
+        }
+        let disp = match self.outer.get(raw).map(|o| o.to_string()) {
+            Some(outer_raw) => {
+                let outer_disp = self.resolve(&outer_raw, p);
+                let (_, short) = split_inner(raw).expect("inner class name");
+                let fixed = fix_class_name(short);
+                let base = fixed.clone().unwrap_or_else(|| short.to_string());
+                // Unique among siblings and different from every enclosing simple name.
+                let enclosing: Vec<String> = outer_disp.split('.').map(str::to_string).collect();
+                let taken = p.siblings.entry(outer_disp.clone()).or_default();
+                let mut cand = base.clone();
+                let mut n = 1;
+                while taken.contains(&cand.to_lowercase()) || enclosing.contains(&cand) {
+                    cand = format!("{base}_{n}");
+                    n += 1;
+                }
+                taken.insert(cand.to_lowercase());
+                if fixed.is_some() || cand != base {
+                    self.renamed.insert(raw.into());
+                }
+                format!("{outer_disp}.{cand}")
+            }
+            None => {
+                let (pkg, short) = split(raw);
+                let pkg_alias = p
+                    .packages
+                    .entry(pkg.to_string())
+                    .or_insert_with(|| {
+                        pkg.split('.')
+                            .map(|s| fix_package_segment(s).unwrap_or_else(|| s.to_string()))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .clone();
+                let short_alias = fix_class_name(short).unwrap_or_else(|| short.to_string());
+                let join = |s: &str| if pkg_alias.is_empty() { s.to_string() } else { format!("{pkg_alias}.{s}") };
+                let mut full = join(&short_alias);
+                let mut n = 1;
+                while p.taken_top.contains(&full.to_lowercase()) {
+                    full = join(&format!("{short_alias}_{n}"));
+                    n += 1;
+                }
+                p.taken_top.insert(full.to_lowercase());
+                if full != raw {
+                    self.renamed.insert(raw.into());
+                }
+                full
+            }
+        };
+        p.memo.insert(raw.to_string(), disp.clone());
+        disp
+    }
+
+    /// True if `raw` is an app class nested in another app class.
+    pub fn is_inner(&self, raw: &str) -> bool {
+        self.outer.contains_key(raw)
+    }
+
+    /// Display name for any class name (app or not). Arrays keep their `[]` suffix.
+    pub fn display<'s>(&'s self, raw: &'s str) -> Cow<'s, str> {
+        let base = raw.trim_end_matches("[]");
+        let dims = &raw[base.len()..];
+        if let Some(d) = self.display.get(base) {
+            return if dims.is_empty() { Cow::Borrowed(d) } else { Cow::Owned(format!("{d}{dims}")) };
+        }
+        if self.app.contains(base) {
+            return Cow::Borrowed(raw);
+        }
+        // Non-app class: nest at every `$` split, as jadx does.
+        match split_inner(base) {
+            Some((outer, inner)) => {
+                let o = self.display(&outer).into_owned();
+                Cow::Owned(format!("{o}.{inner}{dims}"))
+            }
+            None => Cow::Borrowed(raw),
         }
     }
-    aliases
 }
 
 #[cfg(test)]
@@ -115,10 +233,29 @@ mod tests {
 
     #[test]
     fn case_collisions_get_unique_aliases() {
-        let a = plan_class_aliases(["X.08X7", "X.08x7", "X.Foo", "X.foo"].into_iter());
-        assert_eq!(a.get("X.08X7").map(|s| &**s), Some("X.C08X7"));
-        assert_eq!(a.get("X.08x7").map(|s| &**s), Some("X.C08x7_1"));
-        assert_eq!(a.get("X.Foo"), None);
-        assert_eq!(a.get("X.foo").map(|s| &**s), Some("X.foo_1"));
+        let n = ClassNames::plan(["X.08X7", "X.08x7", "X.Foo", "X.foo"].into_iter(), |_, _| false);
+        assert_eq!(n.display("X.08X7"), "X.C08X7");
+        assert_eq!(n.display("X.08x7"), "X.C08x7_1");
+        assert_eq!(n.display("X.Foo"), "X.Foo");
+        assert_eq!(n.display("X.foo"), "X.foo_1");
+    }
+
+    #[test]
+    fn inner_classes() {
+        let n = ClassNames::plan(
+            ["a.Outer$1", "a.Outer", "a.Outer$In", "a.Outer$In$In", "a.Lone$X", "a.B$$Lambda0", "a.Outer$run$1"].into_iter(),
+            |c, m| c == "a.Outer" && m == "run",
+        );
+        assert_eq!(n.display("a.Outer$run$1"), "a.Outer.AnonymousClass1_1");
+        assert_eq!(n.display("a.Outer$1"), "a.Outer.AnonymousClass1");
+        assert_eq!(n.display("a.Outer$In"), "a.Outer.In");
+        assert_eq!(n.display("a.Outer$In$In"), "a.Outer.In.In_1");
+        assert_eq!(n.display("a.Outer$In[][]"), "a.Outer.In[][]");
+        assert_eq!(n.display("a.Lone$X"), "a.Lone$X");
+        assert_eq!(n.display("a.B$$Lambda0"), "a.B$$Lambda0");
+        assert_eq!(n.display("android.os.Build$VERSION"), "android.os.Build.VERSION");
+        assert_eq!(n.outer.get("a.Outer$In$In").map(|s| &**s), Some("a.Outer$In"));
+        assert!(!n.renamed.contains("a.Outer$In"));
+        assert!(n.renamed.contains("a.Outer$1"));
     }
 }

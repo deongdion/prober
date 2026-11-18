@@ -25,6 +25,7 @@ pub struct Ctx<'a> {
     /// Names before aliasing, for "renamed from" comments.
     pub orig_types: &'a [Box<str>],
     pub hierarchy: &'a crate::hierarchy::Hierarchy,
+    pub names: &'a crate::rename::ClassNames,
 }
 
 /// Counters accumulated while emitting.
@@ -54,6 +55,10 @@ impl Stats {
 impl Ctx<'_> {
     fn ty(&self, idx: u32) -> &str {
         self.types.get(idx as usize).map(|s| &**s).unwrap_or("?")
+    }
+
+    fn raw_ty(&self, idx: u32) -> &str {
+        self.orig_types.get(idx as usize).map(|s| &**s).unwrap_or("?")
     }
 
     fn string_lit(&self, out: &mut String, idx: u32) {
@@ -255,10 +260,15 @@ pub fn split_class_name(name: &str) -> (&str, &str) {
 struct SystemInfo {
     signature: Option<String>,
     throws: Vec<String>,
+    /// `accessFlags` of `dalvik.annotation.InnerClass`.
+    inner_flags: Option<u32>,
 }
 
 const SIGNATURE: &str = "dalvik.annotation.Signature";
 const THROWS: &str = "dalvik.annotation.Throws";
+const INNER_CLASS: &str = "dalvik.annotation.InnerClass";
+const ENCLOSING_CLASS: &str = "dalvik.annotation.EnclosingClass";
+const MEMBER_CLASSES: &str = "dalvik.annotation.MemberClasses";
 
 impl Ctx<'_> {
     fn annotation(&self, out: &mut String, a: &Annotation) {
@@ -281,10 +291,21 @@ impl Ctx<'_> {
     }
 
     /// Writes one annotation per line; returns signature/throws from system annotations.
-    fn annotations(&self, out: &mut String, anns: &[Annotation], indent: &str) -> SystemInfo {
+    /// System annotations named in `hide` are not written (their content is shown structurally).
+    fn annotations(&self, out: &mut String, anns: &[Annotation], indent: &str, hide: &[&str]) -> SystemInfo {
         let mut info = SystemInfo::default();
         for a in anns {
             let ty = self.ty(a.type_);
+            if a.visibility == VISIBILITY_SYSTEM && ty == INNER_CLASS {
+                for (name, v) in &a.elements {
+                    if let (Ok("accessFlags"), EncodedValue::Int(f)) = (self.dex.string(*name).as_deref(), v) {
+                        info.inner_flags = Some(*f as u32);
+                    }
+                }
+            }
+            if a.visibility == VISIBILITY_SYSTEM && hide.contains(&ty) {
+                continue;
+            }
             if a.visibility == VISIBILITY_SYSTEM && ty == SIGNATURE {
                 let mut sig = String::new();
                 if let Some((_, EncodedValue::Array(parts))) = a.elements.first() {
@@ -323,15 +344,25 @@ impl Ctx<'_> {
 
 /// Emits one class. Method bodies that fail to decode are reported in `stats` and
 /// replaced by a marker comment; declaration-level read errors abort the class.
-pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stats) -> Result<()> {
+///
+/// `nested` classes get no package line; `inner` holds already written inner classes,
+/// placed after the fields.
+pub fn write_class(
+    ctx: &Ctx,
+    def: &ClassDef,
+    nested: bool,
+    inner: &[String],
+    out: &mut String,
+    stats: &mut Stats,
+) -> Result<()> {
     let dex = ctx.dex;
     let name = ctx.ty(def.class);
     let (pkg, simple) = split_class_name(name);
-    if !pkg.is_empty() {
+    if !pkg.is_empty() && !nested {
         let _ = writeln!(out, "package {pkg};\n");
     }
-    let orig = ctx.orig_types.get(def.class as usize).map(|s| &**s).unwrap_or(name);
-    if orig != name {
+    let orig = ctx.raw_ty(def.class);
+    if ctx.names.renamed.contains(orig) {
         let _ = writeln!(out, "/* renamed from: {orig} */");
     }
     let _ = writeln!(out, "/* loaded from: {} */", dex.name());
@@ -342,8 +373,16 @@ pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stat
         }
     }
     let annotations = dex.annotations_directory(def.annotations_off)?;
-    ctx.annotations(out, &annotations.class, "");
-    let acc = def.access_flags;
+    let mut hide = vec![MEMBER_CLASSES];
+    if nested {
+        hide.extend([INNER_CLASS, ENCLOSING_CLASS]);
+    }
+    let sys = ctx.annotations(out, &annotations.class, "", &hide);
+    // Nested classes take modifiers (static, private, protected) from InnerClass.
+    let acc = match (nested, sys.inner_flags) {
+        (true, Some(f)) => f | (def.access_flags & (F::INTERFACE | F::ANNOTATION | F::ENUM | F::SYNTHETIC)),
+        _ => def.access_flags,
+    };
     let extra = extra_flags(acc, false);
     if !extra.is_empty() {
         let _ = writeln!(out, "/* flags: {} */", extra.join(" "));
@@ -389,7 +428,7 @@ pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stat
 
     for (i, f) in data.static_fields.iter().chain(&data.instance_fields).enumerate() {
         let fid = dex.field(f.field)?;
-        ctx.annotations(out, annotations.field(f.field), "    ");
+        ctx.annotations(out, annotations.field(f.field), "    ", &[]);
         out.push_str("    ");
         let extra = extra_flags(f.access_flags, false);
         if !extra.is_empty() {
@@ -405,6 +444,17 @@ pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stat
         }
         out.push_str(";\n");
         stats.fields += 1;
+    }
+
+    for cls in inner {
+        out.push('\n');
+        for line in cls.lines() {
+            if !line.is_empty() {
+                out.push_str("    ");
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
     }
 
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
@@ -445,14 +495,15 @@ fn write_method(
         reg += 1;
     }
 
-    if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.types, m.method) {
-        let owners = ctx.hierarchy.overridden_in(ctx.ty(mid.class), &key, &ret, acc);
+    if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
+        let owners = ctx.hierarchy.overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
         if !owners.is_empty() {
+            let owners: Vec<_> = owners.iter().map(|o| ctx.names.display(o)).collect();
             let _ = writeln!(out, "    @Override // {}", owners.join(", "));
             stats.overrides += 1;
         }
     }
-    let sys = ctx.annotations(out, annotations.method(m.method), "    ");
+    let sys = ctx.annotations(out, annotations.method(m.method), "    ", &[]);
     let param_anns = annotations.parameters(m.method);
     out.push_str("    ");
     let extra = extra_flags(acc, true);
