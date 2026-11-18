@@ -121,6 +121,9 @@ pub fn write_body(
     let mut skip_next = false;
     let mut next_event = 0;
     let mut line_no: Option<u32> = None;
+    // Try ranges whose start and end comments were written.
+    let mut opened = vec![false; code.tries.len()];
+    let mut closed = vec![false; code.tries.len()];
     for (k, item) in items.iter().enumerate() {
         let insn = match item {
             Ok(Item::Insn(i)) => *i,
@@ -136,17 +139,21 @@ pub fn write_body(
             // A label ends any `new` folding: control may join here.
             pending_new.clear();
             let _ = writeln!(pre, "    {}:", label(insn.offset));
+            // Handler entry: each caught type once, although several ranges share it.
+            let mut caught: Vec<&str> = Vec::new();
             for tr in &code.tries {
                 for h in &tr.handlers {
-                    if h.addr == insn.offset {
-                        let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
+                    let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
+                    if h.addr == insn.offset && !caught.contains(&t) {
+                        caught.push(t);
                         let _ = writeln!(pre, "        // catch {t}");
                     }
                 }
             }
         }
-        for tr in &code.tries {
+        for (ti, tr) in code.tries.iter().enumerate() {
             if tr.start == insn.offset {
+                opened[ti] = true;
                 let hs: Vec<String> = tr
                     .handlers
                     .iter()
@@ -160,7 +167,8 @@ pub fn write_body(
                     .collect();
                 let _ = writeln!(pre, "        // try {{ ({})", hs.join(", "));
             }
-            if tr.start + tr.count as u32 == insn.offset {
+            if tr.start + tr.count as u32 == insn.offset && opened[ti] {
+                closed[ti] = true;
                 pre.push_str("        // } end try\n");
             }
         }
@@ -190,6 +198,22 @@ pub fn write_body(
             }
             _ => None,
         };
+        // A register read before its constructor call keeps the uninitialized `new`
+        // where it is: moving the allocation past the read would change what is read.
+        if !pending_new.is_empty() {
+            let init_call = matches!(insn.opcode, 0x70 | 0x76)
+                && ctx
+                    .dex
+                    .method(insn.index)
+                    .ok()
+                    .and_then(|m| ctx.dex.string(m.name).ok())
+                    .is_some_and(|n| n == "<init>");
+            for (j, reg) in args(&insn).iter().enumerate() {
+                if !(init_call && j == 0) && insn.opcode != 0x22 {
+                    pending_new.remove(reg);
+                }
+            }
+        }
         let mut s = String::new();
         let r = insn.regs();
         let v = |i: usize| format!("v{}", r.get(i).copied().unwrap_or(0));
@@ -260,9 +284,12 @@ pub fn write_body(
                 pending_new.insert(r[0], (lines.len(), t));
             }
             0x23 => {
+                // `int[][]` with size v1: `new int[v1][]`.
                 let t = ctx.ty(insn.index);
-                let elem = t.strip_suffix("[]").unwrap_or(t);
-                let _ = write!(s, "{} = new {elem}[{}];", v(0), v(1));
+                let base = t.trim_end_matches("[]");
+                let dims = (t.len() - base.len()) / 2;
+                let rest = "[]".repeat(dims.saturating_sub(1));
+                let _ = write!(s, "{} = new {base}[{}]{rest};", v(0), v(1));
             }
             0x24 | 0x25 => {
                 let t = ctx.ty(insn.index);
@@ -414,8 +441,13 @@ pub fn write_body(
                             let _ = write!(s, "v{rc}.<init>({call_args}); /* {} */", owner.1);
                         }
                     }
+                    // invoke-super: the superclass, or a default method of an interface.
                     (1, Some(rc)) if Some(rc) == this_reg => {
-                        let _ = write!(s, "super.{name}({call_args});");
+                        if Some(raw_owner.as_str()) == super_raw {
+                            let _ = write!(s, "super.{name}({call_args});");
+                        } else {
+                            let _ = write!(s, "{}.super.{name}({call_args});", owner.1);
+                        }
                     }
                     (_, Some(rc)) => {
                         let _ = write!(s, "v{rc}.{name}({call_args});");
@@ -487,6 +519,22 @@ pub fn write_body(
     for l in lines {
         let _ = l.offset;
         out.push_str(&l.text);
+    }
+    // Ranges that do not start or end on a written instruction: listed as in fallback mode.
+    for (ti, tr) in code.tries.iter().enumerate() {
+        if opened[ti] && closed[ti] {
+            continue;
+        }
+        let end = tr.start + tr.count as u32;
+        for h in &tr.handlers {
+            let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
+            let _ = writeln!(
+                out,
+                "        // catch {ty} {{{:04x}..{end:04x}}} -> {}",
+                tr.start,
+                label(h.addr)
+            );
+        }
     }
     (count, failed)
 }

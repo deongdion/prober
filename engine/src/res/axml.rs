@@ -1,6 +1,9 @@
 //! Binary XML (`AndroidManifest.xml`, `res/**/*.xml` in an APK) to text XML.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 use super::{
     names::Names,
@@ -18,6 +21,11 @@ const CDATA: u16 = 0x0104;
 const NONE: u32 = 0xffff_ffff;
 
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
+const AUTO_NS: &str = "http://schemas.android.com/apk/res-auto";
+/// Element nesting written; deeper elements end the document (as malformed input).
+const MAX_DEPTH: usize = 256;
+/// Decoded text size; a larger document is not decoded (the input is written as is).
+const MAX_TEXT: usize = 64 << 20;
 
 /// True if `d` starts like a binary XML document.
 pub fn is_binary_xml(d: &[u8]) -> bool {
@@ -36,7 +44,12 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     // Namespace declarations waiting for the next element: (prefix, uri).
     let mut pending_ns: Vec<(String, String)> = Vec::new();
+    // uri -> prefix, and the uri of every prefix declared so far.
     let mut prefixes: HashMap<String, String> = HashMap::new();
+    let mut declared: HashMap<String, String> = HashMap::new();
+    // Where the root element's namespace declarations go, and prefixes used without one.
+    let mut root_at: Option<usize> = None;
+    let mut used: Vec<String> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     // Whether the innermost open element has children (decides `/>`).
     let mut open_tag = false;
@@ -51,7 +64,11 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     };
     while o < top.size {
         let Some(c) = Chunk::at(d, o) else { break };
+        if out.len() > MAX_TEXT {
+            return None;
+        }
         let ext = o + c.header;
+        let end = o + c.size;
         match c.ty {
             STRING_POOL => {
                 if let Some(p) = Pool::parse(d, o) {
@@ -66,18 +83,33 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
             START_NAMESPACE => {
                 let prefix = s(&strings, u32_at(d, ext)?);
                 let uri = s(&strings, u32_at(d, ext + 4)?);
-                let prefix = if uri == ANDROID_NS {
+                if prefixes.contains_key(&uri) {
+                    o += c.size;
+                    continue;
+                }
+                let mut prefix = if uri == ANDROID_NS {
                     "android".to_string()
-                } else if prefix.is_empty() || !is_xml_name(&prefix) {
+                } else if prefix.is_empty() || !is_xml_name(&prefix) || prefix.contains(':') {
                     format!("ns{}", prefixes.len())
                 } else {
                     prefix
                 };
+                // One prefix for two URIs would declare it twice.
+                let base = prefix.clone();
+                let mut n = 1;
+                while declared.get(&prefix).is_some_and(|u| *u != uri) {
+                    prefix = format!("{base}{n}");
+                    n += 1;
+                }
+                declared.insert(prefix.clone(), uri.clone());
                 prefixes.insert(uri.clone(), prefix.clone());
                 pending_ns.push((prefix, uri));
             }
             END_NAMESPACE => {}
             START_ELEMENT => {
+                if stack.len() >= MAX_DEPTH {
+                    break;
+                }
                 if open_tag {
                     out.push_str(">\n");
                 }
@@ -93,14 +125,24 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                 indent(&mut out, stack.len());
                 out.push('<');
                 out.push_str(&name);
+                if root_at.is_none() {
+                    root_at = Some(out.len());
+                }
+                if let Some((p, _)) = name.split_once(':') {
+                    used.push(p.to_string());
+                }
                 for (prefix, uri) in pending_ns.drain(..) {
                     out.push('\n');
                     indent(&mut out, stack.len() + 1);
                     let _ = write!(out, "xmlns:{prefix}=\"{}\"", escape_attr(&uri));
                 }
-                let mut seen: Vec<String> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
                 for k in 0..attr_count {
+                    // Attributes are inside this chunk.
                     let a = ext + attr_start + k * attr_size;
+                    if a + 20 > end {
+                        break;
+                    }
                     let (Some(ans), Some(aname), Some(raw), Some(ty), Some(data)) = (
                         u32_at(d, a),
                         u32_at(d, a + 4),
@@ -118,10 +160,16 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                         &prefixes,
                     );
                     // Duplicate names (obfuscators add them) would make the XML invalid.
-                    if seen.contains(&qname) {
-                        qname = format!("{qname}_{k}");
+                    let base = qname.clone();
+                    let mut n = k;
+                    while seen.contains(&qname) {
+                        qname = format!("{base}_{n}");
+                        n += 1;
                     }
-                    seen.push(qname.clone());
+                    seen.insert(qname.clone());
+                    if let Some((p, _)) = qname.split_once(':') {
+                        used.push(p.to_string());
+                    }
                     let value = if raw != NONE {
                         s(&strings, raw)
                     } else {
@@ -174,6 +222,24 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     while let Some(name) = stack.pop() {
         indent(&mut out, stack.len());
         let _ = writeln!(out, "</{name}>");
+    }
+    // Prefixes used without a declaration (a stripped namespace chunk): declare them on
+    // the root so the XML is well-formed.
+    if let Some(at) = root_at {
+        let mut extra = String::new();
+        let mut done: HashSet<&str> = HashSet::new();
+        for p in &used {
+            if p == "xmlns" || declared.contains_key(p) || !done.insert(p) {
+                continue;
+            }
+            let uri = match p.as_str() {
+                "android" => ANDROID_NS.to_string(),
+                "app" => AUTO_NS.to_string(),
+                other => format!("urn:redex:{other}"),
+            };
+            let _ = write!(extra, "\n    xmlns:{p}=\"{}\"", escape_attr(&uri));
+        }
+        out.insert_str(at, &extra);
     }
     Some(out)
 }
@@ -233,7 +299,7 @@ fn attr_name(
     }
 }
 
-fn is_xml_name(s: &str) -> bool {
+pub(crate) fn is_xml_name(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(f) if f.is_alphabetic() || f == '_')
         && c.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))

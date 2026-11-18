@@ -16,6 +16,17 @@ pub fn class_alias(dex: &DexFile, types: &[Box<str>], def_idx: u32, raw: &str) -
         .class
         .iter()
         .find(|a| types.get(a.type_ as usize).map(|s| &**s) == Some(METADATA))?;
+    // Only class metadata (`k == 1`, the default) names a class; file facades and
+    // synthetic classes (`k` 2..5) put other names in `d2`.
+    let kind = a
+        .elements
+        .iter()
+        .find_map(|(name, v)| (dex.string(*name).ok()? == "k").then_some(v));
+    if let Some(k) = kind
+        && !matches!(k, EncodedValue::Int(1))
+    {
+        return None;
+    }
     let d2 = a
         .elements
         .iter()

@@ -19,6 +19,13 @@ pub enum Error {
         #[source]
         source: zip::result::ZipError,
     },
+    #[error("archive entry {entry} in {path} is too large: {size} bytes from {compressed}")]
+    EntryTooLarge {
+        path: PathBuf,
+        entry: String,
+        size: u64,
+        compressed: u64,
+    },
     #[error("no dex entries in {path}")]
     NoDex { path: PathBuf },
     #[error("invalid bundled classpath data at {offset:#x}")]

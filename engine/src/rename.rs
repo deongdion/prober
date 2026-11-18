@@ -172,9 +172,29 @@ struct Planner {
     /// Readable aliases for short names (`--deobf`).
     deobf: Option<crate::mapping::Deobf>,
     deobf_counter: u32,
+    /// Set while planning a name taken from a mapping file: original names are not
+    /// renamed by `deobf`.
+    original: bool,
+}
+
+/// True for an Android resource class (`R`, `R$id`, ...), which `deobf` leaves alone as
+/// jadx does.
+pub fn is_r_class(raw: &str) -> bool {
+    let short = raw.rsplit('.').next().unwrap_or(raw);
+    short == "R" || short.starts_with("R$")
+}
+
+/// A first package segment that is a country-code top-level domain (`io`, `de`, `kr`):
+/// part of a reverse domain name, which `deobf` leaves alone as jadx does.
+fn is_tld_segment(pkg_prefix: &str, seg: &str) -> bool {
+    pkg_prefix == seg && seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 impl Planner {
+    fn deobf_wants(&self, name: &str) -> bool {
+        !self.original && self.deobf.is_some_and(|d| d.wants(name))
+    }
+
     /// Valid package alias, unique per case-folded prefix (case-insensitive file systems).
     fn package(&mut self, pkg: &str) -> String {
         if pkg.is_empty() {
@@ -197,7 +217,7 @@ impl Planner {
             }
             let base = match fix_package_segment(seg) {
                 Some(f) => f,
-                None if self.deobf.is_some_and(|d| d.wants(seg)) => {
+                None if self.deobf_wants(seg) && !is_tld_segment(&orig, seg) => {
                     self.deobf_counter += 1;
                     format!("p{:03}{seg}", self.deobf_counter)
                 }
@@ -324,12 +344,24 @@ impl ClassNames {
                     let s = split_inner(a).map(|(_, s)| s.to_string());
                     s.unwrap_or_else(|| split(a).1.to_string())
                 });
+                // An original anonymous (`1`) or local (`1Local`) class name: `Local`, or
+                // the fixed form of an anonymous number.
+                let mapped = mapped.map(|m| {
+                    let t = m.trim_start_matches(|c: char| c.is_ascii_digit());
+                    if is_valid_identifier(t) {
+                        t.to_string()
+                    } else {
+                        fix_class_name(&m).unwrap_or(m)
+                    }
+                });
+                let is_mapped = mapped.is_some();
+                let r_class = is_r_class(&outer_raw);
                 let fixed = mapped
                     .filter(|m| is_valid_identifier(m))
                     .or_else(|| p.source.get(raw).cloned())
                     .or_else(|| fix_class_name(short))
                     .or_else(|| {
-                        p.deobf.filter(|d| d.wants(short)).map(|_| {
+                        (!is_mapped && !r_class && p.deobf_wants(short)).then(|| {
                             p.deobf_counter += 1;
                             format!("C{:04}{}", p.deobf_counter, clean(short))
                         })
@@ -351,12 +383,16 @@ impl ClassNames {
                 format!("{outer_disp}.{cand}")
             }
             None => {
-                let name = p.alias.get(raw).cloned().unwrap_or_else(|| raw.to_string());
+                let mapped = p.alias.get(raw).cloned();
+                let is_mapped = mapped.is_some();
+                let name = mapped.unwrap_or_else(|| raw.to_string());
                 let (pkg, short) = split(&name);
+                p.original = is_mapped;
                 let pkg_alias = p.package(pkg);
+                p.original = false;
                 let short_alias = fix_class_name(short)
                     .or_else(|| {
-                        p.deobf.filter(|d| d.wants(short)).map(|_| {
+                        (!is_mapped && !is_r_class(raw) && p.deobf_wants(short)).then(|| {
                             p.deobf_counter += 1;
                             format!("C{:04}{}", p.deobf_counter, clean(short))
                         })

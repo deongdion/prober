@@ -924,7 +924,15 @@ fn write_method(
                 })?;
                 let n = dex.string(idx).ok()?.into_owned();
                 // Valid, unique, and not shadowing `this`.
-                if !crate::rename::is_valid_identifier(&n) || seen.contains(&n) || n == "this" {
+                // Register-like names (`v3`, `p1`) would be confused with registers.
+                let register_like = n.len() > 1
+                    && n.starts_with(['v', 'p'])
+                    && n[1..].bytes().all(|b| b.is_ascii_digit());
+                if !crate::rename::is_valid_identifier(&n)
+                    || seen.contains(&n)
+                    || n == "this"
+                    || register_like
+                {
                     return None;
                 }
                 seen.push(n.clone());
@@ -1192,6 +1200,8 @@ fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>,
             .map(|c| c.into_owned())
     };
     match ev {
+        // Line 0 is no line (R8 maps synthesized code there).
+        Event::Line(0) => {}
         Event::Line(n) => {
             if *line != Some(*n) {
                 *line = Some(*n);

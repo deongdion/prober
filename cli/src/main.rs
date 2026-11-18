@@ -106,7 +106,9 @@ struct Args {
 }
 
 /// Exit codes: input could not be loaded, or the output is incomplete.
-const EXIT_LOAD_ERROR: i32 = 2;
+/// Nothing usable was written (bad input, unreadable mapping, unwritable output); the
+/// same code as before resource support and as jadx.
+const EXIT_LOAD_ERROR: i32 = 1;
 const EXIT_INCOMPLETE: i32 = 3;
 
 fn main() {
@@ -197,6 +199,12 @@ fn run() -> anyhow::Result<i32> {
     }
     for (path, e) in report.resource_failures.iter().take(shown) {
         eprintln!("  failed resource: {path} ({})", error_chain(e));
+    }
+    if report.resource_failures.len() > shown {
+        eprintln!(
+            "  ... {} more failed resources (-v shows all)",
+            report.resource_failures.len() - shown
+        );
     }
     if !args.quiet {
         for w in &report.resource_warnings {

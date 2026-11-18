@@ -37,9 +37,8 @@ struct ClassMembers {
 pub struct Hints<'a> {
     pub mapping: Option<&'a crate::mapping::Mapping>,
     pub deobf: Option<crate::mapping::Deobf>,
-    /// True for method names declared by the platform: such methods may override platform
-    /// methods, so `deobf` never renames them.
-    pub platform_method: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+    /// Platform classes: a method that overrides one of theirs keeps its name.
+    pub library: Option<&'a crate::clsp::Classpath>,
     /// Field names recovered from code (Kotlin data-class `toString`), keyed like
     /// `Mapping::fields`; used only for short or invalid names.
     pub recovered_fields: Option<&'a HashMap<(String, String, String), String>>,
@@ -78,13 +77,26 @@ impl Hints<'_> {
         None
     }
 
-    fn deobf_field(&self, f: &Member) -> bool {
+    /// `deobf` renames a short field unless a mapping file names it (even unchanged) or it
+    /// belongs to an Android `R` class.
+    fn deobf_field(&self, class: &str, f: &Member) -> bool {
         self.deobf.is_some_and(|d| d.wants(&f.name))
+            && !crate::rename::is_r_class(class)
+            && !self.mapping.is_some_and(|m| {
+                m.fields
+                    .contains_key(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
+            })
     }
 
-    fn deobf_method(&self, m: &Member) -> bool {
+    fn deobf_method(&self, class: &str, m: &Member) -> bool {
         self.deobf.is_some_and(|d| d.wants(&m.name))
-            && !self.platform_method.is_some_and(|p| p(&m.name))
+            && !self.mapping.is_some_and(|map| {
+                map.methods.contains_key(&(
+                    class.to_string(),
+                    m.name.to_string(),
+                    m.sig.to_string(),
+                ))
+            })
     }
 
     fn any(&self, class: &str, c: &ClassMembers) -> bool {
@@ -94,10 +106,10 @@ impl Hints<'_> {
         let special = |m: &Member| &*m.name == "<init>" || &*m.name == "<clinit>";
         c.fields
             .iter()
-            .any(|f| self.field(class, f).is_some() || self.deobf_field(f))
-            || c.methods
-                .iter()
-                .any(|m| !special(m) && (self.method(class, m).is_some() || self.deobf_method(m)))
+            .any(|f| self.field(class, f).is_some() || self.deobf_field(class, f))
+            || c.methods.iter().any(|m| {
+                !special(m) && (self.method(class, m).is_some() || self.deobf_method(class, m))
+            })
     }
 }
 
@@ -113,6 +125,9 @@ pub struct MemberNames {
     renamed_method_names: HashSet<Box<str>>,
     /// Declared members with a renamed name: `class \0 name \0 sig`.
     declared: HashSet<String>,
+    /// Override groups of the planned classes: methods (`class \0 name \0 sig`) that
+    /// override each other share one name.
+    groups: Groups,
     parents: HashMap<Box<str>, Vec<Box<str>>>,
     pub renamed_fields: u64,
     pub renamed_methods: u64,
@@ -265,11 +280,23 @@ impl MemberNames {
                 pending.push(raw);
             }
         }
-        // Dirty classes and everything below them.
+        // Dirty classes and everything below them, plus their app supertypes (whose
+        // methods they may override, and which then share names with them).
         let mut needed: HashSet<&str> = HashSet::new();
         while let Some(c) = pending.pop() {
             if needed.insert(c) {
                 pending.extend(children.get(c).into_iter().flatten().copied());
+            }
+        }
+        let app: HashSet<&str> = first.iter().map(|f| f.0).collect();
+        let mut up: Vec<&str> = needed.iter().copied().collect();
+        while let Some(c) = up.pop() {
+            for p in names.parents.get(c).into_iter().flatten() {
+                if let Some(&r) = app.get(&**p)
+                    && needed.insert(r)
+                {
+                    up.push(r);
+                }
             }
         }
         let at: HashMap<&str, (usize, u32)> =
@@ -281,10 +308,15 @@ impl MemberNames {
                 Some((raw, read_class(&dexes[di], &types[di], d)?))
             })
             .collect();
+        // Without a mapping or `deobf`, only invalid names are renamed: only their groups
+        // matter.
+        let all = hints.deobf.is_some() || hints.mapping.is_some();
+        names.groups = Groups::build(&classes, &names.parents, hints.library, all);
         let mut done: HashSet<&str> = HashSet::new();
         for &(raw, _, _) in first {
             names.plan_class(raw, &classes, &mut done, &hints);
         }
+        names.groups = Groups::default();
         drop(classes);
         if names.renamed_field_names.is_empty() && names.renamed_method_names.is_empty() {
             return names;
@@ -343,7 +375,7 @@ impl MemberNames {
                     .field(raw, f)
                     .filter(|h| is_valid_identifier(h))
                     .or_else(|| {
-                        hints.deobf_field(f).then(|| {
+                        hints.deobf_field(raw, f).then(|| {
                             self.deobf_counter += 1;
                             format!("f{}{}", self.deobf_counter, clean(&f.name))
                         })
@@ -387,29 +419,42 @@ impl MemberNames {
         let mut seen: HashSet<String> = HashSet::new();
         let mut alias: Vec<Option<String>> = vec![None; c.methods.len()];
         let mut keep = vec![false; c.methods.len()];
-        // Inherited aliases win.
+        let group: Vec<Option<usize>> = c
+            .methods
+            .iter()
+            .map(|m| self.groups.find(&key(raw, &m.name, &m.sig)))
+            .collect();
+        // A name already chosen for the override group wins.
         for (i, m) in c.methods.iter().enumerate() {
-            if is_special(m) || m.flags & (F::STATIC | F::PRIVATE) != 0 {
-                continue;
-            }
-            if let Some(a) = self.inherited_method_alias(raw, &m.name, &m.sig) {
+            if let Some(g) = group[i]
+                && let Some(a) = self.groups.name[g].clone()
+            {
                 let jkey = format!("{a}{}", &m.sig[..m.params_len]);
                 if seen.insert(jkey) {
-                    alias[i] = Some(a.to_string());
+                    if a == *m.name {
+                        keep[i] = true;
+                    } else {
+                        alias[i] = Some(a);
+                    }
                 }
             }
         }
-        // Hinted names, for methods without an inherited alias.
+        // Hinted names, for methods without a group name. Methods that override a platform
+        // method keep their name.
         let mut method_hint: Vec<Option<String>> = vec![None; c.methods.len()];
         for (i, m) in c.methods.iter().enumerate() {
-            if alias[i].is_some() || is_special(m) {
+            if alias[i].is_some() || keep[i] || is_special(m) {
+                continue;
+            }
+            let bound = group[i].is_some_and(|g| self.groups.library[g]);
+            if bound {
                 continue;
             }
             method_hint[i] = hints
                 .method(raw, m)
                 .filter(|h| is_valid_identifier(h))
                 .or_else(|| {
-                    hints.deobf_method(m).then(|| {
+                    hints.deobf_method(raw, m).then(|| {
                         self.deobf_counter += 1;
                         format!("m{}{}", self.deobf_counter, clean(&m.name))
                     })
@@ -458,6 +503,11 @@ impl MemberNames {
                     cand
                 }
             };
+            if let Some(g) = group[i]
+                && self.groups.name[g].is_none()
+            {
+                self.groups.name[g] = Some(chosen.clone());
+            }
             if chosen != *m.name {
                 self.methods
                     .insert(key(raw, &m.name, &m.sig), chosen.into_boxed_str());
@@ -465,31 +515,15 @@ impl MemberNames {
                 self.renamed_methods += 1;
             }
         }
-    }
-
-    /// Alias of a renamed method with the same name and descriptor in an app supertype.
-    fn inherited_method_alias(&self, class: &str, name: &str, sig: &str) -> Option<&str> {
-        if !self.renamed_method_names.contains(name) {
-            return None;
-        }
-        let mut stack: Vec<&str> = self
-            .parents
-            .get(class)
-            .map(|v| v.iter().map(|s| &**s).collect())
-            .unwrap_or_default();
-        let mut seen = HashSet::new();
-        while let Some(p) = stack.pop() {
-            if !seen.insert(p) {
-                continue;
-            }
-            if let Some(a) = self.methods.get(&key(p, name, sig)) {
-                return Some(a);
-            }
-            if let Some(ps) = self.parents.get(p) {
-                stack.extend(ps.iter().map(|s| &**s));
+        // Kept names fix the name of their group too.
+        for (i, m) in c.methods.iter().enumerate() {
+            if keep[i]
+                && let Some(g) = group[i]
+                && self.groups.name[g].is_none()
+            {
+                self.groups.name[g] = Some(m.name.to_string());
             }
         }
-        None
     }
 
     /// Output name of field `name: ty` referenced through `class`.
@@ -543,6 +577,135 @@ impl MemberNames {
             }
         }
         None
+    }
+}
+
+/// Override groups: overridable methods (not static, private or constructors) of the
+/// planned classes, joined with the methods of the same name and descriptor in their app
+/// supertypes. A group that also overrides a platform method (or a method of a supertype
+/// that is neither an app class nor known) is `library`: its name cannot change.
+#[derive(Default)]
+struct Groups {
+    index: HashMap<String, usize>,
+    parent: Vec<usize>,
+    /// Per root: the name chosen for the group, once a member is planned.
+    name: Vec<Option<String>>,
+    library: Vec<bool>,
+}
+
+impl Groups {
+    fn root(&self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn find(&self, k: &str) -> Option<usize> {
+        self.index.get(k).map(|&i| self.root(i))
+    }
+
+    fn id(&mut self, k: String) -> usize {
+        let next = self.parent.len();
+        let i = *self.index.entry(k).or_insert(next);
+        if i == next {
+            self.parent.push(i);
+            self.library.push(false);
+            self.name.push(None);
+        }
+        i
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.root(a), self.root(b));
+        if ra != rb {
+            self.parent[rb] = ra;
+            self.library[ra] |= self.library[rb];
+        }
+    }
+
+    fn build(
+        classes: &HashMap<&str, ClassMembers>,
+        parents: &HashMap<Box<str>, Vec<Box<str>>>,
+        library: Option<&crate::clsp::Classpath>,
+        all: bool,
+    ) -> Self {
+        let mut g = Groups::default();
+        let overridable = |m: &Member| {
+            m.flags & (F::STATIC | F::PRIVATE) == 0
+                && &*m.name != "<init>"
+                && &*m.name != "<clinit>"
+                && (all || !is_valid_identifier(&m.name))
+        };
+        // Stable order for deterministic group roots.
+        let mut order: Vec<&str> = classes.keys().copied().collect();
+        order.sort_unstable();
+        for raw in order {
+            let c = &classes[raw];
+            if !c.methods.iter().any(|m| overridable(m)) {
+                continue;
+            }
+            // Every supertype: app classes, and platform or unknown ones.
+            let mut app: Vec<&str> = Vec::new();
+            let mut lib: Vec<&str> = Vec::new();
+            let mut unknown = false;
+            let mut stack: Vec<&str> = c.parents.iter().map(|p| &**p).collect();
+            let mut seen: HashSet<&str> = HashSet::new();
+            while let Some(p) = stack.pop() {
+                if !seen.insert(p) {
+                    continue;
+                }
+                if let Some(ps) = parents.get(p) {
+                    app.push(p);
+                    stack.extend(ps.iter().map(|s| &**s));
+                } else if let Some(lc) = library.and_then(|l| l.get(p)) {
+                    lib.push(p);
+                    stack.extend(lc.parents.iter().map(|s| &**s));
+                } else if p != "java.lang.Object" {
+                    unknown = true;
+                }
+            }
+            // Every overridable method visible in this class, declared here or inherited:
+            // methods with one name and descriptor must keep one name (also when two
+            // unrelated supertypes meet here, such as a superclass and an interface).
+            let mut visible: HashMap<(&str, &str), usize> = HashMap::new();
+            let owners = std::iter::once(raw).chain(app.iter().copied());
+            for owner in owners {
+                let Some(oc) = classes.get(owner) else {
+                    continue;
+                };
+                for x in oc.methods.iter().filter(|m| overridable(m)) {
+                    let id = g.id(key(owner, &x.name, &x.sig));
+                    match visible.get(&(&*x.name, &*x.sig)) {
+                        Some(&first) => g.union(first, id),
+                        None => {
+                            visible.insert((&x.name, &x.sig), id);
+                        }
+                    }
+                }
+            }
+            // A visible method that a platform supertype of this class declares overrides
+            // it here: its group keeps its name.
+            for (&(name, sig), &me) in &visible {
+                let params = sig.find(')').map_or(sig, |i| &sig[..=i]);
+                let jkey = format!("{name}{params}");
+                let in_library = unknown
+                    || lib.iter().any(|l| {
+                        library
+                            .and_then(|lb| lb.get(l))
+                            .is_some_and(|lc| lc.methods.contains_key(jkey.as_str()))
+                    })
+                    || (library.is_some()
+                        && library
+                            .and_then(|lb| lb.get("java.lang.Object"))
+                            .is_some_and(|o| o.methods.contains_key(jkey.as_str())));
+                if in_library {
+                    let r = g.root(me);
+                    g.library[r] = true;
+                }
+            }
+        }
+        g
     }
 }
 

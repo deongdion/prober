@@ -69,7 +69,7 @@ fn hash128(s: &str) -> u128 {
 
 pub struct Hierarchy {
     app: HashMap<Box<str>, AppClass>,
-    clsp: Classpath,
+    clsp: std::sync::Arc<Classpath>,
 }
 
 fn package_of(name: &str) -> &str {
@@ -102,7 +102,11 @@ pub fn method_key(
 
 impl Hierarchy {
     /// Builds the app hierarchy. The first definition of a class (dex load order) wins.
-    pub fn build(dexes: &[DexFile], types: &[Vec<Box<str>>], clsp: Classpath) -> Self {
+    pub fn build(
+        dexes: &[DexFile],
+        types: &[Vec<Box<str>>],
+        clsp: std::sync::Arc<Classpath>,
+    ) -> Self {
         let per_dex: Vec<Vec<(Box<str>, AppClass)>> = dexes
             .par_iter()
             .zip(types.par_iter())

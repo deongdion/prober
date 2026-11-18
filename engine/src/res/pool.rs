@@ -35,6 +35,8 @@ impl Chunk {
 }
 
 pub(crate) const STRING_POOL: u16 = 0x0001;
+/// Style spans read per string.
+pub const MAX_SPANS: usize = 1 << 14;
 const UTF8_FLAG: u32 = 0x100;
 
 /// One styled span: tag name (a pool string such as `b` or `font;color=red`) and the
@@ -124,7 +126,8 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// Spans of string `i` (only strings below the style count have them).
+    /// Spans of string `i` (only strings below the style count have them), at most
+    /// [`MAX_SPANS`].
     pub fn spans(&self, i: u32) -> Vec<Span> {
         let i = i as usize;
         let mut out = Vec::new();
@@ -145,6 +148,10 @@ impl<'a> Pool<'a> {
                 break;
             };
             out.push(Span { name, first, last });
+            // More spans than a string can have characters is malformed: stop there.
+            if out.len() >= MAX_SPANS {
+                break;
+            }
             at += 12;
         }
         out

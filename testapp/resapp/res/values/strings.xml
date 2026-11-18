@@ -5,6 +5,9 @@
     <string name="styled">Hello <b>bold</b> and <i>italic</i></string>
     <string name="at">\@not_a_ref</string>
     <string name="unicode">한글 ✓</string>
+    <string name="path">res/raw/notafile</string>
+    <string name="spaces">"  two  spaces "</string>
+    <string name="greet">Welcome</string>
     <plurals name="items">
         <item quantity="one">%d item</item>
         <item quantity="other">%d items</item>

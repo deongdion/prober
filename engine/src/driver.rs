@@ -245,6 +245,14 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             })
         });
         let join_resources = |report: &mut Report| -> Result<(Option<crate::zipout::ZipOut>, f64)> {
+            // This thread is a worker of `pool`, and the resources job waits in the pool's
+            // queue: keep running pool jobs while waiting (with one thread, this thread is
+            // the only one that can run it).
+            while !res_task.is_finished() {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
             let (out, part, ms) = res_task
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
@@ -307,22 +315,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         }
         report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let clsp = crate::clsp::Classpath::core()?;
+        let clsp = std::sync::Arc::new(crate::clsp::Classpath::core()?);
         let th = Instant::now();
         let first_list: Vec<(&str, usize, u32)> =
             order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
         // Member names need neither the hierarchy nor class names: plan them alongside.
         // Method names declared by the platform: `deobf` must not rename possible overrides.
-        let platform_names: HashSet<Box<str>> = if opts.deobf.is_some() {
-            clsp.classes
-                .iter()
-                .flat_map(|c| c.methods.keys())
-                .map(|k| k.split('(').next().unwrap_or(k).into())
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let platform_method = |n: &str| platform_names.contains(n);
         // Kotlin names: (class alias, recovered fields) per class.
         type FieldKey = (String, String, String);
         let (kotlin_classes, kotlin_fields): (HashMap<&str, String>, HashMap<FieldKey, String>) =
@@ -357,12 +355,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         let hints = crate::members::Hints {
             mapping: opts.mapping.as_ref(),
             deobf: opts.deobf,
-            platform_method: Some(&platform_method),
+            library: Some(&clsp),
             recovered_fields: (!kotlin_fields.is_empty()).then_some(&kotlin_fields),
         };
         let ((hierarchy, hierarchy_ms), members) = rayon::join(
             || {
-                let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp);
+                let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp.clone());
                 (h, th.elapsed().as_secs_f64() * 1000.0)
             },
             || crate::members::MemberNames::plan_with(&dexes, &orig_types, &first_list, hints),
@@ -542,6 +540,9 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 k += 1;
                 wanted.contains(&(k - 1))
             });
+            // The index lists written classes only.
+            let files: HashSet<&Path> = planned.iter().map(|p| p.rel_path.as_path()).collect();
+            report.index.retain(|c| files.contains(c.file.as_path()));
         }
         // Java class files: one file per top-level class not already defined in dex.
         let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
@@ -552,10 +553,25 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
                 .collect();
             let mut used: HashSet<String> = HashSet::new();
+            // `--class` patterns that match a class file (a top-level class, or a class
+            // nested in it).
+            let jvm_match = |pat: &str, name: &str| {
+                pat == name
+                    || package_match(pat, name)
+                    || pat
+                        .strip_prefix(name)
+                        .is_some_and(|r| r.starts_with(['.', '$']))
+            };
             for (name, text) in files {
                 if first.contains_key(name.as_str()) {
                     report.duplicate_classes += 1;
                     continue;
+                }
+                if !opts.classes.is_empty() {
+                    if !opts.classes.iter().any(|p| jvm_match(p, &name)) {
+                        continue;
+                    }
+                    report.unmatched_classes.retain(|p| !jvm_match(p, &name));
                 }
                 let mut rel = PathBuf::new();
                 let parts: Vec<&str> = name.split('.').collect();

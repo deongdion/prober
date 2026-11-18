@@ -103,7 +103,7 @@ impl<'a> Table<'a> {
     /// Type name of `type_id` in package `pkg`.
     pub fn type_name(&self, pkg: &Package<'a>, type_id: u8) -> Cow<'a, str> {
         pkg.types
-            .get(type_id as u32 - 1)
+            .get((type_id as u32).wrapping_sub(1))
             .unwrap_or(Cow::Owned(format!("type{type_id:02x}")))
     }
 }
@@ -189,7 +189,8 @@ fn parse_type(
         }
     }
     let mut entries = Vec::with_capacity(slots.len());
-    for (idx, off) in slots {
+    // Entry indexes are 16 bits of the id.
+    for (idx, off) in slots.into_iter().filter(|&(idx, _)| idx <= 0xffff) {
         let at = entries_start.saturating_add(off);
         let id = (pkg << 24) | ((type_id as u32) << 16) | idx;
         if let Some((key, value)) = parse_entry(chunk, at) {

@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="accent">#ff336699</color>
+    <color name="short3">#abc</color>
+    <color name="short4">#f0a8</color>
+    <item type="dimen" name="fl" format="float">0.00001</item>
+    <item type="dimen" name="fl2" format="float">0.123456</item>
     <dimen name="pad">16dp</dimen>
     <dimen name="half">0.5sp</dimen>
     <fraction name="part">50%</fraction>

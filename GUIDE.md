@@ -552,13 +552,14 @@ redex/
 | M1 fallback 출력 | 완료 | testapp 전 케이스, Direct APK 실패 0 |
 | `simple` 모드(문장 + 라벨 + goto, `new`·`move-result` 합침) | 완료 | testapp `-m simple` |
 | 디버그 정보(파라미터·지역변수 이름, 줄 번호) | 완료 | testapp `--no-debug-info`, 제네릭 파라미터 이름 |
-| 리소스(매니페스트, arsc → `values*/`, 바이너리 XML, 줄인 경로 복원) | 완료 | testapp `res.apk`, `res-short.apk` (aapt2 출력) |
-| 분할 APK(apks/xapk/apkm), aab 코드 | 완료(aab 리소스는 proto라 경고만) | testapp `bundle.apks`, `bundle.xapk` |
+| 리소스(매니페스트, arsc → `values*/`, 바이너리 XML, 줄인 경로 복원) | 완료 | testapp `res.apk`, `res-short.apk` (aapt2 출력: 짧은 색, float dimen, gender 한정자, `match_parent`) |
+| 악성 입력 방어(zip bomb, 경로 탈출, 바이너리 XML·span 폭탄) | 완료 | testapp `bomb.apk`, 리뷰 재현 입력 |
+| 분할 APK(apks/xapk/apkm), aab 코드 | 완료(aab 리소스는 proto라 경고만) | testapp `bundle.apks`, `bundle.xapk`, `bundle-pkg.xapk`, `two-modules.aab` |
 | dex v41 컨테이너, 루트 밖 dex(경고) | 완료 | testapp `container-v41.*`, `extra-entries.apk` |
 | jar/class 입력 | 완료(바이트코드 목록) | testapp `classes.jar` |
-| ProGuard/R8 매핑(이름, 소스 파일, 줄 번호 — retrace와 같은 해석), `--deobf` | 완료 | testapp `obf.apk` 3종 |
+| ProGuard/R8 매핑(이름, 소스 파일, 줄 번호, `residualsignature` — retrace와 같은 해석), `--deobf`(오버라이드 그룹 단위 이름) | 완료 | testapp `obf.apk` 3종 |
 | Kotlin 이름(`kotlin.Metadata` 클래스, data class `toString` 필드) | 완료 | testapp `kotlin.apk` |
-| 종료 코드(0/2/3), `-q`/`-v`, `--class` | 완료 | testapp `--class` 3종 |
+| 종료 코드(0/1/3), `-q`/`-v`, `--class`, `-j 1` | 완료 | testapp `--class` 3종, `all.apk -j 1` |
 | smali 입력, 진행률 표시 | 남음 | |
 | M2~M6 구조 복원 Java | 남음 | |
 

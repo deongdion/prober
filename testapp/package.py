@@ -309,13 +309,22 @@ RES_FILES = {
         '<string name="styled">Hello <b>bold</b> and <i>italic</i></string>',
         r'<string name="at">\@not_a_ref</string>',
         '<string name="unicode">한글 ✓</string>',
+        # A string that looks like a file path is still a string.
+        '<string name="path">res/raw/notafile</string>',
+        # Spaces aapt would collapse stay quoted.
+        '<string name="spaces">"  two  spaces "</string>',
     ],
+    # Grammatical gender qualifier (API 34) keeps its own directory.
+    "resources/res/values-v34/strings.xml": ['<string name="greet">Welcome v34</string>'],
+    "resources/res/values-feminine-v34/strings.xml": ['<string name="greet">Willkommen</string>'],
     "resources/res/values-ko/strings.xml": ['<string name="app_name">리소스 테스트</string>'],
     "resources/res/values/plurals.xml": ['<item quantity="one">%d item</item>', '<item quantity="other">%d items</item>'],
     "resources/res/values/arrays.xml": ['<string-array name="names">', '<item>alpha</item>', '<integer-array name="nums">', '<item>-2</item>'],
-    "resources/res/values/colors.xml": ['<color name="accent">#ff336699</color>'],
+    # aapt2 stores #abc as 0xffaabbcc; float dimens keep their format and precision.
+    "resources/res/values/colors.xml": ['<color name="accent">#ff336699</color>', '<color name="short3">#abc</color>', '<color name="short4">#f0a8</color>'],
+    "resources/res/values/dimens.xml": ['<item type="dimen" name="fl" format="float">1.0E-5</item>', '<item type="dimen" name="fl2" format="float">0.123456</item>',
+                                         '<dimen name="pad">16dp</dimen>', '<dimen name="half">0.5sp</dimen>'],
     "resources/res/values-night-v29/colors.xml": ['<color name="accent">#ff112233</color>'],
-    "resources/res/values/dimens.xml": ['<dimen name="pad">16dp</dimen>', '<dimen name="half">0.5sp</dimen>'],
     "resources/res/values/fractions.xml": ['<fraction name="part">50%</fraction>'],
     "resources/res/values/bools.xml": ['<bool name="flag">true</bool>'],
     "resources/res/values/integers.xml": ['<integer name="count">42</integer>'],
@@ -323,6 +332,8 @@ RES_FILES = {
     "resources/res/values/attrs.xml": ['<attr name="mode">', '<enum name="two" value="2" />', '<attr name="sides">', '<flag name="bottom" value="0x00000002" />'],
     "resources/res/values/styles.xml": ['<style name="Theme.Test" parent="@style/Base">', '<item name="android:windowNoTitle">true</item>', '<item name="android:colorAccent">@color/accent</item>'],
     "resources/res/layout/main.xml": [
+        # Several names for one value: the last declared (as jadx).
+        'android:layout_width="match_parent"',
         'android:orientation="vertical"',
         'android:gravity="top|left"',
         'android:padding="@dimen/pad"',
@@ -358,6 +369,37 @@ for ext in ("apks", "xapk"):
         ref=[1478],
     )
 
+# APKPure-style XAPK: `<package>.apk` and `config.*.apk`, base named by manifest.json.
+apk(
+    "bundle-pkg.xapk",
+    [("config.xxhdpi.apk", split), ("t.res.apk", base), ("manifest.json", b'{"package_name": "t.res"}')],
+    {**LOAD, "dexes": ["t.res.apk!classes.dex", "config.xxhdpi.apk!classes.dex"],
+     "files": {"resources/AndroidManifest.xml": ['package="t.res"'],
+               "resources/res/values/strings.xml": ['<string name="app_name">Res Test</string>']}},
+    ref=[1478],
+)
+# App bundle with a feature module: base first, then features.
+apk(
+    "two-modules.aab",
+    [("feature/dex/classes.dex", names), ("base/dex/classes.dex", code),
+     ("base/manifest/AndroidManifest.xml", b"\x0a\x00")],
+    {**LOAD, "dexes": ["base/dex/classes.dex", "feature/dex/classes.dex"]},
+    ref=[1478],
+)
+# Zip bomb: a 1100 MiB entry of zeros is refused, the rest is written.
+bomb = io.BytesIO()
+with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
+    for n, d in merged(read("res.apk"), [("classes.dex", code)]):
+        z.writestr(n, d)
+    with z.open(zipfile.ZipInfo("assets/zeros.bin", date_time=(2020, 1, 1, 0, 0, 0)), "w", force_zip64=True) as f:
+        chunk = bytes(1 << 20)
+        for _ in range(1100):
+            f.write(chunk)
+raw("bomb.apk", bomb.getvalue(), {**LOAD, "dexes": ["classes.dex"], "exit": 3,
+                                  "absent": ["resources/assets/zeros.bin"]})
+cases.append({"name": "all.apk -j 1", "input": "all.apk", "ref": None, **LOAD, "dexes": ["classes.dex", "classes2.dex", "classes3.dex"],
+              "args": ["-j", "1"]})
+
 # Dex container (version 041): every section is loaded, in file order.
 big = read("big/classes.dex")
 second = struct.unpack_from("<I", big, 32)[0]
@@ -390,7 +432,7 @@ cases.append({
         "/* renamed from: d */",
         "public class C0009d {",
         "static final enum C0010a {",
-        "public static final defpackage.C0009d.C0010a f47a;",
+        "public static final defpackage.C0009d.C0010a f49a;",
     ]},
 })
 apk("kotlin.apk", [("classes.dex", read("kotlin.dex"))], {

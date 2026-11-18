@@ -60,6 +60,14 @@ pub fn qualifiers(d: &[u8], o: usize) -> String {
             q.push(s);
         }
     }
+    // Grammatical gender (API 34; the last byte of the input fields), between the locale
+    // and the layout direction.
+    match b(0x13) & 0x03 {
+        1 => q.push("neuter".into()),
+        2 => q.push("feminine".into()),
+        3 => q.push("masculine".into()),
+        _ => {}
+    }
     let screen_layout = b(0x1c);
     match screen_layout & 0xc0 {
         0x40 => q.push("ldltr".into()),
@@ -229,5 +237,10 @@ mod tests {
         assert_eq!(qualifiers(&c, 0), "-land-night-xxhdpi");
         let c = config(|c| c[0x1e..0x20].copy_from_slice(&600u16.to_le_bytes()));
         assert_eq!(qualifiers(&c, 0), "-sw600dp");
+        let c = config(|c| {
+            c[0x13] = 2;
+            c[0x18] = 34;
+        });
+        assert_eq!(qualifiers(&c, 0), "-feminine-v34");
     }
 }

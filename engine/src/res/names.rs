@@ -24,16 +24,23 @@ pub struct AttrValues {
 impl AttrValues {
     /// `vertical`, or `top|left` for flags; `None` if the value has no name.
     pub fn decode(&self, value: u32) -> Option<String> {
+        // Several names for one value (`fill_parent`, `match_parent`): the last declared
+        // wins, as in jadx.
         if !self.flags {
             return self
                 .values
                 .iter()
+                .rev()
                 .find(|(v, _)| *v == value)
                 .map(|(_, n)| n.to_string());
         }
         // As jadx: largest masks first; an exact match ends the search.
-        let mut sorted: Vec<&(u32, Box<str>)> = self.values.iter().collect();
-        sorted.sort_by_key(|e| std::cmp::Reverse(e.0));
+        let mut last: HashMap<u32, &(u32, Box<str>)> = HashMap::new();
+        for e in &self.values {
+            last.insert(e.0, e);
+        }
+        let mut sorted: Vec<&(u32, Box<str>)> = last.into_values().collect();
+        sorted.sort_by_key(|e| (std::cmp::Reverse(e.0), e.1.clone()));
         let mut rest = value;
         let mut parts = Vec::new();
         for (mask, name) in sorted {
@@ -216,7 +223,7 @@ impl Names {
                 .get(v.data)
                 .map(|s| s.into_owned())
                 .unwrap_or_default(),
-            0x04 => float_text(f32::from_bits(v.data) as f64),
+            0x04 => java_float(f32::from_bits(v.data)),
             0x05 => complex(v.data, false),
             0x06 => complex(v.data, true),
             0x10 => (v.data as i32).to_string(),
@@ -224,8 +231,21 @@ impl Names {
             0x12 => (if v.data == 0 { "false" } else { "true" }).into(),
             0x1c => format!("#{:08x}", v.data),
             0x1d => format!("#{:06x}", v.data & 0xff_ffff),
-            0x1e => format!("#{:04x}", v.data & 0xffff),
-            0x1f => format!("#{:03x}", v.data & 0xfff),
+            // `aapt2` stores `#f0a8` as 0xff00aa88 and `#abc` as 0xffaabbcc: one digit per
+            // byte.
+            0x1e => format!(
+                "#{:x}{:x}{:x}{:x}",
+                v.data >> 28,
+                (v.data >> 20) & 0xf,
+                (v.data >> 12) & 0xf,
+                (v.data >> 4) & 0xf
+            ),
+            0x1f => format!(
+                "#{:x}{:x}{:x}",
+                (v.data >> 20) & 0xf,
+                (v.data >> 12) & 0xf,
+                (v.data >> 4) & 0xf
+            ),
             t => format!("0x{:x} /* type 0x{t:02x} */", v.data),
         })
     }
@@ -284,6 +304,34 @@ pub fn complex(data: u32, fraction: bool) -> String {
     format!("{}{unit}", float_text(value))
 }
 
+/// A float as Java's `Float.toString` writes it (`1.0`, `0.123456`, `1.0E-5`), which
+/// `aapt2` reads back to the same value.
+pub fn java_float(v: f32) -> String {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            "NaN".into()
+        } else if v > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    let a = v.abs();
+    if a == 0.0 || (1e-3..1e7).contains(&a) {
+        let s = format!("{v}");
+        return if s.contains('.') { s } else { format!("{s}.0") };
+    }
+    // Rust `{:e}` is the shortest round-trip form too: `1e-5`, `1.5e10`.
+    let s = format!("{v:e}");
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let m = if m.contains('.') {
+        m.to_string()
+    } else {
+        format!("{m}.0")
+    };
+    format!("{m}E{e}")
+}
+
 /// Integral values without a fraction, others with at most 4 fraction digits.
 pub fn float_text(v: f64) -> String {
     if v.is_finite() && v == v.floor() && v.abs() < 1e15 {
@@ -312,6 +360,10 @@ mod tests {
         assert_eq!(complex((1 << 30) | (3 << 4), true), "50%");
         assert_eq!(float_text(1.25), "1.25");
         assert_eq!(float_text(0.333_333), "0.3333");
+        assert_eq!(java_float(1.0), "1.0");
+        assert_eq!(java_float(0.123456), "0.123456");
+        assert_eq!(java_float(0.00001), "1.0E-5");
+        assert_eq!(java_float(-2.5e10), "-2.5E10");
     }
 
     #[test]
@@ -323,5 +375,7 @@ mod tests {
         let g = f.attr("gravity").expect("gravity");
         assert_eq!(g.decode(0x11).as_deref(), Some("center"));
         assert_eq!(g.decode(0x30 | 0x3).as_deref(), Some("top|left"));
+        let w = f.attr("layout_width").expect("layout_width");
+        assert_eq!(w.decode(-1i32 as u32).as_deref(), Some("match_parent"));
     }
 }

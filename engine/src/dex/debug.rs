@@ -46,8 +46,13 @@ pub fn read(data: &[u8], off: usize) -> ReadResult<DebugInfo> {
         params: Vec::with_capacity(count.min(256)),
         events: Vec::new(),
     };
-    for _ in 0..count.min(65536) {
-        info.params.push(p1(&mut c)?);
+    // Every name is read so that the events start where they should; names past the
+    // most a method can have are dropped (each read takes at least one byte).
+    for k in 0..count {
+        let p = p1(&mut c)?;
+        if k < 65536 {
+            info.params.push(p);
+        }
     }
     let mut addr: u32 = 0;
     while info.events.len() < MAX_EVENTS {

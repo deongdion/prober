@@ -15,6 +15,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use rayon::prelude::*;
@@ -55,6 +56,81 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
         path: path.to_path_buf(),
         source,
     }
+}
+
+/// Largest archive entry read into memory.
+const MAX_ENTRY: u64 = 1 << 30;
+/// Entries larger than this must not expand more than [`MAX_RATIO`] times (zip bombs).
+const RATIO_FROM: u64 = 64 << 20;
+const MAX_RATIO: u64 = 200;
+/// Memory reserved up front for an entry; the header's size is not trusted beyond this.
+const MAX_RESERVE: u64 = 64 << 20;
+
+/// Reads a whole archive entry after `prefix` (bytes already read from it). Entries over
+/// [`MAX_ENTRY`], or compressed entries that expand more than [`MAX_RATIO`] times beyond
+/// [`RATIO_FROM`] bytes, are refused; reading stops at the limit whatever the header says.
+pub(crate) fn read_entry<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    path: &Path,
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
+    let compressed = entry.compressed_size();
+    let limit = if entry.compression() == zip::CompressionMethod::Stored {
+        MAX_ENTRY
+    } else {
+        MAX_ENTRY.min(RATIO_FROM.max(compressed.saturating_mul(MAX_RATIO)))
+    };
+    let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+    let too_large = |size: u64| Error::EntryTooLarge {
+        path: path.to_path_buf(),
+        entry: name.clone(),
+        size,
+        compressed,
+    };
+    if entry.size() > limit {
+        return Err(too_large(entry.size()));
+    }
+    let mut buf = Vec::with_capacity(entry.size().min(MAX_RESERVE) as usize);
+    buf.extend_from_slice(prefix);
+    (&mut *entry)
+        .take(limit + 1 - prefix.len() as u64)
+        .read_to_end(&mut buf)
+        .map_err(io(path))?;
+    if buf.len() as u64 > limit {
+        return Err(too_large(buf.len() as u64));
+    }
+    Ok(buf)
+}
+
+/// Package name in a bundle's `manifest.json` (XAPK: `"package_name": "..."`).
+pub(crate) fn bundle_package(json: &[u8]) -> Option<String> {
+    const KEY: &str = "\"package_name\"";
+    let text = std::str::from_utf8(json).ok()?;
+    let rest = &text[text.find(KEY)? + KEY.len()..];
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let name = &rest[..rest.find('"')?];
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Sort key of an APK in a bundle: the base APK first (`base.apk`, `base-master*.apk`, or
+/// `<package>.apk` of an XAPK), then APKs not named as splits, then splits (`split_*`,
+/// `config.*`); by name within each group.
+pub(crate) fn bundle_rank<'n>(name: &'n str, package: Option<&str>) -> (u8, &'n str) {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    let rank = if file == "base.apk" || file.starts_with("base-master") {
+        0
+    } else if package.is_some_and(|p| file.strip_suffix(".apk") == Some(p)) {
+        1
+    } else if file.starts_with("split_") || file.starts_with("config.") {
+        3
+    } else {
+        2
+    };
+    (rank, name)
 }
 
 /// Load order for root `classes.dex` (1), `classes2.dex` (2), ...; `None` for other entries.
@@ -153,12 +229,12 @@ fn skip_by_name(name: &str) -> bool {
 }
 
 /// Where a dex sits in an archive, in loading order.
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
 enum Slot {
     /// Root `classes<N>.dex`.
     Root(u32),
-    /// Bundle module `<module>/dex/classes<N>.dex`; `base` first.
-    Module(bool, u32),
+    /// Bundle module `<module>/dex/classes<N>.dex`: `base` first, then modules by name.
+    Module(bool, String, u32),
     /// Any other entry, by name.
     Other,
 }
@@ -172,16 +248,9 @@ fn slot(name: &str) -> Slot {
         (parts.next(), parts.next(), parts.next(), parts.next())
         && let Some(n) = dex_order(file)
     {
-        return Slot::Module(module != "base", n);
+        return Slot::Module(module != "base", module.to_string(), n);
     }
     Slot::Other
-}
-
-/// Sort key of a nested APK in a bundle: the base APK first, then by name.
-fn nested_rank(name: &str) -> (bool, &str) {
-    let file = name.rsplit('/').next().unwrap_or(name);
-    let base = file == "base.apk" || file.starts_with("base-master") || file == "base-master.apk";
-    (!base, name)
 }
 
 struct Scan<'p> {
@@ -240,7 +309,7 @@ impl Scan<'_> {
             }
         }
         standard.sort();
-        standard.dedup_by_key(|e| e.0);
+        standard.dedup_by(|a, b| a.0 == b.0);
         let roots: Vec<u32> = standard
             .iter()
             .filter_map(|e| match e.0 {
@@ -261,14 +330,12 @@ impl Scan<'_> {
         let read = |index: usize| -> Result<Vec<u8>> {
             let mut archive = archive.clone();
             let mut entry = archive.by_index(index).map_err(zip_err)?;
-            let mut buf = Vec::with_capacity(entry.size().min(1 << 30) as usize);
-            entry.read_to_end(&mut buf).map_err(io(path))?;
-            Ok(buf)
+            read_entry(&mut entry, path, &[])
         };
         let results: Vec<Vec<Result<DexFile>>> = standard
             .par_iter()
             .map(|(_, index, name)| match read(*index) {
-                Ok(buf) => DexFile::parse_all(format!("{prefix}{name}"), buf.into_boxed_slice()),
+                Ok(buf) => DexFile::parse_all(format!("{prefix}{name}"), buf.into()),
                 Err(e) => vec![Err(e)],
             })
             .collect();
@@ -287,7 +354,8 @@ impl Scan<'_> {
         }
 
         // Other entries: dex by magic or `.dex` name, zips (nested APKs, jars) recursively.
-        let sniffed: Vec<(usize, &str, Option<Vec<u8>>)> = sniff
+        type Sniffed<'n> = (usize, &'n str, Option<Result<Vec<u8>>>);
+        let sniffed: Vec<Sniffed> = sniff
             .par_iter()
             .map(|&(index, name)| {
                 let mut archive = archive.clone();
@@ -301,18 +369,20 @@ impl Scan<'_> {
                 if !(dex || zip) {
                     return (index, name, None);
                 }
-                let mut buf = Vec::with_capacity(entry.size().min(1 << 30) as usize);
-                buf.extend_from_slice(&magic[..n]);
-                if entry.read_to_end(&mut buf).is_err() {
-                    return (index, name, None);
-                }
-                (index, name, Some(buf))
+                (index, name, Some(read_entry(&mut entry, path, &magic[..n])))
             })
             .collect();
         let mut extra: Vec<(&str, Vec<u8>)> = Vec::new();
         let mut nested: Vec<(&str, Vec<u8>)> = Vec::new();
         for (_, name, buf) in sniffed {
-            let Some(buf) = buf else { continue };
+            let buf = match buf {
+                Some(Ok(buf)) => buf,
+                Some(Err(error)) => {
+                    self.warnings.push(Warning::SkippedEntry { error });
+                    continue;
+                }
+                None => continue,
+            };
             if buf.starts_with(b"PK\x03\x04") {
                 nested.push((name, buf));
             } else {
@@ -322,7 +392,14 @@ impl Scan<'_> {
         // Nested APKs of a bundle (a zip without its own app code) are app code; the base
         // APK goes first. Anything else nested is extra code, like a dex in assets.
         let bundle = roots.is_empty() && !names.iter().any(|(_, n)| n == "AndroidManifest.xml");
-        nested.sort_by(|a, b| nested_rank(a.0).cmp(&nested_rank(b.0)));
+        let package = names
+            .iter()
+            .find(|(_, n)| n == "manifest.json")
+            .and_then(|&(i, _)| read(i).ok())
+            .and_then(|j| bundle_package(&j));
+        nested.sort_by(|a, b| {
+            bundle_rank(a.0, package.as_deref()).cmp(&bundle_rank(b.0, package.as_deref()))
+        });
         for (name, buf) in nested {
             let inner = format!("{prefix}{name}!");
             let before = self.dexes.len();
@@ -344,7 +421,7 @@ impl Scan<'_> {
             }
         }
         for (name, buf) in extra {
-            let r = DexFile::parse_all(format!("{prefix}{name}"), buf.into_boxed_slice());
+            let r = DexFile::parse_all(format!("{prefix}{name}"), buf.into());
             self.add(r, true);
         }
         Ok(())
@@ -389,7 +466,7 @@ fn load_one(path: &Path) -> Result<Loaded> {
         warnings: Vec::new(),
     };
     let single = |mut scan: Scan| -> Result<Loaded> {
-        let mut results = DexFile::parse_all(file_name(), map.to_vec().into_boxed_slice());
+        let mut results = DexFile::parse_all(file_name(), Arc::from(&map[..]));
         if results.len() == 1 {
             let dex = results.pop().expect("one result")?;
             header_warnings(&dex, &mut scan.warnings);
@@ -461,8 +538,49 @@ mod tests {
     #[test]
     fn bundle_slots() {
         assert!(slot("classes2.dex") == Slot::Root(2));
-        assert!(slot("base/dex/classes.dex") == Slot::Module(false, 1));
-        assert!(slot("feature/dex/classes3.dex") == Slot::Module(true, 3));
+        assert!(slot("base/dex/classes.dex") == Slot::Module(false, "base".into(), 1));
+        assert!(slot("feature/dex/classes3.dex") == Slot::Module(true, "feature".into(), 3));
+        // Modules do not collide, and each keeps its own numbering.
+        let mut v = vec![
+            slot("featB/dex/classes.dex"),
+            slot("featA/dex/classes2.dex"),
+            slot("featA/dex/classes.dex"),
+            slot("base/dex/classes.dex"),
+        ];
+        v.sort();
+        v.dedup();
+        assert_eq!(
+            v,
+            [
+                Slot::Module(false, "base".into(), 1),
+                Slot::Module(true, "featA".into(), 1),
+                Slot::Module(true, "featA".into(), 2),
+                Slot::Module(true, "featB".into(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn bundle_base_first() {
+        use super::{bundle_package, bundle_rank};
+        let pkg = bundle_package(br#"{"xapk_version": 2, "package_name" : "tv.app", "x": 1}"#);
+        assert_eq!(pkg.as_deref(), Some("tv.app"));
+        let mut v = vec![
+            "split_feature.apk",
+            "config.arm64_v8a.apk",
+            "tv.app.apk",
+            "zz.apk",
+        ];
+        v.sort_by_key(|n| bundle_rank(n, pkg.as_deref()));
+        assert_eq!(
+            v,
+            [
+                "tv.app.apk",
+                "zz.apk",
+                "config.arm64_v8a.apk",
+                "split_feature.apk"
+            ]
+        );
         assert!(slot("assets/x.dex") == Slot::Other);
         assert!(slot("a/b/dex/classes.dex") == Slot::Other);
     }

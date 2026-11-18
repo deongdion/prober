@@ -13,7 +13,6 @@ pub mod values;
 
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
     path::Path,
 };
 
@@ -56,6 +55,8 @@ pub enum ResWarning {
 
 pub struct Resources {
     bytes: Bytes,
+    /// The input file (for messages).
+    input: std::path::PathBuf,
     /// Name of the APK inside a bundle, if any (for messages).
     pub apk: Option<String>,
     pub names: std::sync::Arc<Names>,
@@ -87,6 +88,65 @@ fn safe_path(name: &str, sanitize: &dyn Fn(&str) -> String) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Output paths in use, case-folded: files, and the directories that hold them.
+#[derive(Default)]
+struct Claimed {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl Claimed {
+    /// A path like `p` that is neither a claimed file or directory, nor below a claimed
+    /// file (`a/b` after a file `A`): the colliding segment gets a `_n` suffix.
+    fn claim(&mut self, p: String) -> String {
+        let mut parts: Vec<String> = p.split('/').map(str::to_string).collect();
+        let last = parts.len() - 1;
+        'retry: loop {
+            // Directories: none may be a file.
+            for i in 0..last {
+                let dir = parts[..=i].join("/").to_lowercase();
+                if self.files.contains(&dir) {
+                    parts[i] = self.free(&parts[..i], &parts[i], false);
+                    continue 'retry;
+                }
+            }
+            let full = parts.join("/").to_lowercase();
+            if self.files.contains(&full) || self.dirs.contains(&full) {
+                parts[last] = self.free(&parts[..last], &parts[last], true);
+                continue 'retry;
+            }
+            break;
+        }
+        for i in 0..last {
+            self.dirs.insert(parts[..=i].join("/").to_lowercase());
+        }
+        let out = parts.join("/");
+        self.files.insert(out.to_lowercase());
+        out
+    }
+
+    /// `name` with the first `_n` suffix (before the extension for a file) that is free
+    /// in directory `parent`.
+    fn free(&self, parent: &[String], name: &str, file: bool) -> String {
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", parent.join("/"))
+        };
+        let (stem, ext) = match name.split_once('.') {
+            Some((s, e)) if file && !s.is_empty() => (s, format!(".{e}")),
+            _ => (name, String::new()),
+        };
+        (1..)
+            .map(|n| format!("{stem}_{n}{ext}"))
+            .find(|c| {
+                let k = format!("{prefix}{c}").to_lowercase();
+                !self.files.contains(&k) && !self.dirs.contains(&k)
+            })
+            .expect("unbounded")
+    }
+}
+
 impl Resources {
     /// Resources of the APK at `path` (or of the base APK of a split bundle); `None` if the
     /// input has none (a dex file, a jar). `sanitize` makes one path segment safe.
@@ -114,28 +174,31 @@ impl Resources {
                 if has("base/manifest/AndroidManifest.xml") {
                     warnings.push(ResWarning::ProtoResources);
                 } else {
-                    // A split bundle: use the base APK.
+                    // A split bundle: use the base APK, chosen as the code loader does.
+                    let package =
+                        archive
+                            .clone()
+                            .by_name("manifest.json")
+                            .ok()
+                            .and_then(|mut e| {
+                                crate::input::read_entry(&mut e, path, &[])
+                                    .ok()
+                                    .and_then(|j| crate::input::bundle_package(&j))
+                            });
                     let base = archive
                         .file_names()
                         .filter_map(|n| n.ok().map(|n| n.into_owned()))
                         .filter(|n| n.ends_with(".apk"))
-                        .min_by_key(|n| {
-                            let f = n.rsplit('/').next().unwrap_or(n);
-                            (
-                                !(f == "base.apk" || f.starts_with("base-master")),
-                                n.clone(),
-                            )
+                        .min_by(|a, b| {
+                            crate::input::bundle_rank(a, package.as_deref())
+                                .cmp(&crate::input::bundle_rank(b, package.as_deref()))
                         });
                     let Some(base) = base else {
                         return Ok(None);
                     };
                     let mut archive = archive.clone();
                     let mut e = archive.by_name(&base).map_err(zip_err(path))?;
-                    let mut v = Vec::with_capacity(e.size().min(1 << 31) as usize);
-                    e.read_to_end(&mut v).map_err(|source| Error::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
+                    let v = crate::input::read_entry(&mut e, path, &[])?;
                     drop(e);
                     apk = Some(base);
                     bytes = Bytes::Owned(v);
@@ -155,14 +218,16 @@ impl Resources {
         let mut renamed: HashMap<String, String> = HashMap::new();
         if let Some(i) = archive.index_for_name("resources.arsc") {
             let mut a = archive.clone();
-            let mut buf = Vec::new();
-            if let Ok(mut e) = a.by_index(i) {
-                let _ = e.read_to_end(&mut buf);
-            }
+            let buf = a
+                .by_index(i)
+                .ok()
+                .and_then(|mut e| crate::input::read_entry(&mut e, path, &[]).ok())
+                .unwrap_or_default();
             match table::Table::parse(&buf) {
                 Some(t) => {
                     names = Names::new(&t);
-                    values = values::files(&t, &names);
+                    let is_file = |p: &str| archive.index_for_name(p).is_some();
+                    values = values::files(&t, &names, &is_file);
                     for pkg in &t.packages {
                         for chunk in &pkg.chunks {
                             for e in &chunk.entries {
@@ -177,6 +242,9 @@ impl Resources {
                                 let Some((ty, name)) = names.app.get(&e.id) else {
                                     continue;
                                 };
+                                if &**ty == "string" {
+                                    continue;
+                                }
                                 // Keep the extension (`.9.png` included).
                                 let base = file.rsplit('/').next().unwrap_or(&file);
                                 let ext = base
@@ -185,7 +253,11 @@ impl Resources {
                                     .or_else(|| base.rfind('.').map(|k| base[k..].to_string()))
                                     .unwrap_or_default();
                                 renamed.entry(file.into_owned()).or_insert_with(|| {
-                                    format!("res/{ty}{}/{name}{ext}", chunk.qualifiers)
+                                    format!(
+                                        "res/{}{}/{name}{ext}",
+                                        values::path_part(ty),
+                                        values::path_part(&chunk.qualifiers)
+                                    )
                                 });
                             }
                         }
@@ -197,24 +269,12 @@ impl Resources {
 
         // Output paths: unique ignoring case, values files first so they keep their names.
         let mut files: Vec<(String, Source)> = Vec::new();
-        let mut used: HashSet<String> = HashSet::new();
-        let mut claim = |p: String| -> String {
-            let mut candidate = p.clone();
-            let mut n = 1;
-            while !used.insert(candidate.to_lowercase()) {
-                candidate = match p.rsplit_once('.') {
-                    Some((stem, ext)) if !stem.ends_with('/') && !stem.is_empty() => {
-                        format!("{stem}_{n}.{ext}")
-                    }
-                    _ => format!("{p}_{n}"),
-                };
-                n += 1;
-            }
-            candidate
-        };
+        let mut paths = Claimed::default();
         for (k, v) in values.iter().enumerate() {
-            let p = claim(format!("res/{}", v.path));
-            files.push((p, Source::Values(k)));
+            let Some(p) = safe_path(&format!("res/{}", v.path), sanitize) else {
+                continue;
+            };
+            files.push((paths.claim(p), Source::Values(k)));
         }
         for (i, name) in entries {
             if is_code(&name) {
@@ -224,10 +284,11 @@ impl Resources {
             let Some(p) = safe_path(&target, sanitize) else {
                 continue;
             };
-            files.push((claim(p), Source::Entry(i)));
+            files.push((paths.claim(p), Source::Entry(i)));
         }
         Ok(Some(Resources {
             bytes,
+            input: path.to_path_buf(),
             apk,
             names: std::sync::Arc::new(names),
             values,
@@ -261,8 +322,12 @@ impl Resources {
             Source::Entry(index) => {
                 let mut a = archive.clone();
                 let mut e = a.by_index(*index).map_err(std::io::Error::other)?;
-                let mut buf = Vec::with_capacity(e.size().min(1 << 31) as usize);
-                e.read_to_end(&mut buf)?;
+                let input = match &self.apk {
+                    Some(apk) => self.input.join(apk),
+                    None => self.input.clone(),
+                };
+                let buf =
+                    crate::input::read_entry(&mut e, &input, &[]).map_err(std::io::Error::other)?;
                 if axml::is_binary_xml(&buf)
                     && let Some(text) = axml::decode(&buf, &self.names)
                 {

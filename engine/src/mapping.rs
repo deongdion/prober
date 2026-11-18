@@ -67,9 +67,13 @@ pub struct BadLine(pub usize, pub String);
 
 impl Mapping {
     fn commit(&mut self, p: Option<Pending>) {
-        let Some(p) = p else { return };
-        // Methods of other classes (`a.B.m`) appear only as inlined frames.
-        if p.name.contains('.') {
+        let Some(mut p) = p else { return };
+        // The outermost frame holds the code. A class-qualified name (`a.B.m`) is a method
+        // moved here from another class (merging, outlining): its simple name applies.
+        if let Some((_, simple)) = p.name.rsplit_once('.') {
+            p.name = simple.to_string();
+        }
+        if p.name.is_empty() {
             return;
         }
         if let Some(r) = p.lines {
@@ -108,9 +112,31 @@ impl Mapping {
         // range and obfuscated name are one inline stack, innermost first, and only the
         // last one is the method that holds the code.
         let mut pending: Option<Pending> = None;
+        // The last field line, and descriptors replaced by R8 `residualsignature` metadata:
+        // (class, obfuscated name, descriptor from the original signature) -> residual.
+        let mut last_field: Option<(String, String, String)> = None;
+        let mut residual: HashMap<(String, String, String), String> = HashMap::new();
         for (n, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with('#') {
+                // `# {"id":"com.android.tools.r8.residualsignature","signature":"(I)I"}` after
+                // a member: its descriptor in the dex differs from the original signature.
+                if trimmed.contains("\"id\":\"com.android.tools.r8.residualsignature\"")
+                    && let Some(rest) = trimmed.split("\"signature\":\"").nth(1)
+                    && let Some(desc) = rest.split('"').next()
+                {
+                    if let Some(p) = &mut pending
+                        && let Some(sig) = jvm_method_sig(desc)
+                    {
+                        residual.insert(p.key.clone(), sig.clone());
+                        p.key.2 = sig;
+                    } else if let Some(f) = last_field.take()
+                        && let Some(ty) = jvm_type(desc)
+                        && let Some(name) = m.fields.remove(&f)
+                    {
+                        m.fields.insert((f.0, f.1, ty), name);
+                    }
+                }
                 // R8 metadata after a class line: `# {"id":"sourceFile","fileName":"A.java"}`.
                 if let Some(cls) = class
                     && trimmed.contains("\"id\":\"sourceFile\"")
@@ -125,6 +151,7 @@ impl Mapping {
             if trimmed.is_empty() {
                 continue;
             }
+            last_field = None;
             if !line.starts_with([' ', '\t']) {
                 m.commit(pending.take());
                 class = trimmed
@@ -201,9 +228,13 @@ impl Mapping {
                     }
                     _ => None,
                 };
-                let next = Pending {
+                let mut key = (cls.to_string(), obf.to_string(), desc);
+                if let Some(r) = residual.get(&key) {
+                    key.2 = r.clone();
+                }
+                let mut next = Pending {
                     range: range_text.to_string(),
-                    key: (cls.to_string(), obf.to_string(), desc),
+                    key,
                     name: name.to_string(),
                     lines,
                 };
@@ -212,7 +243,18 @@ impl Mapping {
                     && pending
                         .as_ref()
                         .is_some_and(|p| p.range == range_text && p.key.1 == obf);
-                if !same_stack {
+                if same_stack {
+                    // A synthesized outer frame has no line (`:0`): the inner frame's lines
+                    // are the source lines of this code.
+                    if let Some(prev) = &pending
+                        && next
+                            .lines
+                            .is_some_and(|l| l.orig_start == 0 && l.orig_end == 0)
+                        && prev.lines.is_some_and(|l| l.orig_start != 0)
+                    {
+                        next.lines = prev.lines;
+                    }
+                } else {
                     m.commit(pending.take());
                 }
                 pending = Some(next);
@@ -222,15 +264,54 @@ impl Mapping {
                 if name.contains('.') {
                     continue;
                 }
-                m.fields.insert(
-                    (cls.to_string(), obf.to_string(), obf_type(ty)),
-                    name.to_string(),
-                );
+                let k = (cls.to_string(), obf.to_string(), obf_type(ty));
+                m.fields.insert(k.clone(), name.to_string());
+                last_field = Some(k);
             }
         }
         m.commit(pending.take());
         (m, bad)
     }
+}
+
+/// A JVM type descriptor (`I`, `[Ljava/lang/String;`) as a raw Java name.
+fn jvm_type(d: &str) -> Option<String> {
+    let dims = d.bytes().take_while(|&b| b == b'[').count();
+    let base = match &d[dims..] {
+        "Z" => "boolean".to_string(),
+        "B" => "byte".to_string(),
+        "S" => "short".to_string(),
+        "C" => "char".to_string(),
+        "I" => "int".to_string(),
+        "J" => "long".to_string(),
+        "F" => "float".to_string(),
+        "D" => "double".to_string(),
+        "V" => "void".to_string(),
+        o => o.strip_prefix('L')?.strip_suffix(';')?.replace('/', "."),
+    };
+    Some(format!("{base}{}", "[]".repeat(dims)))
+}
+
+/// A JVM method descriptor `(ILa/B;)V` in the format of [`Mapping::methods`] keys.
+fn jvm_method_sig(d: &str) -> Option<String> {
+    let rest = d.strip_prefix('(')?;
+    let (params, ret) = rest.split_once(')')?;
+    let mut out = Vec::new();
+    let b = params.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i] == b'[' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'L' {
+            i += params[i..].find(';')? + 1;
+        } else {
+            i += 1;
+        }
+        out.push(jvm_type(params.get(start..i)?)?);
+    }
+    Some(format!("({}){}", out.join(","), jvm_type(ret)?))
 }
 
 /// Settings for readable aliases of short names (`--deobf`), as in jadx: names shorter than
@@ -297,5 +378,23 @@ com.example.Foo$Bar -> a.c:
         assert_eq!(map_line(lines, 6), 15);
         assert_eq!(map_line(lines, 7), 16);
         assert_eq!(map_line(lines, 99), 99);
+        assert_eq!(
+            jvm_method_sig("(I[Ljava/lang/String;J)V").as_deref(),
+            Some("(int,java.lang.String[],long)void")
+        );
+        let (m, _) = Mapping::parse_proguard(
+            "t.R -> a:\n    1:1:int first(int,int):5:5 -> a\n      # {\"id\":\"com.android.tools.r8.residualsignature\",\"signature\":\"(I)I\"}\n    2:2:int first(int,int):6:6 -> a\n    t.R$Color color -> b\n      # {\"id\":\"com.android.tools.r8.residualsignature\",\"signature\":\"I\"}\n    3:4:java.lang.String compute(java.lang.String):19:20 -> c\n    3:4:java.lang.String t.Alpha.compute(java.lang.String):0 -> c\n",
+        );
+        let k = ("a".to_string(), "a".to_string(), "(int)int".to_string());
+        assert_eq!(m.methods[&k], "first");
+        assert_eq!(map_line(&m.lines[&k], 2), 6);
+        assert_eq!(m.fields[&("a".into(), "b".into(), "int".into())], "color");
+        let k = (
+            "a".to_string(),
+            "c".to_string(),
+            "(java.lang.String)java.lang.String".to_string(),
+        );
+        assert_eq!(m.methods[&k], "compute");
+        assert_eq!(map_line(&m.lines[&k], 4), 20);
     }
 }

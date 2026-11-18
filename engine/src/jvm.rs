@@ -282,10 +282,16 @@ impl<'a> ClassFile<'a> {
                 crate::codegen::escape_java_string(&mut o, &units);
                 o
             }
-            Some(Const::Class(_)) => format!(
-                "{}.class",
-                java_name(&self.class_name(i).unwrap_or_default())
-            ),
+            Some(Const::Class(_)) => {
+                // Array classes are named by descriptor: `[I` is `int[].class`.
+                let n = self.class_name(i).unwrap_or_default();
+                let t = if n.starts_with('[') {
+                    desc_type(&n)
+                } else {
+                    java_name(&n)
+                };
+                format!("{t}.class")
+            }
             Some(Const::MethodType(d)) => {
                 format!("MethodType({})", utf8(&self.pool, *d).unwrap_or_default())
             }
@@ -389,9 +395,19 @@ fn split_method(d: &str) -> (Vec<String>, String) {
             while i < b.len() && b[i] != b';' {
                 i += 1;
             }
+            i += 1;
+        } else {
+            // One character; a malformed descriptor may hold a non-ASCII one.
+            i += args[i.min(args.len())..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
         }
-        i += 1;
-        params.push(args[start..i.min(args.len())].to_string());
+        params.push(
+            args.get(start..i.min(args.len()))
+                .unwrap_or_default()
+                .to_string(),
+        );
     }
     (params, ret.to_string())
 }
@@ -802,13 +818,20 @@ fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
                 if op == 0xaa {
                     let low = b.u4()? as i32;
                     let high = b.u4()? as i32;
-                    let n = (high as i64 - low as i64 + 1).clamp(0, 1 << 16);
+                    let n = high as i64 - low as i64 + 1;
+                    // More cases than the code could hold: the rest is not instructions.
+                    if !(0..=1 << 16).contains(&n) {
+                        return Err(ClassErrorKind::Truncated);
+                    }
                     for k in 0..n {
                         let o = b.u4()? as i32;
                         let _ = write!(out, " {} -> {:04x},", low as i64 + k, rel(o));
                     }
                 } else {
-                    let n = (b.u4()? as i32).clamp(0, 1 << 16);
+                    let n = b.u4()? as i32;
+                    if !(0..=1 << 16).contains(&n) {
+                        return Err(ClassErrorKind::Truncated);
+                    }
                     for _ in 0..n {
                         let (k, o) = (b.u4()? as i32, b.u4()? as i32);
                         let _ = write!(out, " {k} -> {:04x},", rel(o));
@@ -975,7 +998,10 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
         let mut pnames: Vec<Option<String>> = vec![None; params.len()];
         if let Some(d) = ClassFile::attr(&m.attrs, "MethodParameters") {
             let mut r = R { d, p: 0 };
-            if let Ok(n) = r.u1() {
+            // Names only when there is one per parameter of the descriptor.
+            if let Ok(n) = r.u1()
+                && n as usize == params.len()
+            {
                 for k in 0..n as usize {
                     let (Ok(name), Ok(_f)) = (r.u2(), r.u2()) else {
                         break;
@@ -1040,19 +1066,6 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
     let _ = writeln!(out, "{pad}}}");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptors() {
-        assert_eq!(desc_type("[[Ljava/lang/String;"), "java.lang.String[][]");
-        assert_eq!(method_desc("(IJ[BLa/B;)V"), "(int, long, byte[], a.B):void");
-        assert_eq!(java_float(1.0, true), "1.0f");
-        assert_eq!(java_float(0.5, false), "0.5");
-    }
-}
-
 /// One output file per top-level class: (dotted top-level name, text). Classes that fail
 /// to parse are returned as (entry name, error).
 /// Rendered files (name, text) and classes that failed (entry, error).
@@ -1075,12 +1088,30 @@ pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
         }
     }
     let names: std::collections::HashSet<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+    let outer_of: HashMap<&str, String> = parsed
+        .iter()
+        .filter_map(|cf| Some((cf.name.as_str(), cf.outer()?.0)))
+        .collect();
+    // Nested only if the chain of outer classes ends at a present top-level class within
+    // `MAX_NESTING` steps; classes in a cycle or a deeper chain are written on their own.
+    const MAX_NESTING: usize = 64;
+    let nests = |name: &str| -> bool {
+        let mut cur = name;
+        for _ in 0..MAX_NESTING {
+            match outer_of.get(cur) {
+                // Back at the start: a cycle.
+                Some(o) if o == name => return false,
+                Some(o) if names.contains(o.as_str()) => cur = o.as_str(),
+                _ => return cur != name,
+            }
+        }
+        false
+    };
     let mut children: Children = HashMap::new();
     let mut tops = Vec::new();
     for cf in &parsed {
         match cf.outer() {
-            // Nested only if the outer class is present, else written on its own.
-            Some((outer, _)) if names.contains(outer.as_str()) && outer != cf.name => {
+            Some((outer, _)) if names.contains(outer.as_str()) && nests(&cf.name) => {
                 children.entry(outer).or_default().push(cf)
             }
             _ => tops.push(cf),
@@ -1095,4 +1126,20 @@ pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
         })
         .collect();
     (files, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptors() {
+        assert_eq!(desc_type("[[Ljava/lang/String;"), "java.lang.String[][]");
+        assert_eq!(method_desc("(IJ[BLa/B;)V"), "(int, long, byte[], a.B):void");
+        assert_eq!(java_float(1.0, true), "1.0f");
+        assert_eq!(java_float(0.5, false), "0.5");
+        // Malformed descriptors with non-ASCII characters split without panicking.
+        assert_eq!(split_method("(\u{e9}I)V").0, vec!["\u{e9}", "I"]);
+        assert_eq!(split_method("(La/\u{e9})V").0, vec!["La/\u{e9}"]);
+    }
 }

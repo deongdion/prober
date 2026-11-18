@@ -1,6 +1,9 @@
 //! `res/values*/*.xml` from a resource table.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write,
+};
 
 use super::{
     axml::{escape_attr, escape_text},
@@ -16,26 +19,41 @@ pub struct ValuesFile {
     pub text: String,
 }
 
-/// Types whose simple values are file paths (`res/...`), written as files, not values.
-fn is_file_value(t: &Table, v: &EntryValue) -> bool {
-    matches!(v, EntryValue::Simple(Value { ty: 0x03, data }) if t.strings.get(*data).is_some_and(|s| s.starts_with("res/")))
+/// A value that names a file of the archive (`res/drawable/a.png`): written as that
+/// file, not as a value. Strings are always values.
+pub fn is_file_value(t: &Table, ty: &str, v: &EntryValue, is_file: &dyn Fn(&str) -> bool) -> bool {
+    ty != "string"
+        && matches!(v, EntryValue::Simple(Value { ty: 0x03, data })
+            if t.strings.get(*data).is_some_and(|s| s.starts_with("res/") && is_file(&s)))
+}
+
+/// A type name or qualifier string from the table as one path segment: no separators.
+pub fn path_part(s: &str) -> String {
+    s.replace(['/', '\\'], "_")
 }
 
 /// Values files of the app packages, one per (qualifiers, type), entries in id order.
-pub fn files(t: &Table, names: &Names) -> Vec<ValuesFile> {
+/// `is_file` tells whether an archive entry exists.
+pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Vec<ValuesFile> {
     // (qualifiers, type name) -> lines.
     let mut groups: BTreeMap<(String, String), String> = BTreeMap::new();
+    // Each entry once per file, although a malformed table may repeat it.
+    let mut seen: HashSet<(String, String, u32)> = HashSet::new();
+    let mut styled_cache: HashMap<u32, String> = HashMap::new();
     for pkg in &t.packages {
         for chunk in &pkg.chunks {
             let ty = t.type_name(pkg, chunk.type_id).into_owned();
             for e in &chunk.entries {
-                if is_file_value(t, &e.value) {
+                if is_file_value(t, &ty, &e.value, is_file) {
                     continue;
                 }
                 let Some((_, name)) = names.app.get(&e.id) else {
                     continue;
                 };
-                let line = entry_xml(t, names, &ty, name, &e.value);
+                if !seen.insert((chunk.qualifiers.clone(), ty.clone(), e.id)) {
+                    continue;
+                }
+                let line = entry_xml(t, names, &ty, name, &e.value, &mut styled_cache);
                 if line.is_empty() {
                     continue;
                 }
@@ -52,7 +70,7 @@ pub fn files(t: &Table, names: &Names) -> Vec<ValuesFile> {
     groups
         .into_iter()
         .map(|((q, ty), body)| ValuesFile {
-            path: format!("values{q}/{}.xml", file_name(&ty)),
+            path: format!("values{}/{}.xml", path_part(&q), path_part(&file_name(&ty))),
             text: format!(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n{body}</resources>\n"
             ),
@@ -72,13 +90,40 @@ fn file_name(ty: &str) -> String {
     }
 }
 
-fn entry_xml(t: &Table, names: &Names, ty: &str, name: &str, v: &EntryValue) -> String {
+/// True if a value of data type `vt` can be written in the short element for `ty`
+/// (`<dimen>` needs a dimension, `<integer>` an integer, ...); references always can.
+fn fits_element(ty: &str, vt: u8) -> bool {
+    matches!(vt, 0x01 | 0x02 | 0x07 | 0x08)
+        || match ty {
+            "string" => vt == 0x03,
+            "bool" => vt == 0x12,
+            "color" => (0x1c..=0x1f).contains(&vt),
+            "dimen" => vt == 0x05,
+            "integer" => matches!(vt, 0x10 | 0x11),
+            "fraction" => vt == 0x06,
+            "drawable" => (0x1c..=0x1f).contains(&vt),
+            _ => false,
+        }
+}
+
+fn entry_xml(
+    t: &Table,
+    names: &Names,
+    ty: &str,
+    name: &str,
+    v: &EntryValue,
+    cache: &mut HashMap<u32, String>,
+) -> String {
     let mut o = String::new();
     let name = escape_attr(name);
+    let ty_attr = escape_attr(ty);
     match v {
         EntryValue::Simple(value) => {
             let text = match value.ty {
-                0x03 => styled(t, value.data),
+                0x03 => cache
+                    .entry(value.data)
+                    .or_insert_with(|| styled(t, value.data))
+                    .clone(),
                 _ => match names.value(*value, &t.strings) {
                     Some(s) => escape_text(&s),
                     None => String::new(),
@@ -88,11 +133,27 @@ fn entry_xml(t: &Table, names: &Names, ty: &str, name: &str, v: &EntryValue) -> 
                 "id" => {
                     let _ = writeln!(o, "    <item type=\"id\" name=\"{name}\" />");
                 }
-                "string" | "bool" | "color" | "dimen" | "integer" | "fraction" | "drawable" => {
+                "string" | "bool" | "color" | "dimen" | "integer" | "fraction" | "drawable"
+                    if fits_element(ty, value.ty) =>
+                {
                     let _ = writeln!(o, "    <{ty} name=\"{name}\">{text}</{ty}>");
                 }
                 _ => {
-                    let _ = writeln!(o, "    <item type=\"{ty}\" name=\"{name}\">{text}</item>");
+                    // The value's own format, so that it compiles back to the same type.
+                    let format = match value.ty {
+                        0x04 => " format=\"float\"",
+                        0x10 | 0x11 => " format=\"integer\"",
+                        0x12 => " format=\"boolean\"",
+                        0x05 => " format=\"dimension\"",
+                        0x06 => " format=\"fraction\"",
+                        0x1c..=0x1f => " format=\"color\"",
+                        0x03 => " format=\"string\"",
+                        _ => "",
+                    };
+                    let _ = writeln!(
+                        o,
+                        "    <item type=\"{ty_attr}\" name=\"{name}\"{format}>{text}</item>"
+                    );
                 }
             }
         }
@@ -137,7 +198,10 @@ fn entry_xml(t: &Table, names: &Names, ty: &str, name: &str, v: &EntryValue) -> 
                         .copied()
                         .unwrap_or("other");
                     let text = if value.ty == 0x03 {
-                        styled(t, value.data)
+                        cache
+                            .entry(value.data)
+                            .or_insert_with(|| styled(t, value.data))
+                            .clone()
                     } else {
                         escape_text(&names.value(*value, &t.strings).unwrap_or_default())
                     };
@@ -158,7 +222,10 @@ fn entry_xml(t: &Table, names: &Names, ty: &str, name: &str, v: &EntryValue) -> 
                 let _ = writeln!(o, "    <{kind} name=\"{name}\">");
                 for (_, value) in items {
                     let text = if value.ty == 0x03 {
-                        styled(t, value.data)
+                        cache
+                            .entry(value.data)
+                            .or_insert_with(|| styled(t, value.data))
+                            .clone()
                     } else {
                         escape_text(
                             &names
@@ -172,7 +239,7 @@ fn entry_xml(t: &Table, names: &Names, ty: &str, name: &str, v: &EntryValue) -> 
             }
             _ => {
                 // Other bags (rare): keep every key and value.
-                let _ = writeln!(o, "    <item type=\"{ty}\" name=\"{name}\">");
+                let _ = writeln!(o, "    <item type=\"{ty_attr}\" name=\"{name}\">");
                 for (key, value) in items {
                     let key_name = names.name(*key).unwrap_or_else(|| format!("0x{key:08x}"));
                     let text = names.value(*value, &t.strings).unwrap_or_default();
@@ -272,11 +339,20 @@ fn styled(t: &Table, idx: u32) -> String {
     if spans.is_empty() {
         return android_escape(&text);
     }
+    // Quoting and the leading `@`/`?` escape apply to the whole text, not to each piece.
+    let quote = needs_quotes(&text);
     // Span bounds are UTF-16 indexes.
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut opens: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut closes: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for sp in spans.iter().rev() {
+    // Spans in order; closing tags at one position close the latest opened first. Spans
+    // outside the text, and more than a few per character, are malformed.
+    let most = units.len().saturating_mul(4) + 16;
+    let valid = spans
+        .iter()
+        .filter(|sp| sp.first <= sp.last && (sp.last as usize) < units.len())
+        .take(most);
+    for sp in valid {
         let raw = t
             .strings
             .get(sp.name)
@@ -284,15 +360,27 @@ fn styled(t: &Table, idx: u32) -> String {
             .unwrap_or_default();
         // `font;color=red;size=3` -> <font color="red" size="3">.
         let mut parts = raw.split(';');
-        let tag = parts.next().unwrap_or("span").to_string();
+        let tag = parts
+            .next()
+            .filter(|t| super::axml::is_xml_name(t))
+            .unwrap_or("span")
+            .to_string();
         let mut open = tag.clone();
         for p in parts {
-            if let Some((k, v)) = p.split_once('=') {
+            if let Some((k, v)) = p.split_once('=')
+                && super::axml::is_xml_name(k)
+            {
                 let _ = write!(open, " {k}=\"{}\"", escape_attr(v));
             }
         }
         opens.entry(sp.first).or_default().push(open);
-        closes.entry(sp.last + 1).or_default().insert(0, tag);
+        closes
+            .entry(sp.last.saturating_add(1))
+            .or_default()
+            .push(tag);
+    }
+    for c in closes.values_mut() {
+        c.reverse();
     }
     let mut o = String::new();
     let mut start = 0usize;
@@ -301,7 +389,8 @@ fn styled(t: &Table, idx: u32) -> String {
     for b in bounds {
         let b = (b as usize).min(units.len());
         if b > start {
-            o.push_str(&android_escape(&String::from_utf16_lossy(&units[start..b])));
+            let piece = String::from_utf16_lossy(&units[start..b]);
+            o.push_str(&escape_chars(&piece, start == 0));
             start = b;
         }
         if let Some(c) = closes.get(&(b as u32)) {
@@ -316,13 +405,30 @@ fn styled(t: &Table, idx: u32) -> String {
         }
     }
     if start < units.len() {
-        o.push_str(&android_escape(&String::from_utf16_lossy(&units[start..])));
+        let piece = String::from_utf16_lossy(&units[start..]);
+        o.push_str(&escape_chars(&piece, start == 0));
     }
-    o
+    if quote { format!("\"{o}\"") } else { o }
 }
 
-/// Escaping for string resources: XML plus `aapt`'s backslash rules.
+/// Text with spaces that `aapt` would collapse (leading, trailing or repeated).
+fn needs_quotes(s: &str) -> bool {
+    s.starts_with(' ') || s.ends_with(' ') || s.contains("  ")
+}
+
+/// Escaping for string resources: XML plus `aapt`'s backslash rules. Text with spaces
+/// that `aapt` would collapse (leading, trailing or repeated) is quoted.
 fn android_escape(s: &str) -> String {
+    let o = escape_chars(s, true);
+    if needs_quotes(s) {
+        format!("\"{o}\"")
+    } else {
+        o
+    }
+}
+
+/// [`android_escape`] without quoting; `at_start` if `s` starts the string.
+fn escape_chars(s: &str, at_start: bool) -> String {
     let mut o = String::with_capacity(s.len());
     for (i, ch) in s.chars().enumerate() {
         match ch {
@@ -334,7 +440,7 @@ fn android_escape(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
-            '@' | '?' if i == 0 => {
+            '@' | '?' if i == 0 && at_start => {
                 o.push('\\');
                 o.push(ch);
             }

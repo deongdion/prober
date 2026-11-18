@@ -197,15 +197,14 @@ const ENDIAN_CONSTANT: u32 = 0x1234_5678;
 
 impl DexFile {
     /// Parses the header and validates the id section bounds.
-    pub fn parse(name: String, data: Box<[u8]>) -> Result<Self> {
-        Self::parse_at(name, data.into(), 0)
+    pub fn parse(name: String, data: Arc<[u8]>) -> Result<Self> {
+        Self::parse_at(name, data, 0)
     }
 
     /// Every dex in `data`: the file itself, or each sub-dex of a version 041 container
     /// (headers follow each other, each `file_size` long). A broken sub-dex is returned as
     /// an error in its place; the walk stops there because the next offset is unknown.
-    pub fn parse_all(name: String, data: Box<[u8]>) -> Vec<Result<Self>> {
-        let data: Arc<[u8]> = data.into();
+    pub fn parse_all(name: String, data: Arc<[u8]>) -> Vec<Result<Self>> {
         let first = match Self::parse_at(name.clone(), data.clone(), 0) {
             Ok(d) => d,
             Err(e) => return vec![Err(e)],
@@ -238,7 +237,10 @@ impl DexFile {
     /// `container_size` if this is a version 041 container header.
     pub fn container_size(&self) -> Option<u32> {
         let header_size = u32_at(&self.data, self.base + 0x24).ok()?;
-        (header_size >= HEADER_SIZE_V41)
+        // Version `041` or later; older headers never describe a container.
+        let version = self.data.get(self.base + 4..self.base + 7)?;
+        let v41 = version.iter().all(u8::is_ascii_digit) && version >= b"041".as_slice();
+        (v41 && header_size >= HEADER_SIZE_V41)
             .then(|| u32_at(&self.data, self.base + 0x70).ok())
             .flatten()
     }
