@@ -55,8 +55,40 @@ md1, md2, md10 = read("md1.dex"), read("md2.dex"), read("md10.dex")
 LOAD = {"expect": "load"}
 
 # Well-formed inputs.
+JAVA_ASSERTS = {
+    "t.gen.Generics": [
+        "public class Generics<K extends java.lang.Comparable<K>, V extends java.lang.Number & java.io.Serializable> extends java.util.ArrayList<java.util.Map<K, java.util.List<V>>> implements java.util.function.Function<K, V> {",
+        "public java.util.Map<? extends K, ? super V> wildcard;",
+        "public java.util.List<?> unbounded;",
+        "public java.util.List<java.lang.String>[] genericArray;",
+        "public V[] typeVarArray;",
+        "public java.util.Map<java.lang.String, java.util.Map<K, java.util.List<? extends V>>> nested;",
+        "public static <T extends java.lang.Comparable<? super T>> T max(java.util.Collection<? extends T> v4) {",
+        "public <R, E extends java.lang.Exception> R map(java.util.function.Function<? super V, ? extends R> v2, V v3) throws E {",
+        "public t.gen.Generics<K, V>.Node<V> newNode() {",
+        "public static <T> T[] same(T[] v0) {",
+        "public static <T extends java.lang.Object & java.lang.Comparable<? super T>> void objectBound(java.util.List<? super T> v0) {",
+    ],
+    "t.gen.Generics$Node": ["public class Node<T extends V> {", "public T item;", "public t.gen.Generics<K, V>.Node<T> next;"],
+    "t.gen.Generics$Pair": ["public static class Pair<A, B> {", "public Pair(A v1, B v2) {"],
+    "t.ann.Annotations": ["public void throwsMany() throws java.io.IOException, java.lang.InterruptedException, java.lang.IllegalStateException {"],
+    "t.nest.Nesting$StaticNested$Deeper$Deepest": ["public static class Deepest {"],
+    "t.nest.Nesting$Inner$InnerInner": ["public class InnerInner {"],
+    "t.nest.Nesting$PrivateNested": ["private static class PrivateNested {"],
+    "t.ann.Annotations$Runtime": ["public static @interface Runtime {"],
+    "t.decl.Kinds$Marker": [
+        "public static @interface Marker {",
+        "public abstract int[] numbers() default {1, 2, 3};",
+        "public abstract t.decl.Kinds.Planet planet() default t.decl.Kinds.Planet.EARTH;",
+        "public abstract java.lang.Class<?> type() default java.lang.Object.class;",
+        "public abstract java.lang.String value() default \"none\";",
+    ],
+    "t.decl.Kinds$Planet": ["public static enum Planet {"],
+    "t.nest.Nesting$1Local": ["class Local {"],
+    "t.nest.Nesting$2Local": ["class Local_1 {"],
+}
 for api, d in java.items():
-    apk(f"java-api{api}.apk", [("classes.dex", d)], {**LOAD, "dexes": ["classes.dex"]})
+    apk(f"java-api{api}.apk", [("classes.dex", d)], {**LOAD, "dexes": ["classes.dex"], "asserts": JAVA_ASSERTS})
 # Output assertions: each class's file must contain every listed line (whitespace-trimmed).
 NAME_ASSERTS = {
     "t.names.Members": [
@@ -95,7 +127,27 @@ NAME_ASSERTS = {
     "t.clash": ["public class clash_1 {"],
 }
 apk("smali-names.apk", [("classes.dex", names)], {**LOAD, "dexes": ["classes.dex"], "asserts": NAME_ASSERTS})
-apk("smali-code.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"]})
+CODE_ASSERTS = {
+    "t.smali.Annos": [
+        "/* signature: Ljava/lang/Object;Ljava/lang/Runnable<TT; */",
+        "public final class Annos implements java.lang.Runnable {",
+        "/* signature: Ljava/util/Map<Ljava/lang/String;Ljava/lang/Integer;>; */",
+        "public java.util.List mismatch;",
+        "/* signature: ()TU; */",
+        "public java.lang.Object undeclared() {",
+        "public void run() throws java.lang.String, java.io.IOException {",
+    ],
+    "t.smali.Annos$Values": ["public static @interface Values {", "public abstract long longValue() default 1L;"],
+    "t.smali.Indy": [
+        "0000: const-method-handle v0, invoke-static@java.lang.Integer.toString(int):java.lang.String",
+        "0004: const-method-handle v0, static-get@java.lang.Integer.MAX_VALUE:int",
+        "0006: const-method-handle v0, instance-put@t.smali.Indy.field:int",
+        "0008: const-method-type v1, (int, long, java.lang.String[]):void",
+        "0000: invoke-custom {v2, v3}, call_site@0(\"add\", (int, int):int, 7, \"extra\") bootstrap invoke-static@t.smali.Indy.bootstrap(java.lang.invoke.MethodHandles.Lookup, java.lang.String, java.lang.invoke.MethodType, int, java.lang.String):java.lang.invoke.CallSite",
+        "0001: invoke-polymorphic {v3, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int",
+    ],
+}
+apk("smali-code.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"], "asserts": CODE_ASSERTS})
 apk(
     "all.apk",
     [("classes.dex", java[26]), ("classes2.dex", names), ("classes3.dex", code)],

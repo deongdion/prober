@@ -130,11 +130,10 @@ impl Hierarchy {
                         found.push(sup.into());
                     }
                 }
-            } else if let Some(c) = self.clsp.get(sup) {
-                if c.methods.contains(key) {
+            } else if let Some(c) = self.clsp.get(sup)
+                && c.methods.contains(key) {
                     found.push(sup.into());
                 }
-            }
             push_parents(&mut queue, sup);
         }
         found

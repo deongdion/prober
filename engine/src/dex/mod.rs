@@ -30,6 +30,36 @@ pub struct DexFile {
     fields: Range,
     methods: Range,
     class_defs: Range,
+    /// From the map list; empty when absent or out of bounds.
+    call_sites: Range,
+    method_handles: Range,
+}
+
+/// `method_handle_item`: kind (0..=8, see `METHOD_HANDLE_KINDS`) and field or method index.
+#[derive(Debug, Clone, Copy)]
+pub struct MethodHandleItem {
+    pub kind: u16,
+    pub target: u32,
+}
+
+/// Names of method handle kinds, indexed by `MethodHandleItem::kind`.
+pub const METHOD_HANDLE_KINDS: [&str; 9] = [
+    "static-put",
+    "static-get",
+    "instance-put",
+    "instance-get",
+    "invoke-static",
+    "invoke-instance",
+    "invoke-constructor",
+    "invoke-direct",
+    "invoke-interface",
+];
+
+impl MethodHandleItem {
+    /// True if `target` is a field index (kinds 0..=3), else a method index.
+    pub fn is_field(&self) -> bool {
+        self.kind <= 3
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +204,8 @@ impl DexFile {
             fields: r(0x50)?,
             methods: r(0x58)?,
             class_defs: r(0x60)?,
+            call_sites: Range { size: 0, off: 0 },
+            method_handles: Range { size: 0, off: 0 },
             name: name.clone(),
             data,
         };
@@ -191,11 +223,65 @@ impl DexFile {
                 return Err(err(range.off as usize, DexErrorKind::Truncated));
             }
         }
+        let mut dex = dex;
+        dex.read_map();
         Ok(dex)
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Reads call site and method handle sections from the map list. A missing or broken
+    /// map only leaves those sections empty: they are not needed to read anything else.
+    fn read_map(&mut self) {
+        const CALL_SITE_ID: u16 = 0x0007;
+        const METHOD_HANDLE: u16 = 0x0008;
+        let Ok(map_off) = u32_at(&self.data, 0x34) else { return };
+        let Ok(count) = u32_at(&self.data, map_off as usize) else { return };
+        for k in 0..count.min(64) as usize {
+            let o = map_off as usize + 4 + k * 12;
+            let (Ok(ty), Ok(size), Ok(off)) = (u16_at(&self.data, o), u32_at(&self.data, o + 4), u32_at(&self.data, o + 8)) else {
+                return;
+            };
+            let item = match ty {
+                CALL_SITE_ID => 4u64,
+                METHOD_HANDLE => 8,
+                _ => continue,
+            };
+            if (off as u64).saturating_add(size as u64 * item) > self.data.len() as u64 {
+                continue;
+            }
+            let range = Range { size, off };
+            if ty == CALL_SITE_ID {
+                self.call_sites = range;
+            } else {
+                self.method_handles = range;
+            }
+        }
+    }
+
+    pub fn method_handle(&self, idx: u32) -> Result<MethodHandleItem> {
+        if idx >= self.method_handles.size {
+            return Err(self.index_err(Section::MethodHandles, idx));
+        }
+        let o = self.method_handles.off as usize + idx as usize * 8;
+        let r = (|| -> ReadResult<MethodHandleItem> {
+            Ok(MethodHandleItem { kind: u16_at(&self.data, o)?, target: u16_at(&self.data, o + 4)? as u32 })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    /// Call site: bootstrap method handle, method name, method type, then extra arguments.
+    pub fn call_site(&self, idx: u32) -> Result<Vec<value::EncodedValue>> {
+        if idx >= self.call_sites.size {
+            return Err(self.index_err(Section::CallSiteIds, idx));
+        }
+        let r = (|| -> ReadResult<Vec<value::EncodedValue>> {
+            let off = u32_at(&self.data, self.call_sites.off as usize + idx as usize * 4)?;
+            value::read_array_body(&mut Cursor::new(&self.data, off as usize))
+        })();
+        r.map_err(|e| self.error(e))
     }
 
     /// True if the header checksum (Adler-32 over everything after it) matches.

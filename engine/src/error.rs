@@ -50,4 +50,6 @@ pub enum Section {
     FieldIds,
     MethodIds,
     ClassDefs,
+    CallSiteIds,
+    MethodHandles,
 }

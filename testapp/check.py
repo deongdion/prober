@@ -159,7 +159,9 @@ def parse_redex(root, display_to_raw):
                     name = m.group(2)
                     display = (stack[-1][2] + "." + name) if stack else ((pkg + "." if pkg else "") + name)
                     raw = display_to_raw.get(display, display)
-                    classes[raw] = {"bodies": [], "file": p, "loaded_from": pending.get("loaded"), "display": display,
+                    # Nested classes omit origin comments equal to their outer class.
+                    loaded = pending.get("loaded") or (classes[stack[-1][1]]["loaded_from"] if stack else None)
+                    classes[raw] = {"bodies": [], "file": p, "loaded_from": loaded, "display": display,
                                     "renamed_from": pending.get("raw")}
                     stack.append((ind, raw, display))
                     pending = {}

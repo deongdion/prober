@@ -159,10 +159,33 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     let hierarchy = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, crate::clsp::Classpath::core()?);
     report.timings.hierarchy_ms = th.elapsed().as_secs_f64() * 1000.0;
 
-    let names = crate::rename::ClassNames::plan(order.iter().copied(), |c, m| hierarchy.has_method_named(c, m));
+    let source_names: HashMap<&str, String> = order
+        .par_iter()
+        .filter(|r| r.contains('$'))
+        .filter_map(|&r| {
+            let (di, d) = first[r];
+            Some((r, fallback::inner_class_name(&dexes[di], &orig_types[di], d)?))
+        })
+        .collect();
+    let names = crate::rename::ClassNames::plan_with(
+        order.iter().copied(),
+        |c, m| hierarchy.has_method_named(c, m),
+        |c| source_names.get(c).cloned(),
+    );
     report.renamed_classes = names.renamed.len() as u64;
     let first_list: Vec<(&str, usize, u32)> = order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
     let members = crate::members::MemberNames::plan(&dexes, &orig_types, &first_list);
+    // Type parameters of every generic app class, for the scope of nested classes.
+    let class_tparams: HashMap<&str, Vec<(String, String)>> = first_list
+        .par_iter()
+        .filter_map(|&(raw, di, d)| {
+            let s = fallback::class_signature(&dexes[di], &orig_types[di], d)?;
+            let cs = crate::signature::parse_class(&s).ok()?;
+            let mut scope = Vec::new();
+            fallback::push_type_params(&mut scope, &cs.params);
+            Some((raw, scope))
+        })
+        .collect();
     report.renamed_fields = members.renamed_fields;
     report.renamed_methods = members.renamed_methods;
     let types: Vec<Vec<Box<str>>> = orig_types
@@ -227,7 +250,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, inner: &inner };
+    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, class_tparams: &class_tparams, first: &first, inner: &inner };
     let results: Vec<(Stats, Vec<ClassFailure>)> = planned
         .par_iter()
         .map_init(
@@ -262,6 +285,8 @@ struct Program<'a> {
     hierarchy: &'a crate::hierarchy::Hierarchy,
     names: &'a crate::rename::ClassNames,
     members: &'a crate::members::MemberNames,
+    class_tparams: &'a HashMap<&'a str, Vec<(String, String)>>,
+    first: &'a HashMap<&'a str, ClassRef>,
     inner: &'a HashMap<&'a str, Vec<ClassRef>>,
 }
 
@@ -295,6 +320,21 @@ impl Program<'_> {
                 }
             }
         }
+        // Type variables of enclosing classes, outermost first.
+        let mut chain = Vec::new();
+        let mut cur = raw;
+        while let Some(o) = self.names.outer.get(cur) {
+            chain.push(&**o);
+            cur = o;
+        }
+        let outer_scope: Vec<(String, String)> =
+            chain.iter().rev().flat_map(|c| self.class_tparams.get(c).cloned().unwrap_or_default()).collect();
+        let outer_origin = self.names.outer.get(raw).and_then(|o| {
+            let &(odi, odef) = self.first.get(&**o)?;
+            let odex = &self.dexes[odi];
+            let sf = odex.class_def(odef).ok().filter(|d| d.source_file != crate::dex::NO_INDEX).and_then(|d| odex.string(d.source_file).ok());
+            Some((odex.name(), sf.map(|s| s.into_owned())))
+        });
         let ctx = Ctx {
             dex,
             types: &self.types[di],
@@ -302,6 +342,8 @@ impl Program<'_> {
             hierarchy: self.hierarchy,
             names: self.names,
             members: self.members,
+            outer_scope: &outer_scope,
+            outer_origin: outer_origin.as_ref().map(|(d, s)| (*d, s.as_deref())),
         };
         fallback::write_class(&ctx, &def, nested, &children, out, stats)
     }

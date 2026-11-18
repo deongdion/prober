@@ -111,6 +111,8 @@ struct Planner {
     packages: HashMap<String, String>,
     /// Case-folded alias of every package prefix in use.
     packages_folded: HashSet<String>,
+    /// Source simple names of local classes.
+    source: HashMap<String, String>,
 }
 
 impl Planner {
@@ -155,20 +157,37 @@ impl ClassNames {
     /// `has_method(class, name)` tells whether app class `class` declares a method `name`;
     /// it places local classes `Outer$method$1` into `Outer` when `Outer$method` is no class.
     pub fn plan<'a>(classes: impl Iterator<Item = &'a str>, has_method: impl Fn(&str, &str) -> bool) -> Self {
+        Self::plan_with(classes, has_method, |_| None)
+    }
+
+    /// Like [`plan`](Self::plan); `source_name(class)` gives the simple name recorded in the
+    /// class's `InnerClass` annotation. It names local classes (`Outer$1Local` -> `Local`)
+    /// when it is a valid identifier and the raw name ends with it.
+    pub fn plan_with<'a>(
+        classes: impl Iterator<Item = &'a str>,
+        has_method: impl Fn(&str, &str) -> bool,
+        source_name: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let order: Vec<&str> = classes.collect();
         let mut names = ClassNames { app: order.iter().map(|&c| c.into()).collect(), ..Default::default() };
         for &c in &order {
             if let Some((outer, _)) = split_inner(c) {
                 if names.app.contains(outer.as_str()) {
                     names.outer.insert(c.into(), outer.into_boxed_str());
-                } else if let Some((upper, method)) = split_inner(&outer) {
-                    if names.app.contains(upper.as_str()) && has_method(&upper, method) {
+                } else if let Some((upper, method)) = split_inner(&outer)
+                    && names.app.contains(upper.as_str()) && has_method(&upper, method) {
                         names.outer.insert(c.into(), upper.into_boxed_str());
                     }
-                }
             }
         }
         let mut p = Planner::default();
+        for &c in &order {
+            if names.outer.contains_key(c)
+                && let (Some(n), Some((_, short))) = (source_name(c), split_inner(c))
+                    && is_valid_identifier(&n) && short != n && short.ends_with(n.as_str()) {
+                        p.source.insert(c.to_string(), n);
+                    }
+        }
         // Packages first, so class names can avoid every package name.
         for &c in &order {
             if !names.outer.contains_key(c) {
@@ -194,7 +213,7 @@ impl ClassNames {
             Some(outer_raw) => {
                 let outer_disp = self.resolve(&outer_raw, p);
                 let (_, short) = split_inner(raw).expect("inner class name");
-                let fixed = fix_class_name(short);
+                let fixed = p.source.get(raw).cloned().or_else(|| fix_class_name(short));
                 let base = fixed.clone().unwrap_or_else(|| short.to_string());
                 // Unique among siblings and different from every enclosing simple name.
                 let enclosing: Vec<String> = outer_disp.split('.').map(str::to_string).collect();
@@ -301,6 +320,14 @@ mod tests {
         let d = ClassNames::plan(["Top", "Top$In"].into_iter(), |_, _| false);
         assert_eq!(d.display("Top"), "defpackage.Top");
         assert_eq!(d.display("Top$In"), "defpackage.Top.In");
+        let l = ClassNames::plan_with(["a.O", "a.O$1Local", "a.O$2Local", "a.O$1"].into_iter(), |_, _| false, |c| match c {
+            "a.O$1Local" | "a.O$2Local" => Some("Local".into()),
+            "a.O$1" => Some("Bogus".into()),
+            _ => None,
+        });
+        assert_eq!(l.display("a.O$1Local"), "a.O.Local");
+        assert_eq!(l.display("a.O$2Local"), "a.O.Local_1");
+        assert_eq!(l.display("a.O$1"), "a.O.AnonymousClass1");
         let c = ClassNames::plan(["t.Pkg.Z", "t.pkg.Z", "t.clash", "t.clash.In", "a.B$x", "a.B$X", "a.B"].into_iter(), |_, _| false);
         assert_eq!(c.display("t.Pkg.Z"), "t.Pkg.Z");
         assert_eq!(c.display("t.pkg.Z"), "t.pkg_1.Z");

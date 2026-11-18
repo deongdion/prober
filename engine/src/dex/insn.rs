@@ -88,7 +88,7 @@ impl<'a> Insns<'a> {
             FILL_ARRAY_IDENT => {
                 let width = self.unit(at + 1)? as u64;
                 let count = self.unit(at + 2)? as u64 | (self.unit(at + 3)? as u64) << 16;
-                Some(((width * count + 1) / 2 + 4) as u32)
+                Some(((width * count).div_ceil(2) + 4) as u32)
             }
             _ => None,
         })

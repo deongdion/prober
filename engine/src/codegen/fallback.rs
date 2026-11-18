@@ -6,6 +6,7 @@
 use std::fmt::Write;
 
 use super::{escape_java_string, flags as F};
+use crate::signature as sig;
 use crate::{
     Result,
     dex::{
@@ -27,6 +28,38 @@ pub struct Ctx<'a> {
     pub hierarchy: &'a crate::hierarchy::Hierarchy,
     pub names: &'a crate::rename::ClassNames,
     pub members: &'a crate::members::MemberNames,
+    /// Type variables of enclosing classes with their erasures (raw names), outermost first.
+    pub outer_scope: &'a [(String, String)],
+    /// Dex name and source file of the enclosing class; equal values are not repeated.
+    pub outer_origin: Option<(&'a str, Option<&'a str>)>,
+}
+
+/// Type variables in scope: name and erasure (raw Java name).
+type ScopeVec = Vec<(String, String)>;
+
+fn scope_refs(s: &ScopeVec) -> Vec<(&str, &str)> {
+    s.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+}
+
+/// Adds type parameters to `scope`, each with the erasure of its first bound.
+pub fn push_type_params(scope: &mut ScopeVec, params: &[sig::TypeParam]) {
+    let start = scope.len();
+    for p in params {
+        scope.push((p.name.clone(), "java.lang.Object".into()));
+    }
+    for (k, p) in params.iter().enumerate() {
+        let e = sig::param_erasure(p, &scope_refs(scope));
+        scope[start + k].1 = e;
+    }
+}
+
+fn type_params_in_scope(params: &[sig::TypeParam], scope: &[(&str, &str)]) -> bool {
+    params.iter().all(|p| p.bounds.iter().all(|b| b.vars_in_scope(scope)))
+}
+
+/// Generic type `t` if its erasure is `raw` and every variable is in scope.
+fn checked(ctx: &Ctx, t: &sig::Type, raw: &str, scope: &[(&str, &str)]) -> Option<String> {
+    (t.vars_in_scope(scope) && t.erasure(scope).as_deref() == Some(raw)).then(|| ctx.render(t))
 }
 
 /// Counters accumulated while emitting.
@@ -56,6 +89,56 @@ impl Stats {
 impl Ctx<'_> {
     fn ty(&self, idx: u32) -> &str {
         self.types.get(idx as usize).map(|s| &**s).unwrap_or("?")
+    }
+
+    /// `invoke-static@a.B.m(int):void` or `static-get@a.B.f:int`.
+    fn method_handle(&self, out: &mut String, idx: u32) {
+        match self.dex.method_handle(idx) {
+            Ok(h) => {
+                let kind = crate::dex::METHOD_HANDLE_KINDS.get(h.kind as usize).copied().unwrap_or("kind?");
+                let _ = write!(out, "{kind}@");
+                if h.is_field() {
+                    self.field_ref(out, h.target);
+                } else {
+                    self.method_ref(out, h.target);
+                }
+            }
+            Err(_) => {
+                let _ = write!(out, "method_handle@{idx}");
+            }
+        }
+    }
+
+    /// `call_site@0("name", (int):int, extra...) bootstrap invoke-static@a.B.bsm(...)`.
+    fn call_site(&self, out: &mut String, idx: u32) {
+        match self.dex.call_site(idx) {
+            Ok(items) if items.len() >= 3 => {
+                let _ = write!(out, "call_site@{idx}(");
+                for (k, v) in items[1..].iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    self.value(out, v);
+                }
+                out.push_str(") bootstrap ");
+                self.value(out, &items[0]);
+            }
+            _ => {
+                let _ = write!(out, "call_site@{idx}");
+            }
+        }
+    }
+
+    fn render(&self, t: &sig::Type) -> String {
+        let mut s = String::new();
+        t.write(&mut s, &|r: &str| self.names.display(r).into_owned());
+        s
+    }
+
+    fn render_params(&self, params: &[sig::TypeParam]) -> String {
+        let mut s = String::new();
+        sig::write_params(params, &mut s, &|r: &str| self.names.display(r).into_owned());
+        s
     }
 
     fn raw_ty(&self, idx: u32) -> &str {
@@ -138,12 +221,21 @@ impl Ctx<'_> {
             EncodedValue::Type(i) => {
                 let _ = write!(out, "{}.class", self.ty(*i));
             }
-            EncodedValue::Field(i) | EncodedValue::Enum(i) => self.field_ref(out, *i),
+            EncodedValue::Field(i) => self.field_ref(out, *i),
+            // Java syntax for enum constants: `Type.NAME`.
+            EncodedValue::Enum(i) => match self.dex.field(*i) {
+                Ok(f) => {
+                    let name = self.dex.string(f.name).unwrap_or_default();
+                    let name = self.members.field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
+                    let _ = write!(out, "{}.{}", self.ty(f.class), name);
+                }
+                Err(_) => {
+                    let _ = write!(out, "field@{i}");
+                }
+            },
             EncodedValue::Method(i) => self.method_ref(out, *i),
             EncodedValue::MethodType(i) => self.proto_sig(out, *i),
-            EncodedValue::MethodHandle(i) => {
-                let _ = write!(out, "method_handle@{i}");
-            }
+            EncodedValue::MethodHandle(i) => self.method_handle(out, *i),
             EncodedValue::Array(items) => {
                 out.push('{');
                 for (k, it) in items.iter().enumerate() {
@@ -154,17 +246,7 @@ impl Ctx<'_> {
                 }
                 out.push('}');
             }
-            EncodedValue::Annotation { type_, elements } => {
-                let _ = write!(out, "@{}(", self.ty(*type_));
-                for (k, (name, it)) in elements.iter().enumerate() {
-                    if k > 0 {
-                        out.push_str(", ");
-                    }
-                    let _ = write!(out, "{}=", self.dex.string(*name).unwrap_or_default());
-                    self.value(out, it);
-                }
-                out.push(')');
-            }
+            EncodedValue::Annotation { type_, elements } => self.annotation_body(out, *type_, elements),
             EncodedValue::Null => out.push_str("null"),
             EncodedValue::Boolean(b) => {
                 let _ = write!(out, "{b}");
@@ -264,8 +346,12 @@ pub fn split_class_name(name: &str) -> (&str, &str) {
 struct SystemInfo {
     signature: Option<String>,
     throws: Vec<String>,
+    /// `throws` types as raw names, for signature checks.
+    throws_raw: Vec<String>,
     /// `accessFlags` of `dalvik.annotation.InnerClass`.
     inner_flags: Option<u32>,
+    /// Element defaults of an annotation type (`dalvik.annotation.AnnotationDefault`).
+    defaults: Vec<(u32, EncodedValue)>,
 }
 
 const SIGNATURE: &str = "dalvik.annotation.Signature";
@@ -273,13 +359,21 @@ const THROWS: &str = "dalvik.annotation.Throws";
 const INNER_CLASS: &str = "dalvik.annotation.InnerClass";
 const ENCLOSING_CLASS: &str = "dalvik.annotation.EnclosingClass";
 const MEMBER_CLASSES: &str = "dalvik.annotation.MemberClasses";
+const ANNOTATION_DEFAULT: &str = "dalvik.annotation.AnnotationDefault";
+const ANNOTATION: &str = "java.lang.annotation.Annotation";
 
 impl Ctx<'_> {
     fn annotation(&self, out: &mut String, a: &Annotation) {
-        let _ = write!(out, "@{}", self.ty(a.type_));
-        if a.elements.is_empty() {
+        self.annotation_body(out, a.type_, &a.elements);
+    }
+
+    /// `@Type`, `@Type(value)` for a single `value` element, else `@Type(a = 1, b = 2)`.
+    fn annotation_body(&self, out: &mut String, type_: u32, elements: &[(u32, EncodedValue)]) {
+        let _ = write!(out, "@{}", self.ty(type_));
+        if elements.is_empty() {
             return;
         }
+        let a = Annotation { visibility: 0, type_, elements: elements.to_vec() };
         out.push('(');
         let single_value = a.elements.len() == 1 && self.dex.string(a.elements[0].0).is_ok_and(|n| n == "value");
         for (k, (name, v)) in a.elements.iter().enumerate() {
@@ -307,6 +401,11 @@ impl Ctx<'_> {
                     }
                 }
             }
+            if a.visibility == VISIBILITY_SYSTEM && ty == ANNOTATION_DEFAULT
+                && let Some((_, EncodedValue::Annotation { elements, .. })) = a.elements.first() {
+                    info.defaults = elements.clone();
+                    continue;
+                }
             if a.visibility == VISIBILITY_SYSTEM && hide.contains(&ty) {
                 continue;
             }
@@ -325,6 +424,7 @@ impl Ctx<'_> {
                     for p in parts {
                         if let EncodedValue::Type(i) = p {
                             info.throws.push(self.ty(*i).to_string());
+                            info.throws_raw.push(self.raw_ty(*i).to_string());
                         }
                     }
                 }
@@ -338,9 +438,6 @@ impl Ctx<'_> {
                 self.annotation(out, a);
                 out.push('\n');
             }
-        }
-        if let Some(sig) = &info.signature {
-            let _ = writeln!(out, "{indent}/* signature: {sig} */");
         }
         info
     }
@@ -369,12 +466,16 @@ pub fn write_class(
     if ctx.names.renamed.contains(orig) {
         let _ = writeln!(out, "/* renamed from: {orig} */");
     }
-    let _ = writeln!(out, "/* loaded from: {} */", dex.name());
-    if def.source_file != NO_INDEX {
-        let sf = dex.string(def.source_file)?;
-        if !sf.is_empty() {
-            let _ = writeln!(out, "/* source file: {sf} */");
-        }
+    let source = if def.source_file != NO_INDEX { Some(dex.string(def.source_file)?) } else { None };
+    let (outer_dex, outer_source) = match ctx.outer_origin {
+        Some((d, s)) => (Some(d), s),
+        None => (None, None),
+    };
+    if outer_dex != Some(dex.name()) {
+        let _ = writeln!(out, "/* loaded from: {} */", dex.name());
+    }
+    if let Some(sf) = source.as_deref().filter(|s| !s.is_empty() && Some(*s) != outer_source) {
+        let _ = writeln!(out, "/* source file: {sf} */");
     }
     let annotations = dex.annotations_directory(def.annotations_off)?;
     let mut hide = vec![MEMBER_CLASSES];
@@ -400,24 +501,58 @@ pub fn write_class(
     } else {
         "class"
     };
+    let interfaces = dex.type_list(def.interfaces_off)?;
+    // Generic declaration, used only when it agrees with the descriptor types.
+    let mut scope: ScopeVec = ctx.outer_scope.to_vec();
+    let class_sig = sys.signature.as_deref().and_then(|s| sig::parse_class(s).ok()).filter(|cs| {
+        let mut sc = scope.clone();
+        push_type_params(&mut sc, &cs.params);
+        let r = scope_refs(&sc);
+        let sup_ok = def.superclass == NO_INDEX || checked(ctx, &cs.superclass, ctx.raw_ty(def.superclass), &r).is_some();
+        let ifs_ok = cs.interfaces.len() == interfaces.len()
+            && cs.interfaces.iter().zip(interfaces.iter()).all(|(t, i)| checked(ctx, t, ctx.raw_ty(*i), &r).is_some());
+        sup_ok && ifs_ok && type_params_in_scope(&cs.params, &r)
+    });
+    match (&class_sig, &sys.signature) {
+        (Some(cs), _) => push_type_params(&mut scope, &cs.params),
+        (None, Some(s)) => {
+            let _ = writeln!(out, "/* signature: {s} */");
+        }
+        (None, None) => {}
+    }
     let class_acc = if acc & F::INTERFACE != 0 { acc & !F::ABSTRACT } else { acc };
     modifiers(out, class_acc & (F::PUBLIC | F::PRIVATE | F::PROTECTED | F::STATIC | F::FINAL), false, false);
     if acc & F::ABSTRACT != 0 && acc & F::INTERFACE == 0 {
         out.push_str("abstract ");
     }
     let _ = write!(out, "{kind} {simple}");
-    let is_interface = acc & F::INTERFACE != 0;
-    if def.superclass != NO_INDEX && !is_interface && ctx.ty(def.superclass) != "java.lang.Object" {
-        let _ = write!(out, " extends {}", ctx.ty(def.superclass));
+    if let Some(cs) = &class_sig {
+        out.push_str(&ctx.render_params(&cs.params));
     }
-    let interfaces = dex.type_list(def.interfaces_off)?;
-    if !interfaces.is_empty() {
+    let is_interface = acc & F::INTERFACE != 0;
+    // Enums extend java.lang.Enum implicitly and may not say so.
+    let implicit_super = acc & F::ENUM != 0 && ctx.raw_ty(def.superclass) == "java.lang.Enum";
+    if def.superclass != NO_INDEX && !is_interface && !implicit_super && ctx.raw_ty(def.superclass) != "java.lang.Object" {
+        let sup = match &class_sig {
+            Some(cs) => ctx.render(&cs.superclass),
+            None => ctx.ty(def.superclass).to_string(),
+        };
+        let _ = write!(out, " extends {sup}");
+    }
+    // Annotation types extend java.lang.annotation.Annotation implicitly.
+    let shown: Vec<usize> = (0..interfaces.len())
+        .filter(|&i| !(acc & F::ANNOTATION != 0 && ctx.raw_ty(interfaces[i]) == ANNOTATION))
+        .collect();
+    if !shown.is_empty() {
         out.push_str(if acc & F::INTERFACE != 0 { " extends " } else { " implements " });
-        for (i, t) in interfaces.iter().enumerate() {
-            if i > 0 {
+        for (k, &i) in shown.iter().enumerate() {
+            if k > 0 {
                 out.push_str(", ");
             }
-            out.push_str(ctx.ty(*t));
+            match &class_sig {
+                Some(cs) => out.push_str(&ctx.render(&cs.interfaces[i])),
+                None => out.push_str(ctx.ty(interfaces[i])),
+            }
         }
     }
     out.push_str(" {\n");
@@ -437,20 +572,30 @@ pub fn write_class(
         if fname != orig_name {
             let _ = writeln!(out, "    /* renamed from: {orig_name} */");
         }
-        ctx.annotations(out, annotations.field(f.field), "    ", &[]);
+        let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[]);
+        let raw_fty = ctx.raw_ty(fid.type_);
+        let fty = match fsys.signature.as_deref() {
+            None => None,
+            Some(s) => {
+                let g = sig::parse_field(s).ok().and_then(|t| checked(ctx, &t, raw_fty, &scope_refs(&scope)));
+                if g.is_none() {
+                    let _ = writeln!(out, "    /* signature: {s} */");
+                }
+                g
+            }
+        };
         out.push_str("    ");
         let extra = extra_flags(f.access_flags, false);
         if !extra.is_empty() {
             let _ = write!(out, "/* {} */ ", extra.join(" "));
         }
         modifiers(out, f.access_flags, false, true);
-        let _ = write!(out, "{} {}", ctx.ty(fid.type_), fname);
-        if i < data.static_fields.len() {
-            if let Some(v) = static_values.get(i) {
+        let _ = write!(out, "{} {}", fty.as_deref().unwrap_or(ctx.ty(fid.type_)), fname);
+        if i < data.static_fields.len()
+            && let Some(v) = static_values.get(i) {
                 out.push_str(" = ");
                 ctx.value(out, v);
             }
-        }
         out.push_str(";\n");
         stats.fields += 1;
     }
@@ -468,7 +613,7 @@ pub fn write_class(
 
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         out.push('\n');
-        write_method(ctx, m, simple, &annotations, out, stats)?;
+        write_method(ctx, m, simple, &annotations, &scope, &sys.defaults, out, stats)?;
     }
     out.push_str("}\n");
     stats.classes += 1;
@@ -484,6 +629,8 @@ fn write_method(
     m: &EncodedMethod,
     class_simple: &str,
     annotations: &AnnotationsDirectory,
+    scope: &ScopeVec,
+    defaults: &[(u32, EncodedValue)],
     out: &mut String,
     stats: &mut Stats,
 ) -> Result<()> {
@@ -519,6 +666,53 @@ fn write_method(
     }
     let sys = ctx.annotations(out, annotations.method(m.method), "    ", &[]);
     let param_anns = annotations.parameters(m.method);
+
+    // Generic signature: every part is checked against the descriptor; unchecked parts
+    // keep their descriptor type and the raw signature is left as a comment.
+    let mut type_params = String::new();
+    let mut gen_ret: Option<String> = None;
+    let mut gen_params: Vec<Option<String>> = vec![None; params.len()];
+    let mut gen_throws: Option<Vec<String>> = None;
+    if let Some(s) = sys.signature.as_deref() {
+        let mut complete = false;
+        if let Ok(ms) = sig::parse_method(s) {
+            let mut mscope = scope.clone();
+            push_type_params(&mut mscope, &ms.params);
+            let r = scope_refs(&mscope);
+            if type_params_in_scope(&ms.params, &r) {
+                if !ms.params.is_empty() {
+                    type_params = ctx.render_params(&ms.params);
+                    type_params.push(' ');
+                }
+                gen_ret = checked(ctx, &ms.ret, ctx.raw_ty(proto.return_type), &r);
+                // Leading synthetic parameters (outer instance, enum name and ordinal) have
+                // no generic counterpart: align from the end for constructors.
+                let n = params.len();
+                let skip = if ms.args.len() == n {
+                    Some(0)
+                } else if name == "<init>" && ms.args.len() < n {
+                    Some(n - ms.args.len())
+                } else {
+                    None
+                };
+                if let Some(skip) = skip {
+                    for (k, t) in ms.args.iter().enumerate() {
+                        gen_params[skip + k] = checked(ctx, t, ctx.raw_ty(params[skip + k]), &r);
+                    }
+                }
+                if !ms.throws.is_empty() && ms.throws.len() == sys.throws_raw.len() {
+                    gen_throws = ms.throws.iter().zip(&sys.throws_raw).map(|(t, raw)| checked(ctx, t, raw, &r)).collect();
+                }
+                complete = skip == Some(0)
+                    && (gen_ret.is_some() || name == "<init>" || name == "<clinit>")
+                    && gen_params.iter().all(Option::is_some)
+                    && (ms.throws.is_empty() || gen_throws.is_some());
+            }
+        }
+        if !complete {
+            let _ = writeln!(out, "    /* signature: {s} */");
+        }
+    }
     out.push_str("    ");
     let extra = extra_flags(acc, true);
     if !extra.is_empty() {
@@ -528,10 +722,12 @@ fn write_method(
         out.push_str("static");
     } else {
         modifiers(out, acc, true, false);
+        out.push_str(&type_params);
         if name == "<init>" {
             out.push_str(class_simple);
         } else {
-            let _ = write!(out, "{} {}", ctx.ty(proto.return_type), mname);
+            let ret = gen_ret.as_deref().unwrap_or(ctx.ty(proto.return_type));
+            let _ = write!(out, "{ret} {mname}");
         }
         out.push('(');
         for (i, t) in params.iter().enumerate() {
@@ -539,6 +735,7 @@ fn write_method(
                 out.push_str(", ");
             }
             let ty = ctx.ty(*t);
+            let shown = gen_params[i].as_deref().unwrap_or(ty);
             for a in param_anns.get(i).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if a.visibility != VISIBILITY_SYSTEM {
                     ctx.annotation(out, a);
@@ -546,19 +743,29 @@ fn write_method(
                 }
             }
             if named_by_reg {
-                let _ = write!(out, "{ty} v{reg}");
+                let _ = write!(out, "{shown} v{reg}");
             } else {
-                let _ = write!(out, "{ty} p{i}");
+                let _ = write!(out, "{shown} p{i}");
             }
             reg += if is_wide(ty) { 2 } else { 1 };
         }
         out.push(')');
-        if !sys.throws.is_empty() {
-            let _ = write!(out, " throws {}", sys.throws.join(", "));
+        match &gen_throws {
+            Some(t) => {
+                let _ = write!(out, " throws {}", t.join(", "));
+            }
+            None if !sys.throws.is_empty() => {
+                let _ = write!(out, " throws {}", sys.throws.join(", "));
+            }
+            None => {}
         }
     }
 
     let Some(code) = code else {
+        if let Some((_, v)) = defaults.iter().find(|(n, _)| dex.string(*n).is_ok_and(|n| n == name)) {
+            out.push_str(" default ");
+            ctx.value(out, v);
+        }
         out.push_str(";\n");
         return Ok(());
     };
@@ -720,11 +927,11 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
         }
         IndexKind::CallSite => {
             sep(out);
-            let _ = write!(out, "call_site@{}", insn.index);
+            ctx.call_site(out, insn.index);
         }
         IndexKind::MethodHandle => {
             sep(out);
-            let _ = write!(out, "method_handle@{}", insn.index);
+            ctx.method_handle(out, insn.index);
         }
         IndexKind::Proto => {
             sep(out);
@@ -732,4 +939,35 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
         }
     }
     out.push('\n');
+}
+
+/// Joined `dalvik.annotation.Signature` value of a class, if any. `types` holds raw names.
+pub fn class_signature(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Option<String> {
+    let def = dex.class_def(def_idx).ok()?;
+    let dir = dex.annotations_directory(def.annotations_off).ok()?;
+    let a = dir.class.iter().find(|a| {
+        a.visibility == VISIBILITY_SYSTEM && types.get(a.type_ as usize).map(|s| &**s) == Some(SIGNATURE)
+    })?;
+    let mut sig = String::new();
+    if let Some((_, EncodedValue::Array(parts))) = a.elements.first() {
+        for p in parts {
+            if let EncodedValue::String(i) = p {
+                sig.push_str(&dex.string(*i).ok()?);
+            }
+        }
+    }
+    Some(sig)
+}
+
+/// Simple name from the class's `dalvik.annotation.InnerClass` (absent for anonymous classes).
+pub fn inner_class_name(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Option<String> {
+    let def = dex.class_def(def_idx).ok()?;
+    let dir = dex.annotations_directory(def.annotations_off).ok()?;
+    let a = dir.class.iter().find(|a| {
+        a.visibility == VISIBILITY_SYSTEM && types.get(a.type_ as usize).map(|s| &**s) == Some(INNER_CLASS)
+    })?;
+    a.elements.iter().find_map(|(name, v)| match v {
+        EncodedValue::String(i) if dex.string(*name).ok()? == "name" => dex.string(*i).ok().map(|s| s.into_owned()),
+        _ => None,
+    })
 }

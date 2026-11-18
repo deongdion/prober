@@ -10,6 +10,7 @@ pub mod hierarchy;
 pub mod input;
 pub mod members;
 pub mod rename;
+pub mod signature;
 
 pub use error::{DexErrorKind, Error, Result, Section};
 
