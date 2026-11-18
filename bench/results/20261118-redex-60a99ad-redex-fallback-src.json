@@ -1,0 +1,83 @@
+{
+  "name": "redex-fallback-src",
+  "command": [
+    "C:/Users/user/Desktop/redex/target/release/cli.exe",
+    "-d",
+    "C:/Users/user/Desktop/redex/bench/work/out-redex-fallback-src",
+    "--report",
+    "C:/Users/user/Desktop/redex/bench/work/report-redex-fallback-src.json",
+    "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk"
+  ],
+  "created_unix": 1795003552,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk",
+    "commit": "60a99ad",
+    "tool": "redex"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 41399.188700000006,
+      "cpu_ms": 90062.5,
+      "peak_working_set_bytes": 444092416,
+      "peak_commit_bytes": 457089024,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 38865.7555,
+      "cpu_ms": 82328.125,
+      "peak_working_set_bytes": 442429440,
+      "peak_commit_bytes": 456421376,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 40239.724500000004,
+      "cpu_ms": 85531.25,
+      "peak_working_set_bytes": 445923328,
+      "peak_commit_bytes": 458051584,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 42396.0793,
+      "cpu_ms": 90687.5,
+      "peak_working_set_bytes": 446468096,
+      "peak_commit_bytes": 456921088,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 39729.1777,
+      "cpu_ms": 85359.375,
+      "peak_working_set_bytes": 442630144,
+      "peak_commit_bytes": 453529600,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 85531.25,
+      "min": 82328.125,
+      "max": 90687.5
+    },
+    "peak_commit_bytes": {
+      "median": 456921088.0,
+      "min": 453529600.0,
+      "max": 458051584.0
+    },
+    "peak_working_set_bytes": {
+      "median": 444092416.0,
+      "min": 442429440.0,
+      "max": 446468096.0
+    },
+    "wall_ms": {
+      "median": 40239.724500000004,
+      "min": 38865.7555,
+      "max": 42396.0793
+    }
+  }
+}
