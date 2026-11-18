@@ -50,7 +50,7 @@ def raw(name, data, expect, ref=None):
 
 
 java = {api: read(f"java-api{api}/classes.dex") for api in (21, 26, 28, 34)}
-names, code = read("names.dex"), read("code.dex")
+names, code, decl = read("names.dex"), read("code.dex"), read("decl.dex")
 md1, md2, md10 = read("md1.dex"), read("md2.dex"), read("md10.dex")
 LOAD = {"expect": "load"}
 
@@ -138,7 +138,7 @@ CODE_ASSERTS = {
         "public java.util.List mismatch;",
         "/* signature: ()TU; */",
         "public java.lang.Object undeclared() {",
-        "public void run() throws java.lang.String, java.io.IOException {",
+        "public void run() throws java.io.IOException /* throws (not throwable): java.lang.String */ {",
     ],
     "t.smali.Annos$Values": ["public static @interface Values {", "public abstract long longValue() default 1L;"],
     "t.smali.Indy": [
@@ -151,6 +151,41 @@ CODE_ASSERTS = {
     ],
 }
 apk("smali-code.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"], "asserts": CODE_ASSERTS})
+# Each entry names the jadx issue it pins. "!line" must not appear in the class, "N*line" exactly N times.
+DECL_ASSERTS = {
+    "t.d.C": [  # 976
+        "public void a() {",
+        "1*@Override // t.d.B",
+        "public static void s() {",
+    ],
+    "t.d.Ex": [  # 1188, 2441, 1026
+        "1*@Override // java.lang.Throwable",
+        "!@java.lang.Override",
+        "public void thrower() throws t.d.MyEx, java.io.IOException /* throws (not throwable): java.lang.String, t.d.NotEx, java.lang.Exception[] */ {",
+    ],
+    "t.d.Ghost": [  # 1234, 1371
+        "public abstract void setVisibility(int p0);",
+        "!@Override",
+        "public default int hello() {",
+        "public static int make() {",
+    ],
+    "t.d.Same": [  # 1863, 15, 1195, 780
+        "@t.d.Mark(\"ctor\")",
+        "public void Same() {",
+        "0005: invoke-virtual {v0}, t.d.Same.Same():void",
+        "public static final java.lang.String SEPS = \"\\u2028\\u2029\\u3000\\ud7ff\\ufff0\\u0000\\u001f\\u007f\\u0085\";",
+    ],
+    "t.d.Weak": [  # 387
+        "/* access modified from: protected */",
+        "public void m() {",
+        "/* access modified from: package-private */",
+        "protected void p() {",
+    ],
+    "t.d.Holder$M": ["public static class M {"],  # 2903
+    "t.d.Holder$I": ["public class I {"],
+    "LonelyPriv": ["public class LonelyPriv {"],  # 729
+}
+apk("smali-decl.apk", [("classes.dex", decl)], {**LOAD, "dexes": ["classes.dex"], "asserts": DECL_ASSERTS})
 apk(
     "all.apk",
     [("classes.dex", java[26]), ("classes2.dex", names), ("classes3.dex", code)],

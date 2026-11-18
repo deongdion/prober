@@ -56,6 +56,7 @@ done
 # Hand-written smali.
 smali 28 "$WORK/names.dex" "$HERE/smali/names"
 smali 28 "$WORK/code.dex" "$HERE/smali/code"
+smali 28 "$WORK/decl.dex" "$HERE/smali/decl"
 for m in md1 md2 md10; do smali 28 "$WORK/$m.dex" "$HERE/smali/$m"; done
 
 # Packaging and malformed variants.

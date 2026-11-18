@@ -140,7 +140,7 @@ def parse_redex(root, display_to_raw):
             stack = []  # (indent, raw)
             pending = {}
             body = None
-            for line in lines:
+            for ln, line in enumerate(lines):
                 if line.startswith("package "):
                     pkg = line[8:].strip().rstrip(";")
                 m = REN.match(line)
@@ -162,7 +162,7 @@ def parse_redex(root, display_to_raw):
                     # Nested classes omit origin comments equal to their outer class.
                     loaded = pending.get("loaded") or (classes[stack[-1][1]]["loaded_from"] if stack else None)
                     classes[raw] = {"bodies": [], "file": p, "loaded_from": loaded, "display": display,
-                                    "renamed_from": pending.get("raw")}
+                                    "renamed_from": pending.get("raw"), "span": [ln, len(lines)]}
                     stack.append((ind, raw, display))
                     pending = {}
                     body = None
@@ -173,6 +173,7 @@ def parse_redex(root, display_to_raw):
                 if not stack:
                     continue
                 if line == " " * stack[-1][0] + "}":
+                    classes[stack[-1][1]]["span"][1] = ln + 1
                     stack.pop()
                     body = None
                     continue
@@ -309,9 +310,20 @@ def check_case(case, failures):
             if g is None:
                 failures.append(f"{name}: assert target {cls} not found")
                 continue
-            text = {l.strip() for l in open(g["file"], encoding="utf-8").read().split("\n")}
+            all_lines = open(g["file"], encoding="utf-8").read().split("\n")
+            text = {l.strip() for l in all_lines}
+            # The class's own lines, from its declaration to its closing brace (nested included).
+            own = [l.strip() for l in all_lines[g["span"][0]:g["span"][1]]]
             for want_line in lines:
-                if want_line not in text:
+                m = re.match(r"^(!|(\d+)\*)(.*)$", want_line)
+                if m and m.group(1) == "!":
+                    if m.group(3) in own:
+                        failures.append(f"{name}: {cls}: unexpected line: {m.group(3)}")
+                elif m:
+                    n = own.count(m.group(3))
+                    if n != int(m.group(2)):
+                        failures.append(f"{name}: {cls}: {n} times, want {m.group(2)}: {m.group(3)}")
+                elif want_line not in text:
                     failures.append(f"{name}: {cls}: missing line: {want_line}")
         for cls, dex in case.get("first_wins", {}).items():
             if got.get(cls, {}).get("loaded_from") != dex:

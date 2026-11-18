@@ -367,6 +367,8 @@ struct SystemInfo {
     throws_raw: Vec<String>,
     /// `accessFlags` of `dalvik.annotation.InnerClass`.
     inner_flags: Option<u32>,
+    /// The class has `dalvik.annotation.EnclosingMethod` (local or anonymous class).
+    enclosing_method: bool,
     /// Element defaults of an annotation type (`dalvik.annotation.AnnotationDefault`).
     defaults: Vec<(u32, EncodedValue)>,
 }
@@ -376,6 +378,7 @@ const THROWS: &str = "dalvik.annotation.Throws";
 const INNER_CLASS: &str = "dalvik.annotation.InnerClass";
 const ENCLOSING_CLASS: &str = "dalvik.annotation.EnclosingClass";
 const ENCLOSING_METHOD: &str = "dalvik.annotation.EnclosingMethod";
+const OVERRIDE: &str = "java.lang.Override";
 const MEMBER_CLASSES: &str = "dalvik.annotation.MemberClasses";
 const ANNOTATION_DEFAULT: &str = "dalvik.annotation.AnnotationDefault";
 const ANNOTATION: &str = "java.lang.annotation.Annotation";
@@ -418,6 +421,13 @@ impl Ctx<'_> {
                         info.inner_flags = Some(*f as u32);
                     }
                 }
+            }
+            if a.visibility == VISIBILITY_SYSTEM && ty == ENCLOSING_METHOD {
+                info.enclosing_method = true;
+            }
+            // A dex-level @Override duplicates the one derived from the hierarchy.
+            if ty == OVERRIDE && hide.contains(&OVERRIDE) {
+                continue;
             }
             if a.visibility == VISIBILITY_SYSTEM && ty == ANNOTATION_DEFAULT
                 && let Some((_, EncodedValue::Annotation { elements, .. })) = a.elements.first() {
@@ -546,6 +556,36 @@ pub fn write_class(
         }
         (None, None) => {}
     }
+    let data = dex.class_data(def.class_data_off)?;
+    let mut acc = acc;
+    // Classes moved out of the default package are used from named packages (jadx #729).
+    if !nested && !orig.contains('.') && acc & F::PUBLIC == 0 {
+        let _ = writeln!(out, "/* access modified from: package-private */");
+        acc |= F::PUBLIC;
+    }
+    // A member class whose constructors take no outer instance is static (jadx #2903).
+    if nested
+        && sys.inner_flags.is_some()
+        && !sys.enclosing_method
+        && acc & (F::STATIC | F::INTERFACE | F::ENUM | F::ANNOTATION) == 0
+        && let Some(outer) = ctx.names.outer.get(orig)
+    {
+        let takes_outer = data.direct_methods.iter().any(|m| {
+            dex.method(m.method)
+                .and_then(|mid| {
+                    if dex.string(mid.name)? != "<init>" {
+                        return Ok(false);
+                    }
+                    let params = dex.type_list(dex.proto(mid.proto)?.parameters_off)?;
+                    Ok(params.first().is_some_and(|t| ctx.raw_ty(*t) == &**outer))
+                })
+                .unwrap_or(true)
+        });
+        if !takes_outer {
+            let _ = writeln!(out, "/* access modified from: non-static (no outer instance) */");
+            acc |= F::STATIC;
+        }
+    }
     let class_acc = if acc & F::INTERFACE != 0 { acc & !F::ABSTRACT } else { acc };
     modifiers(out, class_acc & (F::PUBLIC | F::PRIVATE | F::PROTECTED | F::STATIC | F::FINAL), false, false);
     if acc & F::ABSTRACT != 0 && acc & F::INTERFACE == 0 {
@@ -583,7 +623,6 @@ pub fn write_class(
     }
     out.push_str(" {\n");
 
-    let data = dex.class_data(def.class_data_off)?;
     let static_values = if def.static_values_off != 0 {
         let mut c = Cursor::new(dex.data(), def.static_values_off as usize);
         read_array_body(&mut c).map_err(|e| dex.error(e))?
@@ -637,9 +676,10 @@ pub fn write_class(
         }
     }
 
+    let class = ClassInfo { simple, defaults: &sys.defaults, is_interface: acc & F::INTERFACE != 0, scope: &scope };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         out.push('\n');
-        write_method(ctx, m, simple, &annotations, &scope, &sys.defaults, out, stats)?;
+        write_method(ctx, m, &class, &annotations, out, stats)?;
     }
     out.push_str("}\n");
     stats.classes += 1;
@@ -650,22 +690,31 @@ fn is_wide(ty: &str) -> bool {
     ty == "long" || ty == "double"
 }
 
+/// What a method declaration needs from its class.
+struct ClassInfo<'a> {
+    simple: &'a str,
+    /// Element defaults of an annotation type.
+    defaults: &'a [(u32, EncodedValue)],
+    is_interface: bool,
+    /// Type variables in scope in the class body.
+    scope: &'a ScopeVec,
+}
+
 fn write_method(
     ctx: &Ctx,
     m: &EncodedMethod,
-    class_simple: &str,
+    class: &ClassInfo,
     annotations: &AnnotationsDirectory,
-    scope: &ScopeVec,
-    defaults: &[(u32, EncodedValue)],
     out: &mut String,
     stats: &mut Stats,
 ) -> Result<()> {
+    let (class_simple, defaults, scope) = (class.simple, class.defaults, class.scope);
     let dex = ctx.dex;
     let mid = dex.method(m.method)?;
     let proto = dex.proto(mid.proto)?;
     let params = dex.type_list(proto.parameters_off)?;
     let name = dex.string(mid.name)?;
-    let acc = m.access_flags;
+    let mut acc = m.access_flags;
     let is_static = acc & F::STATIC != 0;
     stats.methods += 1;
 
@@ -677,12 +726,25 @@ fn write_method(
         reg += 1;
     }
 
+    let mut hide: &[&str] = &[];
     if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
-        let owners = ctx.hierarchy.overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
-        if !owners.is_empty() {
-            let owners: Vec<_> = owners.iter().map(|o| ctx.names.display(o)).collect();
+        let ov = ctx.hierarchy.overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
+        if !ov.is_empty() {
+            let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
             let _ = writeln!(out, "    @Override // {}", owners.join(", "));
             stats.overrides += 1;
+            hide = &[OVERRIDE];
+            // An override may not narrow access (jadx #387).
+            use crate::hierarchy::access_rank;
+            if access_rank(ov.access) > access_rank(acc) {
+                let was = match acc & (F::PUBLIC | F::PROTECTED | F::PRIVATE) {
+                    F::PROTECTED => "protected",
+                    F::PRIVATE => "private",
+                    _ => "package-private",
+                };
+                let _ = writeln!(out, "    /* access modified from: {was} */");
+                acc = (acc & !(F::PUBLIC | F::PROTECTED | F::PRIVATE)) | ov.access;
+            }
         }
     }
     let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method).unwrap_or_default();
@@ -690,7 +752,7 @@ fn write_method(
     if mname != name {
         let _ = writeln!(out, "    /* renamed from: {name} */");
     }
-    let sys = ctx.annotations(out, annotations.method(m.method), "    ", &[]);
+    let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide);
     let param_anns = annotations.parameters(m.method);
 
     // Generic signature: every part is checked against the descriptor; unchecked parts
@@ -748,6 +810,10 @@ fn write_method(
         out.push_str("static");
     } else {
         modifiers(out, acc, true, false);
+        // Instance interface methods with code are default methods (jadx #1371).
+        if class.is_interface && code_present(m) && acc & (F::STATIC | F::PRIVATE | F::ABSTRACT) == 0 && name != "<init>" {
+            out.push_str("default ");
+        }
         out.push_str(&type_params);
         if name == "<init>" {
             out.push_str(class_simple);
@@ -776,14 +842,22 @@ fn write_method(
             reg += if is_wide(ty) { 2 } else { 1 };
         }
         out.push(')');
-        match &gen_throws {
-            Some(t) => {
-                let _ = write!(out, " throws {}", t.join(", "));
+        // Only throwable types may appear in a throws clause (jadx #2441); others, and
+        // types whose hierarchy is unknown, stay visible in a comment.
+        let shown = gen_throws.as_ref().unwrap_or(&sys.throws);
+        let (mut ok, mut bad) = (Vec::new(), Vec::new());
+        for (t, raw) in shown.iter().zip(&sys.throws_raw) {
+            if ctx.hierarchy.is_throwable(raw) == Some(false) || raw.ends_with(']') {
+                bad.push(t.as_str());
+            } else {
+                ok.push(t.as_str());
             }
-            None if !sys.throws.is_empty() => {
-                let _ = write!(out, " throws {}", sys.throws.join(", "));
-            }
-            None => {}
+        }
+        if !ok.is_empty() {
+            let _ = write!(out, " throws {}", ok.join(", "));
+        }
+        if !bad.is_empty() {
+            let _ = write!(out, " /* throws (not throwable): {} */", bad.join(", "));
         }
     }
 
@@ -1020,4 +1094,8 @@ pub fn inner_class_name(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Opti
         EncodedValue::String(i) if dex.string(*name).ok()? == "name" => dex.string(*i).ok().map(|s| s.into_owned()),
         _ => None,
     })
+}
+
+fn code_present(m: &EncodedMethod) -> bool {
+    m.code_off != 0
 }

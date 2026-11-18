@@ -1,17 +1,18 @@
 //! Platform classpath (Android SDK classes) loaded from the bundled jadx `core.jcst` data.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{Error, Result};
 
 static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 
-/// One platform class: direct parents (erased) and method keys `name(param,types)`.
+/// One platform class: direct parents (erased, superclass first) and methods by key
+/// `name(param,types)` with their access flags.
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
     pub parents: Vec<Box<str>>,
-    pub methods: HashSet<Box<str>>,
+    pub methods: HashMap<Box<str>, u32>,
 }
 
 #[derive(Debug, Default)]
@@ -173,7 +174,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
         };
         r.arg_list(&names)?; // type parameters
         let mcount = r.i16()?.max(0);
-        let mut methods = HashSet::with_capacity(mcount as usize);
+        let mut methods = HashMap::with_capacity(mcount as usize);
         for _ in 0..mcount {
             let mname = r.string()?;
             let args = r.arg_list(&names)?;
@@ -181,9 +182,9 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             r.arg_list(&names)?; // generic args
             r.arg_type(&names)?; // generic return
             r.arg_list(&names)?; // type parameters
-            r.i32()?; // access flags
+            let flags = r.i32()? as u32;
             r.arg_list(&names)?; // throws
-            methods.insert(format!("{mname}({})", args.join(",")).into_boxed_str());
+            methods.insert(format!("{mname}({})", args.join(",")).into_boxed_str(), flags);
         }
         classes.push(ClspClass { name: name.clone(), parents, methods });
     }
@@ -197,7 +198,8 @@ mod tests {
     fn parses_core() {
         let cp = super::Classpath::core().unwrap();
         let obj = cp.get("java.lang.Object").unwrap();
-        assert!(obj.methods.contains("toString()"));
+        assert!(obj.methods.contains_key("toString()"));
+        assert_eq!(obj.methods["clone()"] & 0x4, 0x4, "Object.clone is protected");
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
     }

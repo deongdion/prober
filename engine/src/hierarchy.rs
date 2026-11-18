@@ -99,10 +99,30 @@ impl Hierarchy {
         })
     }
 
-    /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`.
-    /// Empty when the method overrides nothing.
-    pub fn overridden_in<'s>(&'s self, class: &'s str, key: &str, ret: &str, flags: u32) -> Vec<Box<str>> {
-        let mut found = Vec::new();
+    /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
+    /// superclass chain is known and ends elsewhere, `None` if a class on the way is unknown.
+    pub fn is_throwable(&self, class: &str) -> Option<bool> {
+        let mut cur = class;
+        for _ in 0..256 {
+            match cur {
+                "java.lang.Throwable" => return Some(true),
+                "java.lang.Object" => return Some(false),
+                _ => {}
+            }
+            let parents = match self.app.get(cur) {
+                Some(c) => &c.parents,
+                None => &self.clsp.get(cur)?.parents,
+            };
+            // Interfaces have no superclass entry here: they are never throwable.
+            cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
+        }
+        None
+    }
+
+    /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
+    /// and the widest access among the overridden methods. Empty when nothing is overridden.
+    pub fn overridden_in<'s>(&'s self, class: &'s str, key: &str, ret: &str, flags: u32) -> Overrides {
+        let mut found = Overrides::default();
         if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0 || key.starts_with("<init>(") || key.starts_with("<clinit>(") {
             return found;
         }
@@ -127,15 +147,49 @@ impl Hierarchy {
                         && (m.flags & (F::PUBLIC | F::PROTECTED) != 0 || &*c.package == package);
                     let ret_ok = &*m.ret == ret || (!is_primitive(&m.ret) && !is_primitive(ret));
                     if m.flags & F::STATIC == 0 && visible && ret_ok {
-                        found.push(sup.into());
+                        found.add(sup, m.flags);
                     }
                 }
             } else if let Some(c) = self.clsp.get(sup)
-                && c.methods.contains(key) {
-                    found.push(sup.into());
+                && let Some(&f) = c.methods.get(key) {
+                    found.add(sup, f);
                 }
             push_parents(&mut queue, sup);
         }
         found
+    }
+}
+
+/// Result of [`Hierarchy::overridden_in`].
+#[derive(Debug, Default)]
+pub struct Overrides {
+    pub owners: Vec<Box<str>>,
+    /// `F::PUBLIC`, `F::PROTECTED` or 0 (package): the widest overridden access.
+    pub access: u32,
+}
+
+/// 3 public, 2 protected, 1 package, 0 private.
+pub fn access_rank(flags: u32) -> u8 {
+    if flags & F::PUBLIC != 0 {
+        3
+    } else if flags & F::PROTECTED != 0 {
+        2
+    } else if flags & F::PRIVATE != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+impl Overrides {
+    fn add(&mut self, owner: &str, flags: u32) {
+        self.owners.push(owner.into());
+        if self.owners.len() == 1 || access_rank(flags) > access_rank(self.access) {
+            self.access = flags & (F::PUBLIC | F::PROTECTED);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty()
     }
 }
