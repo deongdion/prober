@@ -1,0 +1,3 @@
+# Single source of product identity. Code reads these values only through `engine::brand`.
+name = "redex"
+id = "redex"

@@ -1,0 +1,561 @@
+# redex 지침서
+
+jadx(Dex → Java 디컴파일러)를 Rust로 다시 만드는 개인용 도구 **redex**의 설계·작업 지침서.
+jadx의 무엇이 문제이고, redex에서 그 문제를 **어디서 어떻게** 해결할지 정리한다.
+
+- 분석 기준: `skylot/jadx` master `5377e1e` (2026-11-17), 로컬 사본 `C:\Users\user\Desktop\redex-ref\jadx`
+- 경로 약어: `core/` = `jadx-core/src/main/java/jadx/core/`, `V/` = `core/dex/visitors/`
+- 근거는 전부 코드 읽기 결과다. 실제 실행·측정한 수치는 아직 없다.
+- **이 문서의 문제점·해결책·효과는 모두 가설이다.** 실측으로 확인되기 전에는 사실로 취급하지 않는다(0.2).
+
+---
+
+## 0. 원칙
+
+0. **실측만 신뢰한다.** 개선은 측정된 결과로만 인정한다. 추론, 설계 의도, 논문 주장, 코드 읽기 결과는 가설일 뿐이다. 자세한 규칙은 0.2.
+1. **코드를 잃지 않는다.** 복원이 실패하면 덜 예쁜 형태(라벨 블록 → 디스패처 루프)로 내려가되, 원본 CFG의 모든 블록·엣지가 출력에 반영돼야 한다. jadx처럼 "경고만 남기고 코드 삭제"는 금지.
+2. **조용히 틀리지 않는다.** 타입·캐스트·오버로드는 검증기로 확인한다. 확신할 수 없으면 명시적 캐스트를 남긴다.
+3. **메모리는 상한이 있다.** 메서드 IR은 처리 후 즉시 버린다. 전역 상태는 단계가 끝나면 읽기 전용이 된다.
+4. **결정적이다.** 같은 입력·옵션이면 스레드 수와 무관하게 같은 출력.
+5. **jadx 테스트가 스펙이다.** jadx 통합 테스트를 코퍼스로 수확해 정답지로 쓴다.
+6. **코딩 규칙은 아래 0.1을 따른다.** 이 문서와 사용자 대화만 한국어.
+
+### 0.1 코딩 규칙 (필수)
+
+**코드 안의 글자는 전부 영어**
+- 대상: 에러, 로그, UI 문구, MCP 응답, 주석, 식별자, 커밋 메시지.
+- 한국어는 이 문서와 사용자 대화에만 쓴다.
+
+**코드에는 브랜드가 없다**
+- 제품 이름과 id(앱 이름, 바이너리 표시 이름, MCP 서버 이름, 캐시 디렉터리 이름, User-Agent 등)는 `brand/brand.toml`에만 둔다.
+- 값은 빌드 때 `engine/build.rs`가 `brand/brand.toml`을 읽어 생성하고, 코드는 `engine::brand` 상수(`engine::brand::NAME`, `engine::brand::ID` 등)로만 읽는다.
+- crate, 모듈, 타입, 변수 이름은 흔한 관례 이름을 쓴다: `engine`, `cli`, `mcp`, `app`, `Program`, `Decompiler`. 브랜드 접두사(`redex-*`, `RedexFoo`)는 금지다.
+- 폴더 이름 `redex/`와 이 문서 제목은 코드가 아니라서 예외다.
+
+**에러는 타입으로, 문장은 앞단에서**
+- `engine`은 `engine::Error`(`thiserror` enum)와 `engine::Result<T>`만 돌려준다.
+- variant에는 구조화된 데이터를 담는다(예: `Error::InvalidDex { offset: u32, kind: DexErrorKind }`).
+- `#[error("...")]`는 짧은 영어 기술 요약만 쓴다. 사람이 읽는 안내 문장이 아니다.
+- **사람이 읽는 문장은 앱 UI 층(`cli`, 이후 `gui`)과 MCP 응답 층(`mcp`)에서만 만든다.** 그 층은 `anyhow`를 써도 된다.
+- `engine`에서는 `anyhow!`, `bail!("문장")`, 문자열 에러, `panic!`/`unwrap()`을 금지한다(테스트 제외).
+- 새 실패 종류가 생기면 enum variant를 추가한다.
+- 메서드 단위 디컴파일 경고·폴백도 문자열 주석이 아니라 `engine::diag::Diagnostic` enum으로 남긴다. 출력 코드에 넣을 주석 문구는 `engine::codegen`의 고정 템플릿 한 곳에서만 만든다.
+
+---
+
+### 0.2 실측 규칙 (필수)
+
+**상태 표시**
+- 이 문서의 모든 주장(jadx 문제점, redex 해결책, 효과)에 상태를 붙인다.
+  - `가설`: 코드 읽기나 설계상 예상. **기본값.**
+  - `재현됨`: jadx에서 실제로 재현했다(테스트 입력과 출력 보관).
+  - `실측`: redex에서 측정해 개선이 확인됐다(결과 파일 링크).
+  - `기각`: 측정 결과 효과가 없거나 나빠졌다. 지우지 않고 남긴다.
+- jadx 문제점(2장)은 **재현 테스트를 만들어 `재현됨`이 되기 전에는 고칠 대상으로 삼지 않는다.**
+
+**변경 채택 기준**
+- 성능·품질에 영향을 주는 모든 변경은 **같은 입력, 같은 환경에서 변경 전후를 측정**한다. 수치가 나아졌을 때만 병합한다.
+- 나빠진 지표가 하나라도 있으면 원인을 기록하고, 사용자 결정 없이는 병합하지 않는다.
+- "빨라질 것이다", "더 정확할 것이다"는 채택 근거가 아니다. 근거는 결과 파일의 숫자뿐이다.
+
+**측정 방법**
+- **기준선**: 같은 입력으로 jadx(고정 버전, 로컬 사본 `5377e1e`를 빌드한 것)를 먼저 측정해 저장한다. redex의 모든 수치는 이 기준선과 비교한다.
+- **입력 세트**: 코퍼스(4.1)와 실APK 세트(4.4). 크기별로 소·중·대형을 고정해 두고 바꾸지 않는다. 바꿀 때는 기준선부터 다시 잰다.
+- **환경 고정**: 같은 머신, 전원 모드 고정, 다른 무거운 프로세스 종료. 기기 사양과 OS 버전, 커밋 해시를 결과에 함께 기록한다.
+- **반복**: 성능 지표는 워밍업 1회 후 최소 5회 측정해 중앙값과 최소·최대를 기록한다. 차이가 측정 편차보다 작으면 "차이 없음"으로 판정한다.
+- **결과 저장**: `bench/results/<date>-<commit>-<name>.json`으로 커밋한다. 원본 로그도 같이 남긴다. 결과가 없는 개선 주장은 문서에 쓰지 않는다.
+
+**지표**
+
+| 영역 | 지표 | 측정 도구 |
+|---|---|---|
+| 성능 | 최대 RSS, 전체 시간, CPU 시간, 로드 시간, 첫 검색 시간, 재오픈 시간 | 프로세스 외부 측정 (Windows: 작업 개체 기반 래퍼 / `hyperfine`) |
+| 범위 | 완전 구조화 메서드 비율, 폴백 단계별 메서드 수, 코드 손실 0 여부(검증기) | `engine::diag` JSON 리포트 |
+| 정확성 | 단언 통과율(A), 스냅샷 차이(B), 재컴파일·`check()` 실행 통과율(C), 클래스별 `javac` 컴파일 성공률 | 4.2 러너 |
+| 가독성 | 기계적 이름 비율, 근거별 이름 분포, 이름 변경 후 컴파일 성공률 | 리네임 매핑 파일 집계 |
+
+**보고**
+- 사용자에게는 측정한 숫자와 비교 대상만 보고한다. 측정하지 않은 것은 "미측정"이라고 쓴다.
+
+### 0.3 저장소 · 푸시 규칙
+
+- 원격 저장소: `https://github.com/deongdion/redex` (비공개). 커밋 작성자는 `deongdion`이며, 커밋 메시지에 도구 표시를 넣지 않는다.
+- **개선이 실측으로 확인된 버전만 푸시한다.** 로컬 커밋은 자유롭게 하되, 원격 `main`에 올리는 조건은 다음과 같다.
+  1. 이전에 푸시한 버전(첫 푸시는 jadx 기준선) 대비, 0.2 지표 중 하나 이상이 `bench compare`에서 `better`다.
+  2. 나머지 지표에 `worse`가 없다(정확성 지표는 한 개라도 나빠지면 안 된다).
+  3. 근거 결과 파일(`bench/results/*.json`)이 같은 커밋에 들어 있다.
+- 푸시할 때 커밋 메시지나 태그에 비교 대상과 핵심 수치를 적는다.
+
+## 1. jadx 구조 요약
+
+```
+입력 플러그인 (dex/java/smali/apk/aab…)
+  → RootNode 로드: 전 클래스·메서드 노드 생성
+  → 사전 단계 (단일 스레드, 전 클래스): rename/deobf, UsageInfo, 상수 수집, 익명·인라인 후보
+  → 클래스별 (스레드 풀, 의존성 배치):
+       명령어 IR → 블록/CFG → SSA → 타입 추론 → 단순화
+       → 리전(구조 복원) → 후처리 → 코드 생성 → unload
+```
+
+- 규모: main Java 약 1,264파일. `jadx-core` 7.8만 줄, `jadx-gui` 5.7만 줄, plugins 1.4만 줄.
+- 패스 목록: `core/Jadx.java:102-218`. 약 60개 Visitor가 IR을 제자리에서(in-place) 고친다.
+- 오픈 이슈 427개 중 bug 238개, Core 217개. 제목 키워드는 type 32, loop 30, switch 23, try/catch 26.
+
+---
+
+## 2. 문제점 목록 (근거 포함)
+
+> 상태: 아래 항목은 전부 `가설`(코드 읽기)이다. 재현 테스트가 생기면 항목 옆에 `재현됨`과 테스트 경로를 적는다.
+
+### 2.1 입력 · IR
+
+| # | 문제 | 근거 |
+|---|---|---|
+| I1 | DEX를 통째로 `byte[]`로 힙에 올린다. mmap을 쓰지 않는다. | `DexFileLoader.java:66-91` |
+| I2 | 문자열 풀을 캐시하지 않아 매번 MUTF-8로 디코딩한다. `ArgType.object`도 매번 새로 만든다. | `SectionReader.java:173`, `ArgType.java:92` |
+| I3 | IR이 포인터 순환 그래프다(Class↔Method, Insn↔Arg↔SSAVar, Block↔Block). 역참조를 손으로 동기화하고, 끊긴 링크가 흔한 버그 유형이다. | `InsnNode.java:55-62`, `SSAVar.java:34-44` |
+| I4 | `InsnNode[]`를 코드 유닛 수 크기로 잡아 배열이 희소하다. SSA 버전을 매길 때마다 변수 전체를 훑어 O(n²)이다. | `InsnDecoder.java:45`, `MethodNode.java:588` |
+| I5 | 속성 저장소에서 읽기에 동기화가 없어 데이터 레이스가 있다. `InfoStorage`도 잠금 없이 읽는다. | `AttributeStorage.java:98-151`, `InfoStorage.java:20-69` |
+| I6 | 전역 static 상태가 있다(`dexUniqId`, `DECOMPILE_WITH_MODE_SYNC`, `EntryConfig` 카운터). | `DexFileLoader.java:33`, `ClassNode.java:310`, `EntryConfig.java:502` |
+
+### 2.2 메모리 · 시간 · 검색
+
+| # | 문제 | 근거 |
+|---|---|---|
+| P1 | **의존 클래스를 다시 처리한 뒤 해제하지 않는다 (버그로 보임).** 이미 `GENERATED_AND_UNLOADED`인 클래스도 `NOT_LOADED`로 되돌려 전체를 재처리한 뒤 해제하지 않는다. 많이 참조되는 클래스(R, 유틸, 베이스 클래스)가 IR 전체를 든 채 메모리에 남고, 시간도 중복으로 든다. | `ProcessClass.java:48, 64-66, 118-126` |
+| P2 | GUI·라이브러리 기본값이 `InMemoryCodeCache`라서 모든 클래스의 코드 문자열과 메타데이터를 RAM에 둔다. | `JadxArgs.java:67`, `InMemoryCodeCache.java:15` |
+| P3 | `MethodInlineAttr`, `FieldInitInsnAttr` 같은 Pinned 속성이 다른 클래스의 IR을 unload 뒤에도 붙잡는다. 에러 속성은 Throwable 전체를 보관한다. | `AttributeStorage.java:153`, `JadxError.java:11` |
+| P4 | 사전 단계가 단일 스레드로 전 클래스를 순회한다. | `RootNode.java:371-391` |
+| P5 | 비싼 알고리즘이 있다. 캐시 없는 `isPathExists` DFS를 중첩 루프에서 호출해 O(n²~n³)이고, `canInsertBreak`는 메서드 시작부터 경로 전체를 훑는다("very expensive"). | `LoopRegionMaker.java:620-641`, `RegionUtils.java:541` |
+| P6 | 실패하면 다시 돌린다. finally 추출이 실패하면 파이프라인을 처음부터 재실행하고, 코드 생성 실패 시에도 재시작한다. | `MarkFinallyVisitor.java:472-478`, `CodeGen.java:42-58` |
+| P7 | **검색 인덱스가 없다.** 코드 검색은 클래스마다 즉석에서 디컴파일한 뒤 문자열에 `indexOf`나 정규식을 돌린다. 그래서 첫 검색이 곧 앱 전체 디컴파일이고, 결과가 캐시에 쌓여 RAM이 는다. | `jadx-gui/.../search/providers/CodeSearchProvider.java:55-68, 105-117` |
+| P8 | 재귀가 깊다. 재귀 DFS와 상호 재귀 RegionMaker 때문에 `StackOverflowError`를 18곳에서 catch한다. | `FixMultiEntryLoops.java:107`, `BlockUtils.java:728` |
+
+### 2.3 CFG · 예외
+
+| # | 문제 | 근거 |
+|---|---|---|
+| C1 | 예외 흐름을 명령어 단위로 모델링하지 않는다. try 앞뒤에 top/bottom "splitter" 블록을 두고 거기서 핸들러로 잇는다. 그래서 try 중간에서 던지는 경우의 데이터 흐름이 틀어진다. | `BlockExceptionHandler.java:328-511` |
+| C2 | CFG를 의미가 아니라 리전 모양을 맞추려고 고친다. 합성 블록이 19곳이고, 블록 복제와 최대 max(100,n)회 반복하는 수정 루프가 있다. | `BlockProcessor.java:66-78, 352-369, 677-773` |
+| C3 | 다중 진입 루프(비환원 CFG)는 두 패턴만 처리하고, 나머지는 "Unsupported multi-entry loop pattern"으로 끝난다. | `FixMultiEntryLoops.java:50` |
+| C4 | 지배자·클린 후속 블록 같은 캐시 값을 손으로 갱신한다. `updateCleanSuccessors` 호출이 곳곳에 흩어져 있다. | `BlockNode.java:140-163` |
+
+### 2.4 SSA · 변수
+
+| # | 문제 | 근거 |
+|---|---|---|
+| S1 | out-of-SSA 단계가 없다. phi로 연결된 SSA 변수를 무조건 하나의 Java 변수(`CodeVar`)로 합쳐 타입을 하나로 강제하고, 이것이 타입 충돌의 주원인이다. | `InitCodeVariables.java:90-104` |
+| S2 | 예외 핸들러 phi가 부정확하다. `fixLastAssignInTry`로 땜질하고, 원인이 핸들러 연결 오류인 "Not initialized variable"이 나온다. | `SSATransform.java:156-161, 195-234` |
+
+### 2.5 타입 추론 · 캐스트 (조용히 틀리는 영역)
+
+| # | 문제 | 근거 |
+|---|---|---|
+| T1 | SSA 변수당 타입이 하나뿐이고, 사용 지점에 필요한 변환(widening, boxing, 오버로드 구분)을 기록할 곳이 없다. 캐스트는 나중 패스가 문법 수준에서 다시 붙인다. | `V/typeinference/*` |
+| T2 | 비교자가 전순서가 아니라서(CONFLICT=-2) 최선 타입 선택이 바운드 삽입 순서에 따라 달라진다. 제네릭 비교는 변성을 무시한다. | `TypeCompare.java:200-218, 371-383` |
+| T3 | 캐스트를 제거할 때 맥락을 보지 않는다. "좁히기가 아니면 제거"라서, 오버로드 선택이나 제네릭에 필요한 캐스트까지 사라진다(PR #3015, #3016). | `ModVisitor.java:407-433`, `SimplifyVisitor.java:218-247`, `ArgType.java:664` |
+| T4 | 오버로드 해석이 JLS가 아니라 필터 휴리스틱이다. boxing·varargs 단계가 없다. | `MethodInvokeVisitor.java:102-340` |
+| T5 | 문자열 연결 변환 시 `append` 오버로드를 무시한다. 가설: `sb.append((int)c)`가 `"" + c`로 바뀌어 문자가 출력될 수 있다(미검증). | `SimplifyVisitor.java:533-542` |
+| T6 | 실패 대응으로 10단계 땜질 체인을 돈다. 브루트포스 탐색은 최대 100만 회이고 변수가 5000개를 넘으면 건너뛴다. 결국 UNKNOWN 타입에 경고 주석을 달고 계속 진행한다. | `FixTypesVisitor.java:74-101`, `TypeSearch.java:36-168` |
+| T7 | 추론 뒤에도 타입을 바꾸는 패스(Deboxing, ConstInline, applyFieldType 강제 설정)가 재검증 없이 돈다. | `DeboxingVisitor.java:95-110`, `FixTypesVisitor.java:367` |
+
+### 2.6 구조 복원 (오픈 버그의 중심)
+
+| # | 문제 | 근거 |
+|---|---|---|
+| R1 | 알고리즘이 지배 경계 기반의 탐욕적 휴리스틱이다. 'out' 블록을 추측하고, 블록 플래그(`ADDED_TO_REGION`, `REMOVE` 등)를 전역에서 고친다. | `RegionMaker.java:52-134`, `RegionStack.java` |
+| R2 | **라벨 break가 틀린다.** 출구가 루프 안이면 라벨을 달지 않고, 라벨을 달 때도 항상 가장 바깥 루프에 단다. 중간 루프로 빠져나가는 break가 엉뚱한 루프를 탈출한다(PR #3046). | `LoopRegionMaker.java:712-737` |
+| R3 | 메서드 앞쪽 경로에 switch가 하나라도 있으면 break를 넣지 않는다(PR #3041). | `LoopRegionMaker.java:620-641` |
+| R4 | `allSameReturns`가 다른 return 블록을 메서드 전체에서 REMOVE로 표시한다. 연속된 switch가 return을 공유하면 코드가 사라진다(#2882, PR #3073). | `SwitchRegionMaker.java:229-279` |
+| R5 | try 영역을 사후에 형제 리전으로 감싼다. try 안에서 던진 예외를 자기 핸들러가 잡으면 try 경계가 틀어지고, try 뒤 코드가 사라지거나 위치가 바뀐다(#2627, PR #3068). 핸들러 후속 코드를 메서드 끝에 붙여 순서가 바뀌기도 한다. | `ProcessTryCatchRegions.java:57-118`, `ExcHandlersRegionMaker.java:86-117` |
+| R6 | 비환원 순환은 직선 코드처럼 순회한다. 중복을 허용하다가 `regionsLimit`나 `REGIONS_STACK_LIMIT=1000`에 걸려 overflow로 끝난다(PR #3081). | `RegionMaker.java:45-71`, `RegionStack.java:22,66` |
+| R7 | **코드가 조용히 사라진다.** `CheckRegions`는 경고만 하고, `ADDED_TO_REGION` 등의 플래그가 붙은 블록은 확인조차 하지 않는다. | `CheckRegions.java:60-71` |
+| R8 | 중간 단계 폴백이 없다. AUTO 모드는 실패하면 곧바로 원시 덤프와 `throw UnsupportedOperationException`으로 간다("TODO: try simple mode first"). | `MethodGen.java:264-271, 359-374` |
+| R9 | finally 추출이 전부 아니면 전무다. 상태 머신 클래스가 약 20개이고, 실패 시 파이프라인을 재실행한다. NotYetImplemented 테스트 중 5개가 finally 관련이다. | `MarkFinallyVisitor.java:215-303, 472` |
+| R10 | 조건 병합(&&, ||, 삼항)이 경로 비교 휴리스틱이다. "Unexpected merge pattern" 예외를 던지고, `AdjustForIfMergeVisitor`는 꺼져 있다. | `IfRegionMaker.java:398-577`, `Jadx.java:159` |
+
+관련 이슈: #2884, #2882, #2770 (switch over string / packed switch), #2656, #2324 (switch out 블록), #2627, #2445, #2357, #2033, #1317, #1248, #1299, #1543 (try/catch/finally), #1442, #1380 (multi-entry loop), #1262, #1295, #1318 (code-duplication), #224 (illegal opcode), #2039 (jsr).
+
+### 2.7 단순화 · 코드 생성 · 이름
+
+| # | 문제 | 근거 |
+|---|---|---|
+| G1 | 코드 생성이 IR을 고친다(변수 이름 설정, 재시작 플래그). | `InsnGen.java:700,811`, `NameGen.assignArg` |
+| G2 | 괄호를 연산자 우선순위가 아니라 플래그로 결정한다. | `InsnGen.java:78-81`, `ConditionGen.isWrapNeeded` |
+| G3 | CodeShrink의 재배치 검사가 SSA가 아닌 레지스터 번호 기반이라 보수적이고 불안정하다. | `ArgsInfo.java:87-127` |
+| G4 | 메서드 인라인이 다른 클래스를 강제로 처리해서, 결과가 처리 순서에 따라 달라진다. | `InlineMethods.java:62-71` |
+| G5 | 난독화 별칭에 쓰는 전역 카운터 때문에 출력이 처리 순서에 의존한다. `getBaseName`에 버그가 있다(`cls`를 써야 할 곳에 `currentCls`). | `DeobfAliasProvider.java:97` |
+| G6 | 루프 라벨이 변수 이름과 충돌할 수 있다. | `NameGen.java:82` |
+
+### 2.8 에러 정책
+
+- `DepthTraversal`이 모든 예외와 StackOverflow를 catch하고, 해당 메서드의 남은 패스를 전부 건너뛴다(`DepthTraversal.java:20-29`).
+- 경고·에러 주석을 남기는 호출이 약 94곳이다. 기본 결과가 "틀렸지만 그럴듯한 코드"다.
+
+---
+
+## 3. 해결 설계
+
+### 3.1 입력 · IR → `engine::dex`, `engine::ir`
+
+- **입력**: 파일은 mmap하고, zip에서 푼 것은 `Arc<[u8]>`로 둔다. `DexFile<'a>` 위의 zero-copy 뷰(`ClassDef<'a>`, `CodeItem<'a>`, `Insn<'a>` 이터레이터)로 읽는다. 차용 수명은 컴파일러가 강제한다(jadx의 암묵적 `copy()` 계약을 대체). [I1]
+- **interning**: dex마다 문자열·타입·proto를 한 번만 전역 interner에 넣는다(`StrId`, `TypeId`, `ProtoId`). [I2]
+- **2단 저장소**: [I3, P1, P3]
+  - `Program`: 로드 후 불변. `IndexVec<ClassId, ClassDecl>`, `MethodDecl`, `FieldDecl`. 클래스 간 정보(사용처, 의존, 인라인 템플릿, 리네임)는 id로 찾는 사이드 테이블에 둔다.
+  - `MethodBody`: 메서드마다 그때그때 만드는 arena. `IndexVec<InsnId, Insn>`, `IndexVec<BlockId, Block>`, `IndexVec<ValueId, Value>`. 코드 생성이 끝나면 drop한다.
+- **참조는 포인터 대신 id**: 역참조는 저장하지 않거나 중앙 `DefUse` 구조 하나에서만 관리한다. `InsnId`는 조밀하게 매기고, 오프셋은 `offset → InsnId` 맵으로 따로 둔다. [I3, I4]
+- **속성**: 플래그는 `u64`/`u128` 비트셋, 타입 있는 속성은 패스별 사이드 테이블에 둔다. 범용 `IdentityHashMap`은 금지. [I5]
+- **전역 static 가변 상태 금지.** 카운터가 필요하면 단계 컨텍스트에 넣는다. [I6]
+- 입력 트레이트는 인덱스 기반(`class_count()`, `class(i)`)으로 둬서 병렬 파싱이 가능하게 한다.
+- Java `.class`와 smali는 D8을 거치지 않고 같은 `RawMethod` 수준으로 직접 낮춘다(나중 단계).
+
+### 3.2 성능 아키텍처 → `engine::driver`, `engine::index`
+
+**단계 (모두 rayon 병렬)** [P1, P4]
+1. **선언 파싱**: 클래스 단위로 병렬 처리한다.
+2. **요약 패스**: 메서드별 원시 명령어를 훑어 불변 `MethodSummary`를 만든다. 사용처, 의존, 인라인 템플릿(id로만 구성), 상수 값이 들어가며 `Program`에 병합한다.
+3. **전역 결정**: 리네임과 난독화 별칭을 순차·결정적으로 정한다. [G5]
+4. **클래스별 디컴파일**: `Program`과 요약만 읽고, 자기 arena만 소유한다. 다른 클래스를 처리하지 않는다. [G4]
+
+**메모리** [P2, P3]
+- 결과는 채널을 거쳐 디스크로 스트리밍한다. 코드 RAM 캐시는 기본값에서 끈다.
+- 동시에 처리 중인 클래스 수에 상한을 둬서 최대 메모리를 `스레드 수 × 최대 메서드 arena`로 예측할 수 있게 한다.
+- 클래스 간 IR 참조는 구조적으로 불가능하다. 인라인 템플릿은 직렬화 가능한 값이다.
+
+**시간** [P5, P6, P8]
+- 재귀를 금지한다. 모든 그래프 순회는 명시적 스택이나 작업 목록으로 한다.
+- 지배자, 후지배자, 루프, 도달 가능성은 비트셋으로 한 번 계산하는 `Analysis` 구조체에 둔다. CFG 버전이 바뀌면 무효화한다.
+- 실패해도 재실행하지 않는다. 그 메서드만 한 단계 낮은 출력 모드로 내린다(3.8).
+- **디스크 캐시**: `(class bytes hash, engine version, options hash)`를 키로 결과를 저장한다. 같은 APK를 다시 열면 디컴파일하지 않는다.
+
+**검색 (2단계)** [P7]
+
+Everything(voidtools)에서 가져올 원칙:
+- 파일시스템을 순회하지 않고 NTFS의 MFT(파일 목록 테이블)를 통째로 읽는다.
+- 이름만 연속된 메모리 버퍼 하나에 압축해 두고, 질의마다 그 버퍼를 멀티스레드로 선형 스캔한다. 복잡한 인덱스 없이 메모리 대역폭으로 승부한다.
+- USN 저널로 바뀐 것만 반영한다.
+- 정렬된 뷰를 미리 만들어 둔다.
+- 입력할 때마다 이전 질의를 취소한다.
+
+redex 적용:
+1. **디컴파일 없이 하는 검색**: 로드 직후 바로 쓸 수 있다.
+   - **MFT에 해당하는 것은 dex 테이블이다.** `string_ids`, `type_ids`, `method_ids`, `field_ids`는 이미 전체 목록이다. 클래스를 파싱하지 않고 이 테이블만 읽는다.
+   - 모든 이름과 문자열 상수를 **연속된 버퍼 하나**(`Vec<u8>` + 오프셋 배열 + 소유자 id 배열)에 소문자 사본과 함께 모은다. 질의는 rayon으로 구간을 나눠 `memchr::memmem`(SIMD)로 선형 스캔한다. 인덱스가 필요 없다.
+   - 숫자 상수, 참조 관계(호출자·피호출자, 필드 읽기·쓰기)는 `MethodSummary`에서 뽑은 역참조 테이블(id → id 목록)로 바로 찾는다.
+   - 이름 순, 패키지 순 정렬 뷰를 미리 만든다. 결과는 처음 N개를 먼저 스트리밍하고, 새 질의가 오면 이전 질의를 취소한다.
+2. **코드 전문 검색**:
+   - 디컴파일 결과를 클래스별 파일이 아니라 **하나의 연속된 코드 저장소 파일**(`code.bin` + 클래스 오프셋 표)로 디스크에 쓰고 mmap한다.
+   - 기본은 Everything처럼 **SIMD 병렬 선형 스캔**이다. 대형 앱의 코드도 수백 MB 수준이라 메모리 대역폭으로 충분히 빠를 것으로 본다(M8에서 측정).
+   - 측정해서 느리거나 정규식 비중이 크면 **trigram 인덱스**(codesearch/zoekt 방식)를 추가해 후보 클래스를 먼저 좁힌다.
+   - USN 저널에 해당하는 것은 클래스 해시다. 해시가 바뀐 클래스만 다시 디컴파일하고 다시 색인한다.
+   - 아직 디컴파일되지 않은 클래스는 백그라운드 큐에서 우선순위를 올려 처리하고, 진행률을 표시한다.
+
+### 3.3 CFG · 예외 → `engine::ir::cfg`
+
+- 엣지 종류를 명시한다: `Normal`, `Exceptional { handler, from_insn }`, `Synthetic`. [C1]
+- **던질 수 있는 명령어가 블록을 끝내는** Dalvik 방식으로 블록을 나눈다. 예외 엣지는 실제로 던지는 지점에서 핸들러로 잇는다. splitter 모델은 쓰지 않는다. [C1, S2]
+- 의미 CFG와 구조화 준비 단계를 분리한다. pre-header, break/continue 블록, return 복제는 SSA와 타입 추론 **뒤** 별도 단계에서 한다. [C2]
+- 지배자는 Cooper-Harvey-Kennedy 알고리즘을 유지한다. 대형 메서드에는 semi-NCA를 검토한다. [C4]
+- `verify_cfg()`(디버그와 CI에서 매 패스 후 실행): pred/succ 대칭, 단일 진입, 종결 명령어의 대상과 엣지 일치, 도달 가능성.
+
+### 3.4 SSA · 변수 → `engine::ir::ssa`, `engine::passes::vars`
+
+- Cytron 방식의 pruned SSA를 유지한다. phi는 블록 파라미터나 사이드 테이블로 둔다.
+- 예외 핸들러 phi는 각 던지는 지점의 live-out에서 정확하게 받는다. [S2]
+- **out-of-SSA 단계를 따로 둔다**: 간섭 그래프와 타입 호환성을 함께 보고 변수를 합친다. phi 연결만으로 Java 변수를 정하지 않는다. 이름과 선언 위치도 여기서 정한다. [S1]
+- 선언 위치는 모든 def/use를 감싸는 리전 트리의 최소 공통 조상(LCA)과 definite assignment 분석으로 정한다.
+- `verify_ssa()`: def가 use를 지배하는지, phi 인자 수가 선행 블록 수와 같은지, 끊긴 use가 없는지 확인한다.
+
+### 3.5 타입 추론 · 캐스트 → `engine::types`
+
+- **제약 기반 추론** [T1, T2, T6]
+  - 타입 변수는 SSA 값마다 하나씩 둔다.
+  - 제약 종류: `assign ⊑ var`, `var ⊑ use_expected`, `array(elem)`, phi·move 동치.
+  - 3단계로 푼다.
+    1. **원시 종류**(int, float, bool, ref, wide): 유한 집합 격자와 union-find로 푼다.
+    2. **참조 타입**: 클래스 계층에서 lub/glb를 구한다. 인터페이스는 교차 타입으로 다룬다.
+    3. **제네릭**: 별도 정제 단계로 둔다. 여기서 실패해도 (1)과 (2)는 깨지지 않는다.
+- **격자**: 전순서 비교자 대신 진짜 `join`/`meet`을 쓴다. 클래스 계층 데이터는 jadx의 `core.jcst`를 데이터로 포팅해 `include_bytes!`로 넣는다.
+- **변환을 IR의 1급 노드로**: 사용 엣지마다 `expected_type`을 기록하고, `Coerce { Widen | Box | Unbox | Downcast | OverloadDisambig }`를 명시적으로 삽입한다. [T1, T3]
+- **캐스트 제거 = 그 맥락에서 암묵 변환임을 증명**하는 것으로 정의한다. 맥락은 대입, 호출(JLS 15.12 1~3단계), 문자열 연결, 수치 승격이다. [T3, T5]
+- **JLS 오버로드 해석을 순수 함수 하나로**: `resolve(call_site, arg_static_types) -> MethodId`. 캐스트 필요 여부 판단과 출력 검증에 같이 쓴다. [T4]
+- 문자열 연결 변환은 `append` 오버로드 기준으로 인자 타입을 맞춘다. 맞출 수 없으면 StringBuilder 형태를 유지한다. [T5]
+- 땜질 체인 대신 단일 solver를 쓰고, 풀리지 않으면 "여기 캐스트 삽입"으로 완화한다. 탐색 한도는 결정적으로 고정한다. [T6]
+- 추론이 끝난 뒤 타입을 바꾸는 패스는 반드시 `verify_types()`를 다시 통과해야 한다. [T7]
+
+### 3.6 구조 복원 → `engine::structure`
+
+**뼈대: Ramsey "Beyond Relooper"(2022) 방식의 지배자 트리 구조화** [R1, R6, R7]
+- 환원 가능한 CFG에서는 **항상 성공**한다. 결과는 중첩된 `block`/`loop`와 `break L`, `continue L`이고, Java의 `label: { … break label; }`와 정확히 대응한다.
+- 전방 엣지는 fall-through나 `break L`로, 후방 엣지는 `continue L`로 바뀐다. **모든 엣지가 구성상 출력에 반영된다.**
+- 역후위순서(RPO)로 반복 구현하고 재귀는 쓰지 않는다. [P8]
+
+**정제 패스**: 의미를 보존하는 트리 재작성만 허용한다. 실패하면 라벨 형태를 그대로 둔다(여전히 올바른 Java). [R2, R3, R10]
+1. `L: { if (c) break L; X }` → `if (!c) X`, if/else 복원
+2. 라벨 루프 → while, do-while, for, for-each
+3. `&&`/`||` 병합: DREAM의 reaching-condition 개념을 불리언 IF 블록에만 제한해 쓴다(SAT 없음).
+4. switch와 fall-through: 인접한 case 블록으로 구성한다. switch over string, enum switch 복원.
+5. 삼항 연산자
+6. 쓰이지 않는 라벨 제거. 라벨은 **실제로 빠져나가는 루프나 블록**에 단다(jadx R2 버그를 구조적으로 제거).
+
+**비환원 CFG** [C3, R6]
+- 복제 예산 안에서 노드를 분할한다.
+- 그래도 안 되면 디스패처로 바꾼다: `int state; L: while (true) switch (state) { … }`. 코드를 버리지 않는다.
+
+**예외를 구조 제약으로** [R5]
+- 구조화 **전에** try 범위(같은 핸들러 집합으로 병합한 보호 구간)를 계산하고, 이를 단일 진입 리전으로 취급한다(Vineflower 방식).
+- 단일 진입이 아니거나 연속되지 않은 범위는 같은 핸들러를 가진 `try` 여러 개로 나눈다. 코드를 옮기지 않는다.
+
+**finally는 선택적이고 검증된 재작성** [R9]
+- 기본값은 항상 올바른 `catch (Throwable t) { …; throw t; }` 형태다.
+- 구조화된 트리에서 중복된 꼬리를 찾아 `finally`로 바꾸되, 구조와 SSA 값 비교로 동치를 확인한 경우에만 바꾼다.
+- 부분적으로만 일치하면 중복을 그대로 남긴다. 삭제는 금지다.
+
+**검증** [R7]
+- 구조화된 AST를 다시 CFG로 낮춰 입력 CFG와 동형인지 검사한다(빈 블록과 합성 블록은 무시).
+- 최소 조건: 모든 블록이 정확히 한 번 출력되거나, 의도적 복제로 기록돼 있어야 한다. 모든 엣지는 다음 중 정확히 하나에 대응해야 한다: fall-through, `break L`, `continue L`, case 분기, return/throw, 감싸는 try의 예외 엣지.
+- 전역 "처리됨" 플래그는 금지한다. 블록 소유는 arena에서 리전으로, 이동은 검사되는 연산으로만 한다.
+
+### 3.7 단순화 · 코드 생성 · 이름 → `engine::passes`, `engine::codegen`
+
+- 표현식 트리는 **코드 생성 시점의 순수 뷰**로만 만든다. `InsnWrapArg`처럼 IR을 제자리에서 감싸는 방식은 쓰지 않는다. [G3]
+- 재배치 가능 여부는 효과 모델(힙 읽기·쓰기, 예외 가능성, 모니터)과 SSA 의존으로 판정한다. 레지스터 번호는 쓰지 않는다. [G3]
+- 핍홀 재작성은 작은 패턴 규칙으로 구조화 전에 하고, 미관용 규칙만 구조화 뒤에 둔다.
+- **코드 생성은 순수 함수** `&IR -> (String, Metadata)`다. 이름 결정은 전부 그 전 단계에서 끝낸다. [G1]
+- 괄호는 Java 연산자 우선순위 표로 정한다. [G2]
+- `CodeWriter`는 `String` + `Vec<(offset, Annotation)>` + 줄 매핑으로 구성한다. 메타데이터는 CLI에서도 처음부터 만든다(검색과 GUI 탐색의 기반).
+- import와 이름 충돌 규칙은 `ClassGen.useClassInternal`(`ClassGen.java:708-858`)을 그대로 포팅한다.
+- 라벨과 변수 이름은 같은 이름 공간에서 충돌을 검사한다. [G6]
+- `RenameVisitor`와 `NameMapper`의 유효성 규칙은 초기에 포팅한다. 이게 없으면 난독화 APK의 출력이 컴파일되지 않는다.
+- 난독화 별칭(`--deobf`)은 결정적 순서로 정한다. `getBaseName` 버그는 고치되, 골든 비교를 위해 jadx 호환 스위치를 둔다. [G5]
+
+### 3.8 에러 정책 → `engine::Error`, `engine::diag`
+
+- 메서드마다 `engine::Result<MethodOutput>`을 쓰고(`engine::Error`의 variant), 진단은 자유 문자열 대신 구조화된 `engine::diag::Diagnostic` enum으로 남긴다.
+- **단계적 폴백**은 메서드 단위로, 중앙에서 결정한다. [R8, 2.8]
+  1. 전체 정제 결과
+  2. 라벨 블록 뼈대만
+  3. 디스패처 루프 형태
+  4. 원시 명령어 덤프 (디버그용 최후 수단)
+- 경고는 출력 주석과 별도로 JSON 리포트로도 낸다. "조용히 틀린 코드"는 검증기 실패로 잡는다.
+
+### 3.9 리소스 → `engine::res` (후순위)
+
+- AXML과 ARSC 파서는 직접 작성한다(cursor 읽기나 `zerocopy`). sparse, offset16, compact 엔트리를 지원한다.
+- `res-map.txt`와 attrs 데이터는 빌드 시 `phf` 맵으로 만든다.
+- zip은 `zip`이나 `rawzip`으로 다루되, 변조된 APK에 견뎌야 한다. ZipSecurity 수준의 크기·개수·비율 제한과 경로 정화를 적용한다.
+- 순서: 매니페스트 → arsc와 `values/` → 나머지. Gradle 내보내기, AAB proto, 9-patch는 보류한다.
+
+### 3.10 병목별 개선 요약
+
+목표는 jadx와 **같거나 더 많은 정보**를 내면서 더 빠르고 가볍게 만드는 것이다.
+
+> 상태: 이 표의 모든 행은 `가설`이다. "효과(가설)" 칸은 측정 전 예상일 뿐이고 채택 근거가 아니다. 각 행은 0.2 규칙대로 jadx 기준선과 비교 측정한 뒤 `실측` 또는 `기각`으로 바꾸고, 결과 파일 경로를 적는다.
+
+| # | 병목 | jadx 방식 (근거) | redex 방식 | 정보 | 효과(가설) |
+|---|---|---|---|---|---|
+| B1 | 입력 로드 | DEX 전체를 `byte[]`로 힙에 올리고, zip 엔트리마다 복사본을 만든다 (`DexFileLoader.java:66`, `JadxZipParser.java:325`) | 파일은 mmap, zip에서 푼 dex만 `Arc<[u8]>`. zero-copy 뷰 | 동일 | 힙 사용 감소, 로드 시간 단축 |
+| B2 | 문자열·타입 | 문자열을 매번 MUTF-8로 디코딩하고 `ArgType`을 매번 새로 만든다 (`SectionReader.java:173`, `ArgType.java:92`) | 전역 interner(`StrId`, `TypeId`). 비교는 정수 비교 | 동일 | 메모리 감소, 비교·해시 비용 감소 |
+| B3 | 전 노드 선생성 | 모든 Class/Method/Field 노드와 Info 객체를 먼저 다 만든다 (`JadxDecompiler.java:120-140`) | 선언은 압축 `IndexVec`(SoA), 본문 IR은 필요할 때만 만든다 | 동일 (선언 정보 전부 유지) | 상주 메모리 감소 |
+| B4 | 사전 단계 | 전 클래스를 단일 스레드로 순회한다 (`RootNode.java:371-391`) | 메서드별 `MethodSummary`를 rayon으로 병렬 생성한 뒤 병합 | **더 많음**: 사용처·의존·상수에 더해 역참조 테이블(호출자·피호출자, 필드 읽기·쓰기)을 미리 만든다 | 코어 수에 비례해 단축 |
+| B5 | 의존 클래스 처리 | 의존 클래스를 다시 처리하고 해제하지 않는다 (`ProcessClass.java:48, 64-66`) | 불변 요약만 참조한다. 다른 클래스를 처리하지 않는다 | 동일 (인라인·필드 초기화 정보는 요약으로 제공) | 중복 작업 제거, 많이 참조되는 클래스의 IR 상주 제거 |
+| B6 | 클래스 간 IR 참조 | Pinned 속성이 다른 클래스의 IR을 붙잡는다 (`AttributeStorage.java:153`) | 직렬화 가능한 `InlineTemplate`(id만 사용) | 동일 | 누수성 메모리 제거 |
+| B7 | IR 표현 | 명령어·인자마다 객체, 노드마다 HashMap, 역포인터를 수동 동기화한다 (`InsnNode.java`, `AttributeStorage.java`) | 메서드별 arena + 정수 id + 비트셋 플래그 + 사이드 테이블. 처리 후 통째로 drop | 동일 | 객체 오버헤드·GC 제거, 캐시 효율 향상 |
+| B8 | 결과 보관 | 모든 클래스의 코드 문자열과 메타데이터를 RAM 캐시에 둔다 (`JadxArgs.java:67`) | `code.bin` + 메타데이터를 디스크에 스트리밍하고 mmap으로 읽는다 | 동일 (정의·참조 위치 메타데이터 보존, 탐색 기능 동일) | 앱 크기와 무관하게 RAM 거의 일정 |
+| B9 | 재오픈 | 기본은 메모리 캐시라 다시 열면 다시 디컴파일한다 (디스크 캐시는 GUI 옵션) | `(class hash, engine version, options hash)` 키의 디스크 캐시가 기본. 바뀐 클래스만 다시 처리 | 동일 | 재오픈 시 즉시 |
+| B10 | SSA 버전 매기기 | 버전마다 변수 전체를 훑는다, O(n²) (`MethodNode.java:588`) | 카운터, O(1) | 동일 | 대형 메서드에서 큰 단축 |
+| B11 | 경로·도달 질의 | 캐시 없는 `isPathExists` DFS를 중첩 루프에서 호출, `canInsertBreak`는 메서드 시작부터 경로를 훑는다 (`LoopRegionMaker.java:620-641`) | RPO 번호, 지배자 트리, 도달성 비트셋을 1회 계산한 뒤 O(1)~O(n/64) 질의 | 동일 | O(n²~n³) → 거의 선형 |
+| B12 | CFG 수정 반복 | 최대 max(100,n)회 수정하고 매번 지배자를 다시 계산한다 (`BlockProcessor.java:66-78`) | 의미 CFG 1회 구축, 구조화 준비 1회, `Analysis`는 CFG 버전이 바뀔 때만 무효화 | 동일 | 반복 비용 제거 |
+| B13 | 타입 추론 | 10단계 땜질 체인, 단계마다 전체 재전파, 브루트포스 최대 100만 회 (`FixTypesVisitor.java:74-101`, `TypeSearch.java`) | 제약 solver(union-find + 격자 join), 거의 선형. 실패하면 캐스트 삽입으로 완화 | **더 정확**: 사용 지점 변환(Coerce)과 JLS 오버로드 검증 | 최악 경우 시간 대폭 감소 |
+| B14 | 실패 시 재실행 | finally 실패 시 파이프라인 전체 재실행, 코드 생성 실패 시 재시작 (`MarkFinallyVisitor.java:472`, `CodeGen.java:42-58`) | 메서드 단위 폴백 단계, 재실행 없음 | **더 많음**: 실패해도 코드를 버리지 않고 낮은 단계로 출력 | 중복 실행 제거 |
+| B15 | 재귀 | 깊은 재귀, `StackOverflowError`를 18곳에서 catch하고 해당 메서드를 포기한다 | 명시적 스택·작업 목록으로 반복 구현 | **더 많음**: jadx가 포기하는 대형·심층 메서드도 출력 | 스택 한도 제거 |
+| B16 | 동시성 | 클래스별 `synchronized`, 전역 static 잠금 (`ProcessClass.java:47`, `ClassNode.java:310`) | 공유 가변 상태가 없어 잠금 없이 rayon 작업 훔치기 | 동일 (결정적 출력 보장) | 코어 활용률 향상 |
+| B17 | 코드 검색 | 클래스마다 즉석 디컴파일 후 `indexOf`나 정규식 (`CodeSearchProvider.java:55-68`) | ① 디컴파일 없이 dex 테이블과 이름 버퍼를 SIMD 스캔 ② `code.bin`을 SIMD 병렬 스캔하고, 필요하면 trigram 인덱스 추가 | **더 많음**: 로드 직후 이름·문자열·상수·참조 검색 가능 | 첫 검색 대기가 거의 사라짐, 메모리 증가 없음 |
+| B18 | 진단 | 문자열 주석과 로그 | `engine::diag::Diagnostic` enum + JSON 리포트 | **더 많음**: 메서드별 실패 원인과 폴백 단계를 기계가 읽을 수 있는 형태로 남긴다 | 회귀 추적 쉬움 |
+
+### 3.11 디컴파일 범위 넓히기 → `engine::structure`, `engine::passes`
+
+목표: jadx가 `JADX ERROR`·덤프·"Code restructure failed"로 끝내는 메서드도 **컴파일 가능한 Java로** 낸다.
+
+| 실패 원인 (jadx) | redex 대응 |
+|---|---|
+| 구조화 실패, 코드 손실 (R1~R8) | Ramsey 뼈대는 환원 가능한 CFG에서 항상 성공한다. 비환원 CFG는 노드 분할 후 디스패처로 낸다. 실패해도 메서드 단위로 한 단계 낮은 형태로 출력한다 (3.6, 3.8) |
+| 깊은 재귀와 스택 오버플로 (P8) | 모든 순회를 반복문으로 구현한다 |
+| 타입 추론 실패와 UNKNOWN 타입 (T6) | 제약 solver가 풀지 못하면 `Object`에 명시적 캐스트로 완화한다. 컴파일 가능성을 우선한다 |
+| 안티 디컴파일 트릭: 불법 opcode, 도달 불가 쓰레기 코드, 겹치는 try 범위, 블록 중간으로의 점프 (#224) | 파싱 단계에서 도달 가능한 명령어만 디코딩한다(재귀 하강, 검증기 방식). 불법 opcode가 도달 가능하면 `throw new VerifyError()` 블록으로 바꾸고 나머지는 계속 처리한다. try 범위는 정규화(병합·분할)한다 |
+| finally 추출 실패 (R9) | 기본 `catch (Throwable)` + 재throw 형태로 항상 출력한다 |
+
+측정 지표 (4.4 실APK 세트, jadx와 나란히 비교):
+- 완전 구조화된 메서드 비율
+- 폴백 단계별 메서드 수
+- 출력이 `javac`로 컴파일되는 클래스 비율
+
+### 3.12 가독성 좋은 이름 → `engine::rename::infer`
+
+원칙:
+- **근거 기반**: 모든 이름에는 근거(`NameEvidence`)와 신뢰도가 붙는다. 신뢰도가 가장 높은 근거를 쓰고, 근거가 없으면 지금처럼 기계적인 이름을 쓴다.
+- **결정적·가역적**: 같은 입력이면 같은 이름을 낸다. 원래 이름 ↔ 새 이름 매핑을 파일로 저장하고, 코드 메타데이터에도 원래 이름을 남겨 탐색할 수 있게 한다.
+- **충돌 없음**: Java 키워드, 같은 스코프의 이름, 패키지·클래스 이름과 겹치는지 검사한다(3.7 `NameGen` 규칙). 겹치면 접미사를 붙인다.
+- 스타일은 Java 관례(camelCase, 클래스는 PascalCase, 상수는 UPPER_SNAKE)로 통일한다.
+
+**지역 변수·파라미터** (높은 신뢰도 순)
+
+| 근거 | 예 |
+|---|---|
+| 디버그 정보(LocalVariableTable) | 원래 이름 그대로 |
+| Kotlin intrinsics | `Intrinsics.checkNotNullParameter(x, "userId")` → `userId` |
+| 오버라이드·구현한 라이브러리 메서드의 파라미터 이름 | `onClick(View v)` → `v` 대신 `view`. 출처는 Android SDK API 시그니처 파일(`api/current.txt`, 파라미터 이름 포함)과 자주 쓰는 라이브러리 소스 jar에서 미리 만든 **파라미터 이름 DB** |
+| 값을 넘기는 호출의 파라미터 이름 | `setTitle(x)` → `title`, `new User(a, b)` → 생성자 파라미터 이름 |
+| 값을 받은 getter·팩토리 | `x = getUserName()` → `userName`, `x = Foo.create()` → `foo` |
+| 대입 대상 필드 | `this.token = x` → `token` |
+| 문자열 단서 | 예외·로그 메시지 `"userId must not be null"` → `userId`, `bundle.getString("email")` → `email`, JSON 키 |
+| 반복 구조 | `for (User user : users)`, 인덱스는 `i`/`j`/`k`, 반복자는 `it` |
+| 타입 | `Context` → `context`, `List<User>` → `users`, `int` → `i` 등 (jadx 수준의 기본값) |
+
+**필드·메서드·클래스 (난독화된 앱)**
+
+| 근거 | 예 |
+|---|---|
+| Kotlin 메타데이터, `SourceFile` 속성 | 원래 클래스·프로퍼티 이름 (jadx 플러그인과 같은 수준, 기본 포함) |
+| `toString()` 문자열 | `"User(id=" + this.f1 + ", name="` → 클래스 `User`, 필드 `id`, `name` |
+| 직렬화 주석·키 | Gson `@SerializedName("user_name")`, Moshi `@Json`, `JSONObject.put("email", f2)` → `userName`, `email` |
+| Retrofit 주석 | `@GET("users/{id}") m3(...)` → `getUsersById` |
+| 접근자 패턴 | 필드만 반환 → `getX`, 필드만 설정 → `setX`, boolean 반환 → `isX` |
+| 로그 태그·상수 | `Log.d("LoginActivity", …)`, `TAG = "LoginActivity"` → 클래스 `LoginActivity` |
+| Intent·Bundle·SharedPreferences 키 | `putExtra("orderId", f3)` → `orderId` |
+| 상속·구현 관계 | 알려진 라이브러리 인터페이스 구현체: `implements Callback` → `XxxCallback` |
+| **라이브러리 식별** | 난독화된 OkHttp, Gson, Retrofit, AndroidX 같은 클래스를 바이트코드 구조 지문(메서드 시그니처 형태, 상수, 호출 그래프 해시)으로 원본 라이브러리 버전과 대조해 **원래 이름을 통째로 복원**한다. 지문 DB는 Maven의 라이브러리 jar에서 생성한다 |
+
+**선택: LLM 이름 제안** (기본 꺼짐)
+- `engine`은 근거가 부족한 심볼과 그 주변 코드를 `NamingRequest`로 내보내는 훅만 제공한다. 실제 호출은 `mcp`나 앱 층에서 한다.
+- 결과는 신뢰도가 낮은 근거로 취급한다. 충돌·키워드 검사를 똑같이 거치고, 매핑 파일에 출처를 표시한다.
+
+측정 지표 (실APK 세트):
+- 기계적 이름(`r0`, `i2`, `C0123a`, `m1234a`)이 남은 비율
+- 근거 종류별 분포
+- 이름 변경 후에도 출력이 컴파일되는지
+
+---
+
+## 4. 검증 체계
+
+### 4.1 코퍼스 수확 (1회, JVM에서)
+
+jadx 통합 테스트는 약 700개다. 상위 카테고리의 파일 수는 others 109, conditions 61, trycatch 60, loops 56, types 47, inner 41, switches 33이다.
+
+1. jadx 테스트 실행에 훅을 달아 테스트마다 다음을 저장한다.
+   ```
+   corpus/<category>/<Test>/
+     in.dex          입력 (javac/d8/smali 결과)
+     expected.java   jadx 실제 출력
+     asserts.json    containsOne/doesNotContain 등 단언 목록
+     has_check       원본 check() 존재 여부
+   ```
+2. 컴파일러 프로필(dx, d8-j8, d8-j11, ecj, java)별로 수확한다. 그러면 Rust CI에 javac, d8, smali가 필요 없다.
+3. `@NotYetImplemented` 26개는 기대 실패 목록으로 관리한다.
+
+### 4.2 Rust 쪽 3단계 판정
+
+| 단계 | 내용 | 용도 |
+|---|---|---|
+| A | `asserts.json` 단언 통과 | 주 게이트. 포맷 차이에 관대하다. |
+| B | `insta` 스냅샷과 jadx 출력 비교 (공백, 괄호, 주석 정규화) | 회귀 감지 |
+| C | 출력을 javac로 재컴파일하고 `check()` 실행 (129개) | **의미 검증**. 느린 단계, 야간·수동 실행 |
+
+### 4.3 내장 검증기 (디버그 빌드와 CI에서 매 패스 후 실행)
+
+- `verify_cfg`, `verify_ssa`, `verify_types`
+- 구조화 엣지 대응 검사(3.6)
+- 오버로드 왕복 검사: 출력의 각 호출을 `resolve()`했을 때 원래 메서드가 나와야 한다.
+
+### 4.4 실제 APK 회귀 세트
+
+- 직접 분석하는 APK 몇 개를 `--features real-apk` 뒤에 두고 측정한다:
+  - 메서드 성공률과 폴백 단계 분포
+  - 최대 RSS
+  - 처리 시간
+- 같은 APK로 jadx와 나란히 비교한다(메모리와 시간 개선 수치는 여기서 처음 확정한다).
+
+---
+
+## 5. 워크스페이스 구조 (초안)
+
+```
+redex/
+  Cargo.toml              workspace
+  GUIDE.md                이 문서
+  brand/
+    brand.toml            이름·id 등 브랜드 값 (코드 밖 유일한 출처)
+  engine/                 라이브러리. 문장 없음, engine::Error만 반환
+    build.rs              brand.toml → engine::brand 상수 생성
+    src/
+      lib.rs              pub mod …; pub use error::{Error, Result};
+      brand.rs            include!(concat!(env!("OUT_DIR"), "/brand.rs"))
+      error.rs            Error enum (thiserror)
+      diag.rs             Diagnostic enum (메서드 단위 경고·폴백)
+      zip/                APK/zip 입력, 보안 제한
+      dex/                DEX 파싱 (zero-copy, mmap)
+      ir/                 Program, MethodBody arena, cfg, ssa, analysis
+      types/              클래스 계층(jcst), 격자, 제약 solver, JLS 오버로드 해석
+      passes/             명령어 처리, 단순화, 인라인, vars(out-of-SSA)
+      structure/          구조화(Ramsey 뼈대 + 정제), try/finally, 폴백
+      codegen/            CodeWriter, Java 출력, import/이름 충돌, 메타데이터
+      rename/             RenameVisitor 규칙, deobf 별칭
+      res/                AXML/ARSC (후순위)
+      index/              검색: 무디컴파일 검색 + 코드 저장소 스캔/trigram, 디스크 캐시
+      driver/             단계 스케줄링(rayon), 스트리밍 출력, 진단 리포트
+  cli/                    앱 UI 층: clap(jadx 호환 플래그), Error → 사람용 문장
+  mcp/                    MCP 서버 층: 도구 응답 문장은 여기서만
+  corpus/                 jadx에서 수확한 테스트
+  tools/harvest/          수확용 JVM 스크립트 (redex-ref/jadx에 대해 실행)
+```
+
+- `engine`은 처음엔 crate 하나에 모듈로 나눈다. 컴파일 시간이 문제가 되면 내부 crate로 쪼개되, 바깥 경로는 `engine::…` 재export로 유지한다.
+- 실행 파일의 배포 이름은 `brand.toml` 값으로 패키징 단계에서 정한다. Cargo 패키지 이름은 `cli`, `mcp`로 둔다.
+
+주요 crate: `memmap2`, `zip`/`rawzip`, `rayon`, `clap`, `insta`, `serde`/`serde_json`, `unicode-ident`, `phf`, `thiserror`, `smallvec`, `bitvec` 또는 `fixedbitset`, (후순위) `prost`.
+
+---
+
+## 6. 로드맵
+
+| 단계 | 내용 | 완료 기준 |
+|---|---|---|
+| **M0** | 워크스페이스 뼈대(`engine`·`cli`, `brand.toml`→`engine::brand`, `engine::Error`), 코퍼스 수확 스크립트, **측정 하네스와 jadx 기준선** | 코퍼스 700개 저장, `cargo test`가 단언 러너로 돈다. jadx 기준선(0.2 지표 전부)이 `bench/results/`에 저장됐다 |
+| **M1** | `engine::dex` 파싱, `Program`, 원시 명령어 출력(= jadx `fallback` 모드) | 코퍼스 전체 dex를 파싱하고 패닉 0. 대형 APK에서 jadx 대비 로드 메모리와 시간을 측정 |
+| **M2** | CFG(예외 엣지 포함), 지배자, SSA, 검증기 | 코퍼스 전 메서드에서 `verify_cfg`·`verify_ssa` 통과 |
+| **M3** | 타입 추론(원시·참조), 변수 합치기, 기본 코드 생성(`simple` 모드: 라벨과 goto 대신 라벨 블록) | `types`, `variables`, `arith` 카테고리 단언 A 단계 통과율 측정 시작 |
+| **M4** | Ramsey 뼈대 구조화와 엣지 대응 검증 | 코드 손실 0(검증기 기준). 출력이 javac로 컴파일된다(C 단계 시작) |
+| **M5** | 정제 패스(if/loop/switch/조건/삼항), try 범위 | `conditions`, `loops`, `switches`, `trycatch`에서 jadx 대비 통과율 비교 |
+| **M6** | 캐스트와 오버로드(Coerce, JLS resolve), 문자열 연결, 단순화와 인라인 | 오버로드 왕복 검사 0 실패. PR #3015/#3016 유형 테스트 통과 |
+| **M7** | 이름 바꾸기와 rename 규칙, import 충돌, `--deobf`, 근거 기반 이름 추론(3.12: 변수 → 필드·메서드 → 라이브러리 식별) | 난독화 실APK 출력이 컴파일된다. 기계적 이름 비율을 jadx와 비교 |
+| **M8** | 드라이버 병렬화, 디스크 캐시, 검색(무디컴파일 + trigram) | 실APK에서 jadx 대비 최대 RSS, 시간, 첫 검색 시간 측정 |
+| **M9** | finally 재작성, 리소스(매니페스트 → arsc) | `TestTryCatchFinally*` 통과율, 매니페스트 디코딩 일치 |
+| 이후 | GUI(별도 결정), Kotlin 메타데이터, 매핑 포맷, JSON 출력, Gradle 내보내기, smali/class 입력 | 필요할 때 |
+
+각 단계에서 **jadx보다 나쁜 카테고리가 있으면 원인을 이 문서 2장 표에 추가**한 뒤 진행한다.
+
+모든 완료 기준은 `bench/results/`의 측정 결과로만 판정한다(0.2). "jadx 대비"는 같은 입력·같은 환경에서 잰 기준선과의 비교를 뜻한다.
+
+---
+
+## 7. 보류 · 범위 밖
+
+- GUI: CLI와 검색 인덱스가 안정된 뒤에 결정한다(Tauri 또는 웹).
+- smali 디버거, jadx 스크립트(.jadx.kts), jadx 플러그인 호환
+- `jsr`/`ret`(구형 Java 바이트코드, #2039)
+- Kotlin 코루틴 상태 머신 복원(#2219)
+
+---
+
+## 8. 참고
+
+- 구조화 알고리즘
+  - Norman Ramsey, *Beyond Relooper: Recursive Translation of Unstructured Control Flow to Structured Control Flow* (ICFP 2022)
+  - Yakdan et al., *No More Gotos* (NDSS 2015, DREAM)
+  - Brumley et al., *Native x86 Decompilation Using Semantics-Preserving Structural Analysis* (Phoenix, 2013)
+  - Vineflower(Fernflower 포크)의 `DomHelper`, `FastExtendedPostdominanceHelper`
+- 지배자: Cooper, Harvey, Kennedy, *A Simple, Fast Dominance Algorithm*
+- SSA: Cytron et al. (1991). out-of-SSA는 Boissinot et al. (2009) 참고
+- 코드 검색: Russ Cox, *Regular Expression Matching with a Trigram Index*
+- jadx 참고 파일: `core/Jadx.java`(패스 순서), `core/ProcessClass.java`(수명 주기), `V/regions/maker/*`, `V/typeinference/*`, `V/blocks/*`, `codegen/ClassGen.java`, `jadx-core/src/test/java/jadx/tests/api/IntegrationTest.java`(테스트 파이프라인)

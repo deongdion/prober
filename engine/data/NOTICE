@@ -1,0 +1,3 @@
+core.jcst is copied from jadx (https://github.com/skylot/jadx, commit 5377e1e),
+jadx-core/src/main/resources/clst/core.jcst, licensed under the Apache License 2.0.
+It contains the Android SDK class/method hierarchy used for override detection.

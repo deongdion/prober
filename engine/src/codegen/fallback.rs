@@ -1,0 +1,658 @@
+//! Fallback output: class/field/method declarations with every instruction listed in order.
+//!
+//! No control-flow or type recovery. Every instruction, branch target, payload and
+//! try/catch range of the input is emitted.
+
+use std::fmt::Write;
+
+use super::{escape_java_string, flags as F};
+use crate::{
+    Result,
+    dex::{
+        Annotation, AnnotationsDirectory, ClassDef, DexFile, EncodedMethod, NO_INDEX, VISIBILITY_SYSTEM,
+        insn::{Insn, Item, Payload},
+        mutf8,
+        opcode::IndexKind,
+        reader::Cursor,
+        value::{EncodedValue, read_array_body},
+    },
+};
+
+/// Per-dex lookup context. `types` holds Java names for every type id.
+pub struct Ctx<'a> {
+    pub dex: &'a DexFile,
+    pub types: &'a [Box<str>],
+    pub hierarchy: &'a crate::hierarchy::Hierarchy,
+}
+
+/// Counters accumulated while emitting.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub classes: u64,
+    pub fields: u64,
+    pub methods: u64,
+    pub methods_with_code: u64,
+    pub insns: u64,
+    pub method_decode_errors: u64,
+    pub overrides: u64,
+}
+
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.classes += o.classes;
+        self.fields += o.fields;
+        self.methods += o.methods;
+        self.methods_with_code += o.methods_with_code;
+        self.insns += o.insns;
+        self.method_decode_errors += o.method_decode_errors;
+        self.overrides += o.overrides;
+    }
+}
+
+impl Ctx<'_> {
+    fn ty(&self, idx: u32) -> &str {
+        self.types.get(idx as usize).map(|s| &**s).unwrap_or("?")
+    }
+
+    fn string_lit(&self, out: &mut String, idx: u32) {
+        match self.dex.string_bytes(idx) {
+            Ok(b) => escape_java_string(out, &mutf8::to_utf16(b)),
+            Err(_) => {
+                let _ = write!(out, "string@{idx}");
+            }
+        }
+    }
+
+    fn field_ref(&self, out: &mut String, idx: u32) {
+        match self.dex.field(idx) {
+            Ok(f) => {
+                let name = self.dex.string(f.name).unwrap_or_default();
+                let _ = write!(out, "{}.{}:{}", self.ty(f.class), name, self.ty(f.type_));
+            }
+            Err(_) => {
+                let _ = write!(out, "field@{idx}");
+            }
+        }
+    }
+
+    fn proto_sig(&self, out: &mut String, proto: u32) {
+        match self.dex.proto(proto).and_then(|p| Ok((p, self.dex.type_list(p.parameters_off)?))) {
+            Ok((p, params)) => {
+                out.push('(');
+                for (i, t) in params.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(self.ty(*t));
+                }
+                let _ = write!(out, "):{}", self.ty(p.return_type));
+            }
+            Err(_) => {
+                let _ = write!(out, "proto@{proto}");
+            }
+        }
+    }
+
+    fn method_ref(&self, out: &mut String, idx: u32) {
+        match self.dex.method(idx) {
+            Ok(m) => {
+                let name = self.dex.string(m.name).unwrap_or_default();
+                let _ = write!(out, "{}.{}", self.ty(m.class), name);
+                self.proto_sig(out, m.proto);
+            }
+            Err(_) => {
+                let _ = write!(out, "method@{idx}");
+            }
+        }
+    }
+
+    fn value(&self, out: &mut String, v: &EncodedValue) {
+        match v {
+            EncodedValue::Byte(x) => {
+                let _ = write!(out, "{x}");
+            }
+            EncodedValue::Short(x) => {
+                let _ = write!(out, "{x}");
+            }
+            EncodedValue::Char(x) => escape_char(out, *x),
+            EncodedValue::Int(x) => {
+                let _ = write!(out, "{x}");
+            }
+            EncodedValue::Long(x) => {
+                let _ = write!(out, "{x}L");
+            }
+            EncodedValue::Float(x) => float_lit(out, *x as f64, true),
+            EncodedValue::Double(x) => float_lit(out, *x, false),
+            EncodedValue::String(i) => self.string_lit(out, *i),
+            EncodedValue::Type(i) => {
+                let _ = write!(out, "{}.class", self.ty(*i));
+            }
+            EncodedValue::Field(i) | EncodedValue::Enum(i) => self.field_ref(out, *i),
+            EncodedValue::Method(i) => self.method_ref(out, *i),
+            EncodedValue::MethodType(i) => self.proto_sig(out, *i),
+            EncodedValue::MethodHandle(i) => {
+                let _ = write!(out, "method_handle@{i}");
+            }
+            EncodedValue::Array(items) => {
+                out.push('{');
+                for (k, it) in items.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    self.value(out, it);
+                }
+                out.push('}');
+            }
+            EncodedValue::Annotation { type_, elements } => {
+                let _ = write!(out, "@{}(", self.ty(*type_));
+                for (k, (name, it)) in elements.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{}=", self.dex.string(*name).unwrap_or_default());
+                    self.value(out, it);
+                }
+                out.push(')');
+            }
+            EncodedValue::Null => out.push_str("null"),
+            EncodedValue::Boolean(b) => {
+                let _ = write!(out, "{b}");
+            }
+        }
+    }
+}
+
+fn escape_char(out: &mut String, c: u16) {
+    let mut s = String::new();
+    escape_java_string(&mut s, &[c]);
+    let inner = &s[1..s.len() - 1];
+    out.push('\'');
+    out.push_str(if inner == "'" { "\\'" } else if inner == "\\\"" { "\"" } else { inner });
+    out.push('\'');
+}
+
+fn float_lit(out: &mut String, v: f64, is_float: bool) {
+    let suffix = if is_float { "f" } else { "d" };
+    if v.is_nan() {
+        let _ = write!(out, "{}.NaN", if is_float { "Float" } else { "Double" });
+    } else if v.is_infinite() {
+        let sign = if v > 0.0 { "POSITIVE" } else { "NEGATIVE" };
+        let _ = write!(out, "{}.{sign}_INFINITY", if is_float { "Float" } else { "Double" });
+    } else if is_float {
+        let _ = write!(out, "{:?}{suffix}", v as f32);
+    } else {
+        let _ = write!(out, "{v:?}{suffix}");
+    }
+}
+
+fn modifiers(out: &mut String, acc: u32, is_method: bool, is_field: bool) {
+    let table: &[(u32, &str)] = &[
+        (F::PUBLIC, "public "),
+        (F::PRIVATE, "private "),
+        (F::PROTECTED, "protected "),
+        (F::STATIC, "static "),
+        (F::FINAL, "final "),
+    ];
+    for (f, s) in table {
+        if acc & f != 0 {
+            out.push_str(s);
+        }
+    }
+    if is_method {
+        if acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0 {
+            out.push_str("synchronized ");
+        }
+        if acc & F::NATIVE != 0 {
+            out.push_str("native ");
+        }
+        if acc & F::ABSTRACT != 0 {
+            out.push_str("abstract ");
+        }
+        if acc & F::STRICT != 0 {
+            out.push_str("strictfp ");
+        }
+    }
+    if is_field {
+        if acc & F::VOLATILE != 0 {
+            out.push_str("volatile ");
+        }
+        if acc & F::TRANSIENT != 0 {
+            out.push_str("transient ");
+        }
+    }
+}
+
+/// Flags without a Java modifier keyword, emitted as a comment.
+fn extra_flags(acc: u32, is_method: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if acc & F::SYNTHETIC != 0 {
+        v.push("synthetic");
+    }
+    if is_method {
+        if acc & F::BRIDGE != 0 {
+            v.push("bridge");
+        }
+        if acc & F::VARARGS != 0 {
+            v.push("varargs");
+        }
+    }
+    v
+}
+
+/// Splits `a.b.C` into package and simple name.
+pub fn split_class_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) => (&name[..i], &name[i + 1..]),
+        None => ("", name),
+    }
+}
+
+
+/// System annotations that carry declaration metadata.
+#[derive(Default)]
+struct SystemInfo {
+    signature: Option<String>,
+    throws: Vec<String>,
+}
+
+const SIGNATURE: &str = "dalvik.annotation.Signature";
+const THROWS: &str = "dalvik.annotation.Throws";
+
+impl Ctx<'_> {
+    fn annotation(&self, out: &mut String, a: &Annotation) {
+        let _ = write!(out, "@{}", self.ty(a.type_));
+        if a.elements.is_empty() {
+            return;
+        }
+        out.push('(');
+        let single_value = a.elements.len() == 1 && self.dex.string(a.elements[0].0).is_ok_and(|n| n == "value");
+        for (k, (name, v)) in a.elements.iter().enumerate() {
+            if k > 0 {
+                out.push_str(", ");
+            }
+            if !single_value {
+                let _ = write!(out, "{} = ", self.dex.string(*name).unwrap_or_default());
+            }
+            self.value(out, v);
+        }
+        out.push(')');
+    }
+
+    /// Writes one annotation per line; returns signature/throws from system annotations.
+    fn annotations(&self, out: &mut String, anns: &[Annotation], indent: &str) -> SystemInfo {
+        let mut info = SystemInfo::default();
+        for a in anns {
+            let ty = self.ty(a.type_);
+            if a.visibility == VISIBILITY_SYSTEM && ty == SIGNATURE {
+                let mut sig = String::new();
+                if let Some((_, EncodedValue::Array(parts))) = a.elements.first() {
+                    for p in parts {
+                        if let EncodedValue::String(i) = p {
+                            sig.push_str(&self.dex.string(*i).unwrap_or_default());
+                        }
+                    }
+                }
+                info.signature = Some(sig);
+            } else if a.visibility == VISIBILITY_SYSTEM && ty == THROWS {
+                if let Some((_, EncodedValue::Array(parts))) = a.elements.first() {
+                    for p in parts {
+                        if let EncodedValue::Type(i) = p {
+                            info.throws.push(self.ty(*i).to_string());
+                        }
+                    }
+                }
+            } else if a.visibility == VISIBILITY_SYSTEM {
+                out.push_str(indent);
+                out.push_str("/* ");
+                self.annotation(out, a);
+                out.push_str(" */\n");
+            } else {
+                out.push_str(indent);
+                self.annotation(out, a);
+                out.push('\n');
+            }
+        }
+        if let Some(sig) = &info.signature {
+            let _ = writeln!(out, "{indent}/* signature: {sig} */");
+        }
+        info
+    }
+}
+
+/// Emits one class. Method bodies that fail to decode are reported in `stats` and
+/// replaced by a marker comment; declaration-level read errors abort the class.
+pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stats) -> Result<()> {
+    let dex = ctx.dex;
+    let name = ctx.ty(def.class);
+    let (pkg, simple) = split_class_name(name);
+    if !pkg.is_empty() {
+        let _ = writeln!(out, "package {pkg};\n");
+    }
+    let _ = writeln!(out, "/* loaded from: {} */", dex.name());
+    if def.source_file != NO_INDEX {
+        let sf = dex.string(def.source_file)?;
+        if !sf.is_empty() {
+            let _ = writeln!(out, "/* source file: {sf} */");
+        }
+    }
+    let annotations = dex.annotations_directory(def.annotations_off)?;
+    ctx.annotations(out, &annotations.class, "");
+    let acc = def.access_flags;
+    let extra = extra_flags(acc, false);
+    if !extra.is_empty() {
+        let _ = writeln!(out, "/* flags: {} */", extra.join(" "));
+    }
+    let kind = if acc & F::ANNOTATION != 0 {
+        "@interface"
+    } else if acc & F::INTERFACE != 0 {
+        "interface"
+    } else if acc & F::ENUM != 0 {
+        "enum"
+    } else {
+        "class"
+    };
+    let class_acc = if acc & F::INTERFACE != 0 { acc & !F::ABSTRACT } else { acc };
+    modifiers(out, class_acc & (F::PUBLIC | F::PRIVATE | F::PROTECTED | F::STATIC | F::FINAL), false, false);
+    if acc & F::ABSTRACT != 0 && acc & F::INTERFACE == 0 {
+        out.push_str("abstract ");
+    }
+    let _ = write!(out, "{kind} {simple}");
+    let is_interface = acc & F::INTERFACE != 0;
+    if def.superclass != NO_INDEX && !is_interface && ctx.ty(def.superclass) != "java.lang.Object" {
+        let _ = write!(out, " extends {}", ctx.ty(def.superclass));
+    }
+    let interfaces = dex.type_list(def.interfaces_off)?;
+    if !interfaces.is_empty() {
+        out.push_str(if acc & F::INTERFACE != 0 { " extends " } else { " implements " });
+        for (i, t) in interfaces.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(ctx.ty(*t));
+        }
+    }
+    out.push_str(" {\n");
+
+    let data = dex.class_data(def.class_data_off)?;
+    let static_values = if def.static_values_off != 0 {
+        let mut c = Cursor::new(dex.data(), def.static_values_off as usize);
+        read_array_body(&mut c).map_err(|e| dex.error(e))?
+    } else {
+        Vec::new()
+    };
+
+    for (i, f) in data.static_fields.iter().chain(&data.instance_fields).enumerate() {
+        let fid = dex.field(f.field)?;
+        ctx.annotations(out, annotations.field(f.field), "    ");
+        out.push_str("    ");
+        let extra = extra_flags(f.access_flags, false);
+        if !extra.is_empty() {
+            let _ = write!(out, "/* {} */ ", extra.join(" "));
+        }
+        modifiers(out, f.access_flags, false, true);
+        let _ = write!(out, "{} {}", ctx.ty(fid.type_), dex.string(fid.name)?);
+        if i < data.static_fields.len() {
+            if let Some(v) = static_values.get(i) {
+                out.push_str(" = ");
+                ctx.value(out, v);
+            }
+        }
+        out.push_str(";\n");
+        stats.fields += 1;
+    }
+
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        out.push('\n');
+        write_method(ctx, m, simple, &annotations, out, stats)?;
+    }
+    out.push_str("}\n");
+    stats.classes += 1;
+    Ok(())
+}
+
+fn is_wide(ty: &str) -> bool {
+    ty == "long" || ty == "double"
+}
+
+fn write_method(
+    ctx: &Ctx,
+    m: &EncodedMethod,
+    class_simple: &str,
+    annotations: &AnnotationsDirectory,
+    out: &mut String,
+    stats: &mut Stats,
+) -> Result<()> {
+    let dex = ctx.dex;
+    let mid = dex.method(m.method)?;
+    let proto = dex.proto(mid.proto)?;
+    let params = dex.type_list(proto.parameters_off)?;
+    let name = dex.string(mid.name)?;
+    let acc = m.access_flags;
+    let is_static = acc & F::STATIC != 0;
+    stats.methods += 1;
+
+    let code = if m.code_off != 0 { Some(dex.code_item(m.code_off)?) } else { None };
+    // Parameter registers: the last `ins` registers; `this` first for instance methods.
+    let mut reg = code.as_ref().map(|c| c.registers.saturating_sub(c.ins) as u32).unwrap_or(0);
+    let named_by_reg = code.is_some();
+    if !is_static {
+        reg += 1;
+    }
+
+    if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.types, m.method) {
+        let owners = ctx.hierarchy.overridden_in(ctx.ty(mid.class), &key, &ret, acc);
+        if !owners.is_empty() {
+            let _ = writeln!(out, "    @Override // {}", owners.join(", "));
+            stats.overrides += 1;
+        }
+    }
+    let sys = ctx.annotations(out, annotations.method(m.method), "    ");
+    let param_anns = annotations.parameters(m.method);
+    out.push_str("    ");
+    let extra = extra_flags(acc, true);
+    if !extra.is_empty() {
+        let _ = write!(out, "/* {} */ ", extra.join(" "));
+    }
+    if name == "<clinit>" {
+        out.push_str("static");
+    } else {
+        modifiers(out, acc, true, false);
+        if name == "<init>" {
+            out.push_str(class_simple);
+        } else {
+            let _ = write!(out, "{} {}", ctx.ty(proto.return_type), name);
+        }
+        out.push('(');
+        for (i, t) in params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let ty = ctx.ty(*t);
+            for a in param_anns.get(i).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if a.visibility != VISIBILITY_SYSTEM {
+                    ctx.annotation(out, a);
+                    out.push(' ');
+                }
+            }
+            if named_by_reg {
+                let _ = write!(out, "{ty} v{reg}");
+            } else {
+                let _ = write!(out, "{ty} p{i}");
+            }
+            reg += if is_wide(ty) { 2 } else { 1 };
+        }
+        out.push(')');
+        if !sys.throws.is_empty() {
+            let _ = write!(out, " throws {}", sys.throws.join(", "));
+        }
+    }
+
+    let Some(code) = code else {
+        out.push_str(";\n");
+        return Ok(());
+    };
+    stats.methods_with_code += 1;
+    out.push_str(" {\n");
+    let _ = write!(out, "        /* registers: {}, ins: {}, outs: {}", code.registers, code.ins, code.outs);
+    if !is_static {
+        let _ = write!(out, ", this: v{}", code.registers.saturating_sub(code.ins));
+    }
+    out.push_str(" */\n");
+
+    let mut body = String::new();
+    let mut count = 0u64;
+    let mut failed = None;
+    for item in code.insns.iter() {
+        match item {
+            Ok(Item::Insn(insn)) => {
+                write_insn(ctx, &code.insns, &insn, &mut body);
+                count += 1;
+            }
+            Ok(Item::Payload(at, units)) => {
+                let _ = writeln!(body, "        {at:04x}: /* payload, {units} code units */");
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    out.push_str(&body);
+    for t in &code.tries {
+        let end = t.start + t.count as u32;
+        for h in &t.handlers {
+            let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
+            let _ = writeln!(out, "        catch {ty} {{{:04x}..{end:04x}}} -> {:04x}", t.start, h.addr);
+        }
+    }
+    if let Some(e) = failed {
+        let _ = writeln!(out, "        /* decode failed: {:?} at file offset {:#x} */", e.kind, e.offset);
+        stats.method_decode_errors += 1;
+    }
+    stats.insns += count;
+    out.push_str("    }\n");
+    Ok(())
+}
+
+fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut String) {
+    let info = insn.info();
+    let _ = write!(out, "        {:04x}: {}", insn.offset, info.name);
+    let mut first = true;
+    let mut sep = |out: &mut String| {
+        out.push_str(if first { " " } else { ", " });
+        first = false;
+    };
+    if let Some((start, count)) = insn.range {
+        sep(out);
+        if count == 0 {
+            out.push_str("{}");
+        } else {
+            let _ = write!(out, "{{v{start} .. v{}}}", start + count as u32 - 1);
+        }
+    } else if matches!(
+        info.format,
+        crate::dex::opcode::Format::F35c | crate::dex::opcode::Format::F45cc
+    ) {
+        sep(out);
+        out.push('{');
+        for (i, r) in insn.regs().iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "v{r}");
+        }
+        out.push('}');
+    } else {
+        for r in insn.regs() {
+            sep(out);
+            let _ = write!(out, "v{r}");
+        }
+    }
+    use crate::dex::opcode::Format::*;
+    match info.format {
+        F11n | F21s | F21h | F31i | F22b | F22s | F51l => {
+            sep(out);
+            let _ = write!(out, "{:#x}", insn.literal);
+            if insn.literal < 0 || insn.literal > 9 {
+                let _ = write!(out, " /* {} */", insn.literal);
+            }
+        }
+        F10t | F20t | F30t | F21t | F22t => {
+            sep(out);
+            let _ = write!(out, "{:04x}", insn.target_offset());
+        }
+        F31t => {
+            sep(out);
+            let at = insn.target_offset();
+            let _ = write!(out, "{at:04x}");
+            match insns.payload(at) {
+                Ok(Payload::PackedSwitch { first_key, targets }) => {
+                    out.push_str(" {");
+                    for (k, t) in targets.iter().enumerate() {
+                        let target = (insn.offset as i64 + *t as i64) as u32;
+                        let _ = write!(out, "{}{} -> {target:04x}", if k > 0 { ", " } else { " " }, first_key as i64 + k as i64);
+                    }
+                    out.push_str(" }");
+                }
+                Ok(Payload::SparseSwitch { keys, targets }) => {
+                    out.push_str(" {");
+                    for (k, (key, t)) in keys.iter().zip(&targets).enumerate() {
+                        let target = (insn.offset as i64 + *t as i64) as u32;
+                        let _ = write!(out, "{}{key} -> {target:04x}", if k > 0 { ", " } else { " " });
+                    }
+                    out.push_str(" }");
+                }
+                Ok(Payload::FillArrayData { element_width, count, data }) => {
+                    let _ = write!(out, " /* width {element_width}, count {count} */ {{");
+                    for (k, chunk) in data.chunks(element_width.max(1) as usize).enumerate() {
+                        let v = chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
+                        let _ = write!(out, "{}{v:#x}", if k > 0 { ", " } else { " " });
+                    }
+                    out.push_str(" }");
+                }
+                Err(e) => {
+                    let _ = write!(out, " /* bad payload: {:?} */", e.kind);
+                }
+            }
+        }
+        _ => {}
+    }
+    match info.index {
+        IndexKind::None => {}
+        IndexKind::String => {
+            sep(out);
+            ctx.string_lit(out, insn.index);
+        }
+        IndexKind::Type => {
+            sep(out);
+            out.push_str(ctx.ty(insn.index));
+        }
+        IndexKind::Field => {
+            sep(out);
+            ctx.field_ref(out, insn.index);
+        }
+        IndexKind::Method => {
+            sep(out);
+            ctx.method_ref(out, insn.index);
+        }
+        IndexKind::MethodProto => {
+            sep(out);
+            ctx.method_ref(out, insn.index);
+            out.push_str(", ");
+            ctx.proto_sig(out, insn.index2);
+        }
+        IndexKind::CallSite => {
+            sep(out);
+            let _ = write!(out, "call_site@{}", insn.index);
+        }
+        IndexKind::MethodHandle => {
+            sep(out);
+            let _ = write!(out, "method_handle@{}", insn.index);
+        }
+        IndexKind::Proto => {
+            sep(out);
+            ctx.proto_sig(out, insn.index);
+        }
+    }
+    out.push('\n');
+}

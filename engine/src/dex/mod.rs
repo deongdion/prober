@@ -1,0 +1,498 @@
+//! Zero-copy dex file access.
+
+pub mod insn;
+pub mod mutf8;
+pub mod opcode;
+pub mod reader;
+pub mod value;
+
+use std::borrow::Cow;
+
+use reader::{Cursor, ReadError, ReadResult, u16_at, u32_at};
+
+use crate::{DexErrorKind, Error, Result, Section};
+
+pub const NO_INDEX: u32 = 0xffff_ffff;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Range {
+    size: u32,
+    off: u32,
+}
+
+/// One parsed dex file. Owns its bytes; all accessors read lazily from them.
+pub struct DexFile {
+    name: String,
+    data: Box<[u8]>,
+    strings: Range,
+    types: Range,
+    protos: Range,
+    fields: Range,
+    methods: Range,
+    class_defs: Range,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProtoId {
+    pub shorty: u32,
+    pub return_type: u32,
+    pub parameters_off: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FieldId {
+    pub class: u32,
+    pub type_: u32,
+    pub name: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MethodId {
+    pub class: u32,
+    pub proto: u32,
+    pub name: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClassDef {
+    pub class: u32,
+    pub access_flags: u32,
+    pub superclass: u32,
+    pub interfaces_off: u32,
+    pub source_file: u32,
+    pub annotations_off: u32,
+    pub class_data_off: u32,
+    pub static_values_off: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EncodedField {
+    pub field: u32,
+    pub access_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EncodedMethod {
+    pub method: u32,
+    pub access_flags: u32,
+    pub code_off: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct ClassData {
+    pub static_fields: Vec<EncodedField>,
+    pub instance_fields: Vec<EncodedField>,
+    pub direct_methods: Vec<EncodedMethod>,
+    pub virtual_methods: Vec<EncodedMethod>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatchHandler {
+    /// Exception type index; `None` for catch-all.
+    pub type_: Option<u32>,
+    pub addr: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TryBlock {
+    pub start: u32,
+    pub count: u16,
+    pub handlers: Vec<CatchHandler>,
+}
+
+pub struct CodeItem<'a> {
+    pub registers: u16,
+    pub ins: u16,
+    pub outs: u16,
+    pub debug_info_off: u32,
+    pub insns: insn::Insns<'a>,
+    pub tries: Vec<TryBlock>,
+}
+
+/// Annotation visibility values.
+pub const VISIBILITY_BUILD: u8 = 0;
+pub const VISIBILITY_RUNTIME: u8 = 1;
+pub const VISIBILITY_SYSTEM: u8 = 2;
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub visibility: u8,
+    pub type_: u32,
+    pub elements: Vec<(u32, value::EncodedValue)>,
+}
+
+/// Annotations attached to a class and its members.
+#[derive(Debug, Default)]
+pub struct AnnotationsDirectory {
+    pub class: Vec<Annotation>,
+    pub fields: Vec<(u32, Vec<Annotation>)>,
+    pub methods: Vec<(u32, Vec<Annotation>)>,
+    /// Per method: one annotation set per parameter.
+    pub parameters: Vec<(u32, Vec<Vec<Annotation>>)>,
+}
+
+impl AnnotationsDirectory {
+    pub fn field(&self, idx: u32) -> &[Annotation] {
+        self.fields.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+    }
+    pub fn method(&self, idx: u32) -> &[Annotation] {
+        self.methods.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+    }
+    pub fn parameters(&self, idx: u32) -> &[Vec<Annotation>] {
+        self.parameters.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+    }
+}
+
+const HEADER_SIZE: usize = 0x70;
+
+impl DexFile {
+    /// Parses the header and validates the id section bounds.
+    pub fn parse(name: String, data: Box<[u8]>) -> Result<Self> {
+        let err = |offset: usize, kind: DexErrorKind| Error::InvalidDex { dex: name.clone(), offset, kind };
+        if data.len() < HEADER_SIZE || &data[0..4] != b"dex\n" {
+            return Err(err(0, DexErrorKind::BadMagic));
+        }
+        let r = |off: usize| -> Result<Range> {
+            let size = u32_at(&data, off).map_err(|e| err(e.offset, e.kind))?;
+            let o = u32_at(&data, off + 4).map_err(|e| err(e.offset, e.kind))?;
+            Ok(Range { size, off: o })
+        };
+        let dex = DexFile {
+            strings: r(0x38)?,
+            types: r(0x40)?,
+            protos: r(0x48)?,
+            fields: r(0x50)?,
+            methods: r(0x58)?,
+            class_defs: r(0x60)?,
+            name: name.clone(),
+            data,
+        };
+        let checks = [
+            (dex.strings, 4usize),
+            (dex.types, 4),
+            (dex.protos, 12),
+            (dex.fields, 8),
+            (dex.methods, 8),
+            (dex.class_defs, 32),
+        ];
+        for (range, item) in checks {
+            let end = range.off as usize + range.size as usize * item;
+            if range.size > 0 && end > dex.data.len() {
+                return Err(err(range.off as usize, DexErrorKind::Truncated));
+            }
+        }
+        Ok(dex)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Converts a low-level read error into an engine error for this file.
+    pub fn error(&self, e: ReadError) -> Error {
+        Error::InvalidDex { dex: self.name.clone(), offset: e.offset, kind: e.kind }
+    }
+
+    fn index_err(&self, section: Section, index: u32) -> Error {
+        Error::InvalidDex {
+            dex: self.name.clone(),
+            offset: 0,
+            kind: DexErrorKind::IndexOutOfRange { section, index },
+        }
+    }
+
+    pub fn string_count(&self) -> u32 {
+        self.strings.size
+    }
+    pub fn type_count(&self) -> u32 {
+        self.types.size
+    }
+    pub fn class_def_count(&self) -> u32 {
+        self.class_defs.size
+    }
+
+    /// Raw MUTF-8 bytes of a string.
+    pub fn string_bytes(&self, idx: u32) -> Result<&[u8]> {
+        if idx >= self.strings.size {
+            return Err(self.index_err(Section::StringIds, idx));
+        }
+        let r = (|| -> ReadResult<&[u8]> {
+            let off = u32_at(&self.data, self.strings.off as usize + idx as usize * 4)? as usize;
+            let mut c = Cursor::new(&self.data, off);
+            c.uleb128()?;
+            let start = c.pos;
+            let len = self.data[start..].iter().position(|&b| b == 0).ok_or(ReadError {
+                offset: start,
+                kind: DexErrorKind::Truncated,
+            })?;
+            Ok(&self.data[start..start + len])
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn string(&self, idx: u32) -> Result<Cow<'_, str>> {
+        Ok(mutf8::to_str(self.string_bytes(idx)?))
+    }
+
+    /// Type descriptor string index.
+    pub fn type_string_idx(&self, idx: u32) -> Result<u32> {
+        if idx >= self.types.size {
+            return Err(self.index_err(Section::TypeIds, idx));
+        }
+        u32_at(&self.data, self.types.off as usize + idx as usize * 4).map_err(|e| self.error(e))
+    }
+
+    pub fn type_descriptor(&self, idx: u32) -> Result<Cow<'_, str>> {
+        self.string(self.type_string_idx(idx)?)
+    }
+
+    pub fn proto(&self, idx: u32) -> Result<ProtoId> {
+        if idx >= self.protos.size {
+            return Err(self.index_err(Section::ProtoIds, idx));
+        }
+        let o = self.protos.off as usize + idx as usize * 12;
+        let r = (|| -> ReadResult<ProtoId> {
+            Ok(ProtoId {
+                shorty: u32_at(&self.data, o)?,
+                return_type: u32_at(&self.data, o + 4)?,
+                parameters_off: u32_at(&self.data, o + 8)?,
+            })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn field(&self, idx: u32) -> Result<FieldId> {
+        if idx >= self.fields.size {
+            return Err(self.index_err(Section::FieldIds, idx));
+        }
+        let o = self.fields.off as usize + idx as usize * 8;
+        let r = (|| -> ReadResult<FieldId> {
+            Ok(FieldId {
+                class: u16_at(&self.data, o)? as u32,
+                type_: u16_at(&self.data, o + 2)? as u32,
+                name: u32_at(&self.data, o + 4)?,
+            })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn method(&self, idx: u32) -> Result<MethodId> {
+        if idx >= self.methods.size {
+            return Err(self.index_err(Section::MethodIds, idx));
+        }
+        let o = self.methods.off as usize + idx as usize * 8;
+        let r = (|| -> ReadResult<MethodId> {
+            Ok(MethodId {
+                class: u16_at(&self.data, o)? as u32,
+                proto: u16_at(&self.data, o + 2)? as u32,
+                name: u32_at(&self.data, o + 4)?,
+            })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    /// Type index list at `off` (interfaces, parameters). Offset 0 means empty.
+    pub fn type_list(&self, off: u32) -> Result<Vec<u32>> {
+        if off == 0 {
+            return Ok(Vec::new());
+        }
+        let r = (|| -> ReadResult<Vec<u32>> {
+            let size = u32_at(&self.data, off as usize)?;
+            (0..size)
+                .map(|i| Ok(u16_at(&self.data, off as usize + 4 + i as usize * 2)? as u32))
+                .collect()
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn class_def(&self, idx: u32) -> Result<ClassDef> {
+        if idx >= self.class_defs.size {
+            return Err(self.index_err(Section::ClassDefs, idx));
+        }
+        let o = self.class_defs.off as usize + idx as usize * 32;
+        let w = |k: usize| u32_at(&self.data, o + k * 4).map_err(|e| self.error(e));
+        Ok(ClassDef {
+            class: w(0)?,
+            access_flags: w(1)?,
+            superclass: w(2)?,
+            interfaces_off: w(3)?,
+            source_file: w(4)?,
+            annotations_off: w(5)?,
+            class_data_off: w(6)?,
+            static_values_off: w(7)?,
+        })
+    }
+
+    pub fn class_data(&self, off: u32) -> Result<ClassData> {
+        if off == 0 {
+            return Ok(ClassData::default());
+        }
+        let r = (|| -> ReadResult<ClassData> {
+            let mut c = Cursor::new(&self.data, off as usize);
+            let (sf, inf, dm, vm) = (c.uleb128()?, c.uleb128()?, c.uleb128()?, c.uleb128()?);
+            let fields = |c: &mut Cursor, n: u32| -> ReadResult<Vec<EncodedField>> {
+                let mut idx = 0u32;
+                (0..n)
+                    .map(|_| {
+                        idx = idx.wrapping_add(c.uleb128()?);
+                        Ok(EncodedField { field: idx, access_flags: c.uleb128()? })
+                    })
+                    .collect()
+            };
+            let methods = |c: &mut Cursor, n: u32| -> ReadResult<Vec<EncodedMethod>> {
+                let mut idx = 0u32;
+                (0..n)
+                    .map(|_| {
+                        idx = idx.wrapping_add(c.uleb128()?);
+                        Ok(EncodedMethod { method: idx, access_flags: c.uleb128()?, code_off: c.uleb128()? })
+                    })
+                    .collect()
+            };
+            Ok(ClassData {
+                static_fields: fields(&mut c, sf)?,
+                instance_fields: fields(&mut c, inf)?,
+                direct_methods: methods(&mut c, dm)?,
+                virtual_methods: methods(&mut c, vm)?,
+            })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    fn annotation_set_raw(&self, off: u32) -> ReadResult<Vec<Annotation>> {
+        if off == 0 {
+            return Ok(Vec::new());
+        }
+        let size = u32_at(&self.data, off as usize)?;
+        (0..size)
+            .map(|i| {
+                let item = u32_at(&self.data, off as usize + 4 + i as usize * 4)?;
+                let mut c = Cursor::new(&self.data, item as usize);
+                let visibility = c.u8()?;
+                let (type_, elements) = value::read_annotation_body(&mut c)?;
+                Ok(Annotation { visibility, type_, elements })
+            })
+            .collect()
+    }
+
+    pub fn annotations_directory(&self, off: u32) -> Result<AnnotationsDirectory> {
+        if off == 0 {
+            return Ok(AnnotationsDirectory::default());
+        }
+        let r = (|| -> ReadResult<AnnotationsDirectory> {
+            let o = off as usize;
+            let class_off = u32_at(&self.data, o)?;
+            let nf = u32_at(&self.data, o + 4)? as usize;
+            let nm = u32_at(&self.data, o + 8)? as usize;
+            let np = u32_at(&self.data, o + 12)? as usize;
+            let mut p = o + 16;
+            let mut pairs = |n: usize| -> ReadResult<Vec<(u32, u32)>> {
+                let v = (0..n)
+                    .map(|k| Ok((u32_at(&self.data, p + k * 8)?, u32_at(&self.data, p + k * 8 + 4)?)))
+                    .collect::<ReadResult<Vec<_>>>()?;
+                p += n * 8;
+                Ok(v)
+            };
+            let (f, m, pa) = (pairs(nf)?, pairs(nm)?, pairs(np)?);
+            let mut dir = AnnotationsDirectory { class: self.annotation_set_raw(class_off)?, ..Default::default() };
+            for (idx, off) in f {
+                dir.fields.push((idx, self.annotation_set_raw(off)?));
+            }
+            for (idx, off) in m {
+                dir.methods.push((idx, self.annotation_set_raw(off)?));
+            }
+            for (idx, off) in pa {
+                let size = u32_at(&self.data, off as usize)?;
+                let sets = (0..size)
+                    .map(|k| self.annotation_set_raw(u32_at(&self.data, off as usize + 4 + k as usize * 4)?))
+                    .collect::<ReadResult<Vec<_>>>()?;
+                dir.parameters.push((idx, sets));
+            }
+            Ok(dir)
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn code_item(&self, off: u32) -> Result<CodeItem<'_>> {
+        let r = (|| -> ReadResult<CodeItem<'_>> {
+            let o = off as usize;
+            let registers = u16_at(&self.data, o)?;
+            let ins = u16_at(&self.data, o + 2)?;
+            let outs = u16_at(&self.data, o + 4)?;
+            let tries_size = u16_at(&self.data, o + 6)?;
+            let debug_info_off = u32_at(&self.data, o + 8)?;
+            let insns_size = u32_at(&self.data, o + 12)? as usize;
+            let start = o + 16;
+            let bytes = self
+                .data
+                .get(start..start + insns_size * 2)
+                .ok_or(ReadError { offset: start, kind: DexErrorKind::Truncated })?;
+            let mut tries = Vec::with_capacity(tries_size as usize);
+            if tries_size > 0 {
+                let mut tries_off = start + insns_size * 2;
+                if insns_size % 2 == 1 {
+                    tries_off += 2;
+                }
+                let handlers_off = tries_off + tries_size as usize * 8;
+                for t in 0..tries_size as usize {
+                    let p = tries_off + t * 8;
+                    let start_addr = u32_at(&self.data, p)?;
+                    let count = u16_at(&self.data, p + 4)?;
+                    let handler_off = u16_at(&self.data, p + 6)? as usize;
+                    let mut c = Cursor::new(&self.data, handlers_off + handler_off);
+                    let size = c.sleb128()?;
+                    let mut handlers = Vec::new();
+                    for _ in 0..size.unsigned_abs() {
+                        let type_ = c.uleb128()?;
+                        let addr = c.uleb128()?;
+                        handlers.push(CatchHandler { type_: Some(type_), addr });
+                    }
+                    if size <= 0 {
+                        handlers.push(CatchHandler { type_: None, addr: c.uleb128()? });
+                    }
+                    tries.push(TryBlock { start: start_addr, count, handlers });
+                }
+            }
+            Ok(CodeItem {
+                registers,
+                ins,
+                outs,
+                debug_info_off,
+                insns: insn::Insns { bytes, file_offset: start },
+                tries,
+            })
+        })();
+        r.map_err(|e| self.error(e))
+    }
+}
+
+/// Converts a type descriptor to Java source form (`Lcom/a/B;` -> `com.a.B`, `[I` -> `int[]`).
+pub fn descriptor_to_java(desc: &str) -> Cow<'_, str> {
+    let dims = desc.bytes().take_while(|&b| b == b'[').count();
+    let base = &desc[dims..];
+    let name: Cow<str> = match base.as_bytes().first() {
+        Some(b'V') if base.len() == 1 => "void".into(),
+        Some(b'Z') if base.len() == 1 => "boolean".into(),
+        Some(b'B') if base.len() == 1 => "byte".into(),
+        Some(b'S') if base.len() == 1 => "short".into(),
+        Some(b'C') if base.len() == 1 => "char".into(),
+        Some(b'I') if base.len() == 1 => "int".into(),
+        Some(b'J') if base.len() == 1 => "long".into(),
+        Some(b'F') if base.len() == 1 => "float".into(),
+        Some(b'D') if base.len() == 1 => "double".into(),
+        Some(b'L') if base.ends_with(';') => base[1..base.len() - 1].replace('/', ".").into(),
+        _ => base.into(),
+    };
+    if dims == 0 {
+        name
+    } else {
+        let mut s = name.into_owned();
+        for _ in 0..dims {
+            s.push_str("[]");
+        }
+        s.into()
+    }
+}

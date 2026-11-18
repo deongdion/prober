@@ -1,0 +1,94 @@
+{
+  "name": "jadx-fallback-src",
+  "command": [
+    "java",
+    "-XX:+IgnoreUnrecognizedVMOptions",
+    "-Xms256M",
+    "-XX:MaxRAMPercentage=70.0",
+    "-XX:ParallelGCThreads=3",
+    "-Djdk.util.zip.disableZip64ExtraFieldValidation=true",
+    "--enable-native-access=ALL-UNNAMED",
+    "-classpath",
+    "C:\\Users\\user\\Desktop\\redex-ref\\jadx\\jadx-cli\\build\\install\\jadx\\lib\\*",
+    "jadx.cli.JadxCLI",
+    "-d",
+    "C:\\Users\\user\\Desktop\\redex\\bench\\work\\out-jadx-fallback-src",
+    "-m",
+    "fallback",
+    "-r",
+    "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk"
+  ],
+  "created_unix": 1795001194,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "-m fallback -r C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk",
+    "jadx_commit": "5377e1eafcc7fa5ce81d5f85cd1a2af37ff4422d",
+    "java": "openjdk version \"21.0.12.1\" 2026-08-18 LTS",
+    "tool": "jadx"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 95337.6279,
+      "cpu_ms": 214250.0,
+      "peak_working_set_bytes": 22021136384,
+      "peak_commit_bytes": 41027817472,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 91300.3378,
+      "cpu_ms": 207593.75,
+      "peak_working_set_bytes": 22453846016,
+      "peak_commit_bytes": 43453554688,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 99379.2902,
+      "cpu_ms": 218218.75,
+      "peak_working_set_bytes": 21833588736,
+      "peak_commit_bytes": 40799264768,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 111286.4965,
+      "cpu_ms": 240609.375,
+      "peak_working_set_bytes": 22043844608,
+      "peak_commit_bytes": 42261577728,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 116042.1287,
+      "cpu_ms": 241281.25,
+      "peak_working_set_bytes": 23812702208,
+      "peak_commit_bytes": 41306865664,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 218218.75,
+      "min": 207593.75,
+      "max": 241281.25
+    },
+    "peak_commit_bytes": {
+      "median": 41306865664.0,
+      "min": 40799264768.0,
+      "max": 43453554688.0
+    },
+    "peak_working_set_bytes": {
+      "median": 22043844608.0,
+      "min": 21833588736.0,
+      "max": 23812702208.0
+    },
+    "wall_ms": {
+      "median": 99379.2902,
+      "min": 91300.3378,
+      "max": 116042.1287
+    }
+  }
+}

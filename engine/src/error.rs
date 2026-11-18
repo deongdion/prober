@@ -1,0 +1,51 @@
+use std::path::PathBuf;
+
+/// Engine result type.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Every failure the engine can report. Variants carry data, not prose.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("io error at {path}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("zip error in {path}")]
+    Zip {
+        path: PathBuf,
+        #[source]
+        source: zip::result::ZipError,
+    },
+    #[error("no dex entries in {path}")]
+    NoDex { path: PathBuf },
+    #[error("invalid bundled classpath data at {offset:#x}")]
+    InvalidClasspath { offset: usize },
+    #[error("invalid dex {dex}: {kind:?} at {offset:#x}")]
+    InvalidDex { dex: String, offset: usize, kind: DexErrorKind },
+}
+
+/// Structural problems found while reading a dex file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DexErrorKind {
+    BadMagic,
+    Truncated,
+    BadLeb128,
+    IndexOutOfRange { section: Section, index: u32 },
+    BadPayload,
+    BadEncodedValue,
+}
+
+/// Dex id sections, used in error data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    StringIds,
+    TypeIds,
+    ProtoIds,
+    FieldIds,
+    MethodIds,
+    ClassDefs,
+}
