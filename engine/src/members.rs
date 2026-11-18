@@ -308,7 +308,8 @@ impl MemberNames {
                 Some((raw, read_class(&dexes[di], &types[di], d)?))
             })
             .collect();
-        // Without a mapping or `deobf`, only invalid names are renamed: only their groups
+        // Without a mapping or `deobf`, only invalid names and names that clash within a
+        // class (methods differing only in return type) are renamed: only their groups
         // matter.
         let all = hints.deobf.is_some() || hints.mapping.is_some();
         names.groups = Groups::build(&classes, &names.parents, hints.library, all);
@@ -631,11 +632,24 @@ impl Groups {
         all: bool,
     ) -> Self {
         let mut g = Groups::default();
+        let mut clashing: HashSet<&str> = HashSet::new();
+        if !all {
+            for c in classes.values() {
+                let mut seen = HashSet::new();
+                for m in &c.methods {
+                    if !is_valid_identifier(&m.name)
+                        || !seen.insert((&*m.name, &m.sig[..m.params_len]))
+                    {
+                        clashing.insert(&m.name);
+                    }
+                }
+            }
+        }
         let overridable = |m: &Member| {
             m.flags & (F::STATIC | F::PRIVATE) == 0
                 && &*m.name != "<init>"
                 && &*m.name != "<clinit>"
-                && (all || !is_valid_identifier(&m.name))
+                && (all || clashing.contains(&*m.name))
         };
         // Stable order for deterministic group roots.
         let mut order: Vec<&str> = classes.keys().copied().collect();
