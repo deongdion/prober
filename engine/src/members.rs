@@ -382,6 +382,19 @@ impl MemberNames {
             .unwrap_or(name)
     }
 
+    /// Like [`method`](Self::method); `sig` is computed only for names renamed somewhere.
+    pub fn method_lazy<'a>(
+        &'a self,
+        class: &str,
+        name: &'a str,
+        sig: impl FnOnce() -> String,
+    ) -> &'a str {
+        if !self.renamed_method_names.contains(name) {
+            return name;
+        }
+        self.method(class, name, &sig())
+    }
+
     fn resolve<'a>(
         &'a self,
         table: &'a HashMap<String, Box<str>>,

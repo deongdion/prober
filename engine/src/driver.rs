@@ -41,8 +41,14 @@ pub struct ClassFailure {
 pub struct Timings {
     pub load_ms: f64,
     pub hierarchy_ms: f64,
+    /// Class and member names, generic scopes, display type tables.
+    pub names_ms: f64,
     pub plan_ms: f64,
     pub emit_ms: f64,
+    /// Freeing the pipeline's data after the output is complete.
+    pub teardown_ms: f64,
+    /// Time until the output was complete, before freeing.
+    run_ms: f64,
 }
 
 #[derive(Debug, Default)]
@@ -129,7 +135,11 @@ pub fn decompile_fallback(input: &Path, opts: &Options) -> Result<Report> {
         .num_threads(opts.threads.unwrap_or(0))
         .build()
         .expect("thread pool");
-    pool.install(|| run(input, opts))
+    let t = Instant::now();
+    let mut report = pool.install(|| run(input, opts))?;
+    let t_end = t.elapsed().as_secs_f64() * 1000.0;
+    report.timings.teardown_ms = t_end - report.timings.run_ms;
+    Ok(report)
 }
 
 /// First definition of a class: dex index and class_def index.
@@ -184,10 +194,19 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     }
     report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let clsp = crate::clsp::Classpath::core()?;
     let th = Instant::now();
-    let hierarchy =
-        crate::hierarchy::Hierarchy::build(&dexes, &orig_types, crate::clsp::Classpath::core()?);
-    report.timings.hierarchy_ms = th.elapsed().as_secs_f64() * 1000.0;
+    let first_list: Vec<(&str, usize, u32)> =
+        order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
+    // Member names need neither the hierarchy nor class names: plan them alongside.
+    let ((hierarchy, hierarchy_ms), members) = rayon::join(
+        || {
+            let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp);
+            (h, th.elapsed().as_secs_f64() * 1000.0)
+        },
+        || crate::members::MemberNames::plan(&dexes, &orig_types, &first_list),
+    );
+    report.timings.hierarchy_ms = hierarchy_ms;
 
     let source_names: HashMap<&str, String> = order
         .par_iter()
@@ -206,9 +225,6 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         |c| source_names.get(c).cloned(),
     );
     report.renamed_classes = names.renamed.len() as u64;
-    let first_list: Vec<(&str, usize, u32)> =
-        order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
-    let members = crate::members::MemberNames::plan(&dexes, &orig_types, &first_list);
     // Type parameters of every generic app class, for the scope of nested classes.
     // Type parameters of generic app classes and of the methods enclosing local classes,
     // for the scope of nested declarations.
@@ -250,6 +266,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
 
     // Plan: top-level classes get files with unique case-insensitive paths; inner classes
     // are written inside their outer class, in load order.
+    report.timings.names_ms = th.elapsed().as_secs_f64() * 1000.0 - hierarchy_ms;
     let t1 = Instant::now();
     let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
     let mut planned = Vec::new();
@@ -342,6 +359,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     if let Some(zip) = &opts.zip {
         emit_zip(&prog, &planned, zip, opts.zip_level, &mut report)?;
         report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
         return Ok(report);
     }
     let results: Vec<(Stats, Vec<ClassFailure>)> = planned
@@ -374,6 +392,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         report.failures.extend(f);
     }
     report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(report)
 }
 

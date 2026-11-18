@@ -7,5 +7,13 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-engine = { path = "../engine" }
+engine = { path = "../engine", default-features = false }
 serde_json.workspace = true
+mimalloc = { version = "0.1", default-features = false, optional = true }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"], optional = true }
+
+[features]
+# Both are C libraries; without them the build is pure Rust (system allocator, zlib-rs).
+default = ["fast-alloc", "libdeflate"]
+fast-alloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+libdeflate = ["engine/libdeflate"]

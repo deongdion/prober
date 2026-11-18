@@ -289,11 +289,11 @@ impl ClassNames {
                 let fixed = p.source.get(raw).cloned().or_else(|| fix_class_name(short));
                 let base = fixed.clone().unwrap_or_else(|| short.to_string());
                 // Unique among siblings and different from every enclosing simple name.
-                let enclosing: Vec<String> = outer_disp.split('.').map(str::to_string).collect();
+                let enclosing = |c: &str| outer_disp.split('.').any(|s| s == c);
                 let taken = p.siblings.entry(outer_disp.clone()).or_default();
                 let mut cand = base.clone();
                 let mut n = 1;
-                while taken.contains(&cand) || enclosing.contains(&cand) {
+                while taken.contains(&cand) || enclosing(&cand) {
                     cand = format!("{base}_{n}");
                     n += 1;
                 }
@@ -315,15 +315,15 @@ impl ClassNames {
                     }
                 };
                 let mut full = join(&short_alias);
+                let mut folded = full.to_lowercase();
                 let mut n = 1;
                 // Unique on case-insensitive file systems and never equal to a package name.
-                while p.taken_top.contains(&full.to_lowercase())
-                    || p.packages_folded.contains(&full.to_lowercase())
-                {
+                while p.taken_top.contains(&folded) || p.packages_folded.contains(&folded) {
                     full = join(&format!("{short_alias}_{n}"));
+                    folded = full.to_lowercase();
                     n += 1;
                 }
-                p.taken_top.insert(full.to_lowercase());
+                p.taken_top.insert(folded);
                 if full != raw {
                     self.renamed.insert(raw.into());
                 }

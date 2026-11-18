@@ -17,3 +17,5 @@ toml = "0.8"
 
 [profile.release]
 debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1

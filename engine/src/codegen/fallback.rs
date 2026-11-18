@@ -181,6 +181,16 @@ impl Ctx<'_> {
 
     fn string_lit(&self, out: &mut String, idx: u32) {
         match self.dex.string_bytes(idx) {
+            // Printable ASCII without quotes or backslashes needs no escaping or decoding.
+            Ok(b)
+                if b.iter()
+                    .all(|&c| (0x20..=0x7e).contains(&c) && c != b'"' && c != b'\\') =>
+            {
+                out.push('"');
+                // SAFETY: every byte is printable ASCII.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(b) });
+                out.push('"');
+            }
             Ok(b) => escape_java_string(out, &mutf8::to_utf16(b)),
             Err(_) => {
                 let _ = write!(out, "string@{idx}");
@@ -195,7 +205,11 @@ impl Ctx<'_> {
                 let name = self
                     .members
                     .field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
-                let _ = write!(out, "{}.{}:{}", self.ty(f.class), name, self.ty(f.type_));
+                out.push_str(self.ty(f.class));
+                out.push('.');
+                out.push_str(name);
+                out.push(':');
+                out.push_str(self.ty(f.type_));
             }
             Err(_) => {
                 let _ = write!(out, "field@{idx}");
@@ -217,7 +231,8 @@ impl Ctx<'_> {
                     }
                     out.push_str(self.ty(*t));
                 }
-                let _ = write!(out, "):{}", self.ty(p.return_type));
+                out.push_str("):");
+                out.push_str(self.ty(p.return_type));
             }
             Err(_) => {
                 let _ = write!(out, "proto@{proto}");
@@ -229,10 +244,13 @@ impl Ctx<'_> {
         match self.dex.method(idx) {
             Ok(m) => {
                 let name = self.dex.string(m.name).unwrap_or_default();
-                let desc = crate::members::method_descriptor(self.dex, self.orig_types, idx)
-                    .unwrap_or_default();
-                let name = self.members.method(self.raw_ty(m.class), &name, &desc);
-                let _ = write!(out, "{}.{}", self.ty(m.class), name);
+                let name = self.members.method_lazy(self.raw_ty(m.class), &name, || {
+                    crate::members::method_descriptor(self.dex, self.orig_types, idx)
+                        .unwrap_or_default()
+                });
+                out.push_str(self.ty(m.class));
+                out.push('.');
+                out.push_str(name);
                 self.proto_sig(out, m.proto);
             }
             Err(_) => {
@@ -1053,7 +1071,10 @@ fn write_method(
 
 fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut String) {
     let info = insn.info();
-    let _ = write!(out, "        {:04x}: {}", insn.offset, info.name);
+    out.push_str("        ");
+    push_hex4(out, insn.offset);
+    out.push_str(": ");
+    out.push_str(info.name);
     let mut first = true;
     let mut sep = |out: &mut String| {
         out.push_str(if first { " " } else { ", " });
@@ -1064,7 +1085,11 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
         if count == 0 {
             out.push_str("{}");
         } else {
-            let _ = write!(out, "{{v{start} .. v{}}}", start + count as u32 - 1);
+            out.push_str("{v");
+            push_dec(out, start as u64);
+            out.push_str(" .. v");
+            push_dec(out, (start + count as u32 - 1) as u64);
+            out.push('}');
         }
     } else if matches!(
         info.format,
@@ -1076,13 +1101,15 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "v{r}");
+            out.push('v');
+            push_dec(out, *r as u64);
         }
         out.push('}');
     } else {
         for r in insn.regs() {
             sep(out);
-            let _ = write!(out, "v{r}");
+            out.push('v');
+            push_dec(out, *r as u64);
         }
     }
     use crate::dex::opcode::Format::*;
@@ -1091,23 +1118,30 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
             sep(out);
             // Non-wide literals are 32-bit values.
             let wide = matches!(insn.opcode, 0x16..=0x19);
+            // `{:#x}` of a negative integer prints its two's complement at its width.
+            out.push_str("0x");
             if wide {
-                let _ = write!(out, "{:#x}", insn.literal);
+                push_hex(out, insn.literal as u64);
             } else {
-                let _ = write!(out, "{:#x}", insn.literal as i32);
+                push_hex(out, insn.literal as i32 as u32 as u64);
             }
             if insn.literal < 0 || insn.literal > 9 {
-                let _ = write!(out, " /* {} */", insn.literal);
+                out.push_str(" /* ");
+                if insn.literal < 0 {
+                    out.push('-');
+                }
+                push_dec(out, insn.literal.unsigned_abs());
+                out.push_str(" */");
             }
         }
         F10t | F20t | F30t | F21t | F22t => {
             sep(out);
-            let _ = write!(out, "{:04x}", insn.target_offset());
+            push_hex4(out, insn.target_offset());
         }
         F31t => {
             sep(out);
             let at = insn.target_offset();
-            let _ = write!(out, "{at:04x}");
+            push_hex4(out, at);
             match insns.payload(at) {
                 Ok(Payload::PackedSwitch { first_key, targets }) => {
                     out.push_str(" {");
@@ -1260,4 +1294,84 @@ pub fn inner_class_name(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Opti
 
 fn code_present(m: &EncodedMethod) -> bool {
     m.code_off != 0
+}
+
+/// `v` as at least four lowercase hex digits, like `{:04x}`.
+fn push_hex4(out: &mut String, v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digits = ((32 - v.leading_zeros()).div_ceil(4)).max(4) as usize;
+    let mut buf = [0u8; 8];
+    for (k, b) in buf[..digits].iter_mut().enumerate() {
+        *b = HEX[((v >> (4 * (digits - 1 - k))) & 0xf) as usize];
+    }
+    // SAFETY: only ASCII hex digits were written.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..digits]) });
+}
+
+/// `v` in lowercase hex without padding, like `{:x}`.
+fn push_hex(out: &mut String, v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digits = ((64 - v.leading_zeros()).div_ceil(4)).max(1) as usize;
+    let mut buf = [0u8; 16];
+    for (k, b) in buf[..digits].iter_mut().enumerate() {
+        *b = HEX[((v >> (4 * (digits - 1 - k))) & 0xf) as usize];
+    }
+    // SAFETY: only ASCII hex digits were written.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..digits]) });
+}
+
+/// `v` in decimal, like `{}`.
+fn push_dec(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // SAFETY: only ASCII digits were written.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[cfg(test)]
+mod fast_fmt_tests {
+    #[test]
+    fn matches_std_formatting() {
+        for v in [
+            0u32,
+            1,
+            9,
+            10,
+            0xf,
+            0x10,
+            0xfff,
+            0x1000,
+            0xffff,
+            0x10000,
+            0xabcdef,
+            u32::MAX,
+        ] {
+            let mut s = String::new();
+            super::push_hex4(&mut s, v);
+            assert_eq!(s, format!("{v:04x}"));
+        }
+        for v in [0u64, 1, 0xf, 0x10, 0xabc, 1 << 40, u64::MAX] {
+            let mut s = String::new();
+            super::push_hex(&mut s, v);
+            assert_eq!(s, format!("{v:x}"));
+        }
+        for v in [-1i32, i32::MIN, 5] {
+            let mut s = String::from("0x");
+            super::push_hex(&mut s, v as u32 as u64);
+            assert_eq!(s, format!("{v:#x}"));
+        }
+        for v in [0u64, 7, 10, 99, 100, 65535, 1 << 40, u64::MAX] {
+            let mut s = String::new();
+            super::push_dec(&mut s, v);
+            assert_eq!(s, v.to_string());
+        }
+    }
 }

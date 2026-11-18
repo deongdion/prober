@@ -1,3 +1,24 @@
+// mimalloc: measured -25% wall time on a 160k-class APK versus the system allocator.
+#[cfg(feature = "fast-alloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// `mi_option_purge_delay` in mimalloc 3 (`mimalloc.h`): milliseconds before freed memory
+/// returns to the OS (default 1000 in `src/options.c`; the header comment says 10).
+#[cfg(feature = "fast-alloc")]
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// Return freed memory to the OS at once: keeps the peak working set at the system
+/// allocator's level (measured 505 MB -> 395 MB) for most of the speed.
+fn tune_allocator() {
+    #[cfg(feature = "fast-alloc")]
+    // SAFETY: plain option setters of the global allocator, called before worker threads start.
+    unsafe {
+        debug_assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY), 1000);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+    }
+}
+
 use engine::input::Warning;
 use std::{path::PathBuf, time::Instant};
 
@@ -45,6 +66,7 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    tune_allocator();
     let args = Args::parse();
     let start = Instant::now();
     let opts = engine::driver::Options {
@@ -116,8 +138,10 @@ fn main() -> anyhow::Result<()> {
             "overrides": s.overrides,
             "load_ms": t.load_ms,
             "hierarchy_ms": t.hierarchy_ms,
+            "names_ms": t.names_ms,
             "plan_ms": t.plan_ms,
             "emit_ms": t.emit_ms,
+            "teardown_ms": t.teardown_ms,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json)?)
             .with_context(|| format!("failed to write report {}", path.display()))?;

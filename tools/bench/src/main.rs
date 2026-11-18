@@ -28,7 +28,10 @@ enum Cmd {
     /// Run a command several times and write a JSON result file.
     Run(RunArgs),
     /// Compare two result files metric by metric.
-    Compare { baseline: PathBuf, candidate: PathBuf },
+    Compare {
+        baseline: PathBuf,
+        candidate: PathBuf,
+    },
 }
 
 #[derive(Parser)]
@@ -104,7 +107,10 @@ struct ResultFile {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Run(args) => run(args),
-        Cmd::Compare { baseline, candidate } => compare(&baseline, &candidate),
+        Cmd::Compare {
+            baseline,
+            candidate,
+        } => compare(&baseline, &candidate),
     }
 }
 
@@ -113,7 +119,11 @@ fn host() -> Host {
     s.refresh_cpu_all();
     s.refresh_memory();
     Host {
-        cpu: s.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+        cpu: s
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .unwrap_or_default(),
         logical_cpus: s.cpus().len(),
         total_memory_bytes: s.total_memory(),
         os: sysinfo::System::long_os_version().unwrap_or_default(),
@@ -129,7 +139,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 fs::remove_dir_all(dir).with_context(|| format!("clean {}", dir.display()))?;
             }
         }
-        let tag = if i < args.warmup { format!("warmup{i}") } else { format!("run{}", i - args.warmup) };
+        let tag = if i < args.warmup {
+            format!("warmup{i}")
+        } else {
+            format!("run{}", i - args.warmup)
+        };
         let stdout = fs::File::create(args.log_dir.join(format!("{tag}.out.log")))?;
         let stderr = fs::File::create(args.log_dir.join(format!("{tag}.err.log")))?;
         let mut cmd = Command::new(&args.command[0]);
@@ -153,14 +167,19 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
     if runs.iter().any(|r| r.exit_code != 0) {
-        eprintln!("[{}] warning: non-zero exit code in measured runs", args.name);
+        eprintln!(
+            "[{}] warning: non-zero exit code in measured runs",
+            args.name
+        );
     }
 
     let mut summary = BTreeMap::new();
     let metrics: [(&str, fn(&RunSample) -> f64); 4] = [
         ("wall_ms", |r| r.wall_ms),
         ("cpu_ms", |r| r.cpu_ms),
-        ("peak_working_set_bytes", |r| r.peak_working_set_bytes as f64),
+        ("peak_working_set_bytes", |r| {
+            r.peak_working_set_bytes as f64
+        }),
         ("peak_commit_bytes", |r| r.peak_commit_bytes as f64),
     ];
     for (key, f) in metrics {
@@ -195,21 +214,36 @@ fn stat(mut v: Vec<f64>) -> Stat {
     } else {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
     };
-    Stat { median, min: v.first().copied().unwrap_or(0.0), max: v.last().copied().unwrap_or(0.0) }
+    Stat {
+        median,
+        min: v.first().copied().unwrap_or(0.0),
+        max: v.last().copied().unwrap_or(0.0),
+    }
 }
 
 fn compare(baseline: &PathBuf, candidate: &PathBuf) -> anyhow::Result<()> {
     let read = |p: &PathBuf| -> anyhow::Result<ResultFile> {
-        Ok(serde_json::from_str(&fs::read_to_string(p).with_context(|| p.display().to_string())?)?)
+        Ok(serde_json::from_str(
+            &fs::read_to_string(p).with_context(|| p.display().to_string())?,
+        )?)
     };
     let (a, b) = (read(baseline)?, read(candidate)?);
     if a.host.cpu != b.host.cpu || a.host.total_memory_bytes != b.host.total_memory_bytes {
         bail!("host mismatch: results were measured on different machines");
     }
-    println!("{:<26} {:>14} {:>14} {:>9}  verdict", "metric", a.name, b.name, "change");
+    println!(
+        "{:<26} {:>14} {:>14} {:>9}  verdict",
+        "metric", a.name, b.name, "change"
+    );
     for (key, sa) in &a.summary {
-        let Some(sb) = b.summary.get(key) else { continue };
-        let change = if sa.median == 0.0 { 0.0 } else { (sb.median - sa.median) / sa.median * 100.0 };
+        let Some(sb) = b.summary.get(key) else {
+            continue;
+        };
+        let change = if sa.median == 0.0 {
+            0.0
+        } else {
+            (sb.median - sa.median) / sa.median * 100.0
+        };
         // A difference inside both runs' min..max spread is treated as noise.
         let overlap = sb.min <= sa.max && sa.min <= sb.max;
         let verdict = if overlap {
@@ -219,7 +253,10 @@ fn compare(baseline: &PathBuf, candidate: &PathBuf) -> anyhow::Result<()> {
         } else {
             "worse"
         };
-        println!("{key:<26} {:>14.0} {:>14.0} {:>8.1}%  {verdict}", sa.median, sb.median, change);
+        println!(
+            "{key:<26} {:>14.0} {:>14.0} {:>8.1}%  {verdict}",
+            sa.median, sb.median, change
+        );
     }
     Ok(())
 }

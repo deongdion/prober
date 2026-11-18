@@ -93,12 +93,20 @@ pub fn measure(mut cmd: Command, start: Instant) -> anyhow::Result<RunSample> {
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     let tv = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
     // ru_maxrss: kilobytes on Linux, bytes on macOS.
-    let maxrss = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    let maxrss = if cfg!(target_os = "macos") {
+        usage.ru_maxrss as u64
+    } else {
+        usage.ru_maxrss as u64 * 1024
+    };
     Ok(RunSample {
         wall_ms,
         cpu_ms: tv(usage.ru_utime) + tv(usage.ru_stime),
         peak_working_set_bytes: maxrss,
         peak_commit_bytes: 0,
-        exit_code: if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 },
+        exit_code: if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        },
     })
 }

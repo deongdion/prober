@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-13, windows-latest, ubuntu-latest]
+        features: [default, pure-rust]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test (default features, includes C libraries)
+        if: matrix.features == 'default'
+        run: |
+          cargo build --release --workspace
+          cargo test --release --workspace
+      - name: Build and test (pure Rust)
+        if: matrix.features == 'pure-rust'
+        run: |
+          cargo build --release --workspace --no-default-features
+          cargo test --release --workspace --no-default-features

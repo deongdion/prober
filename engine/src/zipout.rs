@@ -24,15 +24,12 @@ pub struct Entry {
 /// Deflates `bytes` at `level` (0-9); keeps them stored if that is not smaller.
 pub fn entry(name: String, bytes: &[u8], level: u32) -> Entry {
     let crc = crc32fast::hash(bytes);
-    let mut enc = flate2::write::DeflateEncoder::new(
-        Vec::with_capacity(bytes.len() / 4 + 64),
-        flate2::Compression::new(level),
-    );
-    let deflated = enc
-        .write_all(bytes)
-        .and_then(|_| enc.finish())
-        .ok()
-        .filter(|d| d.len() < bytes.len());
+    let deflated = if level == 0 {
+        None
+    } else {
+        deflate(bytes, level)
+    }
+    .filter(|d| d.len() < bytes.len());
     match deflated {
         Some(data) => Entry {
             name,
@@ -49,6 +46,37 @@ pub fn entry(name: String, bytes: &[u8], level: u32) -> Entry {
             size: bytes.len() as u64,
         },
     }
+}
+
+/// Raw deflate of a whole buffer with zlib-rs (pure Rust).
+#[cfg(not(feature = "libdeflate"))]
+fn deflate(bytes: &[u8], level: u32) -> Option<Vec<u8>> {
+    let mut enc = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(bytes.len() / 4 + 64),
+        flate2::Compression::new(level),
+    );
+    enc.write_all(bytes).and_then(|_| enc.finish()).ok()
+}
+
+/// Raw deflate of a whole buffer with libdeflate, one compressor per thread and level.
+#[cfg(feature = "libdeflate")]
+fn deflate(bytes: &[u8], level: u32) -> Option<Vec<u8>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static COMPRESSOR: RefCell<Option<(u32, libdeflater::Compressor, Vec<u8>)>> = const { RefCell::new(None) };
+    }
+    COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(l, _, _)| *l != level) {
+            let lvl = libdeflater::CompressionLvl::new(level as i32).ok()?;
+            *slot = Some((level, libdeflater::Compressor::new(lvl), Vec::new()));
+        }
+        let (_, comp, scratch) = slot.as_mut()?;
+        // Worst-case sized scratch is reused; only the exact result is kept.
+        scratch.resize(comp.deflate_compress_bound(bytes.len()), 0);
+        let n = comp.deflate_compress(bytes, scratch).ok()?;
+        Some(scratch[..n].to_vec())
+    })
 }
 
 pub struct ZipOut {
