@@ -1,0 +1,129 @@
+{
+  "name": "small-fallback",
+  "command": [
+    "java",
+    "-XX:+IgnoreUnrecognizedVMOptions",
+    "-Xms256M",
+    "-XX:MaxRAMPercentage=70.0",
+    "-XX:ParallelGCThreads=3",
+    "-Djdk.util.zip.disableZip64ExtraFieldValidation=true",
+    "--enable-native-access=ALL-UNNAMED",
+    "-classpath",
+    "C:\\Users\\user\\Desktop\\redex-ref\\jadx\\jadx-cli\\build\\install\\jadx\\lib\\*",
+    "jadx.cli.JadxCLI",
+    "-d",
+    "C:\\Users\\user\\Desktop\\redex\\bench\\work\\out-small-fallback",
+    "-m",
+    "fallback",
+    "-r",
+    "C:/Users/user/Desktop/redex/testapp/out/all.apk"
+  ],
+  "created_unix": 1795012346,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "-m fallback -r C:/Users/user/Desktop/redex/testapp/out/all.apk",
+    "jadx_commit": "5377e1eafcc7fa5ce81d5f85cd1a2af37ff4422d",
+    "java": "openjdk version \"21.0.12.1\" 2026-08-18 LTS",
+    "tool": "jadx"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 1561.0266,
+      "cpu_ms": 3234.375,
+      "peak_working_set_bytes": 215166976,
+      "peak_commit_bytes": 406593536,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1576.6274,
+      "cpu_ms": 3562.5,
+      "peak_working_set_bytes": 226910208,
+      "peak_commit_bytes": 418283520,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1549.0745000000002,
+      "cpu_ms": 3593.75,
+      "peak_working_set_bytes": 228728832,
+      "peak_commit_bytes": 420315136,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1570.6336,
+      "cpu_ms": 3234.375,
+      "peak_working_set_bytes": 225554432,
+      "peak_commit_bytes": 416444416,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1575.6782999999998,
+      "cpu_ms": 3250.0,
+      "peak_working_set_bytes": 216784896,
+      "peak_commit_bytes": 408301568,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1536.9516999999998,
+      "cpu_ms": 3312.5,
+      "peak_working_set_bytes": 224403456,
+      "peak_commit_bytes": 416309248,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1566.1807,
+      "cpu_ms": 3593.75,
+      "peak_working_set_bytes": 219918336,
+      "peak_commit_bytes": 410689536,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1524.8311999999999,
+      "cpu_ms": 3296.875,
+      "peak_working_set_bytes": 213860352,
+      "peak_commit_bytes": 404742144,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1595.0711,
+      "cpu_ms": 3562.5,
+      "peak_working_set_bytes": 217329664,
+      "peak_commit_bytes": 407646208,
+      "exit_code": 3
+    },
+    {
+      "wall_ms": 1611.9126,
+      "cpu_ms": 3625.0,
+      "peak_working_set_bytes": 213786624,
+      "peak_commit_bytes": 404639744,
+      "exit_code": 3
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 3437.5,
+      "min": 3234.375,
+      "max": 3625.0
+    },
+    "peak_commit_bytes": {
+      "median": 409495552.0,
+      "min": 404639744.0,
+      "max": 420315136.0
+    },
+    "peak_working_set_bytes": {
+      "median": 218624000.0,
+      "min": 213786624.0,
+      "max": 228728832.0
+    },
+    "wall_ms": {
+      "median": 1568.40715,
+      "min": 1524.8311999999999,
+      "max": 1611.9126
+    }
+  }
+}

@@ -23,6 +23,8 @@ pub enum Error {
     NoDex { path: PathBuf },
     #[error("invalid bundled classpath data at {offset:#x}")]
     InvalidClasspath { offset: usize },
+    #[error("invalid class file: {kind:?}")]
+    InvalidClassFile { kind: crate::jvm::ClassErrorKind },
     #[error("invalid dex {dex}: {kind:?} at {offset:#x}")]
     InvalidDex {
         dex: String,

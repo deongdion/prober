@@ -1,0 +1,96 @@
+{
+  "name": "large-fallback-xmx16g",
+  "command": [
+    "java",
+    "-XX:+IgnoreUnrecognizedVMOptions",
+    "-Xms256M",
+    "-XX:MaxRAMPercentage=70.0",
+    "-Xmx16g",
+    "-XX:ParallelGCThreads=3",
+    "-Djdk.util.zip.disableZip64ExtraFieldValidation=true",
+    "--enable-native-access=ALL-UNNAMED",
+    "-XX:ErrorFile=C:\\Users\\user\\Desktop\\redex\\bench\\work\\logshs_err_%p.log",
+    "-classpath",
+    "C:\\Users\\user\\Desktop\\redex-ref\\jadx\\jadx-cli\\build\\install\\jadx\\lib\\*",
+    "jadx.cli.JadxCLI",
+    "-d",
+    "C:\\Users\\user\\Desktop\\redex\\bench\\work\\out-large-fallback-xmx16g",
+    "-m",
+    "fallback",
+    "-r",
+    "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk"
+  ],
+  "created_unix": 1795012291,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "-Xmx16g -m fallback -r <large apk> (wrapper opts + -Xmx16g because system commit headroom ~22 GB)",
+    "jadx_commit": "5377e1eafcc7fa5ce81d5f85cd1a2af37ff4422d",
+    "java": "openjdk version 21.0.12.1",
+    "tool": "jadx"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 90280.004,
+      "cpu_ms": 221062.5,
+      "peak_working_set_bytes": 13962952704,
+      "peak_commit_bytes": 16743628800,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 89456.0613,
+      "cpu_ms": 219859.375,
+      "peak_working_set_bytes": 13460045824,
+      "peak_commit_bytes": 16845725696,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 92536.0177,
+      "cpu_ms": 227640.625,
+      "peak_working_set_bytes": 13532942336,
+      "peak_commit_bytes": 16780992512,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 90129.581,
+      "cpu_ms": 224140.625,
+      "peak_working_set_bytes": 13939220480,
+      "peak_commit_bytes": 16760889344,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 89968.484,
+      "cpu_ms": 218843.75,
+      "peak_working_set_bytes": 13282811904,
+      "peak_commit_bytes": 16848900096,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 221062.5,
+      "min": 218843.75,
+      "max": 227640.625
+    },
+    "peak_commit_bytes": {
+      "median": 16780992512.0,
+      "min": 16743628800.0,
+      "max": 16848900096.0
+    },
+    "peak_working_set_bytes": {
+      "median": 13532942336.0,
+      "min": 13282811904.0,
+      "max": 13962952704.0
+    },
+    "wall_ms": {
+      "median": 90129.581,
+      "min": 89456.0613,
+      "max": 92536.0177
+    }
+  }
+}

@@ -63,17 +63,17 @@ JAVA_ASSERTS = {
         "public java.util.List<java.lang.String>[] genericArray;",
         "public V[] typeVarArray;",
         "public java.util.Map<java.lang.String, java.util.Map<K, java.util.List<? extends V>>> nested;",
-        "public static <T extends java.lang.Comparable<? super T>> T max(java.util.Collection<? extends T> v4) {",
-        "public <R, E extends java.lang.Exception> R map(java.util.function.Function<? super V, ? extends R> v2, V v3) throws E {",
+        "public static <T extends java.lang.Comparable<? super T>> T max(java.util.Collection<? extends T> items /* v4 */) {",
+        "public <R, E extends java.lang.Exception> R map(java.util.function.Function<? super V, ? extends R> f /* v2 */, V v /* v3 */) throws E {",
         "public t.gen.Generics<K, V>.Node<V> newNode() {",
-        "public static <T> T[] same(T[] v0) {",
-        "public static <T extends java.lang.Object & java.lang.Comparable<? super T>> void objectBound(java.util.List<? super T> v0) {",
+        "public static <T> T[] same(T[] in /* v0 */) {",
+        "public static <T extends java.lang.Object & java.lang.Comparable<? super T>> void objectBound(java.util.List<? super T> sink /* v0 */) {",
     ],
     "t.gen.Generics$Node": ["public class Node<T extends V> {", "public T item;", "public t.gen.Generics<K, V>.Node<T> next;"],
     "t.gen.Generics$1Box": ["class Box implements java.util.function.Supplier<S> {", "public S held;", "public S get() {"],
     "t.gen.Generics$1": ["class AnonymousClass1 implements java.util.function.Supplier<java.util.Map<K, M>> {", "public java.util.Map<K, M> get() {"],
     "t.gen.Generics$Holder$Deep": ["public class Deep {", "public T value;"],
-    "t.gen.Generics$Pair": ["public static class Pair<A, B> {", "public Pair(A v1, B v2) {"],
+    "t.gen.Generics$Pair": ["public static class Pair<A, B> {", "public Pair(A first /* v1 */, B second /* v2 */) {"],
     "t.ann.Annotations": ["public void throwsMany() throws java.io.IOException, java.lang.InterruptedException, java.lang.IllegalStateException {"],
     "t.nest.Nesting$StaticNested$Deeper$Deepest": ["public static class Deepest {"],
     "t.nest.Nesting$Inner$InnerInner": ["public class InnerInner {"],
@@ -219,12 +219,22 @@ apk(
         ("lib/classes.dex", names),
         ("classes.dex", code),
     ],
-    {**LOAD, "dexes": ["classes.dex"], "note": "only root classes<N>.dex entries are app code"},
+    {
+        **LOAD,
+        "dexes": ["classes.dex", "assets/hidden.dex", "Classes2.dex", "classes1.dex", "lib/classes.dex"],
+        "warn": ["extra_dex"] * 4,
+        "note": "root classes<N>.dex first; other dex entries follow, reported as not loaded by Android",
+    },
 )
 apk(
     "traversal.apk",
     [("../../evil/classes2.dex", names), ("classes.dex", code)],
-    {**LOAD, "dexes": ["classes.dex"], "note": "path traversal entry is ignored, nothing written outside output"},
+    {
+        **LOAD,
+        "dexes": ["classes.dex", "../../evil/classes2.dex"],
+        "warn": ["extra_dex"],
+        "note": "path traversal entry is read as extra code; nothing is written outside the output",
+    },
     ref=[187, 1310, 750],
 )
 apk("no-dex.apk", [("AndroidManifest.xml", b"\x03\x00\x08\x00"), ("res/a.txt", b"x")], {"expect": "error", "kind": "no_dex"}, ref=[1534])
@@ -273,5 +283,169 @@ for cut in (0x70, len(code) // 2, len(code) - 1):
 d = bytearray(code)
 d[60:64] = struct.pack("<I", 0x7FFFFFF0)
 raw("string-ids-oob.dex", fix_header(d), {"expect": "error", "kind": "truncated"}, ref=[1342, 2424])
+
+# Resources: decoded manifest, binary XML and values; renamed files of a shrunk APK.
+def merged(apk_bytes, extra):
+    """The entries of an APK plus `extra` (name, data) pairs."""
+    import io
+    with zipfile.ZipFile(io.BytesIO(apk_bytes)) as z:
+        return [(n, z.read(n)) for n in z.namelist()] + extra
+
+
+RES_FILES = {
+    "resources/AndroidManifest.xml": [
+        'package="t.res"',
+        'android:versionCode="7"',
+        'android:versionName="1.2 &amp; &quot;beta&quot;"',
+        'android:label="@string/app_name"',
+        'android:screenOrientation="portrait"',
+        'android:configChanges="orientation|keyboardHidden"',
+        'android:allowBackup="false"',
+        '<action',
+    ],
+    "resources/res/values/strings.xml": [
+        '<string name="app_name">Res Test</string>',
+        r'<string name="quote">It\'s a \"test\" &amp; more</string>',
+        '<string name="styled">Hello <b>bold</b> and <i>italic</i></string>',
+        r'<string name="at">\@not_a_ref</string>',
+        '<string name="unicode">한글 ✓</string>',
+    ],
+    "resources/res/values-ko/strings.xml": ['<string name="app_name">리소스 테스트</string>'],
+    "resources/res/values/plurals.xml": ['<item quantity="one">%d item</item>', '<item quantity="other">%d items</item>'],
+    "resources/res/values/arrays.xml": ['<string-array name="names">', '<item>alpha</item>', '<integer-array name="nums">', '<item>-2</item>'],
+    "resources/res/values/colors.xml": ['<color name="accent">#ff336699</color>'],
+    "resources/res/values-night-v29/colors.xml": ['<color name="accent">#ff112233</color>'],
+    "resources/res/values/dimens.xml": ['<dimen name="pad">16dp</dimen>', '<dimen name="half">0.5sp</dimen>'],
+    "resources/res/values/fractions.xml": ['<fraction name="part">50%</fraction>'],
+    "resources/res/values/bools.xml": ['<bool name="flag">true</bool>'],
+    "resources/res/values/integers.xml": ['<integer name="count">42</integer>'],
+    "resources/res/values/ids.xml": ['<item type="id" name="marker" />', '<item type="id" name="title" />'],
+    "resources/res/values/attrs.xml": ['<attr name="mode">', '<enum name="two" value="2" />', '<attr name="sides">', '<flag name="bottom" value="0x00000002" />'],
+    "resources/res/values/styles.xml": ['<style name="Theme.Test" parent="@style/Base">', '<item name="android:windowNoTitle">true</item>', '<item name="android:colorAccent">@color/accent</item>'],
+    "resources/res/layout/main.xml": [
+        'android:orientation="vertical"',
+        'android:gravity="top|left"',
+        'android:padding="@dimen/pad"',
+        'app:mode="two"',
+        'app:sides="bottom|top"',
+        'android:id="@id/title"',
+        'android:textColor="?android:attr/textColorPrimary"',
+    ],
+    "resources/res/layout-land/main.xml": ['<FrameLayout'],
+    "resources/res/drawable/shape.xml": ['android:shape="oval"', 'android:color="@color/accent"'],
+    "resources/assets/readme.txt": ["plain asset"],
+    "resources/res/raw/data.bin": [],
+}
+apk("res.apk", merged(read("res.apk"), [("classes.dex", code)]), {**LOAD, "dexes": ["classes.dex"], "files": RES_FILES})
+apk("res-short.apk", merged(read("res-short.apk"), [("classes.dex", code)]), {**LOAD, "dexes": ["classes.dex"], "files": RES_FILES})
+
+# Split APK bundles: the base APK holds code and resources; config splits follow it.
+import io
+def zip_bytes(entries):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in entries:
+            z.writestr(zipfile.ZipInfo(n, date_time=(2020, 1, 1, 0, 0, 0)), d)
+    return b.getvalue()
+base = zip_bytes(merged(read("res.apk"), [("classes.dex", code)]))
+split = zip_bytes([("AndroidManifest.xml", b"\x03\x00\x08\x00"), ("classes.dex", names)])
+for ext in ("apks", "xapk"):
+    apk(
+        f"bundle.{ext}",
+        [("split_config.xxhdpi.apk", split), ("base.apk", base), ("manifest.json", b"{}")],
+        {**LOAD, "dexes": ["base.apk!classes.dex", "split_config.xxhdpi.apk!classes.dex"],
+         "files": {"resources/AndroidManifest.xml": ['package="t.res"']}},
+        ref=[1478],
+    )
+
+# Dex container (version 041): every section is loaded, in file order.
+big = read("big/classes.dex")
+second = struct.unpack_from("<I", big, 32)[0]
+raw("container-v41.dex", big, {**LOAD, "container": True, "dexes": ["container-v41.dex", f"container-v41.dex@{second:#x}"]})
+apk("container-v41.apk", [("classes.dex", big)], {**LOAD, "container": True, "dexes": ["classes.dex", f"classes.dex@{second:#x}"]})
+
+# Names: a ProGuard mapping, generated aliases (--deobf), Kotlin metadata.
+obf = read("obf/classes.dex")
+(out / "obf-mapping.txt").write_bytes(read("obf-mapping.txt"))
+apk("obf.apk", [("classes.dex", obf)], {**LOAD, "dexes": ["classes.dex"]})
+cases.append({
+    "name": "obf.apk --mappings-path", "input": "obf.apk", "ref": None, **LOAD, "dexes": ["classes.dex"],
+    "args": ["--mappings-path", "{OUT}/obf-mapping.txt"],
+    "files": {"sources/t/code/Control.java": [
+        "/* renamed from: d */",
+        "public class Control {",
+        "static final enum Color {",
+        "public static final t.code.Control.Color RED;",
+        "public static double arithmetic(int v5, long v6, float v8, double v9) {",
+        # Source file and lines from the mapping, as R8 retrace resolves them.
+        "/* source file: Control.java */",
+        "// line 120",
+    ]},
+    "absent": ["sources/defpackage"],
+})
+cases.append({
+    "name": "obf.apk --deobf", "input": "obf.apk", "ref": None, **LOAD, "dexes": ["classes.dex"],
+    "args": ["--deobf"],
+    "files": {"sources/defpackage/C0009d.java": [
+        "/* renamed from: d */",
+        "public class C0009d {",
+        "static final enum C0010a {",
+        "public static final defpackage.C0009d.C0010a f47a;",
+    ]},
+})
+apk("kotlin.apk", [("classes.dex", read("kotlin.dex"))], {
+    **LOAD, "dexes": ["classes.dex"],
+    "files": {"sources/x/User.java": [
+        "/* renamed from: a.b */",
+        "public final class User {",
+        "private final java.lang.String name;",
+        "private final int age;",
+        "private final int c;",
+        "0005: iput v2, v0, x.User.age:int",
+    ]},
+})
+cases.append({
+    "name": "kotlin.apk --no-kotlin-names", "input": "kotlin.apk", "ref": None, **LOAD, "dexes": ["classes.dex"],
+    "args": ["--no-kotlin-names"],
+    "files": {"sources/a/b.java": ["public final class b {", "private final java.lang.String a;"]},
+})
+
+# Output selection: one class, a package pattern, a name that matches nothing (exit 3).
+J26 = {**LOAD, "dexes": ["classes.dex"]}
+cases.append({"name": "--class one", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["--class", "t.code.Control"], "only": ["t.code.Control"]})
+cases.append({"name": "--class package", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["--class", "t.over.**"], "only": ["t.over.a.Base", "t.over.a.SamePackage", "t.over.b.Derived"]})
+cases.append({"name": "--class missing", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["--class", "t.none.Missing"], "only": [], "exit": 3, "unmatched": ["t.none.Missing"]})
+
+# Debug info: parameter and local names, source lines; and without it.
+cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["-m", "simple"], "skip_bodies": True,
+              "files": {"sources/t/code/Control.java": [
+                  "public static java.lang.String tryCatch(java.util.List<java.lang.String> items /* v4 */) {",
+                  "// local v1: java.lang.StringBuilder sb",
+                  "v1 = new java.lang.StringBuilder();",
+                  "// catch java.lang.IndexOutOfBoundsException",
+                  "switch (v1) { case 0: goto L000e; case 1: goto L000b; case 2: goto L0008; case 3: goto L0005; }",
+                  "// line 96",
+              ]}})
+cases.append({"name": "--no-debug-info", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["--no-debug-info"],
+              "files": {"sources/t/code/Control.java": [
+                  "public static java.lang.String tryCatch(java.util.List<java.lang.String> v4) {",
+                  "!// line 96",
+                  "!// local v1: java.lang.StringBuilder sb",
+              ]}})
+
+# Java class files (a jar): rendered from bytecode.
+jar_entries = sorted((p.relative_to(work / "classes").as_posix(), p.read_bytes()) for p in (work / "classes").rglob("*.class"))
+apk(
+    "classes.jar",
+    jar_entries,
+    {**LOAD, "dexes": [], "jvm": True, "files": {
+        "sources/t/gen/Generics.java": ["package t.gen;"],
+    }},
+)
 
 (out / "cases.json").write_text(json.dumps(cases, indent=1), encoding="utf-8")

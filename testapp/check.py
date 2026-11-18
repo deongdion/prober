@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import io
 import zipfile
 from pathlib import Path
 
@@ -59,13 +60,16 @@ def dexdump(path):
     text = subprocess.run([DEXDUMP, "-d", "-i", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     classes = {}
     cls = meth = None
+    opened = -1  # section of a dex container (version 041), in dexdump's order
     in_catches = False
     section = "field"
     rng = (0, 0)
     for line in text.splitlines():
+        if line.startswith("Opened "):
+            opened += 1
         m = re.match(r"  Class descriptor  : '(.*)'", line)
         if m:
-            cls = {"methods": [], "fields": 0}
+            cls = {"methods": [], "fields": 0, "section": opened}
             classes[desc_to_java(m.group(1))] = cls
             meth = None
             continue
@@ -208,18 +212,30 @@ def dex_entries(path):
     """(name, bytes) of the dex files a case loads, in its expected order."""
     if path.suffix == ".dex":
         return [(path.name, path.read_bytes())]
+    out = []
+
+    def walk(z, prefix):
+        for n in z.namelist():
+            data = z.read(n)
+            if data[:2] == b"PK":
+                walk(zipfile.ZipFile(io.BytesIO(data)), f"{prefix}{n}!")
+            else:
+                out.append((prefix + n, data))
+
     with zipfile.ZipFile(path) as z:
-        return [(n, z.read(n)) for n in z.namelist()]
+        walk(z, "")
+    return out
 
 
 def check_case(case, failures):
-    name = case["input"]
-    src = OUT / name
+    name = case.get("name", case["input"])
+    src = OUT / case["input"]
+    extra = [a.replace("{OUT}", str(OUT)) for a in case.get("args", [])]
     dst = Path(tempfile.mkdtemp(prefix="redex-check-"))
     report_path = dst / "report.json"
     try:
         try:
-            p = subprocess.run([CLI, str(src), "-d", str(dst / "o"), "--report", str(report_path), "--index", str(dst / "index.jsonl")],
+            p = subprocess.run([CLI, str(src), "-d", str(dst / "o"), "--report", str(report_path), "--index", str(dst / "index.jsonl"), *extra],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         except subprocess.TimeoutExpired:
             failures.append(f"{name}: timed out")
@@ -240,17 +256,21 @@ def check_case(case, failures):
             if p.returncode == 0 and not (report and (report["warnings"] or report["failed_classes"])):
                 failures.append(f"{name}: damaged input loaded without any warning or failure")
             return
-        if p.returncode != 0 or report is None:
+        want_exit = case.get("exit", 0)
+        if p.returncode != want_exit:
+            failures.append(f"{name}: exit {p.returncode}, expected {want_exit}: {err.strip()[:200]}")
+            return
+        if report is None:
             failures.append(f"{name}: expected load, got exit {p.returncode}: {err.strip()[:200]}")
             return
         # --zip must hold exactly the files of the directory output, byte for byte.
         zp = dst / "out.zip"
-        z = subprocess.run([CLI, str(src), "--zip", str(zp), "--zip-level", "6"], capture_output=True, text=True,
+        z = subprocess.run([CLI, str(src), "--zip", str(zp), "--zip-level", "6", *extra], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=120)
-        if z.returncode != 0:
+        if z.returncode != want_exit:
             failures.append(f"{name}: --zip failed: {(z.stderr + z.stdout).strip()[:200]}")
         else:
-            src_root = dst / "o" / "sources"
+            src_root = dst / "o"
             on_disk = {f.relative_to(src_root).as_posix(): f.read_bytes() for f in src_root.rglob("*") if f.is_file()}
             with zipfile.ZipFile(zp) as zf:
                 bad = zf.testzip()
@@ -267,6 +287,27 @@ def check_case(case, failures):
             failures.append(f"{name}: warnings {got_warn} != {sorted(case.get('warn', []))}")
         if report["failed_classes"] or report["method_decode_errors"]:
             failures.append(f"{name}: {report['failed_classes']} failed classes, {report['method_decode_errors']} undecodable bodies")
+        # Output files (relative to the output directory) must contain these lines; a line
+        # starting with "!" must not appear.
+        for rel, lines in case.get("files", {}).items():
+            f = dst / "o" / rel
+            if not f.is_file():
+                failures.append(f"{name}: missing output file {rel}")
+                continue
+            text = {l.strip() for l in f.read_text(encoding="utf-8", errors="replace").split(chr(10))}
+            # An XML attribute line may end its element: `a="b">` or `a="b"/>`.
+            text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
+            for want_line in lines:
+                if want_line.startswith("!"):
+                    if want_line[1:] in text:
+                        failures.append(f"{name}: {rel}: unexpected line: {want_line[1:]}")
+                elif want_line not in text:
+                    failures.append(f"{name}: {rel}: missing line: {want_line}")
+        for rel in case.get("absent", []):
+            if (dst / "o" / rel).exists():
+                failures.append(f"{name}: unexpected output file {rel}")
+        if case.get("jvm"):
+            return
 
         # Ground truth: first definition of each class in load order.
         truth = {}
@@ -274,8 +315,16 @@ def check_case(case, failures):
         entries = dict(dex_entries(src))
         tmp = dst / "dex"
         tmp.mkdir()
-        for dn in case["dexes"]:
-            f = tmp / dn
+        if case.get("container"):
+            # A dex container: sections are listed by dexdump in file order.
+            f = tmp / "container.dex"
+            f.write_bytes(entries[case["dexes"][0]])
+            for raw, c in dexdump(f).items():
+                if raw not in truth:
+                    truth[raw] = c
+                    origin[raw] = case["dexes"][c["section"]]
+        for dn in ([] if case.get("container") else case["dexes"]):
+            f = tmp / dn.replace("/", "_").replace("..", "_")
             # Variants whose header dexdump rejects are checked against their source dex.
             f.write_bytes((OUT / ".work" / case["truth"]).read_bytes() if "truth" in case else entries[dn])
             for raw, c in dexdump(f).items():
@@ -294,6 +343,12 @@ def check_case(case, failures):
                 failures.append(f"{name}: {c['raw']} has renamed-from {g['renamed_from']}")
             if g["loaded_from"] != c["dex"]:
                 failures.append(f"{name}: {c['raw']} loaded-from comment {g['loaded_from']}, index says {c['dex']}")
+        if "unmatched" in case and report["unmatched_classes"] != case["unmatched"]:
+            failures.append(f"{name}: unmatched classes {report['unmatched_classes']} != {case['unmatched']}")
+        if "only" in case:
+            # A class filter: only these top-level classes and their nested classes.
+            keep = lambda r: any(r == o or r.startswith(o + "$") for o in case["only"])
+            truth = {r: c for r, c in truth.items() if keep(r)}
         missing = sorted(set(truth) - set(got))
         extra = sorted(set(got) - set(truth))
         if missing:
@@ -306,6 +361,8 @@ def check_case(case, failures):
                 continue
             if have["loaded_from"] != origin[raw]:
                 failures.append(f"{name}: {raw} loaded from {have['loaded_from']}, expected {origin[raw]}")
+            if case.get("skip_bodies"):
+                continue
             want_bodies = [m["code"] for m in want["methods"] if m["code"] is not None]
             if len(want_bodies) != len(have["bodies"]):
                 failures.append(f"{name}: {raw}: {len(have['bodies'])} method bodies, expected {len(want_bodies)}")
@@ -354,13 +411,13 @@ def main():
     failures = []
     n = 0
     for case in cases:
-        if ONLY and ONLY not in case["input"]:
+        if ONLY and ONLY not in case.get("name", case["input"]):
             continue
         n += 1
         before = len(failures)
         check_case(case, failures)
         status = "ok" if len(failures) == before else "FAIL"
-        print(f"{status:4} {case['input']}")
+        print(f"{status:4} {case.get('name', case['input'])}")
     print()
     for f in failures:
         print("  " + f)

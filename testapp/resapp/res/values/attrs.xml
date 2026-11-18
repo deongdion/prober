@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="mode" format="enum">
+        <enum name="one" value="1" />
+        <enum name="two" value="2" />
+    </attr>
+    <attr name="sides" format="flags">
+        <flag name="top" value="0x1" />
+        <flag name="bottom" value="0x2" />
+    </attr>
+    <declare-styleable name="Box">
+        <attr name="mode" />
+        <attr name="sides" />
+    </declare-styleable>
+    <style name="Base" />
+    <style name="Theme.Test" parent="@style/Base">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:colorAccent">@color/accent</item>
+    </style>
+</resources>

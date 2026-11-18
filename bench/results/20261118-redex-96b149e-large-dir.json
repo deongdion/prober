@@ -1,0 +1,83 @@
+{
+  "name": "large-dir",
+  "command": [
+    "C:/Users/user/Desktop/redex/target/release/cli.exe",
+    "-d",
+    "C:/Users/user/Desktop/redex/bench/work/out-large-dir",
+    "--report",
+    "C:/Users/user/Desktop/redex/bench/work/report-large-dir.json",
+    "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk"
+  ],
+  "created_unix": 1795011231,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "C:/Users/user/Desktop/Direct+-+Chat+With+Friends_455.0.0.10.143_APKPure.apk",
+    "commit": "96b149e",
+    "tool": "redex"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 41796.9387,
+      "cpu_ms": 86281.25,
+      "peak_working_set_bytes": 381775872,
+      "peak_commit_bytes": 661417984,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 42006.5984,
+      "cpu_ms": 89687.5,
+      "peak_working_set_bytes": 376471552,
+      "peak_commit_bytes": 634589184,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 39554.8857,
+      "cpu_ms": 85484.375,
+      "peak_working_set_bytes": 380309504,
+      "peak_commit_bytes": 653508608,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 38569.4947,
+      "cpu_ms": 83765.625,
+      "peak_working_set_bytes": 378683392,
+      "peak_commit_bytes": 656416768,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 38232.866,
+      "cpu_ms": 84234.375,
+      "peak_working_set_bytes": 381767680,
+      "peak_commit_bytes": 666673152,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 85484.375,
+      "min": 83765.625,
+      "max": 89687.5
+    },
+    "peak_commit_bytes": {
+      "median": 656416768.0,
+      "min": 634589184.0,
+      "max": 666673152.0
+    },
+    "peak_working_set_bytes": {
+      "median": 380309504.0,
+      "min": 376471552.0,
+      "max": 381775872.0
+    },
+    "wall_ms": {
+      "median": 39554.8857,
+      "min": 38232.866,
+      "max": 42006.5984
+    }
+  }
+}

@@ -31,8 +31,80 @@ struct ClassMembers {
     methods: Vec<Member>,
 }
 
+/// Preferred names for members: original names from a mapping file, and readable
+/// aliases for short names.
+#[derive(Default, Clone, Copy)]
+pub struct Hints<'a> {
+    pub mapping: Option<&'a crate::mapping::Mapping>,
+    pub deobf: Option<crate::mapping::Deobf>,
+    /// True for method names declared by the platform: such methods may override platform
+    /// methods, so `deobf` never renames them.
+    pub platform_method: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+    /// Field names recovered from code (Kotlin data-class `toString`), keyed like
+    /// `Mapping::fields`; used only for short or invalid names.
+    pub recovered_fields: Option<&'a HashMap<(String, String, String), String>>,
+}
+
+impl Hints<'_> {
+    fn field(&self, class: &str, f: &Member) -> Option<String> {
+        if let Some(m) = self.mapping
+            && let Some(n) =
+                m.fields
+                    .get(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
+            && *n != *f.name
+        {
+            return Some(n.clone());
+        }
+        let weak = f.name.chars().count() < 3 || !is_valid_identifier(&f.name);
+        if weak
+            && let Some(r) = self.recovered_fields
+            && let Some(n) = r.get(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
+            && *n != *f.name
+        {
+            return Some(n.clone());
+        }
+        None
+    }
+
+    fn method(&self, class: &str, m: &Member) -> Option<String> {
+        if let Some(map) = self.mapping
+            && let Some(n) =
+                map.methods
+                    .get(&(class.to_string(), m.name.to_string(), m.sig.to_string()))
+            && *n != *m.name
+        {
+            return Some(n.clone());
+        }
+        None
+    }
+
+    fn deobf_field(&self, f: &Member) -> bool {
+        self.deobf.is_some_and(|d| d.wants(&f.name))
+    }
+
+    fn deobf_method(&self, m: &Member) -> bool {
+        self.deobf.is_some_and(|d| d.wants(&m.name))
+            && !self.platform_method.is_some_and(|p| p(&m.name))
+    }
+
+    fn any(&self, class: &str, c: &ClassMembers) -> bool {
+        if self.mapping.is_none() && self.deobf.is_none() && self.recovered_fields.is_none() {
+            return false;
+        }
+        let special = |m: &Member| &*m.name == "<init>" || &*m.name == "<clinit>";
+        c.fields
+            .iter()
+            .any(|f| self.field(class, f).is_some() || self.deobf_field(f))
+            || c.methods
+                .iter()
+                .any(|m| !special(m) && (self.method(class, m).is_some() || self.deobf_method(m)))
+    }
+}
+
 #[derive(Default)]
 pub struct MemberNames {
+    /// Counter for `--deobf` aliases.
+    deobf_counter: u32,
     /// `class \0 name \0 sig` -> alias, for renamed members only.
     fields: HashMap<String, Box<str>>,
     methods: HashMap<String, Box<str>>,
@@ -162,11 +234,21 @@ impl MemberNames {
     /// alias), are planned in full; every other class keeps all its names, so its members
     /// are never held in memory together.
     pub fn plan(dexes: &[DexFile], types: &[Vec<Box<str>>], first: &[(&str, usize, u32)]) -> Self {
+        Self::plan_with(dexes, types, first, Hints::default())
+    }
+
+    /// Like [`plan`](Self::plan), preferring the names given by `hints`.
+    pub fn plan_with(
+        dexes: &[DexFile],
+        types: &[Vec<Box<str>>],
+        first: &[(&str, usize, u32)],
+        hints: Hints,
+    ) -> Self {
         let scanned: Vec<Option<(Vec<Box<str>>, bool)>> = first
             .par_iter()
-            .map(|&(_, di, d)| {
+            .map(|&(raw, di, d)| {
                 let c = read_class(&dexes[di], &types[di], d)?;
-                let dirty = c.locally_dirty();
+                let dirty = c.locally_dirty() || hints.any(raw, &c);
                 Some((c.parents, dirty))
             })
             .collect();
@@ -201,7 +283,7 @@ impl MemberNames {
             .collect();
         let mut done: HashSet<&str> = HashSet::new();
         for &(raw, _, _) in first {
-            names.plan_class(raw, &classes, &mut done);
+            names.plan_class(raw, &classes, &mut done, &hints);
         }
         drop(classes);
         if names.renamed_field_names.is_empty() && names.renamed_method_names.is_empty() {
@@ -237,6 +319,7 @@ impl MemberNames {
         raw: &'c str,
         classes: &'c HashMap<&'c str, ClassMembers>,
         done: &mut HashSet<&'c str>,
+        hints: &Hints,
     ) {
         let Some((&raw, c)) = classes.get_key_value(raw) else {
             return;
@@ -246,14 +329,32 @@ impl MemberNames {
         }
         // Supertypes first, so overrides can take their aliases.
         for p in &c.parents {
-            self.plan_class(p, classes, done);
+            self.plan_class(p, classes, done, hints);
         }
 
-        // Fields: valid unique names stay; others avoid every kept name.
+        // Fields: valid unique names without a hint stay; others avoid every kept name.
         let mut seen: HashSet<String> = HashSet::new();
         let mut keep = vec![false; c.fields.len()];
+        let field_hint: Vec<Option<String>> = c
+            .fields
+            .iter()
+            .map(|f| {
+                hints
+                    .field(raw, f)
+                    .filter(|h| is_valid_identifier(h))
+                    .or_else(|| {
+                        hints.deobf_field(f).then(|| {
+                            self.deobf_counter += 1;
+                            format!("f{}{}", self.deobf_counter, clean(&f.name))
+                        })
+                    })
+            })
+            .collect();
         for (i, f) in c.fields.iter().enumerate() {
-            if is_valid_identifier(&f.name) && seen.insert(f.name.to_string()) {
+            if field_hint[i].is_none()
+                && is_valid_identifier(&f.name)
+                && seen.insert(f.name.to_string())
+            {
                 keep[i] = true;
             }
         }
@@ -261,7 +362,9 @@ impl MemberNames {
             if keep[i] {
                 continue;
             }
-            let base = if is_valid_identifier(&f.name) {
+            let base = if let Some(h) = &field_hint[i] {
+                h.clone()
+            } else if is_valid_identifier(&f.name) {
                 f.name.to_string()
             } else {
                 fix_member(&f.name, 'f')
@@ -296,6 +399,22 @@ impl MemberNames {
                 }
             }
         }
+        // Hinted names, for methods without an inherited alias.
+        let mut method_hint: Vec<Option<String>> = vec![None; c.methods.len()];
+        for (i, m) in c.methods.iter().enumerate() {
+            if alias[i].is_some() || is_special(m) {
+                continue;
+            }
+            method_hint[i] = hints
+                .method(raw, m)
+                .filter(|h| is_valid_identifier(h))
+                .or_else(|| {
+                    hints.deobf_method(m).then(|| {
+                        self.deobf_counter += 1;
+                        format!("m{}{}", self.deobf_counter, clean(&m.name))
+                    })
+                });
+        }
         // Then valid names: non-synthetic methods before synthetic ones (bridges get renamed).
         for synthetic_pass in [false, true] {
             for (i, m) in c.methods.iter().enumerate() {
@@ -307,7 +426,8 @@ impl MemberNames {
                     keep[i] = true;
                     continue;
                 }
-                if is_valid_identifier(&m.name)
+                if method_hint[i].is_none()
+                    && is_valid_identifier(&m.name)
                     && seen.insert(format!("{}{}", m.name, &m.sig[..m.params_len]))
                 {
                     keep[i] = true;
@@ -321,7 +441,9 @@ impl MemberNames {
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
-                    let base = if is_valid_identifier(&m.name) {
+                    let base = if let Some(h) = method_hint[i].take() {
+                        h
+                    } else if is_valid_identifier(&m.name) {
                         m.name.to_string()
                     } else {
                         fix_member(&m.name, 'm')

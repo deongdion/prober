@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Res Test</string>
+    <string name="quote">It\'s a \"test\" &amp; more</string>
+    <string name="styled">Hello <b>bold</b> and <i>italic</i></string>
+    <string name="at">\@not_a_ref</string>
+    <string name="unicode">한글 ✓</string>
+    <plurals name="items">
+        <item quantity="one">%d item</item>
+        <item quantity="other">%d items</item>
+    </plurals>
+    <string-array name="names">
+        <item>alpha</item>
+        <item>beta</item>
+    </string-array>
+    <integer-array name="nums">
+        <item>1</item>
+        <item>-2</item>
+    </integer-array>
+    <bool name="flag">true</bool>
+    <integer name="count">42</integer>
+    <item type="id" name="marker" />
+</resources>

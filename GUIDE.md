@@ -545,6 +545,23 @@ redex/
 | **M9** | finally 재작성, 리소스(매니페스트 → arsc) | `TestTryCatchFinally*` 통과율, 매니페스트 디코딩 일치 |
 | 이후 | GUI(별도 결정), Kotlin 메타데이터, 매핑 포맷, JSON 출력, Gradle 내보내기, smali/class 입력 | 필요할 때 |
 
+### 6.1 진행 상황 (2026-11-19)
+
+| 항목 | 상태 | 검증 |
+|---|---|---|
+| M1 fallback 출력 | 완료 | testapp 전 케이스, Direct APK 실패 0 |
+| `simple` 모드(문장 + 라벨 + goto, `new`·`move-result` 합침) | 완료 | testapp `-m simple` |
+| 디버그 정보(파라미터·지역변수 이름, 줄 번호) | 완료 | testapp `--no-debug-info`, 제네릭 파라미터 이름 |
+| 리소스(매니페스트, arsc → `values*/`, 바이너리 XML, 줄인 경로 복원) | 완료 | testapp `res.apk`, `res-short.apk` (aapt2 출력) |
+| 분할 APK(apks/xapk/apkm), aab 코드 | 완료(aab 리소스는 proto라 경고만) | testapp `bundle.apks`, `bundle.xapk` |
+| dex v41 컨테이너, 루트 밖 dex(경고) | 완료 | testapp `container-v41.*`, `extra-entries.apk` |
+| jar/class 입력 | 완료(바이트코드 목록) | testapp `classes.jar` |
+| ProGuard/R8 매핑(이름, 소스 파일, 줄 번호 — retrace와 같은 해석), `--deobf` | 완료 | testapp `obf.apk` 3종 |
+| Kotlin 이름(`kotlin.Metadata` 클래스, data class `toString` 필드) | 완료 | testapp `kotlin.apk` |
+| 종료 코드(0/2/3), `-q`/`-v`, `--class` | 완료 | testapp `--class` 3종 |
+| smali 입력, 진행률 표시 | 남음 | |
+| M2~M6 구조 복원 Java | 남음 | |
+
 각 단계에서 **jadx보다 나쁜 카테고리가 있으면 원인을 이 문서 2장 표에 추가**한 뒤 진행한다.
 
 모든 완료 기준은 `bench/results/`의 측정 결과로만 판정한다(0.2). "jadx 대비"는 같은 입력·같은 환경에서 잰 기준선과의 비교를 뜻한다.

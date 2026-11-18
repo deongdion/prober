@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="accent">#ff336699</color>
+    <dimen name="pad">16dp</dimen>
+    <dimen name="half">0.5sp</dimen>
+    <fraction name="part">50%</fraction>
+</resources>

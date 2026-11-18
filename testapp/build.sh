@@ -58,6 +58,33 @@ smali 28 "$WORK/names.dex" "$HERE/smali/names"
 smali 28 "$WORK/code.dex" "$HERE/smali/code"
 smali 28 "$WORK/decl.dex" "$HERE/smali/decl"
 for m in md1 md2 md10; do smali 28 "$WORK/$m.dex" "$HERE/smali/$m"; done
+smali 28 "$WORK/kotlin.dex" "$HERE/smali/kotlin"
+
+# R8-obfuscated build of the Java sources, with its ProGuard mapping.
+mkdir -p "$WORK/obf"
+(cd "$WORK/classes" && java -cp "$(native "$R8_JAR")" com.android.tools.r8.R8 --release --min-api 26   --lib "$(native "$ANDROID_JAR")" --pg-conf "$(native "$HERE/r8.pro")"   --pg-map-output "$(native "$WORK/obf-mapping.txt")" --output "$(native "$WORK/obf")" $CLASSES)
+
+# Resources: an APK with a manifest, values in several configurations and binary XML,
+# plus a variant with shortened paths (res/xy.xml) and sparse type tables.
+AAPT2="$(ls -d "$ANDROID_SDK"/build-tools/*/ | sort -V | tail -1)aapt2"
+[ -e "$AAPT2" ] || AAPT2="$AAPT2.exe"
+"$AAPT2" compile --dir "$(native "$HERE/resapp/res")" -o "$(native "$WORK/res.zip")"
+"$AAPT2" link -o "$(native "$WORK/res.apk")" -I "$(native "$ANDROID_JAR")"   --manifest "$(native "$HERE/resapp/AndroidManifest.xml")" -A "$(native "$HERE/resapp/assets")"   --min-sdk-version 26 --target-sdk-version 34 "$(native "$WORK/res.zip")"
+"$AAPT2" optimize --shorten-resource-paths --enable-sparse-encoding   -o "$(native "$WORK/res-short.apk")" "$(native "$WORK/res.apk")"
+
+# A dex container (version 041) with two sections: 69,000 methods do not fit one section.
+mkdir -p "$WORK/big/src/t/big" "$WORK/big/classes"
+"$PYTHON" - "$WORK/big/src/t/big" <<'PY'
+import sys
+for c in range(3):
+    with open(f"{sys.argv[1]}/Many{c}.java", "w") as f:
+        f.write(f"package t.big;\npublic class Many{c} {{\n")
+        for i in range(23000):
+            f.write(f"    public static int m{i}() {{ return {i}; }}\n")
+        f.write("}\n")
+PY
+javac -nowarn --release 21 -d "$WORK/big/classes" "$WORK"/big/src/t/big/*.java
+(cd "$WORK/big/classes" && java -Dcom.android.tools.r8.dexContainerExperiment -cp "$(native "$R8_JAR")"   com.android.tools.r8.D8 --min-api 36 --output "$(native "$WORK/big")" t/big/*.class)
 
 # Packaging and malformed variants.
 "$PYTHON" "$HERE/package.py" "$WORK" "$OUT"

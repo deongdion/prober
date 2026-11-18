@@ -27,6 +27,8 @@ use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
+    /// Declarations plus one Java-like statement per instruction, with labels and goto.
+    Simple,
     /// Declarations plus every instruction, no control-flow recovery.
     Fallback,
 }
@@ -34,8 +36,10 @@ enum Mode {
 #[derive(Parser)]
 #[command(version = engine::VERSION, about = "Dex to Java decompiler")]
 struct Args {
-    /// Input APK, zip or dex file.
-    input: PathBuf,
+    /// Input files: APK, split APK bundle (.apks, .xapk, .apkm), app bundle (.aab), zip,
+    /// jar holding dex, or dex. A class defined in several inputs is taken from the first.
+    #[arg(required = true)]
+    input: Vec<PathBuf>,
     /// Output directory.
     #[arg(short = 'd', long = "output-dir", required_unless_present = "zip")]
     output_dir: Option<PathBuf>,
@@ -63,10 +67,61 @@ struct Args {
     /// Write one JSON line per class (raw name, output name, file, dex) to this path.
     #[arg(long)]
     index: Option<PathBuf>,
+    /// Only write this class (raw `a.B$C` or output name `a.B.C`), or `pkg.*` / `pkg.**`
+    /// for a package without / with subpackages. Repeatable. Names and paths are the same
+    /// as in a full run.
+    #[arg(long = "class", value_name = "NAME")]
+    classes: Vec<String>,
+    /// Do not write Java sources.
+    #[arg(long, conflicts_with = "no_res")]
+    no_src: bool,
+    /// Do not write resources (manifest, res/, assets and other files).
+    #[arg(long)]
+    no_res: bool,
+    /// Original names from a ProGuard/R8 mapping file (`mapping.txt`).
+    #[arg(long = "mappings-path", value_name = "FILE")]
+    mappings: Option<PathBuf>,
+    /// Rename short names (classes, packages, fields, methods) to readable unique aliases.
+    #[arg(long)]
+    deobf: bool,
+    /// --deobf renames names shorter than this.
+    #[arg(long, default_value_t = 3)]
+    deobf_min: usize,
+    /// --deobf renames names longer than this.
+    #[arg(long, default_value_t = 64)]
+    deobf_max: usize,
+    /// Do not take names from Kotlin compiler output (`kotlin.Metadata` class names,
+    /// data-class `toString()` field names).
+    #[arg(long)]
+    no_kotlin_names: bool,
+    /// Do not use debug info (parameter names, source lines, local variables).
+    #[arg(long)]
+    no_debug_info: bool,
+    /// Print only errors.
+    #[arg(short, long, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Print every failure and warning (default: the first 10 failures).
+    #[arg(short, long)]
+    verbose: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+/// Exit codes: input could not be loaded, or the output is incomplete.
+const EXIT_LOAD_ERROR: i32 = 2;
+const EXIT_INCOMPLETE: i32 = 3;
+
+fn main() {
     tune_allocator();
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(EXIT_LOAD_ERROR);
+        }
+    }
+}
+
+/// Returns the exit code: 0, or [`EXIT_INCOMPLETE`] if a class or method body was lost.
+fn run() -> anyhow::Result<i32> {
     let args = Args::parse();
     let start = Instant::now();
     let opts = engine::driver::Options {
@@ -75,32 +130,107 @@ fn main() -> anyhow::Result<()> {
         zip_level: args.zip_level,
         index: args.index.is_some(),
         threads: args.threads,
+        classes: args.classes.clone(),
+        sources: !args.no_src,
+        resources: !args.no_res,
+        debug_info: !args.no_debug_info,
+        mapping: match &args.mappings {
+            None => None,
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("failed to read mapping {}", p.display()))?;
+                let (m, bad) = engine::mapping::Mapping::parse_proguard(&text);
+                for engine::mapping::BadLine(n, line) in bad.iter().take(5) {
+                    eprintln!(
+                        "  warning: {}:{n}: unreadable mapping line: {line}",
+                        p.display()
+                    );
+                }
+                Some(m)
+            }
+        },
+        kotlin_names: !args.no_kotlin_names,
+        simple: matches!(args.mode, Mode::Simple),
+        deobf: args.deobf.then_some(engine::mapping::Deobf {
+            min: args.deobf_min,
+            max: args.deobf_max,
+        }),
     };
-    let report = match args.mode {
-        Mode::Fallback => engine::driver::decompile_fallback(&args.input, &opts)
-            .with_context(|| format!("failed to decompile {}", args.input.display()))?,
-    };
+    let inputs = args
+        .input
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let report = engine::driver::decompile_fallback(&args.input, &opts)
+        .with_context(|| format!("failed to decompile {inputs}"))?;
     let s = &report.stats;
-    eprintln!(
-        "{} {}: {} dex files, {} classes written ({} duplicates skipped), {} methods ({} with code), {} instructions, {} failed classes, {} undecodable method bodies in {:.1}s",
-        engine::brand::NAME,
-        engine::VERSION,
-        report.dex_files,
-        s.classes,
-        report.duplicate_classes,
-        s.methods,
-        s.methods_with_code,
-        s.insns,
-        report.failures.len(),
-        s.method_decode_errors,
-        start.elapsed().as_secs_f64()
-    );
-    for f in report.failures.iter().take(10) {
-        eprintln!("  failed: {} ({})", f.class, f.error);
+    let failed = !report.failures.is_empty()
+        || s.method_decode_errors > 0
+        || !report.resource_failures.is_empty();
+    if !args.quiet {
+        eprintln!(
+            "{} {}: {} dex files, {} classes written ({} duplicates skipped), {} methods ({} with code), {} instructions, {} failed classes, {} undecodable method bodies, {} resource files in {:.1}s",
+            engine::brand::NAME,
+            engine::VERSION,
+            report.dex_files,
+            s.classes,
+            report.duplicate_classes,
+            s.methods,
+            s.methods_with_code,
+            s.insns,
+            report.failures.len(),
+            s.method_decode_errors,
+            report.resource_files,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    let shown = if args.verbose { usize::MAX } else { 10 };
+    for f in report.failures.iter().take(shown) {
+        eprintln!("  failed: {} ({})", f.class, error_chain(&f.error));
+    }
+    if report.failures.len() > shown {
+        eprintln!(
+            "  ... {} more failures (-v shows all)",
+            report.failures.len() - shown
+        );
+    }
+    for (path, e) in report.resource_failures.iter().take(shown) {
+        eprintln!("  failed resource: {path} ({})", error_chain(e));
+    }
+    if !args.quiet {
+        for w in &report.resource_warnings {
+            eprintln!(
+                "  warning: {}",
+                match w {
+                    engine::res::ResWarning::BadTable =>
+                        "resources.arsc could not be read; resource files keep their archive paths",
+                    engine::res::ResWarning::ProtoResources =>
+                        "app bundle resources are protocol buffers and are copied undecoded",
+                    _ => "resource warning",
+                }
+            );
+        }
+    }
+    for pat in &report.unmatched_classes {
+        eprintln!("  no class matches --class {pat}");
     }
     let warnings: Vec<serde_json::Value> = report.warnings.iter().map(warning_json).collect();
-    for w in &report.warnings {
-        eprintln!("  warning: {}", warning_text(w));
+    if !args.quiet {
+        let mut extra = 0;
+        for w in &report.warnings {
+            // One line per extra dex is noise for packed apps; -v lists them.
+            if matches!(w, Warning::ExtraDex { .. }) && !args.verbose {
+                extra += 1;
+                continue;
+            }
+            eprintln!("  warning: {}", warning_text(w));
+        }
+        if extra > 0 {
+            eprintln!(
+                "  warning: {extra} dex files outside the entries Android loads were decompiled too (-v lists them)"
+            );
+        }
     }
     if let Some(path) = &args.index {
         let mut text = String::new();
@@ -123,12 +253,15 @@ fn main() -> anyhow::Result<()> {
             "dex_files": report.dex_files,
             "dex_names": report.dex_names,
             "warnings": warnings,
+            "unmatched_classes": report.unmatched_classes,
             "class_defs": report.class_defs,
             "duplicate_classes": report.duplicate_classes,
             "renamed_classes": report.renamed_classes,
             "renamed_fields": report.renamed_fields,
             "renamed_methods": report.renamed_methods,
             "classes": s.classes,
+            "resource_files": report.resource_files,
+            "resource_failures": report.resource_failures.len(),
             "fields": s.fields,
             "methods": s.methods,
             "methods_with_code": s.methods_with_code,
@@ -146,7 +279,11 @@ fn main() -> anyhow::Result<()> {
         std::fs::write(&path, serde_json::to_string_pretty(&json)?)
             .with_context(|| format!("failed to write report {}", path.display()))?;
     }
-    Ok(())
+    Ok(if failed || !report.unmatched_classes.is_empty() {
+        EXIT_INCOMPLETE
+    } else {
+        0
+    })
 }
 
 fn warning_text(w: &Warning) -> String {
@@ -167,6 +304,9 @@ fn warning_text(w: &Warning) -> String {
             )
         }
         Warning::SkippedEntry { error } => format!("skipped: {error}"),
+        Warning::ExtraDex { dex } => {
+            format!("{dex}: not loaded by Android (outside classes*.dex), decompiled anyway")
+        }
         _ => format!("{w:?}"),
     }
 }
@@ -187,6 +327,19 @@ fn warning_json(w: &Warning) -> serde_json::Value {
         Warning::SkippedEntry { error } => {
             serde_json::json!({"kind": "skipped_entry", "error": error.to_string()})
         }
+        Warning::ExtraDex { dex } => serde_json::json!({"kind": "extra_dex", "dex": dex}),
         _ => serde_json::json!({"kind": "other", "debug": format!("{w:?}")}),
     }
+}
+
+/// An error and its sources, joined with ": ".
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        source = s.source();
+    }
+    text
 }

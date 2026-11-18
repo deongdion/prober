@@ -1,0 +1,1098 @@
+//! Java class files (`.class`, in jars and aars): declarations plus a bytecode listing per
+//! method, in the same style as the dex fallback output.
+
+use std::{collections::HashMap, fmt::Write};
+
+/// A problem in a class file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClassErrorKind {
+    BadMagic,
+    Truncated,
+    BadConstant,
+}
+
+#[derive(Debug, Clone)]
+enum Const {
+    None,
+    Utf8(String),
+    Int(i32),
+    Float(f32),
+    Long(i64),
+    Double(f64),
+    Class(u16),
+    Str(u16),
+    Ref {
+        kind: u8,
+        class: u16,
+        nat: u16,
+    },
+    NameType {
+        name: u16,
+        desc: u16,
+    },
+    Handle {
+        kind: u8,
+        reference: u16,
+    },
+    MethodType(u16),
+    Dynamic {
+        bootstrap: u16,
+        nat: u16,
+    },
+    /// Module and package constants (tags 19, 20): no use in code.
+    Other,
+}
+
+struct R<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+type Res<T> = Result<T, ClassErrorKind>;
+
+impl<'a> R<'a> {
+    fn u1(&mut self) -> Res<u8> {
+        let v = *self.d.get(self.p).ok_or(ClassErrorKind::Truncated)?;
+        self.p += 1;
+        Ok(v)
+    }
+    fn u2(&mut self) -> Res<u16> {
+        Ok(((self.u1()? as u16) << 8) | self.u1()? as u16)
+    }
+    fn u4(&mut self) -> Res<u32> {
+        Ok(((self.u2()? as u32) << 16) | self.u2()? as u32)
+    }
+    fn bytes(&mut self, n: usize) -> Res<&'a [u8]> {
+        let s = self
+            .d
+            .get(self.p..self.p.checked_add(n).ok_or(ClassErrorKind::Truncated)?)
+            .ok_or(ClassErrorKind::Truncated)?;
+        self.p += n;
+        Ok(s)
+    }
+}
+
+struct Attr<'a> {
+    name: String,
+    data: &'a [u8],
+}
+
+struct Member<'a> {
+    access: u16,
+    name: String,
+    desc: String,
+    attrs: Vec<Attr<'a>>,
+}
+
+pub struct ClassFile<'a> {
+    pool: Vec<Const>,
+    pub access: u16,
+    /// Internal name, `a/b/C$D`.
+    pub name: String,
+    pub super_name: Option<String>,
+    pub interfaces: Vec<String>,
+    fields: Vec<Member<'a>>,
+    methods: Vec<Member<'a>>,
+    attrs: Vec<Attr<'a>>,
+    pub major: u16,
+}
+
+fn attrs<'a>(r: &mut R<'a>, pool: &[Const]) -> Res<Vec<Attr<'a>>> {
+    let n = r.u2()?;
+    let mut v = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let name = utf8(pool, r.u2()?).unwrap_or_default();
+        let len = r.u4()? as usize;
+        v.push(Attr {
+            name,
+            data: r.bytes(len)?,
+        });
+    }
+    Ok(v)
+}
+
+fn utf8(pool: &[Const], i: u16) -> Option<String> {
+    match pool.get(i as usize)? {
+        Const::Utf8(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+impl<'a> ClassFile<'a> {
+    pub fn parse(d: &'a [u8]) -> Result<ClassFile<'a>, ClassErrorKind> {
+        let mut r = R { d, p: 0 };
+        if r.u4()? != 0xCAFE_BABE {
+            return Err(ClassErrorKind::BadMagic);
+        }
+        let _minor = r.u2()?;
+        let major = r.u2()?;
+        let count = r.u2()? as usize;
+        let mut pool = vec![Const::None; count.max(1)];
+        let mut i = 1;
+        while i < count {
+            let tag = r.u1()?;
+            let c = match tag {
+                1 => {
+                    let len = r.u2()? as usize;
+                    let b = r.bytes(len)?;
+                    Const::Utf8(match std::str::from_utf8(b) {
+                        Ok(s) if !b.contains(&0xc0) => s.to_string(),
+                        _ => String::from_utf16_lossy(&crate::dex::mutf8::to_utf16(b)),
+                    })
+                }
+                3 => Const::Int(r.u4()? as i32),
+                4 => Const::Float(f32::from_bits(r.u4()?)),
+                5 => Const::Long((((r.u4()? as u64) << 32) | r.u4()? as u64) as i64),
+                6 => Const::Double(f64::from_bits(((r.u4()? as u64) << 32) | r.u4()? as u64)),
+                7 => Const::Class(r.u2()?),
+                8 => Const::Str(r.u2()?),
+                9..=11 => Const::Ref {
+                    kind: tag,
+                    class: r.u2()?,
+                    nat: r.u2()?,
+                },
+                12 => Const::NameType {
+                    name: r.u2()?,
+                    desc: r.u2()?,
+                },
+                15 => Const::Handle {
+                    kind: r.u1()?,
+                    reference: r.u2()?,
+                },
+                16 => Const::MethodType(r.u2()?),
+                17 | 18 => Const::Dynamic {
+                    bootstrap: r.u2()?,
+                    nat: r.u2()?,
+                },
+                19 | 20 => {
+                    r.u2()?;
+                    Const::Other
+                }
+                _ => return Err(ClassErrorKind::BadConstant),
+            };
+            let wide = matches!(c, Const::Long(_) | Const::Double(_));
+            pool[i] = c;
+            i += if wide { 2 } else { 1 };
+        }
+        let access = r.u2()?;
+        let this = r.u2()?;
+        let sup = r.u2()?;
+        let mut cf = ClassFile {
+            access,
+            name: String::new(),
+            super_name: None,
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attrs: Vec::new(),
+            major,
+            pool,
+        };
+        cf.name = cf
+            .class_name(this)
+            .unwrap_or_else(|| format!("class@{this}"));
+        cf.super_name = (sup != 0).then(|| cf.class_name(sup)).flatten();
+        let n = r.u2()?;
+        for _ in 0..n {
+            let i = r.u2()?;
+            cf.interfaces
+                .push(cf.class_name(i).unwrap_or_else(|| format!("class@{i}")));
+        }
+        for k in 0..2 {
+            let n = r.u2()?;
+            for _ in 0..n {
+                let access = r.u2()?;
+                let name = utf8(&cf.pool, r.u2()?).unwrap_or_default();
+                let desc = utf8(&cf.pool, r.u2()?).unwrap_or_default();
+                let a = attrs(&mut r, &cf.pool)?;
+                let m = Member {
+                    access,
+                    name,
+                    desc,
+                    attrs: a,
+                };
+                if k == 0 {
+                    cf.fields.push(m);
+                } else {
+                    cf.methods.push(m);
+                }
+            }
+        }
+        cf.attrs = attrs(&mut r, &cf.pool)?;
+        Ok(cf)
+    }
+
+    fn class_name(&self, i: u16) -> Option<String> {
+        match self.pool.get(i as usize)? {
+            Const::Class(n) => utf8(&self.pool, *n),
+            _ => None,
+        }
+    }
+
+    fn attr(list: &[Attr<'a>], name: &str) -> Option<&'a [u8]> {
+        list.iter().find(|a| a.name == name).map(|a| a.data)
+    }
+
+    /// Outer class (internal name) and simple name if this is a member class, from the
+    /// `InnerClasses` attribute.
+    pub fn outer(&self) -> Option<(String, String)> {
+        let d = Self::attr(&self.attrs, "InnerClasses")?;
+        let mut r = R { d, p: 0 };
+        let n = r.u2().ok()?;
+        for _ in 0..n {
+            let (inner, outer, name, _flags) =
+                (r.u2().ok()?, r.u2().ok()?, r.u2().ok()?, r.u2().ok()?);
+            if self.class_name(inner).as_deref() == Some(&self.name) && outer != 0 {
+                return Some((
+                    self.class_name(outer)?,
+                    utf8(&self.pool, name).unwrap_or_default(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Flags from the `InnerClasses` entry of this class, which hold `static` and
+    /// `private`/`protected` of member classes.
+    fn inner_flags(&self) -> Option<u16> {
+        let d = Self::attr(&self.attrs, "InnerClasses")?;
+        let mut r = R { d, p: 0 };
+        let n = r.u2().ok()?;
+        for _ in 0..n {
+            let (inner, _outer, _name, flags) =
+                (r.u2().ok()?, r.u2().ok()?, r.u2().ok()?, r.u2().ok()?);
+            if self.class_name(inner).as_deref() == Some(&self.name) {
+                return Some(flags);
+            }
+        }
+        None
+    }
+
+    fn const_text(&self, i: u16) -> String {
+        match self.pool.get(i as usize) {
+            Some(Const::Int(v)) => v.to_string(),
+            Some(Const::Float(v)) => java_float(*v as f64, true),
+            Some(Const::Long(v)) => format!("{v}L"),
+            Some(Const::Double(v)) => java_float(*v, false),
+            Some(Const::Str(s)) => {
+                let mut o = String::new();
+                let text = utf8(&self.pool, *s).unwrap_or_default();
+                let units: Vec<u16> = text.encode_utf16().collect();
+                crate::codegen::escape_java_string(&mut o, &units);
+                o
+            }
+            Some(Const::Class(_)) => format!(
+                "{}.class",
+                java_name(&self.class_name(i).unwrap_or_default())
+            ),
+            Some(Const::MethodType(d)) => {
+                format!("MethodType({})", utf8(&self.pool, *d).unwrap_or_default())
+            }
+            Some(Const::Handle { kind, reference }) => {
+                format!(
+                    "{}@{}",
+                    HANDLE_KINDS.get(*kind as usize).unwrap_or(&"?"),
+                    self.ref_text(*reference)
+                )
+            }
+            Some(Const::Dynamic { bootstrap, nat, .. }) => {
+                let (n, d) = self.nat(*nat);
+                format!("dynamic#{bootstrap}:{n}:{d}")
+            }
+            _ => format!("#{i}"),
+        }
+    }
+
+    fn nat(&self, i: u16) -> (String, String) {
+        match self.pool.get(i as usize) {
+            Some(Const::NameType { name, desc }) => (
+                utf8(&self.pool, *name).unwrap_or_default(),
+                utf8(&self.pool, *desc).unwrap_or_default(),
+            ),
+            _ => (format!("#{i}"), String::new()),
+        }
+    }
+
+    /// `a.B.name:type` for fields, `a.B.name(args):ret` for methods.
+    fn ref_text(&self, i: u16) -> String {
+        match self.pool.get(i as usize) {
+            Some(Const::Ref { kind, class, nat }) => {
+                let owner = java_name(&self.class_name(*class).unwrap_or_default());
+                let (n, d) = self.nat(*nat);
+                if *kind == 9 {
+                    format!("{owner}.{n}:{}", desc_type(&d))
+                } else {
+                    format!("{owner}.{n}{}", method_desc(&d))
+                }
+            }
+            _ => format!("#{i}"),
+        }
+    }
+}
+
+const HANDLE_KINDS: [&str; 10] = [
+    "?",
+    "getField",
+    "getStatic",
+    "putField",
+    "putStatic",
+    "invokeVirtual",
+    "invokeStatic",
+    "invokeSpecial",
+    "newInvokeSpecial",
+    "invokeInterface",
+];
+
+/// `a/b/C$D` -> `a.b.C$D`.
+pub fn java_name(internal: &str) -> String {
+    internal.replace('/', ".")
+}
+
+/// Field descriptor to a Java type.
+pub fn desc_type(d: &str) -> String {
+    let dims = d.bytes().take_while(|&b| b == b'[').count();
+    let base = &d[dims..];
+    let t = match base.as_bytes().first() {
+        Some(b'Z') => "boolean".to_string(),
+        Some(b'B') => "byte".into(),
+        Some(b'C') => "char".into(),
+        Some(b'S') => "short".into(),
+        Some(b'I') => "int".into(),
+        Some(b'J') => "long".into(),
+        Some(b'F') => "float".into(),
+        Some(b'D') => "double".into(),
+        Some(b'V') => "void".into(),
+        Some(b'L') => java_name(base.trim_start_matches('L').trim_end_matches(';')),
+        _ => base.to_string(),
+    };
+    format!("{t}{}", "[]".repeat(dims))
+}
+
+/// Splits a method descriptor into parameter descriptors and the return descriptor.
+fn split_method(d: &str) -> (Vec<String>, String) {
+    let mut params = Vec::new();
+    let Some(inner) = d.strip_prefix('(') else {
+        return (params, d.to_string());
+    };
+    let Some((args, ret)) = inner.split_once(')') else {
+        return (params, d.to_string());
+    };
+    let b = args.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i] == b'[' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'L' {
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+        }
+        i += 1;
+        params.push(args[start..i.min(args.len())].to_string());
+    }
+    (params, ret.to_string())
+}
+
+fn method_desc(d: &str) -> String {
+    let (p, r) = split_method(d);
+    format!(
+        "({}):{}",
+        p.iter()
+            .map(|t| desc_type(t))
+            .collect::<Vec<_>>()
+            .join(", "),
+        desc_type(&r)
+    )
+}
+
+fn java_float(v: f64, float: bool) -> String {
+    let suffix = if float { "f" } else { "" };
+    if v.is_nan() {
+        return format!("{}.NaN", if float { "Float" } else { "Double" });
+    }
+    if v.is_infinite() {
+        let s = if v > 0.0 { "POSITIVE" } else { "NEGATIVE" };
+        return format!("{}.{s}_INFINITY", if float { "Float" } else { "Double" });
+    }
+    let mut s = if float {
+        format!("{}", v as f32)
+    } else {
+        format!("{v}")
+    };
+    if !s.contains(['.', 'e', 'E']) {
+        s.push_str(".0");
+    }
+    format!("{s}{suffix}")
+}
+
+/// Access modifiers for a class (`class`), field or method, in Java order.
+fn modifiers(acc: u16, kind: u8) -> String {
+    let mut m = Vec::new();
+    if acc & 0x0001 != 0 {
+        m.push("public");
+    }
+    if acc & 0x0004 != 0 {
+        m.push("protected");
+    }
+    if acc & 0x0002 != 0 {
+        m.push("private");
+    }
+    // Interfaces are implicitly abstract.
+    if acc & 0x0400 != 0 && !(kind == 0 && acc & 0x0200 != 0) {
+        m.push("abstract");
+    }
+    if acc & 0x0008 != 0 {
+        m.push("static");
+    }
+    if acc & 0x0010 != 0 && !(kind == 0 && acc & 0x4000 != 0) {
+        m.push("final");
+    }
+    match kind {
+        1 => {
+            if acc & 0x0040 != 0 {
+                m.push("volatile");
+            }
+            if acc & 0x0080 != 0 {
+                m.push("transient");
+            }
+        }
+        2 => {
+            if acc & 0x0020 != 0 {
+                m.push("synchronized");
+            }
+            if acc & 0x0100 != 0 {
+                m.push("native");
+            }
+            if acc & 0x0800 != 0 {
+                m.push("strictfp");
+            }
+        }
+        _ => {}
+    }
+    let mut s = m.join(" ");
+    let mut extra = Vec::new();
+    if acc & 0x1000 != 0 {
+        extra.push("synthetic");
+    }
+    if kind == 2 && acc & 0x0040 != 0 {
+        extra.push("bridge");
+    }
+    if kind == 2 && acc & 0x0080 != 0 {
+        extra.push("varargs");
+    }
+    if !extra.is_empty() {
+        s = format!("/* {} */ {s}", extra.join(" "));
+    }
+    if !s.is_empty() {
+        s.push(' ');
+    }
+    s
+}
+
+/// JVM opcode names, by opcode; operand layout is handled in [`write_code`].
+const OPS: [&str; 202] = [
+    "nop",
+    "aconst_null",
+    "iconst_m1",
+    "iconst_0",
+    "iconst_1",
+    "iconst_2",
+    "iconst_3",
+    "iconst_4",
+    "iconst_5",
+    "lconst_0",
+    "lconst_1",
+    "fconst_0",
+    "fconst_1",
+    "fconst_2",
+    "dconst_0",
+    "dconst_1",
+    "bipush",
+    "sipush",
+    "ldc",
+    "ldc_w",
+    "ldc2_w",
+    "iload",
+    "lload",
+    "fload",
+    "dload",
+    "aload",
+    "iload_0",
+    "iload_1",
+    "iload_2",
+    "iload_3",
+    "lload_0",
+    "lload_1",
+    "lload_2",
+    "lload_3",
+    "fload_0",
+    "fload_1",
+    "fload_2",
+    "fload_3",
+    "dload_0",
+    "dload_1",
+    "dload_2",
+    "dload_3",
+    "aload_0",
+    "aload_1",
+    "aload_2",
+    "aload_3",
+    "iaload",
+    "laload",
+    "faload",
+    "daload",
+    "aaload",
+    "baload",
+    "caload",
+    "saload",
+    "istore",
+    "lstore",
+    "fstore",
+    "dstore",
+    "astore",
+    "istore_0",
+    "istore_1",
+    "istore_2",
+    "istore_3",
+    "lstore_0",
+    "lstore_1",
+    "lstore_2",
+    "lstore_3",
+    "fstore_0",
+    "fstore_1",
+    "fstore_2",
+    "fstore_3",
+    "dstore_0",
+    "dstore_1",
+    "dstore_2",
+    "dstore_3",
+    "astore_0",
+    "astore_1",
+    "astore_2",
+    "astore_3",
+    "iastore",
+    "lastore",
+    "fastore",
+    "dastore",
+    "aastore",
+    "bastore",
+    "castore",
+    "sastore",
+    "pop",
+    "pop2",
+    "dup",
+    "dup_x1",
+    "dup_x2",
+    "dup2",
+    "dup2_x1",
+    "dup2_x2",
+    "swap",
+    "iadd",
+    "ladd",
+    "fadd",
+    "dadd",
+    "isub",
+    "lsub",
+    "fsub",
+    "dsub",
+    "imul",
+    "lmul",
+    "fmul",
+    "dmul",
+    "idiv",
+    "ldiv",
+    "fdiv",
+    "ddiv",
+    "irem",
+    "lrem",
+    "frem",
+    "drem",
+    "ineg",
+    "lneg",
+    "fneg",
+    "dneg",
+    "ishl",
+    "lshl",
+    "ishr",
+    "lshr",
+    "iushr",
+    "lushr",
+    "iand",
+    "land",
+    "ior",
+    "lor",
+    "ixor",
+    "lxor",
+    "iinc",
+    "i2l",
+    "i2f",
+    "i2d",
+    "l2i",
+    "l2f",
+    "l2d",
+    "f2i",
+    "f2l",
+    "f2d",
+    "d2i",
+    "d2l",
+    "d2f",
+    "i2b",
+    "i2c",
+    "i2s",
+    "lcmp",
+    "fcmpl",
+    "fcmpg",
+    "dcmpl",
+    "dcmpg",
+    "ifeq",
+    "ifne",
+    "iflt",
+    "ifge",
+    "ifgt",
+    "ifle",
+    "if_icmpeq",
+    "if_icmpne",
+    "if_icmplt",
+    "if_icmpge",
+    "if_icmpgt",
+    "if_icmple",
+    "if_acmpeq",
+    "if_acmpne",
+    "goto",
+    "jsr",
+    "ret",
+    "tableswitch",
+    "lookupswitch",
+    "ireturn",
+    "lreturn",
+    "freturn",
+    "dreturn",
+    "areturn",
+    "return",
+    "getstatic",
+    "putstatic",
+    "getfield",
+    "putfield",
+    "invokevirtual",
+    "invokespecial",
+    "invokestatic",
+    "invokeinterface",
+    "invokedynamic",
+    "new",
+    "newarray",
+    "anewarray",
+    "arraylength",
+    "athrow",
+    "checkcast",
+    "instanceof",
+    "monitorenter",
+    "monitorexit",
+    "wide",
+    "multianewarray",
+    "ifnull",
+    "ifnonnull",
+    "goto_w",
+    "jsr_w",
+];
+
+const NEWARRAY: [&str; 12] = [
+    "?", "?", "?", "?", "boolean", "char", "float", "double", "byte", "short", "int", "long",
+];
+
+fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
+    let mut r = R { d: code, p: 0 };
+    let max_stack = r.u2()?;
+    let max_locals = r.u2()?;
+    let len = r.u4()? as usize;
+    let bc = r.bytes(len)?;
+    let _ = writeln!(
+        out,
+        "        /* max stack: {max_stack}, max locals: {max_locals} */"
+    );
+    // Line numbers and local variables from the code's own attributes.
+    let ex_n = r.u2()?;
+    let mut handlers = Vec::new();
+    for _ in 0..ex_n {
+        let (s, e, h, t) = (r.u2()?, r.u2()?, r.u2()?, r.u2()?);
+        handlers.push((s, e, h, t));
+    }
+    let code_attrs = attrs(&mut r, &cf.pool)?;
+    let mut lines: HashMap<u32, u16> = HashMap::new();
+    for a in code_attrs.iter().filter(|a| a.name == "LineNumberTable") {
+        let mut lr = R { d: a.data, p: 0 };
+        let n = lr.u2()?;
+        for _ in 0..n {
+            let (pc, line) = (lr.u2()?, lr.u2()?);
+            lines.entry(pc as u32).or_insert(line);
+        }
+    }
+    let mut locals: Vec<(u32, String)> = Vec::new();
+    for a in code_attrs.iter().filter(|a| a.name == "LocalVariableTable") {
+        let mut lr = R { d: a.data, p: 0 };
+        let n = lr.u2()?;
+        for _ in 0..n {
+            let (pc, _len, name, desc, idx) = (lr.u2()?, lr.u2()?, lr.u2()?, lr.u2()?, lr.u2()?);
+            locals.push((
+                pc as u32,
+                format!(
+                    "local {idx}: {} {}",
+                    desc_type(&utf8(&cf.pool, desc).unwrap_or_default()),
+                    utf8(&cf.pool, name).unwrap_or_default()
+                ),
+            ));
+        }
+    }
+    locals.sort();
+    let mut li = 0;
+
+    let mut b = R { d: bc, p: 0 };
+    while b.p < bc.len() {
+        let pc = b.p as u32;
+        if let Some(line) = lines.get(&pc) {
+            let _ = writeln!(out, "        // line {line}");
+        }
+        while li < locals.len() && locals[li].0 <= pc {
+            let _ = writeln!(out, "        // {}", locals[li].1);
+            li += 1;
+        }
+        let op = b.u1()?;
+        let name = OPS.get(op as usize).copied().unwrap_or("unknown");
+        let _ = write!(out, "        {pc:04x}: {name}");
+        let rel = |o: i32| (pc as i64 + o as i64) as u32;
+        match op {
+            0x10 => {
+                let _ = write!(out, " {}", b.u1()? as i8);
+            }
+            0x11 => {
+                let _ = write!(out, " {}", b.u2()? as i16);
+            }
+            0x12 => {
+                let i = b.u1()? as u16;
+                let _ = write!(out, " {}", cf.const_text(i));
+            }
+            0x13 | 0x14 => {
+                let i = b.u2()?;
+                let _ = write!(out, " {}", cf.const_text(i));
+            }
+            0x15..=0x19 | 0x36..=0x3a | 0xa9 => {
+                let _ = write!(out, " {}", b.u1()?);
+            }
+            0x84 => {
+                let (i, c) = (b.u1()?, b.u1()? as i8);
+                let _ = write!(out, " {i}, {c}");
+            }
+            0x99..=0xa8 | 0xc6 | 0xc7 => {
+                let o = b.u2()? as i16 as i32;
+                let _ = write!(out, " {:04x}", rel(o));
+            }
+            0xc8 | 0xc9 => {
+                let o = b.u4()? as i32;
+                let _ = write!(out, " {:04x}", rel(o));
+            }
+            0xaa | 0xab => {
+                // Operands start at the next 4-byte boundary of the code.
+                while !b.p.is_multiple_of(4) {
+                    b.u1()?;
+                }
+                let default = b.u4()? as i32;
+                out.push_str(" {");
+                if op == 0xaa {
+                    let low = b.u4()? as i32;
+                    let high = b.u4()? as i32;
+                    let n = (high as i64 - low as i64 + 1).clamp(0, 1 << 16);
+                    for k in 0..n {
+                        let o = b.u4()? as i32;
+                        let _ = write!(out, " {} -> {:04x},", low as i64 + k, rel(o));
+                    }
+                } else {
+                    let n = (b.u4()? as i32).clamp(0, 1 << 16);
+                    for _ in 0..n {
+                        let (k, o) = (b.u4()? as i32, b.u4()? as i32);
+                        let _ = write!(out, " {k} -> {:04x},", rel(o));
+                    }
+                }
+                let _ = write!(out, " default -> {:04x} }}", rel(default));
+            }
+            0xb2..=0xb8 => {
+                let i = b.u2()?;
+                let _ = write!(out, " {}", cf.ref_text(i));
+            }
+            0xb9 => {
+                let i = b.u2()?;
+                let (_count, _zero) = (b.u1()?, b.u1()?);
+                let _ = write!(out, " {}", cf.ref_text(i));
+            }
+            0xba => {
+                let i = b.u2()?;
+                b.u2()?;
+                let _ = write!(out, " {}", cf.const_text(i));
+            }
+            0xbb | 0xbd | 0xc0 | 0xc1 => {
+                let i = b.u2()?;
+                let n = cf.class_name(i).unwrap_or_default();
+                let t = if n.starts_with('[') {
+                    desc_type(&n)
+                } else {
+                    java_name(&n)
+                };
+                let _ = write!(out, " {t}");
+            }
+            0xbc => {
+                let t = b.u1()?;
+                let _ = write!(out, " {}", NEWARRAY.get(t as usize).unwrap_or(&"?"));
+            }
+            0xc5 => {
+                let i = b.u2()?;
+                let dims = b.u1()?;
+                let _ = write!(
+                    out,
+                    " {}, {dims}",
+                    desc_type(&cf.class_name(i).unwrap_or_default())
+                );
+            }
+            0xc4 => {
+                let wop = b.u1()?;
+                let idx = b.u2()?;
+                let _ = write!(out, " {} {idx}", OPS.get(wop as usize).unwrap_or(&"?"));
+                if wop == 0x84 {
+                    let _ = write!(out, ", {}", b.u2()? as i16);
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+    }
+    for (s, e, h, t) in handlers {
+        let ty = if t == 0 {
+            "*".to_string()
+        } else {
+            java_name(&cf.class_name(t).unwrap_or_default())
+        };
+        let _ = writeln!(out, "        catch {ty} {{{s:04x}..{e:04x}}} -> {h:04x}");
+    }
+    Ok(())
+}
+
+/// Member classes by outer class internal name.
+pub type Children<'c, 'a> = HashMap<String, Vec<&'c ClassFile<'a>>>;
+
+/// Renders class `cf` with its member classes nested inside it, as Java-like text.
+pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut String) {
+    let pad = "    ".repeat(indent);
+    let flags = if indent > 0 {
+        cf.inner_flags().unwrap_or(cf.access)
+    } else {
+        cf.access
+    };
+    let simple = match cf.outer() {
+        Some((_, s)) if !s.is_empty() => s,
+        _ => java_name(&cf.name)
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    if indent == 0
+        && let Some((pkg, _)) = java_name(&cf.name).rsplit_once('.')
+    {
+        let _ = writeln!(out, "package {pkg};\n");
+    }
+    if let Some(s) = ClassFile::attr(&cf.attrs, "SourceFile")
+        .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
+    {
+        let _ = writeln!(out, "{pad}/* source file: {s} */");
+    }
+    if indent == 0 {
+        let _ = writeln!(out, "{pad}/* class file version {} */", cf.major);
+    }
+    if let Some(sig) = ClassFile::attr(&cf.attrs, "Signature")
+        .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
+    {
+        let _ = writeln!(out, "{pad}/* signature: {sig} */");
+    }
+    let kind = if flags & 0x2000 != 0 {
+        "@interface"
+    } else if flags & 0x0200 != 0 {
+        "interface"
+    } else if flags & 0x4000 != 0 {
+        "enum"
+    } else {
+        "class"
+    };
+    let _ = write!(out, "{pad}{}{kind} {simple}", modifiers(flags & !0x0020, 0));
+    if let Some(s) = &cf.super_name
+        && s != "java/lang/Object"
+        && !(kind == "enum" && s == "java/lang/Enum")
+    {
+        let _ = write!(out, " extends {}", java_name(s));
+    }
+    let ifaces: Vec<String> = cf
+        .interfaces
+        .iter()
+        .filter(|i| !(kind == "@interface" && *i == "java/lang/annotation/Annotation"))
+        .map(|i| java_name(i))
+        .collect();
+    if !ifaces.is_empty() {
+        let kw = if kind == "interface" || kind == "@interface" {
+            "extends"
+        } else {
+            "implements"
+        };
+        let _ = write!(out, " {kw} {}", ifaces.join(", "));
+    }
+    out.push_str(" {\n");
+    for f in &cf.fields {
+        let _ = write!(
+            out,
+            "{pad}    {}{} {}",
+            modifiers(f.access, 1),
+            desc_type(&f.desc),
+            f.name
+        );
+        if let Some(d) = ClassFile::attr(&f.attrs, "ConstantValue")
+            && d.len() >= 2
+        {
+            let _ = write!(
+                out,
+                " = {}",
+                cf.const_text(u16::from_be_bytes([d[0], d[1]]))
+            );
+        }
+        out.push_str(";\n");
+    }
+    for m in &cf.methods {
+        out.push('\n');
+        if let Some(sig) = ClassFile::attr(&m.attrs, "Signature")
+            .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
+        {
+            let _ = writeln!(out, "{pad}    /* signature: {sig} */");
+        }
+        let (params, ret) = split_method(&m.desc);
+        // Parameter names from MethodParameters, when present.
+        let mut pnames: Vec<Option<String>> = vec![None; params.len()];
+        if let Some(d) = ClassFile::attr(&m.attrs, "MethodParameters") {
+            let mut r = R { d, p: 0 };
+            if let Ok(n) = r.u1() {
+                for k in 0..n as usize {
+                    let (Ok(name), Ok(_f)) = (r.u2(), r.u2()) else {
+                        break;
+                    };
+                    if let Some(slot) = pnames.get_mut(k) {
+                        *slot =
+                            utf8(&cf.pool, name).filter(|n| crate::rename::is_valid_identifier(n));
+                    }
+                }
+            }
+        }
+        let args: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let n = pnames[k].clone().unwrap_or_else(|| format!("p{k}"));
+                format!("{} {n}", desc_type(p))
+            })
+            .collect();
+        let head = match m.name.as_str() {
+            "<clinit>" => "static".to_string(),
+            "<init>" => format!("{}{simple}({})", modifiers(m.access, 2), args.join(", ")),
+            n => format!(
+                "{}{} {n}({})",
+                modifiers(m.access, 2),
+                desc_type(&ret),
+                args.join(", ")
+            ),
+        };
+        let _ = write!(out, "{pad}    {head}");
+        if let Some(d) = ClassFile::attr(&m.attrs, "Exceptions") {
+            let mut r = R { d, p: 0 };
+            if let Ok(n) = r.u2() {
+                let list: Vec<String> = (0..n)
+                    .filter_map(|_| r.u2().ok())
+                    .map(|i| java_name(&cf.class_name(i).unwrap_or_default()))
+                    .collect();
+                if !list.is_empty() {
+                    let _ = write!(out, " throws {}", list.join(", "));
+                }
+            }
+        }
+        match ClassFile::attr(&m.attrs, "Code") {
+            Some(code) => {
+                out.push_str(" {\n");
+                let mut body = String::new();
+                if let Err(e) = write_code(cf, code, &mut body) {
+                    let _ = writeln!(body, "        /* decode failed: {e:?} */");
+                }
+                for line in body.lines() {
+                    let _ = writeln!(out, "{pad}{line}");
+                }
+                let _ = writeln!(out, "{pad}    }}");
+            }
+            None => out.push_str(";\n"),
+        }
+    }
+    for n in children.get(&cf.name).map(|v| v.as_slice()).unwrap_or(&[]) {
+        out.push('\n');
+        render(n, children, indent + 1, out);
+    }
+    let _ = writeln!(out, "{pad}}}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptors() {
+        assert_eq!(desc_type("[[Ljava/lang/String;"), "java.lang.String[][]");
+        assert_eq!(method_desc("(IJ[BLa/B;)V"), "(int, long, byte[], a.B):void");
+        assert_eq!(java_float(1.0, true), "1.0f");
+        assert_eq!(java_float(0.5, false), "0.5");
+    }
+}
+
+/// One output file per top-level class: (dotted top-level name, text). Classes that fail
+/// to parse are returned as (entry name, error).
+/// Rendered files (name, text) and classes that failed (entry, error).
+pub type Rendered = (Vec<(String, String)>, Vec<(String, ClassErrorKind)>);
+
+pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
+    use rayon::prelude::*;
+    let mut failed = Vec::new();
+    let mut parsed: Vec<ClassFile> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (entry, data) in classes {
+        match ClassFile::parse(data) {
+            // The first definition of a name wins, as for dex classes.
+            Ok(cf) => {
+                if seen.insert(cf.name.clone()) {
+                    parsed.push(cf);
+                }
+            }
+            Err(e) => failed.push((entry.clone(), e)),
+        }
+    }
+    let names: std::collections::HashSet<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+    let mut children: Children = HashMap::new();
+    let mut tops = Vec::new();
+    for cf in &parsed {
+        match cf.outer() {
+            // Nested only if the outer class is present, else written on its own.
+            Some((outer, _)) if names.contains(outer.as_str()) && outer != cf.name => {
+                children.entry(outer).or_default().push(cf)
+            }
+            _ => tops.push(cf),
+        }
+    }
+    let files = tops
+        .par_iter()
+        .map(|cf| {
+            let mut out = String::new();
+            render(cf, &children, 0, &mut out);
+            (java_name(&cf.name), out)
+        })
+        .collect();
+    (files, failed)
+}

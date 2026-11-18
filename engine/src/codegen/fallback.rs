@@ -7,6 +7,8 @@ use std::fmt::Write;
 
 use super::{escape_java_string, flags as F};
 use crate::signature as sig;
+
+mod simple;
 use crate::{
     Result,
     dex::{
@@ -33,6 +35,14 @@ pub struct Ctx<'a> {
     pub outer_scope: &'a [(String, String)],
     /// Dex name and source file of the enclosing class; equal values are not repeated.
     pub outer_origin: Option<(&'a str, Option<&'a str>)>,
+    /// Use debug info: parameter names, source lines, local variables.
+    pub debug_info: bool,
+    /// App resource names, for `R.type.name` comments on resource id literals.
+    pub resources: Option<&'a crate::res::Names>,
+    /// Method bodies as Java-like statements (`simple` mode) instead of instructions.
+    pub simple: bool,
+    /// Original source files and line numbers from a mapping file.
+    pub mapping: Option<&'a crate::mapping::Mapping>,
 }
 
 /// Type variables in scope: name and erasure (raw Java name).
@@ -580,6 +590,11 @@ pub fn write_class(
         .as_deref()
         .filter(|s| !s.is_empty() && Some(*s) != outer_source)
     {
+        let sf = ctx
+            .mapping
+            .and_then(|m| m.source_files.get(ctx.raw_ty(def.class)))
+            .map(String::as_str)
+            .unwrap_or(sf);
         let _ = writeln!(out, "/* source file: {sf} */");
     }
     let annotations = dex.annotations_directory(def.annotations_off)?;
@@ -796,6 +811,8 @@ pub fn write_class(
     }
 
     let class = ClassInfo {
+        raw: ctx.raw_ty(def.class),
+        super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
         simple,
         defaults: &sys.defaults,
         is_interface: acc & F::INTERFACE != 0,
@@ -816,6 +833,8 @@ fn is_wide(ty: &str) -> bool {
 
 /// What a method declaration needs from its class.
 struct ClassInfo<'a> {
+    raw: &'a str,
+    super_raw: Option<&'a str>,
     simple: &'a str,
     /// Element defaults of an annotation type.
     defaults: &'a [(u32, EncodedValue)],
@@ -856,6 +875,63 @@ fn write_method(
     if !is_static {
         reg += 1;
     }
+    // Debug info: a broken item only loses the extra names and comments.
+    let mut debug = code
+        .as_ref()
+        .filter(|c| ctx.debug_info && c.debug_info_off != 0)
+        .and_then(|c| dex.debug_info(c.debug_info_off).ok());
+    // Lines of an obfuscated build back to the original source lines.
+    if let (Some(d), Some(map)) = (&mut debug, ctx.mapping)
+        && let Some(desc) = crate::members::method_descriptor(dex, ctx.orig_types, m.method)
+        && let Some(ranges) =
+            map.lines
+                .get(&(ctx.raw_ty(mid.class).to_string(), name.to_string(), desc))
+    {
+        for (_, e) in &mut d.events {
+            if let crate::dex::debug::Event::Line(n) = e {
+                *n = crate::mapping::map_line(ranges, *n);
+            }
+        }
+    }
+    let param_names: Vec<Option<String>> = {
+        let mut seen: Vec<String> = Vec::new();
+        // A parameter without a name in the header may be named by a local that starts
+        // at address 0 in its register (d8 does this for generic parameters).
+        let mut param_reg = reg;
+        let regs: Vec<u32> = params
+            .iter()
+            .map(|t| {
+                let r = param_reg;
+                param_reg += if is_wide(ctx.ty(*t)) { 2 } else { 1 };
+                r
+            })
+            .collect();
+        (0..params.len())
+            .map(|i| {
+                let d = debug.as_ref()?;
+                let idx = d.params.get(i).copied().flatten().or_else(|| {
+                    d.events
+                        .iter()
+                        .take_while(|(a, _)| *a == 0)
+                        .find_map(|(_, e)| match e {
+                            crate::dex::debug::Event::StartLocal { reg, name, .. }
+                                if *reg == regs[i] =>
+                            {
+                                *name
+                            }
+                            _ => None,
+                        })
+                })?;
+                let n = dex.string(idx).ok()?.into_owned();
+                // Valid, unique, and not shadowing `this`.
+                if !crate::rename::is_valid_identifier(&n) || seen.contains(&n) || n == "this" {
+                    return None;
+                }
+                seen.push(n.clone());
+                Some(n)
+            })
+            .collect()
+    };
 
     let mut hide: &[&str] = &[];
     if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
@@ -976,7 +1052,13 @@ fn write_method(
                     out.push(' ');
                 }
             }
-            if named_by_reg {
+            if let Some(n) = &param_names[i] {
+                if named_by_reg {
+                    let _ = write!(out, "{shown} {n} /* v{reg} */");
+                } else {
+                    let _ = write!(out, "{shown} {n}");
+                }
+            } else if named_by_reg {
                 let _ = write!(out, "{shown} v{reg}");
             } else {
                 let _ = write!(out, "{shown} p{i}");
@@ -1029,9 +1111,42 @@ fn write_method(
     let mut body = String::new();
     let mut count = 0u64;
     let mut failed = None;
+    let events = debug.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
+    if ctx.simple {
+        let this_reg = (!is_static).then(|| code.registers.saturating_sub(code.ins) as u32);
+        let (count, failed) = simple::write_body(
+            ctx,
+            &code,
+            this_reg,
+            class.raw,
+            class.super_raw,
+            events,
+            out,
+        );
+        if let Some(e) = failed {
+            let _ = writeln!(
+                out,
+                "        /* decode failed: {:?} at file offset {:#x} */",
+                e.kind, e.offset
+            );
+            stats.method_decode_errors += 1;
+        }
+        stats.insns += count;
+        out.push_str("    }\n");
+        return Ok(());
+    }
+    let mut next_event = 0;
+    let mut line: Option<u32> = None;
     for item in code.insns.iter() {
         match item {
             Ok(Item::Insn(insn)) => {
+                while let Some((addr, ev)) = events.get(next_event) {
+                    if *addr > insn.offset {
+                        break;
+                    }
+                    next_event += 1;
+                    debug_event(ctx, ev, &mut line, &mut body);
+                }
                 write_insn(ctx, &code.insns, &insn, &mut body);
                 count += 1;
             }
@@ -1067,6 +1182,45 @@ fn write_method(
     stats.insns += count;
     out.push_str("    }\n");
     Ok(())
+}
+
+/// One debug event as a comment line before the instruction it applies to.
+fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>, out: &mut String) {
+    use crate::dex::debug::Event;
+    let s = |i: Option<u32>| {
+        i.and_then(|i| ctx.dex.string(i).ok())
+            .map(|c| c.into_owned())
+    };
+    match ev {
+        Event::Line(n) => {
+            if *line != Some(*n) {
+                *line = Some(*n);
+                let _ = writeln!(out, "        // line {n}");
+            }
+        }
+        Event::StartLocal {
+            reg,
+            name,
+            ty,
+            signature,
+        } => {
+            let name = s(*name).unwrap_or_else(|| "?".into());
+            let ty = ty
+                .map(|t| ctx.ty(t).to_string())
+                .unwrap_or_else(|| "?".into());
+            let _ = write!(out, "        // local v{reg}: {ty} {name}");
+            if let Some(sig) = s(*signature) {
+                let _ = write!(out, " /* signature: {sig} */");
+            }
+            out.push('\n');
+        }
+        Event::EndLocal(reg) => {
+            let _ = writeln!(out, "        // end local v{reg}");
+        }
+        Event::RestartLocal(reg) => {
+            let _ = writeln!(out, "        // restart local v{reg}");
+        }
+    }
 }
 
 fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut String) {
@@ -1125,7 +1279,14 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
             } else {
                 push_hex(out, insn.literal as i32 as u32 as u64);
             }
-            if insn.literal < 0 || insn.literal > 9 {
+            // Resource ids of the app (package 0x7f and up) are named.
+            let as_id = insn.literal as i32 as u32;
+            if !wide
+                && as_id >> 24 >= 0x7f
+                && let Some(r) = ctx.resources.and_then(|n| n.r_field(as_id))
+            {
+                let _ = write!(out, " /* {r} */");
+            } else if insn.literal < 0 || insn.literal > 9 {
                 out.push_str(" /* ");
                 if insn.literal < 0 {
                     out.push('-');

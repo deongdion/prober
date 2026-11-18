@@ -174,7 +174,8 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     }
 
     let mut summary = BTreeMap::new();
-    let metrics: [(&str, fn(&RunSample) -> f64); 4] = [
+    type Metric = (&'static str, fn(&RunSample) -> f64);
+    let metrics: [Metric; 4] = [
         ("wall_ms", |r| r.wall_ms),
         ("cpu_ms", |r| r.cpu_ms),
         ("peak_working_set_bytes", |r| {

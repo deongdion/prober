@@ -27,6 +27,44 @@ pub struct Options {
     pub index: bool,
     /// Worker threads; `None` uses all logical CPUs.
     pub threads: Option<usize>,
+    /// Only write the files of these classes; empty writes all. Each entry is a class
+    /// (raw `a.B$C` or output name `a.B.C`; selects the file of its top-level class),
+    /// `pkg.*` (classes directly in a package) or `pkg.**` (also its subpackages).
+    /// Names and file paths stay the same as in a full run.
+    pub classes: Vec<String>,
+    /// Write Java sources (`sources/`).
+    pub sources: bool,
+    /// Write resources (`resources/`): decoded manifest, binary XML and resource values,
+    /// and every other non-code file of the first input that is an APK.
+    pub resources: bool,
+    /// Use debug info (parameter names, source lines, local variables) in method bodies.
+    pub debug_info: bool,
+    /// Original names from a mapping file.
+    pub mapping: Option<crate::mapping::Mapping>,
+    /// Readable aliases for short names.
+    pub deobf: Option<crate::mapping::Deobf>,
+    /// Names from Kotlin compiler output: class names in `kotlin.Metadata`, field names in
+    /// data-class `toString()`.
+    pub kotlin_names: bool,
+    /// Method bodies as Java-like statements with `goto` (`simple` mode).
+    pub simple: bool,
+}
+
+/// True if `class` (a dotted top-level name) is selected by `pattern` (see
+/// [`Options::classes`]); exact class names are matched separately.
+fn package_match(pattern: &str, class: &str) -> bool {
+    let pkg = |c: &str| {
+        c.rsplit_once('.')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default()
+    };
+    if let Some(p) = pattern.strip_suffix(".**") {
+        class.strip_prefix(p).is_some_and(|r| r.starts_with('.'))
+    } else if let Some(p) = pattern.strip_suffix(".*") {
+        pkg(class) == p
+    } else {
+        false
+    }
 }
 
 /// A class that could not be emitted.
@@ -58,6 +96,13 @@ pub struct Report {
     pub class_defs: u64,
     pub duplicate_classes: u64,
     pub renamed_classes: u64,
+    /// Entries of [`Options::classes`] that matched no class.
+    pub unmatched_classes: Vec<String>,
+    /// Resource files written.
+    pub resource_files: u64,
+    pub resource_warnings: Vec<crate::res::ResWarning>,
+    /// Resource files that could not be written: (path, error).
+    pub resource_failures: Vec<(String, Error)>,
     pub renamed_fields: u64,
     pub renamed_methods: u64,
     pub stats: Stats,
@@ -130,13 +175,13 @@ fn sanitize_segment(s: &str) -> String {
 }
 
 /// Runs the fallback pipeline over `input` and writes one `.java` file per class.
-pub fn decompile_fallback(input: &Path, opts: &Options) -> Result<Report> {
+pub fn decompile_fallback(input: &[PathBuf], opts: &Options) -> Result<Report> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .build()
         .expect("thread pool");
     let t = Instant::now();
-    let mut report = pool.install(|| run(input, opts))?;
+    let mut report = pool.install(|| run(input, opts, &pool))?;
     let t_end = t.elapsed().as_secs_f64() * 1000.0;
     report.timings.teardown_ms = t_end - report.timings.run_ms;
     Ok(report)
@@ -145,255 +190,538 @@ pub fn decompile_fallback(input: &Path, opts: &Options) -> Result<Report> {
 /// First definition of a class: dex index and class_def index.
 type ClassRef = (usize, u32);
 
-fn run(input: &Path, opts: &Options) -> Result<Report> {
+fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Report> {
     let mut report = Report::default();
     let t0 = Instant::now();
-    let loaded = crate::input::load(input)?;
-    report.warnings = loaded.warnings;
-    let dexes = loaded.dexes;
-    report.dex_names = dexes.iter().map(|d| d.name().to_string()).collect();
-    report.dex_files = dexes.len();
-
-    // Raw Java names (with `$`) for every type id, per dex.
-    let orig_types: Vec<Vec<Box<str>>> = dexes
-        .par_iter()
-        .map(|dex| {
-            (0..dex.type_count())
-                .map(|i| match dex.type_descriptor(i) {
-                    Ok(d) => descriptor_to_java(&d).into_owned().into_boxed_str(),
-                    Err(_) => format!("type@{i}").into_boxed_str(),
-                })
-                .collect()
-        })
-        .collect();
-
-    // App classes in load order; the first definition wins.
-    let mut first: HashMap<&str, ClassRef> = HashMap::new();
-    let mut order: Vec<&str> = Vec::new();
-    for (di, dex) in dexes.iter().enumerate() {
-        for d in 0..dex.class_def_count() {
-            report.class_defs += 1;
-            match dex.class_def(d) {
-                Ok(def) => {
-                    let Some(n) = orig_types[di].get(def.class as usize) else {
-                        continue;
-                    };
-                    if first.contains_key(&**n) {
-                        report.duplicate_classes += 1;
-                    } else {
-                        first.insert(n, (di, d));
-                        order.push(n);
+    let (loaded, resources) = rayon::join(
+        || {
+            if opts.sources {
+                crate::input::load_all(input)
+            } else {
+                Ok(crate::input::Loaded::default())
+            }
+        },
+        || -> Result<Option<crate::res::Resources>> {
+            if !opts.resources {
+                return Ok(None);
+            }
+            for path in input {
+                if let Some(r) = crate::res::Resources::open(path, &sanitize_segment)? {
+                    return Ok(Some(r));
+                }
+            }
+            Ok(None)
+        },
+    );
+    let mut loaded = loaded?;
+    let mut resources = resources?;
+    let res_names = resources.as_ref().map(|r| std::sync::Arc::clone(&r.names));
+    if let Some(res) = &mut resources {
+        report.resource_warnings = std::mem::take(&mut res.warnings);
+    }
+    let zip_out = match &opts.zip {
+        Some(z) => Some(crate::zipout::ZipOut::create(z)?),
+        None => None,
+    };
+    std::thread::scope(|scope| {
+        // Resources are written on their own thread (first in the zip) while code is planned;
+        // afterwards only their names are kept, for `R.type.name` comments in code, so the
+        // table, values text and mapped archive are freed before classes are rendered.
+        let res_task = scope.spawn(move || {
+            pool.install(|| -> Result<(Option<crate::zipout::ZipOut>, Report, f64)> {
+                let t = Instant::now();
+                let mut part = Report::default();
+                let mut zip_out = zip_out;
+                if let Some(res) = &resources {
+                    match &mut zip_out {
+                        Some(out) => write_resources_zip(out, res, opts.zip_level, &mut part)?,
+                        None => {
+                            emit_resources_dir(res, &opts.output_dir.join("resources"), &mut part)?
+                        }
                     }
                 }
-                Err(error) => report.failures.push(ClassFailure {
-                    class: format!("{}#{d}", dex.name()),
-                    error,
-                }),
-            }
-        }
-    }
-    report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let clsp = crate::clsp::Classpath::core()?;
-    let th = Instant::now();
-    let first_list: Vec<(&str, usize, u32)> =
-        order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
-    // Member names need neither the hierarchy nor class names: plan them alongside.
-    let ((hierarchy, hierarchy_ms), members) = rayon::join(
-        || {
-            let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp);
-            (h, th.elapsed().as_secs_f64() * 1000.0)
-        },
-        || crate::members::MemberNames::plan(&dexes, &orig_types, &first_list),
-    );
-    report.timings.hierarchy_ms = hierarchy_ms;
-
-    let source_names: HashMap<&str, String> = order
-        .par_iter()
-        .filter(|r| r.contains('$'))
-        .filter_map(|&r| {
-            let (di, d) = first[r];
-            Some((
-                r,
-                fallback::inner_class_name(&dexes[di], &orig_types[di], d)?,
-            ))
-        })
-        .collect();
-    let names = crate::rename::ClassNames::plan_with(
-        order.iter().copied(),
-        |c, m| hierarchy.has_method_named(c, m),
-        |c| source_names.get(c).cloned(),
-    );
-    report.renamed_classes = names.renamed.len() as u64;
-    // Type parameters of every generic app class, for the scope of nested classes.
-    // Type parameters of generic app classes and of the methods enclosing local classes,
-    // for the scope of nested declarations.
-    let class_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
-        .par_iter()
-        .filter_map(|&(raw, di, d)| {
-            let s = fallback::class_signature(&dexes[di], &orig_types[di], d)?;
-            let cs = crate::signature::parse_class(&s).ok()?;
-            (!cs.params.is_empty()).then_some((raw, cs.params))
-        })
-        .collect();
-    let method_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
-        .par_iter()
-        .filter(|(raw, _, _)| raw.contains('$'))
-        .filter_map(|&(raw, di, d)| {
-            let dex = &dexes[di];
-            let m = fallback::enclosing_method(dex, &orig_types[di], d)?;
-            let owner = orig_types[di].get(dex.method(m).ok()?.class as usize)?;
-            // The method index is only meaningful in the dex that holds the owner's definition.
-            let &(odi, odef) = first.get(&**owner)?;
-            if odi != di {
-                return None;
-            }
-            let s = fallback::method_signature(dex, &orig_types[di], odef, m)?;
-            let ms = crate::signature::parse_method(&s).ok()?;
-            (!ms.params.is_empty()).then_some((raw, ms.params))
-        })
-        .collect();
-    report.renamed_fields = members.renamed_fields;
-    report.renamed_methods = members.renamed_methods;
-    let types: Vec<Vec<Box<str>>> = orig_types
-        .par_iter()
-        .map(|list| {
-            list.iter()
-                .map(|n| names.display(n).into_owned().into_boxed_str())
-                .collect()
-        })
-        .collect();
-
-    // Plan: top-level classes get files with unique case-insensitive paths; inner classes
-    // are written inside their outer class, in load order.
-    report.timings.names_ms = th.elapsed().as_secs_f64() * 1000.0 - hierarchy_ms;
-    let t1 = Instant::now();
-    let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
-    let mut planned = Vec::new();
-    let mut used_paths: HashMap<String, u32> = HashMap::new();
-    let mut planned_raw: Vec<Option<(&str, usize)>> = Vec::with_capacity(order.len());
-    for &raw in &order {
-        if let Some(outer) = names.outer.get(raw) {
-            inner.entry(&**outer).or_default().push(first[raw]);
-            planned_raw.push(None);
-            continue;
-        }
-        planned_raw.push(Some((raw, planned.len())));
-        let class = names.display(raw).into_owned();
-        let mut rel = PathBuf::new();
-        let mut parts = class.split('.').peekable();
-        while let Some(p) = parts.next() {
-            let seg = sanitize_segment(p);
-            if parts.peek().is_some() {
-                rel.push(seg);
-            } else {
-                let key = rel.join(&seg).to_string_lossy().to_lowercase();
-                let n = used_paths.entry(key).or_insert(0);
-                let file = if *n == 0 {
-                    format!("{seg}.java")
-                } else {
-                    format!("{seg}_{n}.java")
-                };
-                *n += 1;
-                rel.push(file);
-            }
-        }
-        let (dex, def) = first[raw];
-        planned.push(Planned {
-            dex,
-            def,
-            rel_path: rel,
+                drop(resources);
+                Ok((zip_out, part, t.elapsed().as_secs_f64() * 1000.0))
+            })
         });
-    }
-    drop(used_paths);
-    if opts.index {
-        let file_of: HashMap<&str, &Path> = order
-            .iter()
-            .zip(&planned_raw)
-            .filter_map(|(_, r)| r.map(|(raw, i)| (raw, planned[i].rel_path.as_path())))
-            .collect();
-        for &raw in &order {
-            let mut top = raw;
-            while let Some(o) = names.outer.get(top) {
-                top = o;
+        let join_resources = |report: &mut Report| -> Result<(Option<crate::zipout::ZipOut>, f64)> {
+            let (out, part, ms) = res_task
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            report.resource_files = part.resource_files;
+            report.resource_failures = part.resource_failures;
+            Ok((out, ms))
+        };
+        if !opts.sources {
+            let (zip_out, resources_ms) = join_resources(&mut report)?;
+            if let Some(out) = zip_out {
+                out.finish()?;
             }
-            let (di, _) = first[raw];
-            report.index.push(ClassIndex {
-                raw: raw.to_string(),
-                display: names.display(raw).into_owned(),
-                file: file_of
-                    .get(top)
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_default(),
-                dex: dexes[di].name().to_string(),
+            report.timings.emit_ms = resources_ms;
+            report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(report);
+        }
+        let class_files = std::mem::take(&mut loaded.classes);
+        report.warnings = loaded.warnings;
+        let dexes = loaded.dexes;
+        report.dex_names = dexes.iter().map(|d| d.name().to_string()).collect();
+        report.dex_files = dexes.len();
+
+        // Raw Java names (with `$`) for every type id, per dex.
+        let orig_types: Vec<Vec<Box<str>>> = dexes
+            .par_iter()
+            .map(|dex| {
+                (0..dex.type_count())
+                    .map(|i| match dex.type_descriptor(i) {
+                        Ok(d) => descriptor_to_java(&d).into_owned().into_boxed_str(),
+                        Err(_) => format!("type@{i}").into_boxed_str(),
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // App classes in load order; the first definition wins.
+        let mut first: HashMap<&str, ClassRef> = HashMap::new();
+        let mut order: Vec<&str> = Vec::new();
+        for (di, dex) in dexes.iter().enumerate() {
+            for d in 0..dex.class_def_count() {
+                report.class_defs += 1;
+                match dex.class_def(d) {
+                    Ok(def) => {
+                        let Some(n) = orig_types[di].get(def.class as usize) else {
+                            continue;
+                        };
+                        if first.contains_key(&**n) {
+                            report.duplicate_classes += 1;
+                        } else {
+                            first.insert(n, (di, d));
+                            order.push(n);
+                        }
+                    }
+                    Err(error) => report.failures.push(ClassFailure {
+                        class: format!("{}#{d}", dex.name()),
+                        error,
+                    }),
+                }
+            }
+        }
+        report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let clsp = crate::clsp::Classpath::core()?;
+        let th = Instant::now();
+        let first_list: Vec<(&str, usize, u32)> =
+            order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
+        // Member names need neither the hierarchy nor class names: plan them alongside.
+        // Method names declared by the platform: `deobf` must not rename possible overrides.
+        let platform_names: HashSet<Box<str>> = if opts.deobf.is_some() {
+            clsp.classes
+                .iter()
+                .flat_map(|c| c.methods.keys())
+                .map(|k| k.split('(').next().unwrap_or(k).into())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let platform_method = |n: &str| platform_names.contains(n);
+        // Kotlin names: (class alias, recovered fields) per class.
+        type FieldKey = (String, String, String);
+        let (kotlin_classes, kotlin_fields): (HashMap<&str, String>, HashMap<FieldKey, String>) =
+            if opts.kotlin_names {
+                type Found<'s> = (&'s str, Option<String>, Vec<FieldKey>);
+                let found: Vec<Found> = first_list
+                    .par_iter()
+                    .map(|&(raw, di, d)| {
+                        let alias = crate::kotlin::class_alias(&dexes[di], &orig_types[di], d, raw)
+                            .filter(|a| !first.contains_key(a.as_str()));
+                        (
+                            raw,
+                            alias,
+                            crate::kotlin::tostring_fields(&dexes[di], &orig_types[di], d),
+                        )
+                    })
+                    .collect();
+                let mut classes = HashMap::new();
+                let mut fields = HashMap::new();
+                for (raw, alias, fs) in found {
+                    if let Some(a) = alias {
+                        classes.insert(raw, a);
+                    }
+                    for (name, ty, alias) in fs {
+                        fields.insert((raw.to_string(), name, ty), alias);
+                    }
+                }
+                (classes, fields)
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
+        let hints = crate::members::Hints {
+            mapping: opts.mapping.as_ref(),
+            deobf: opts.deobf,
+            platform_method: Some(&platform_method),
+            recovered_fields: (!kotlin_fields.is_empty()).then_some(&kotlin_fields),
+        };
+        let ((hierarchy, hierarchy_ms), members) = rayon::join(
+            || {
+                let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp);
+                (h, th.elapsed().as_secs_f64() * 1000.0)
+            },
+            || crate::members::MemberNames::plan_with(&dexes, &orig_types, &first_list, hints),
+        );
+        report.timings.hierarchy_ms = hierarchy_ms;
+
+        let source_names: HashMap<&str, String> = order
+            .par_iter()
+            .filter(|r| r.contains('$'))
+            .filter_map(|&r| {
+                let (di, d) = first[r];
+                Some((
+                    r,
+                    fallback::inner_class_name(&dexes[di], &orig_types[di], d)?,
+                ))
+            })
+            .collect();
+        let names = crate::rename::ClassNames::plan_full(
+            order.iter().copied(),
+            |c, m| hierarchy.has_method_named(c, m),
+            |c| source_names.get(c).cloned(),
+            |c| {
+                opts.mapping
+                    .as_ref()
+                    .and_then(|m| m.classes.get(c).cloned())
+                    .or_else(|| kotlin_classes.get(c).cloned())
+            },
+            opts.deobf,
+        );
+        report.renamed_classes = names.renamed.len() as u64;
+        // Type parameters of every generic app class, for the scope of nested classes.
+        // Type parameters of generic app classes and of the methods enclosing local classes,
+        // for the scope of nested declarations.
+        let class_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
+            .par_iter()
+            .filter_map(|&(raw, di, d)| {
+                let s = fallback::class_signature(&dexes[di], &orig_types[di], d)?;
+                let cs = crate::signature::parse_class(&s).ok()?;
+                (!cs.params.is_empty()).then_some((raw, cs.params))
+            })
+            .collect();
+        let method_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
+            .par_iter()
+            .filter(|(raw, _, _)| raw.contains('$'))
+            .filter_map(|&(raw, di, d)| {
+                let dex = &dexes[di];
+                let m = fallback::enclosing_method(dex, &orig_types[di], d)?;
+                let owner = orig_types[di].get(dex.method(m).ok()?.class as usize)?;
+                // The method index is only meaningful in the dex that holds the owner's definition.
+                let &(odi, odef) = first.get(&**owner)?;
+                if odi != di {
+                    return None;
+                }
+                let s = fallback::method_signature(dex, &orig_types[di], odef, m)?;
+                let ms = crate::signature::parse_method(&s).ok()?;
+                (!ms.params.is_empty()).then_some((raw, ms.params))
+            })
+            .collect();
+        report.renamed_fields = members.renamed_fields;
+        report.renamed_methods = members.renamed_methods;
+        let types: Vec<Vec<Box<str>>> = orig_types
+            .par_iter()
+            .map(|list| {
+                list.iter()
+                    .map(|n| names.display(n).into_owned().into_boxed_str())
+                    .collect()
+            })
+            .collect();
+
+        // Plan: top-level classes get files with unique case-insensitive paths; inner classes
+        // are written inside their outer class, in load order.
+        report.timings.names_ms = th.elapsed().as_secs_f64() * 1000.0 - hierarchy_ms;
+        let t1 = Instant::now();
+        let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
+        let mut planned = Vec::new();
+        let mut used_paths: HashMap<String, u32> = HashMap::new();
+        let mut planned_raw: Vec<Option<(&str, usize)>> = Vec::with_capacity(order.len());
+        for &raw in &order {
+            if let Some(outer) = names.outer.get(raw) {
+                inner.entry(&**outer).or_default().push(first[raw]);
+                planned_raw.push(None);
+                continue;
+            }
+            planned_raw.push(Some((raw, planned.len())));
+            let class = names.display(raw).into_owned();
+            let mut rel = PathBuf::new();
+            let mut parts = class.split('.').peekable();
+            while let Some(p) = parts.next() {
+                let seg = sanitize_segment(p);
+                if parts.peek().is_some() {
+                    rel.push(seg);
+                } else {
+                    let key = rel.join(&seg).to_string_lossy().to_lowercase();
+                    let n = used_paths.entry(key).or_insert(0);
+                    let file = if *n == 0 {
+                        format!("{seg}.java")
+                    } else {
+                        format!("{seg}_{n}.java")
+                    };
+                    *n += 1;
+                    rel.push(file);
+                }
+            }
+            let (dex, def) = first[raw];
+            planned.push(Planned {
+                dex,
+                def,
+                rel_path: rel,
             });
         }
-    }
-    drop(planned_raw);
-    let root = opts.output_dir.join("sources");
-    if opts.zip.is_none() {
-        let dirs: HashSet<PathBuf> = planned
-            .iter()
-            .filter_map(|p| p.rel_path.parent().map(Path::to_path_buf))
-            .collect();
-        dirs.par_iter().try_for_each(|d| {
-            let p = root.join(d);
-            fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
-        })?;
-    }
-    report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    let t2 = Instant::now();
-    let prog = Program {
-        dexes: &dexes,
-        types: &types,
-        orig_types: &orig_types,
-        hierarchy: &hierarchy,
-        names: &names,
-        members: &members,
-        class_tparams: &class_tparams,
-        method_tparams: &method_tparams,
-        first: &first,
-        inner: &inner,
-    };
-    if let Some(zip) = &opts.zip {
-        emit_zip(&prog, &planned, zip, opts.zip_level, &mut report)?;
-        report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
-        report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        return Ok(report);
-    }
-    let results: Vec<(Stats, Vec<ClassFailure>)> = planned
-        .par_iter()
-        .map_init(
-            || String::with_capacity(64 * 1024),
-            |buf, p| {
-                buf.clear();
-                let mut stats = Stats::default();
-                let mut failures = Vec::new();
-                let r = prog
-                    .render(p.dex, p.def, false, buf, &mut stats, &mut failures)
-                    .and_then(|_| {
-                        let path = root.join(&p.rel_path);
-                        fs::write(&path, buf.as_bytes())
-                            .map_err(|source| Error::Io { path, source })
-                    });
-                if let Err(error) = r {
-                    failures.push(ClassFailure {
-                        class: p.class_name(&prog),
-                        error,
-                    });
+        drop(used_paths);
+        if opts.index {
+            let file_of: HashMap<&str, &Path> = order
+                .iter()
+                .zip(&planned_raw)
+                .filter_map(|(_, r)| r.map(|(raw, i)| (raw, planned[i].rel_path.as_path())))
+                .collect();
+            for &raw in &order {
+                let mut top = raw;
+                while let Some(o) = names.outer.get(top) {
+                    top = o;
                 }
-                (stats, failures)
-            },
-        )
+                let (di, _) = first[raw];
+                report.index.push(ClassIndex {
+                    raw: raw.to_string(),
+                    display: names.display(raw).into_owned(),
+                    file: file_of
+                        .get(top)
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_default(),
+                    dex: dexes[di].name().to_string(),
+                });
+            }
+        }
+        if !opts.classes.is_empty() {
+            let top = |raw: &str| -> String {
+                let mut t = raw;
+                while let Some(o) = names.outer.get(t) {
+                    t = o;
+                }
+                t.to_string()
+            };
+            let mut keep: HashSet<String> = HashSet::new();
+            for pat in &opts.classes {
+                for &raw in &order {
+                    let display = names.display(raw);
+                    if raw == pat
+                        || *display == **pat
+                        || package_match(pat, raw)
+                        || package_match(pat, &display)
+                    {
+                        keep.insert(top(raw));
+                    }
+                }
+            }
+            let wanted: HashSet<usize> = planned_raw
+                .iter()
+                .flatten()
+                .filter(|(raw, _)| keep.contains(*raw))
+                .map(|&(_, i)| i)
+                .collect();
+            report.unmatched_classes = opts
+                .classes
+                .iter()
+                .filter(|pat| {
+                    !order.iter().any(|&raw| {
+                        raw == pat.as_str()
+                            || names.display(raw) == pat.as_str()
+                            || package_match(pat, raw)
+                            || package_match(pat, &names.display(raw))
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut k = 0;
+            planned.retain(|_| {
+                k += 1;
+                wanted.contains(&(k - 1))
+            });
+        }
+        // Java class files: one file per top-level class not already defined in dex.
+        let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
+        if opts.sources && !class_files.is_empty() {
+            let (files, failed) = crate::jvm::render_all(&class_files);
+            let taken: HashSet<String> = planned
+                .iter()
+                .map(|p| p.rel_path.to_string_lossy().to_lowercase())
+                .collect();
+            let mut used: HashSet<String> = HashSet::new();
+            for (name, text) in files {
+                if first.contains_key(name.as_str()) {
+                    report.duplicate_classes += 1;
+                    continue;
+                }
+                let mut rel = PathBuf::new();
+                let parts: Vec<&str> = name.split('.').collect();
+                for (k, p) in parts.iter().enumerate() {
+                    let seg = sanitize_segment(p);
+                    if k + 1 < parts.len() {
+                        rel.push(seg);
+                    } else {
+                        let mut n = 0;
+                        loop {
+                            let file = if n == 0 {
+                                format!("{seg}.java")
+                            } else {
+                                format!("{seg}_{n}.java")
+                            };
+                            let key = rel.join(&file).to_string_lossy().to_lowercase();
+                            if !taken.contains(&key) && used.insert(key) {
+                                rel.push(file);
+                                break;
+                            }
+                            n += 1;
+                        }
+                    }
+                }
+                jvm_files.push((rel, text));
+            }
+            for (entry, kind) in failed {
+                report.failures.push(ClassFailure {
+                    class: entry,
+                    error: Error::InvalidClassFile { kind },
+                });
+            }
+            report.stats.classes += jvm_files.len() as u64;
+        }
+        drop(class_files);
+        drop(planned_raw);
+        let root = opts.output_dir.join("sources");
+        if opts.zip.is_none() && !(planned.is_empty() && jvm_files.is_empty()) {
+            let dirs: HashSet<PathBuf> = planned
+                .iter()
+                .map(|p| &p.rel_path)
+                .chain(jvm_files.iter().map(|(p, _)| p))
+                .filter_map(|p| p.parent().map(Path::to_path_buf))
+                .collect();
+            dirs.par_iter().try_for_each(|d| {
+                let p = root.join(d);
+                fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
+            })?;
+        }
+        report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let (zip_out, resources_ms) = join_resources(&mut report)?;
+        let t2 = Instant::now();
+        let prog = Program {
+            dexes: &dexes,
+            types: &types,
+            orig_types: &orig_types,
+            hierarchy: &hierarchy,
+            names: &names,
+            members: &members,
+            class_tparams: &class_tparams,
+            method_tparams: &method_tparams,
+            first: &first,
+            inner: &inner,
+            debug_info: opts.debug_info,
+            res_names: res_names.as_deref(),
+            simple: opts.simple,
+            mapping: opts.mapping.as_ref(),
+        };
+        if let Some(out) = zip_out {
+            emit_zip(
+                &prog,
+                &planned,
+                &jvm_files,
+                out,
+                opts.zip_level,
+                &mut report,
+            )?;
+            report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0 + resources_ms;
+            report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(report);
+        }
+        let results: Vec<(Stats, Vec<ClassFailure>)> = planned
+            .par_iter()
+            .map_init(
+                || String::with_capacity(64 * 1024),
+                |buf, p| {
+                    buf.clear();
+                    let mut stats = Stats::default();
+                    let mut failures = Vec::new();
+                    let r = prog
+                        .render(p.dex, p.def, false, buf, &mut stats, &mut failures)
+                        .and_then(|_| {
+                            let path = root.join(&p.rel_path);
+                            fs::write(&path, buf.as_bytes())
+                                .map_err(|source| Error::Io { path, source })
+                        });
+                    if let Err(error) = r {
+                        failures.push(ClassFailure {
+                            class: p.class_name(&prog),
+                            error,
+                        });
+                    }
+                    (stats, failures)
+                },
+            )
+            .collect();
+        for (s, f) in results {
+            report.stats.add(&s);
+            report.failures.extend(f);
+        }
+        let jvm_failures: Vec<ClassFailure> = jvm_files
+            .par_iter()
+            .filter_map(|(rel, text)| {
+                let path = root.join(rel);
+                fs::write(&path, text).err().map(|source| ClassFailure {
+                    class: rel.to_string_lossy().into_owned(),
+                    error: Error::Io { path, source },
+                })
+            })
+            .collect();
+        report.failures.extend(jvm_failures);
+        report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0 + resources_ms;
+        report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(report)
+    })
+}
+
+/// Writes every resource file under `root`, in parallel.
+fn emit_resources_dir(res: &crate::res::Resources, root: &Path, report: &mut Report) -> Result<()> {
+    let dirs: HashSet<&str> = (0..res.len())
+        .filter_map(|i| res.path(i).rsplit_once('/').map(|(d, _)| d))
         .collect();
-    for (s, f) in results {
-        report.stats.add(&s);
-        report.failures.extend(f);
-    }
-    report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok(report)
+    fs::create_dir_all(root).map_err(|source| Error::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    dirs.par_iter().try_for_each(|d| {
+        let p = root.join(d);
+        fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
+    })?;
+    let archive = res.archive();
+    let failures: Vec<(String, Error)> = (0..res.len())
+        .into_par_iter()
+        .filter_map(|i| {
+            let path = root.join(res.path(i));
+            let r = res
+                .render(i, &archive)
+                .and_then(|data| fs::write(&path, data))
+                .map_err(|source| Error::Io { path, source });
+            r.err().map(|e| (res.path(i).to_string(), e))
+        })
+        .collect();
+    report.resource_files = (res.len() - failures.len()) as u64;
+    report.resource_failures = failures;
+    Ok(())
+}
+
+/// Extensions of files that are already compressed: stored, not deflated again.
+fn precompressed(name: &str) -> bool {
+    const EXT: [&str; 14] = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ogg", ".mp3", ".mp4", ".zip", ".jar", ".apk",
+        ".gz", ".avif", ".heif",
+    ];
+    let lower = name.to_ascii_lowercase();
+    EXT.iter().any(|e| lower.ends_with(e))
 }
 
 /// Renders and deflates classes in parallel, a bounded batch at a time, and appends them
@@ -401,12 +729,12 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
 fn emit_zip(
     prog: &Program,
     planned: &[Planned],
-    path: &Path,
+    jvm_files: &[(PathBuf, String)],
+    mut out: crate::zipout::ZipOut,
     level: u32,
     report: &mut Report,
 ) -> Result<()> {
     const BATCH: usize = 4096;
-    let mut out = crate::zipout::ZipOut::create(path)?;
     for chunk in planned.chunks(BATCH) {
         let done: Vec<(Option<crate::zipout::Entry>, Stats, Vec<ClassFailure>)> = chunk
             .par_iter()
@@ -418,12 +746,13 @@ fn emit_zip(
                     let mut failures = Vec::new();
                     match prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures) {
                         Ok(()) => {
-                            let name = p
-                                .rel_path
-                                .iter()
-                                .map(|s| s.to_string_lossy())
-                                .collect::<Vec<_>>()
-                                .join("/");
+                            let mut name = String::from("sources/");
+                            for (k, s) in p.rel_path.iter().enumerate() {
+                                if k > 0 {
+                                    name.push('/');
+                                }
+                                name.push_str(&s.to_string_lossy());
+                            }
                             (
                                 Some(crate::zipout::entry(name, buf.as_bytes(), level)),
                                 stats,
@@ -449,7 +778,72 @@ fn emit_zip(
             report.failures.extend(f);
         }
     }
+    for (rel, text) in jvm_files {
+        let name = format!("sources/{}", rel.to_string_lossy().replace('\\', "/"));
+        out.add(&crate::zipout::entry(name, text.as_bytes(), level))?;
+    }
     out.finish()
+}
+
+/// Appends every resource file as `resources/<path>`, rendered and deflated in parallel in
+/// batches bounded by count and bytes.
+fn write_resources_zip(
+    out: &mut crate::zipout::ZipOut,
+    res: &crate::res::Resources,
+    level: u32,
+    report: &mut Report,
+) -> Result<()> {
+    const BATCH: usize = 4096;
+    {
+        let archive = res.archive();
+        // Batches bounded by count and by uncompressed bytes, so large media files do not
+        // pile up in memory.
+        const BATCH_BYTES: u64 = 16 << 20;
+        let mut batches: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut bytes = 0u64;
+        for i in 0..res.len() {
+            let size = res.size_hint(i, &archive);
+            let cur = batches.last_mut().expect("non-empty");
+            if !cur.is_empty() && (cur.len() >= BATCH || bytes + size > BATCH_BYTES) {
+                batches.push(Vec::new());
+                bytes = 0;
+            }
+            bytes += size;
+            batches.last_mut().expect("non-empty").push(i);
+        }
+        let mut written = 0u64;
+        for chunk in &batches {
+            let done: Vec<(usize, std::io::Result<crate::zipout::Entry>)> = chunk
+                .par_iter()
+                .map(|&i| {
+                    let name = format!("resources/{}", res.path(i));
+                    let level = if precompressed(&name) { 0 } else { level };
+                    (
+                        i,
+                        res.render(i, &archive)
+                            .map(|data| crate::zipout::entry(name, &data, level)),
+                    )
+                })
+                .collect();
+            for (i, e) in done {
+                match e {
+                    Ok(e) => {
+                        out.add(&e)?;
+                        written += 1;
+                    }
+                    Err(source) => report.resource_failures.push((
+                        res.path(i).to_string(),
+                        Error::Io {
+                            path: PathBuf::from(res.path(i)),
+                            source,
+                        },
+                    )),
+                }
+            }
+        }
+        report.resource_files = written;
+    }
+    Ok(())
 }
 
 struct Program<'a> {
@@ -463,6 +857,10 @@ struct Program<'a> {
     method_tparams: &'a HashMap<&'a str, Vec<crate::signature::TypeParam>>,
     first: &'a HashMap<&'a str, ClassRef>,
     inner: &'a HashMap<&'a str, Vec<ClassRef>>,
+    debug_info: bool,
+    res_names: Option<&'a crate::res::Names>,
+    simple: bool,
+    mapping: Option<&'a crate::mapping::Mapping>,
 }
 
 impl Program<'_> {
@@ -512,10 +910,10 @@ impl Program<'_> {
             if let Some(p) = self.method_tparams.get(c) {
                 fallback::push_type_params(&mut outer_scope, p);
             }
-            if c != raw {
-                if let Some(p) = self.class_tparams.get(c) {
-                    fallback::push_type_params(&mut outer_scope, p);
-                }
+            if c != raw
+                && let Some(p) = self.class_tparams.get(c)
+            {
+                fallback::push_type_params(&mut outer_scope, p);
             }
         }
         let outer_origin = self.names.outer.get(raw).and_then(|o| {
@@ -537,6 +935,10 @@ impl Program<'_> {
             members: self.members,
             outer_scope: &outer_scope,
             outer_origin: outer_origin.as_ref().map(|(d, s)| (*d, s.as_deref())),
+            debug_info: self.debug_info,
+            resources: self.res_names,
+            simple: self.simple,
+            mapping: self.mapping,
         };
         fallback::write_class(&ctx, &def, nested, &children, out, stats)
     }

@@ -1,0 +1,118 @@
+{
+  "name": "small-dir",
+  "command": [
+    "C:/Users/user/Desktop/redex/target/release/cli.exe",
+    "-d",
+    "C:/Users/user/Desktop/redex/bench/work/out-small-dir",
+    "--report",
+    "C:/Users/user/Desktop/redex/bench/work/report-small-dir.json",
+    "C:/Users/user/Desktop/redex/testapp/out/all.apk"
+  ],
+  "created_unix": 1795012323,
+  "host": {
+    "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+    "logical_cpus": 12,
+    "total_memory_bytes": 68047728640,
+    "os": "Windows 11 Home"
+  },
+  "meta": {
+    "args": "testapp/out/all.apk",
+    "commit": "96b149e",
+    "tool": "redex"
+  },
+  "warmup": 1,
+  "runs": [
+    {
+      "wall_ms": 57.2127,
+      "cpu_ms": 250.0,
+      "peak_working_set_bytes": 18657280,
+      "peak_commit_bytes": 41959424,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 58.9048,
+      "cpu_ms": 140.625,
+      "peak_working_set_bytes": 18755584,
+      "peak_commit_bytes": 42016768,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 55.6911,
+      "cpu_ms": 93.75,
+      "peak_working_set_bytes": 18710528,
+      "peak_commit_bytes": 42639360,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 55.5649,
+      "cpu_ms": 203.125,
+      "peak_working_set_bytes": 18808832,
+      "peak_commit_bytes": 42344448,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 57.906,
+      "cpu_ms": 46.875,
+      "peak_working_set_bytes": 18673664,
+      "peak_commit_bytes": 42127360,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 61.0133,
+      "cpu_ms": 62.5,
+      "peak_working_set_bytes": 18636800,
+      "peak_commit_bytes": 41889792,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 59.124500000000005,
+      "cpu_ms": 46.875,
+      "peak_working_set_bytes": 18681856,
+      "peak_commit_bytes": 41701376,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 60.8594,
+      "cpu_ms": 46.875,
+      "peak_working_set_bytes": 18878464,
+      "peak_commit_bytes": 42409984,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 56.1411,
+      "cpu_ms": 140.625,
+      "peak_working_set_bytes": 18657280,
+      "peak_commit_bytes": 41799680,
+      "exit_code": 0
+    },
+    {
+      "wall_ms": 57.9043,
+      "cpu_ms": 140.625,
+      "peak_working_set_bytes": 18587648,
+      "peak_commit_bytes": 42213376,
+      "exit_code": 0
+    }
+  ],
+  "summary": {
+    "cpu_ms": {
+      "median": 117.1875,
+      "min": 46.875,
+      "max": 250.0
+    },
+    "peak_commit_bytes": {
+      "median": 42072064.0,
+      "min": 41701376.0,
+      "max": 42639360.0
+    },
+    "peak_working_set_bytes": {
+      "median": 18677760.0,
+      "min": 18587648.0,
+      "max": 18878464.0
+    },
+    "wall_ms": {
+      "median": 57.90515,
+      "min": 55.5649,
+      "max": 61.0133
+    }
+  }
+}

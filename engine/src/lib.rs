@@ -8,8 +8,12 @@ pub mod driver;
 mod error;
 pub mod hierarchy;
 pub mod input;
+pub mod jvm;
+pub mod kotlin;
+pub mod mapping;
 pub mod members;
 pub mod rename;
+pub mod res;
 pub mod signature;
 pub mod zipout;
 

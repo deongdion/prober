@@ -167,6 +167,11 @@ struct Planner {
     packages_folded: HashSet<String>,
     /// Source simple names of local classes.
     source: HashMap<String, String>,
+    /// Preferred raw names (from a mapping file), by raw name.
+    alias: HashMap<String, String>,
+    /// Readable aliases for short names (`--deobf`).
+    deobf: Option<crate::mapping::Deobf>,
+    deobf_counter: u32,
 }
 
 impl Planner {
@@ -190,7 +195,14 @@ impl Planner {
                 alias = a.clone();
                 continue;
             }
-            let base = fix_package_segment(seg).unwrap_or_else(|| seg.to_string());
+            let base = match fix_package_segment(seg) {
+                Some(f) => f,
+                None if self.deobf.is_some_and(|d| d.wants(seg)) => {
+                    self.deobf_counter += 1;
+                    format!("p{:03}{seg}", self.deobf_counter)
+                }
+                None => seg.to_string(),
+            };
             let join = |s: &str| {
                 if alias.is_empty() {
                     s.to_string()
@@ -231,6 +243,19 @@ impl ClassNames {
         has_method: impl Fn(&str, &str) -> bool,
         source_name: impl Fn(&str) -> Option<String>,
     ) -> Self {
+        Self::plan_full(classes, has_method, source_name, |_| None, None)
+    }
+
+    /// Like [`plan_with`](Self::plan_with); `alias(class)` gives a preferred raw name (from
+    /// a mapping file) and `deobf` renames short names readably. A preferred name moves a
+    /// top-level class to its package; for a nested class only its simple name is used.
+    pub fn plan_full<'a>(
+        classes: impl Iterator<Item = &'a str>,
+        has_method: impl Fn(&str, &str) -> bool,
+        source_name: impl Fn(&str) -> Option<String>,
+        alias: impl Fn(&str) -> Option<String>,
+        deobf: Option<crate::mapping::Deobf>,
+    ) -> Self {
         let order: Vec<&str> = classes.collect();
         let mut names = ClassNames {
             app: order.iter().map(|&c| c.into()).collect(),
@@ -248,7 +273,15 @@ impl ClassNames {
                 }
             }
         }
-        let mut p = Planner::default();
+        let mut p = Planner {
+            deobf,
+            ..Default::default()
+        };
+        for &c in &order {
+            if let Some(a) = alias(c).filter(|a| a != c) {
+                p.alias.insert(c.to_string(), a);
+            }
+        }
         for &c in &order {
             if names.outer.contains_key(c)
                 && let (Some(n), Some((_, short))) = (source_name(c), split_inner(c))
@@ -262,7 +295,8 @@ impl ClassNames {
         // Packages first, so class names can avoid every package name.
         for &c in &order {
             if !names.outer.contains_key(c) {
-                p.package(split(c).0);
+                let name = p.alias.get(c).cloned().unwrap_or_else(|| c.to_string());
+                p.package(split(&name).0);
             }
         }
         for &c in &order {
@@ -286,7 +320,20 @@ impl ClassNames {
             Some(outer_raw) => {
                 let outer_disp = self.resolve(&outer_raw, p);
                 let (_, short) = split_inner(raw).expect("inner class name");
-                let fixed = p.source.get(raw).cloned().or_else(|| fix_class_name(short));
+                let mapped = p.alias.get(raw).map(|a| {
+                    let s = split_inner(a).map(|(_, s)| s.to_string());
+                    s.unwrap_or_else(|| split(a).1.to_string())
+                });
+                let fixed = mapped
+                    .filter(|m| is_valid_identifier(m))
+                    .or_else(|| p.source.get(raw).cloned())
+                    .or_else(|| fix_class_name(short))
+                    .or_else(|| {
+                        p.deobf.filter(|d| d.wants(short)).map(|_| {
+                            p.deobf_counter += 1;
+                            format!("C{:04}{}", p.deobf_counter, clean(short))
+                        })
+                    });
                 let base = fixed.clone().unwrap_or_else(|| short.to_string());
                 // Unique among siblings and different from every enclosing simple name.
                 let enclosing = |c: &str| outer_disp.split('.').any(|s| s == c);
@@ -304,9 +351,17 @@ impl ClassNames {
                 format!("{outer_disp}.{cand}")
             }
             None => {
-                let (pkg, short) = split(raw);
+                let name = p.alias.get(raw).cloned().unwrap_or_else(|| raw.to_string());
+                let (pkg, short) = split(&name);
                 let pkg_alias = p.package(pkg);
-                let short_alias = fix_class_name(short).unwrap_or_else(|| short.to_string());
+                let short_alias = fix_class_name(short)
+                    .or_else(|| {
+                        p.deobf.filter(|d| d.wants(short)).map(|_| {
+                            p.deobf_counter += 1;
+                            format!("C{:04}{}", p.deobf_counter, clean(short))
+                        })
+                    })
+                    .unwrap_or_else(|| short.to_string());
                 let join = |s: &str| {
                     if pkg_alias.is_empty() {
                         s.to_string()

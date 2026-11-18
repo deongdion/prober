@@ -1,12 +1,13 @@
 //! Zero-copy dex file access.
 
+pub mod debug;
 pub mod insn;
 pub mod mutf8;
 pub mod opcode;
 pub mod reader;
 pub mod value;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use reader::{Cursor, ReadError, ReadResult, u16_at, u32_at};
 
@@ -23,7 +24,11 @@ struct Range {
 /// One parsed dex file. Owns its bytes; all accessors read lazily from them.
 pub struct DexFile {
     name: String,
-    data: Box<[u8]>,
+    /// The whole file. For a v41 container it is shared by every sub-dex, and all offsets
+    /// (including those in the header) are relative to its start.
+    data: Arc<[u8]>,
+    /// Offset of this dex's header in `data`; 0 except for later sub-dexes of a container.
+    base: usize,
     strings: Range,
     types: Range,
     protos: Range,
@@ -186,31 +191,80 @@ impl AnnotationsDirectory {
 }
 
 const HEADER_SIZE: usize = 0x70;
+/// Header size from dex version 041 on: adds `container_size` and `header_offset`.
+const HEADER_SIZE_V41: u32 = 0x78;
 const ENDIAN_CONSTANT: u32 = 0x1234_5678;
 
 impl DexFile {
     /// Parses the header and validates the id section bounds.
     pub fn parse(name: String, data: Box<[u8]>) -> Result<Self> {
+        Self::parse_at(name, data.into(), 0)
+    }
+
+    /// Every dex in `data`: the file itself, or each sub-dex of a version 041 container
+    /// (headers follow each other, each `file_size` long). A broken sub-dex is returned as
+    /// an error in its place; the walk stops there because the next offset is unknown.
+    pub fn parse_all(name: String, data: Box<[u8]>) -> Vec<Result<Self>> {
+        let data: Arc<[u8]> = data.into();
+        let first = match Self::parse_at(name.clone(), data.clone(), 0) {
+            Ok(d) => d,
+            Err(e) => return vec![Err(e)],
+        };
+        let Some(container) = first.container_size() else {
+            return vec![Ok(first)];
+        };
+        let limit = (container as usize).min(data.len());
+        let mut next = first.header_file_size() as usize;
+        let mut out = vec![Ok(first)];
+        while next != 0 && next < limit {
+            match Self::parse_at(format!("{name}@{next:#x}"), data.clone(), next) {
+                Ok(d) => {
+                    let size = d.header_file_size() as usize;
+                    out.push(Ok(d));
+                    if size == 0 {
+                        break;
+                    }
+                    next += size;
+                }
+                Err(e) => {
+                    out.push(Err(e));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// `container_size` if this is a version 041 container header.
+    pub fn container_size(&self) -> Option<u32> {
+        let header_size = u32_at(&self.data, self.base + 0x24).ok()?;
+        (header_size >= HEADER_SIZE_V41)
+            .then(|| u32_at(&self.data, self.base + 0x70).ok())
+            .flatten()
+    }
+
+    fn parse_at(name: String, data: Arc<[u8]>, base: usize) -> Result<Self> {
         let err = |offset: usize, kind: DexErrorKind| Error::InvalidDex {
             dex: name.clone(),
             offset,
             kind,
         };
-        if data.len() < 4 && b"dex\n".starts_with(&data) {
+        let head = data.get(base..).unwrap_or(&[]);
+        if head.len() < 4 && b"dex\n".starts_with(head) {
             return Err(err(data.len(), DexErrorKind::Truncated));
         }
-        if data.get(0..4) != Some(&b"dex\n"[..]) {
-            return Err(err(0, DexErrorKind::BadMagic));
+        if head.get(0..4) != Some(&b"dex\n"[..]) {
+            return Err(err(base, DexErrorKind::BadMagic));
         }
-        if data.len() < HEADER_SIZE {
+        if head.len() < HEADER_SIZE {
             return Err(err(data.len(), DexErrorKind::Truncated));
         }
-        if u32_at(&data, 0x28).ok() != Some(ENDIAN_CONSTANT) {
-            return Err(err(0x28, DexErrorKind::BadEndian));
+        if u32_at(&data, base + 0x28).ok() != Some(ENDIAN_CONSTANT) {
+            return Err(err(base + 0x28, DexErrorKind::BadEndian));
         }
         let r = |off: usize| -> Result<Range> {
-            let size = u32_at(&data, off).map_err(|e| err(e.offset, e.kind))?;
-            let o = u32_at(&data, off + 4).map_err(|e| err(e.offset, e.kind))?;
+            let size = u32_at(&data, base + off).map_err(|e| err(e.offset, e.kind))?;
+            let o = u32_at(&data, base + off + 4).map_err(|e| err(e.offset, e.kind))?;
             Ok(Range { size, off: o })
         };
         let dex = DexFile {
@@ -224,6 +278,7 @@ impl DexFile {
             method_handles: Range { size: 0, off: 0 },
             name: name.clone(),
             data,
+            base,
         };
         let checks = [
             (dex.strings, 4usize),
@@ -253,7 +308,7 @@ impl DexFile {
     fn read_map(&mut self) {
         const CALL_SITE_ID: u16 = 0x0007;
         const METHOD_HANDLE: u16 = 0x0008;
-        let Ok(map_off) = u32_at(&self.data, 0x34) else {
+        let Ok(map_off) = u32_at(&self.data, self.base + 0x34) else {
             return;
         };
         let Ok(count) = u32_at(&self.data, map_off as usize) else {
@@ -313,13 +368,24 @@ impl DexFile {
 
     /// True if the header checksum (Adler-32 over everything after it) matches.
     pub fn checksum_ok(&self) -> bool {
-        let stored = u32_at(&self.data, 8).unwrap_or(0);
-        adler32(&self.data[12..]) == stored
+        let stored = u32_at(&self.data, self.base + 8).unwrap_or(0);
+        // A container sub-dex covers `file_size` bytes from its header.
+        let end = if self.container_size().is_some() {
+            (self.base + self.header_file_size() as usize).min(self.data.len())
+        } else {
+            self.data.len()
+        };
+        adler32(self.data.get(self.base + 12..end).unwrap_or(&[])) == stored
     }
 
     /// `file_size` from the header.
     pub fn header_file_size(&self) -> u32 {
-        u32_at(&self.data, 0x20).unwrap_or(0)
+        u32_at(&self.data, self.base + 0x20).unwrap_or(0)
+    }
+
+    /// Offset of this dex's header in [`data`](Self::data).
+    pub fn base(&self) -> usize {
+        self.base
     }
 
     pub fn data(&self) -> &[u8] {
@@ -579,6 +645,11 @@ impl DexFile {
             Ok(dir)
         })();
         r.map_err(|e| self.error(e))
+    }
+
+    /// The debug info item at `off` (from a code item).
+    pub fn debug_info(&self, off: u32) -> Result<debug::DebugInfo> {
+        debug::read(&self.data, off as usize).map_err(|e| self.error(e))
     }
 
     pub fn code_item(&self, off: u32) -> Result<CodeItem<'_>> {

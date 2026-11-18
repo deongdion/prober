@@ -1,0 +1,540 @@
+//! `simple` mode bodies: one Java-like statement per instruction, labels only on branch
+//! targets, `move-result` folded into its call and `new` folded into its constructor call.
+//! Control flow stays as `goto`; registers keep their `vN` names.
+
+use std::{collections::BTreeSet, fmt::Write};
+
+use super::{Ctx, debug_event};
+use crate::dex::{
+    CodeItem,
+    debug::Event,
+    insn::{Insn, Item, Payload},
+};
+
+/// Statements and their labels: (offset, label before it?, text).
+struct Line {
+    offset: u32,
+    text: String,
+}
+
+fn label(off: u32) -> String {
+    format!("L{off:04x}")
+}
+
+/// Registers of an invoke or filled-new-array, in order.
+fn args(insn: &Insn) -> Vec<u32> {
+    match insn.range {
+        Some((start, count)) => (start..start + count as u32).collect(),
+        None => insn.regs().to_vec(),
+    }
+}
+
+/// Branch, switch and handler targets of the method.
+fn targets(code: &CodeItem) -> BTreeSet<u32> {
+    let mut t = BTreeSet::new();
+    for item in code.insns.iter() {
+        let Ok(Item::Insn(i)) = item else { continue };
+        match i.opcode {
+            0x28..=0x2a | 0x32..=0x3d => {
+                t.insert(i.target_offset());
+            }
+            0x2b | 0x2c => {
+                let at = i.target_offset();
+                match code.insns.payload(at) {
+                    Ok(Payload::PackedSwitch { targets, .. }) => {
+                        t.extend(targets.iter().map(|d| (i.offset as i64 + *d as i64) as u32));
+                    }
+                    Ok(Payload::SparseSwitch { targets, .. }) => {
+                        t.extend(targets.iter().map(|d| (i.offset as i64 + *d as i64) as u32));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for tr in &code.tries {
+        for h in &tr.handlers {
+            t.insert(h.addr);
+        }
+    }
+    t
+}
+
+const BINOPS: [&str; 11] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"];
+const FBINOPS: [&str; 5] = ["+", "-", "*", "/", "%"];
+const IF_OPS: [&str; 6] = ["==", "!=", "<", ">=", ">", "<="];
+
+/// Arithmetic of `opcode` in 0x90..=0xcf: operator.
+fn binop(op: u8) -> &'static str {
+    let k = if op >= 0xb0 { op - 0xb0 } else { op - 0x90 };
+    match k {
+        0x00..=0x0a => BINOPS[k as usize],
+        0x0b..=0x15 => BINOPS[(k - 0x0b) as usize],
+        0x16..=0x1a => FBINOPS[(k - 0x16) as usize],
+        _ => FBINOPS[(k - 0x1b) as usize],
+    }
+}
+
+const UNOPS: [&str; 21] = [
+    "-",
+    "~",
+    "-",
+    "~",
+    "-",
+    "-",
+    "(long) ",
+    "(float) ",
+    "(double) ",
+    "(int) ",
+    "(float) ",
+    "(double) ",
+    "(int) ",
+    "(long) ",
+    "(double) ",
+    "(int) ",
+    "(long) ",
+    "(float) ",
+    "(byte) ",
+    "(char) ",
+    "(short) ",
+];
+
+/// Writes the body of a method in simple mode. Returns the instruction count and a decode
+/// error, if decoding stopped early.
+pub fn write_body(
+    ctx: &Ctx,
+    code: &CodeItem,
+    this_reg: Option<u32>,
+    class_raw: &str,
+    super_raw: Option<&str>,
+    events: &[(u32, Event)],
+    out: &mut String,
+) -> (u64, Option<crate::dex::reader::ReadError>) {
+    let targets = targets(code);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut count = 0u64;
+    let mut failed = None;
+    let items: Vec<_> = code.insns.iter().collect();
+    // Register -> index of the line holding its pending `new T`.
+    let mut pending_new: std::collections::HashMap<u32, (usize, String)> = Default::default();
+    let mut skip_next = false;
+    let mut next_event = 0;
+    let mut line_no: Option<u32> = None;
+    for (k, item) in items.iter().enumerate() {
+        let insn = match item {
+            Ok(Item::Insn(i)) => *i,
+            Ok(Item::Payload(..)) => continue,
+            Err(e) => {
+                failed = Some(*e);
+                break;
+            }
+        };
+        count += 1;
+        let mut pre = String::new();
+        if targets.contains(&insn.offset) {
+            // A label ends any `new` folding: control may join here.
+            pending_new.clear();
+            let _ = writeln!(pre, "    {}:", label(insn.offset));
+            for tr in &code.tries {
+                for h in &tr.handlers {
+                    if h.addr == insn.offset {
+                        let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
+                        let _ = writeln!(pre, "        // catch {t}");
+                    }
+                }
+            }
+        }
+        for tr in &code.tries {
+            if tr.start == insn.offset {
+                let hs: Vec<String> = tr
+                    .handlers
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} -> {}",
+                            h.type_.map(|i| ctx.ty(i)).unwrap_or("*"),
+                            label(h.addr)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(pre, "        // try {{ ({})", hs.join(", "));
+            }
+            if tr.start + tr.count as u32 == insn.offset {
+                pre.push_str("        // } end try\n");
+            }
+        }
+        while let Some((addr, ev)) = events.get(next_event) {
+            if *addr > insn.offset {
+                break;
+            }
+            next_event += 1;
+            debug_event(ctx, ev, &mut line_no, &mut pre);
+        }
+        if skip_next {
+            skip_next = false;
+            if !pre.is_empty() {
+                lines.push(Line {
+                    offset: insn.offset,
+                    text: pre,
+                });
+            }
+            continue;
+        }
+        // A following move-result receives the value of this call.
+        let result_reg = match items.get(k + 1) {
+            Some(Ok(Item::Insn(n)))
+                if matches!(n.opcode, 0x0a..=0x0c) && !targets.contains(&n.offset) =>
+            {
+                Some(n.regs()[0])
+            }
+            _ => None,
+        };
+        let mut s = String::new();
+        let r = insn.regs();
+        let v = |i: usize| format!("v{}", r.get(i).copied().unwrap_or(0));
+        // Registers written by this instruction end `new` folding for them.
+        let mut fold_line: Option<usize> = None;
+        match insn.opcode {
+            0x00 => {}
+            0x01..=0x09 => {
+                let _ = write!(s, "{} = {};", v(0), v(1));
+            }
+            0x0a..=0x0c => {
+                let _ = write!(s, "{} = /* result */;", v(0));
+            }
+            0x0d => {
+                let _ = write!(s, "{} = /* caught exception */;", v(0));
+            }
+            0x0e => s.push_str("return;"),
+            0x0f..=0x11 => {
+                let _ = write!(s, "return {};", v(0));
+            }
+            0x12..=0x19 => {
+                let wide = insn.opcode >= 0x16;
+                let _ = write!(s, "{} = ", v(0));
+                if wide {
+                    let _ = write!(s, "{}L", insn.literal);
+                } else {
+                    let x = insn.literal as i32;
+                    let as_id = x as u32;
+                    if as_id >> 24 >= 0x7f
+                        && let Some(rn) = ctx.resources.and_then(|n| n.r_field(as_id))
+                    {
+                        let _ = write!(s, "{x:#x} /* {rn} */");
+                    } else if !(-9..=9).contains(&x) {
+                        let _ = write!(s, "{x} /* {x:#x} */");
+                    } else {
+                        let _ = write!(s, "{x}");
+                    }
+                }
+                s.push(';');
+            }
+            0x1a | 0x1b => {
+                let _ = write!(s, "{} = ", v(0));
+                ctx.string_lit(&mut s, insn.index);
+                s.push(';');
+            }
+            0x1c => {
+                let _ = write!(s, "{} = {}.class;", v(0), ctx.ty(insn.index));
+            }
+            0x1d => {
+                let _ = write!(s, "monitor_enter({});", v(0));
+            }
+            0x1e => {
+                let _ = write!(s, "monitor_exit({});", v(0));
+            }
+            0x1f => {
+                let _ = write!(s, "{} = ({}) {};", v(0), ctx.ty(insn.index), v(0));
+            }
+            0x20 => {
+                let _ = write!(s, "{} = {} instanceof {};", v(0), v(1), ctx.ty(insn.index));
+            }
+            0x21 => {
+                let _ = write!(s, "{} = {}.length;", v(0), v(1));
+            }
+            0x22 => {
+                let t = ctx.ty(insn.index).to_string();
+                let _ = write!(s, "{} = new {t}(); /* not initialized */", v(0));
+                fold_line = Some(r[0] as usize);
+                pending_new.insert(r[0], (lines.len(), t));
+            }
+            0x23 => {
+                let t = ctx.ty(insn.index);
+                let elem = t.strip_suffix("[]").unwrap_or(t);
+                let _ = write!(s, "{} = new {elem}[{}];", v(0), v(1));
+            }
+            0x24 | 0x25 => {
+                let t = ctx.ty(insn.index);
+                let a: Vec<String> = args(&insn).iter().map(|x| format!("v{x}")).collect();
+                if let Some(rr) = result_reg {
+                    let _ = write!(s, "v{rr} = ");
+                    skip_next = true;
+                }
+                let _ = write!(s, "new {t}{{{}}};", a.join(", "));
+            }
+            0x26 => {
+                let _ = write!(s, "fill_array_data({}, ", v(0));
+                match code.insns.payload(insn.target_offset()) {
+                    Ok(Payload::FillArrayData {
+                        element_width,
+                        data,
+                        ..
+                    }) => {
+                        s.push('{');
+                        for (k, chunk) in data.chunks(element_width.max(1) as usize).enumerate() {
+                            let x = chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
+                            let _ = write!(s, "{}{x:#x}", if k > 0 { ", " } else { "" });
+                        }
+                        s.push_str("});");
+                    }
+                    _ => s.push_str("/* bad payload */);"),
+                }
+            }
+            0x27 => {
+                let _ = write!(s, "throw {};", v(0));
+            }
+            0x28..=0x2a => {
+                let _ = write!(s, "goto {};", label(insn.target_offset()));
+            }
+            0x2b | 0x2c => {
+                let _ = write!(s, "switch ({}) {{", v(0));
+                let base = insn.offset as i64;
+                match code.insns.payload(insn.target_offset()) {
+                    Ok(Payload::PackedSwitch { first_key, targets }) => {
+                        for (k, t) in targets.iter().enumerate() {
+                            let _ = write!(
+                                s,
+                                " case {}: goto {};",
+                                first_key as i64 + k as i64,
+                                label((base + *t as i64) as u32)
+                            );
+                        }
+                    }
+                    Ok(Payload::SparseSwitch { keys, targets }) => {
+                        for (key, t) in keys.iter().zip(&targets) {
+                            let _ = write!(
+                                s,
+                                " case {key}: goto {};",
+                                label((base + *t as i64) as u32)
+                            );
+                        }
+                    }
+                    _ => s.push_str(" /* bad payload */"),
+                }
+                s.push_str(" }");
+            }
+            0x2d..=0x31 => {
+                let f = ["cmpl", "cmpg", "cmpl", "cmpg", "cmp"][(insn.opcode - 0x2d) as usize];
+                let _ = write!(s, "{} = {f}({}, {});", v(0), v(1), v(2));
+            }
+            0x32..=0x37 => {
+                let op = IF_OPS[(insn.opcode - 0x32) as usize];
+                let _ = write!(
+                    s,
+                    "if ({} {op} {}) goto {};",
+                    v(0),
+                    v(1),
+                    label(insn.target_offset())
+                );
+            }
+            0x38..=0x3d => {
+                let op = IF_OPS[(insn.opcode - 0x38) as usize];
+                let _ = write!(
+                    s,
+                    "if ({} {op} 0) goto {};",
+                    v(0),
+                    label(insn.target_offset())
+                );
+            }
+            0x44..=0x4a => {
+                let _ = write!(s, "{} = {}[{}];", v(0), v(1), v(2));
+            }
+            0x4b..=0x51 => {
+                let _ = write!(s, "{}[{}] = {};", v(1), v(2), v(0));
+            }
+            0x52..=0x58 => {
+                let _ = write!(s, "{} = {}.{};", v(0), v(1), field_name(ctx, insn.index));
+            }
+            0x59..=0x5f => {
+                let _ = write!(s, "{}.{} = {};", v(1), field_name(ctx, insn.index), v(0));
+            }
+            0x60..=0x66 => {
+                let _ = write!(s, "{} = {};", v(0), static_field(ctx, insn.index));
+            }
+            0x67..=0x6d => {
+                let _ = write!(s, "{} = {};", static_field(ctx, insn.index), v(0));
+            }
+            0x6e..=0x72 | 0x74..=0x78 => {
+                let kind = if insn.opcode >= 0x74 {
+                    insn.opcode - 0x74
+                } else {
+                    insn.opcode - 0x6e
+                };
+                let regs = args(&insn);
+                let (name, owner, params) = method_parts(ctx, insn.index);
+                let wide: Vec<bool> = params
+                    .iter()
+                    .map(|p| matches!(p.as_str(), "long" | "double"))
+                    .collect();
+                // Receiver, then one or two registers per parameter.
+                let mut it = regs.iter();
+                let recv = if kind == 3 { None } else { it.next().copied() };
+                let mut a = Vec::new();
+                for w in &wide {
+                    if let Some(x) = it.next() {
+                        a.push(format!("v{x}"));
+                    }
+                    if *w {
+                        it.next();
+                    }
+                }
+                let call_args = a.join(", ");
+                if let Some(rr) = result_reg {
+                    let _ = write!(s, "v{rr} = ");
+                    skip_next = true;
+                }
+                let raw_owner = owner.0;
+                match (kind, recv) {
+                    // invoke-direct <init>: a constructor call.
+                    (2, Some(rc)) if name == "<init>" => {
+                        if let Some((line, t)) = pending_new.remove(&rc) {
+                            // Fold into the `new` of the same register when nothing joins
+                            // between them.
+                            lines[line].text = lines[line].text.replace(
+                                &format!("        v{rc} = new {t}(); /* not initialized */\n"),
+                                "",
+                            );
+                            let _ = write!(s, "v{rc} = new {t}({call_args});");
+                        } else if Some(rc) == this_reg && Some(raw_owner.as_str()) == super_raw {
+                            let _ = write!(s, "super({call_args});");
+                        } else if Some(rc) == this_reg && raw_owner == class_raw {
+                            let _ = write!(s, "this({call_args});");
+                        } else {
+                            let _ = write!(s, "v{rc}.<init>({call_args}); /* {} */", owner.1);
+                        }
+                    }
+                    (1, Some(rc)) if Some(rc) == this_reg => {
+                        let _ = write!(s, "super.{name}({call_args});");
+                    }
+                    (_, Some(rc)) => {
+                        let _ = write!(s, "v{rc}.{name}({call_args});");
+                    }
+                    (_, None) => {
+                        let _ = write!(s, "{}.{name}({call_args});", owner.1);
+                    }
+                }
+            }
+            0x7b..=0x8f => {
+                let u = UNOPS[(insn.opcode - 0x7b) as usize];
+                let _ = write!(s, "{} = {u}{};", v(0), v(1));
+            }
+            0x90..=0xaf => {
+                let _ = write!(s, "{} = {} {} {};", v(0), v(1), binop(insn.opcode), v(2));
+            }
+            0xb0..=0xcf => {
+                let _ = write!(s, "{} = {} {} {};", v(0), v(0), binop(insn.opcode), v(1));
+            }
+            0xd0..=0xe2 => {
+                let lit = insn.literal;
+                let op = if insn.opcode <= 0xd7 {
+                    ["+", "-", "*", "/", "%", "&", "|", "^"][(insn.opcode - 0xd0) as usize]
+                } else {
+                    ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"]
+                        [(insn.opcode - 0xd8) as usize]
+                };
+                if op == "-" {
+                    // rsub: literal minus register.
+                    let _ = write!(s, "{} = {lit} - {};", v(0), v(1));
+                } else {
+                    let _ = write!(s, "{} = {} {op} {lit};", v(0), v(1));
+                }
+            }
+            _ => {
+                // invoke-polymorphic, invoke-custom, const-method-handle, const-method-type
+                // and anything unusual: the raw instruction line.
+                let mut raw = String::new();
+                super::write_insn(ctx, &code.insns, &insn, &mut raw);
+                if let Some(rr) = result_reg {
+                    let _ = write!(s, "v{rr} = ");
+                    skip_next = true;
+                }
+                let _ = write!(
+                    s,
+                    "/* {} */;",
+                    raw.trim()
+                        .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                        .trim_start_matches(": ")
+                );
+            }
+        }
+        // A write to a register with a pending `new` drops it (no fold possible).
+        if fold_line.is_none()
+            && let Some(dst) = r.first()
+            && insn.info().format != crate::dex::opcode::Format::F35c
+        {
+            pending_new.remove(dst);
+        }
+        let mut text = pre;
+        if !s.is_empty() {
+            let _ = writeln!(text, "        {s}");
+        }
+        lines.push(Line {
+            offset: insn.offset,
+            text,
+        });
+    }
+    for l in lines {
+        let _ = l.offset;
+        out.push_str(&l.text);
+    }
+    (count, failed)
+}
+
+fn field_name(ctx: &Ctx, idx: u32) -> String {
+    match ctx.dex.field(idx) {
+        Ok(f) => {
+            let name = ctx.dex.string(f.name).unwrap_or_default();
+            ctx.members
+                .field(ctx.raw_ty(f.class), &name, ctx.raw_ty(f.type_))
+                .to_string()
+        }
+        Err(_) => format!("field@{idx}"),
+    }
+}
+
+fn static_field(ctx: &Ctx, idx: u32) -> String {
+    match ctx.dex.field(idx) {
+        Ok(f) => format!("{}.{}", ctx.ty(f.class), field_name(ctx, idx)),
+        Err(_) => format!("field@{idx}"),
+    }
+}
+
+/// Output name, (raw owner, display owner) and parameter display types of a method ref.
+fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<String>) {
+    let Ok(m) = ctx.dex.method(idx) else {
+        return (
+            format!("method@{idx}"),
+            (String::new(), String::new()),
+            Vec::new(),
+        );
+    };
+    let name = ctx.dex.string(m.name).unwrap_or_default();
+    let name = ctx
+        .members
+        .method_lazy(ctx.raw_ty(m.class), &name, || {
+            crate::members::method_descriptor(ctx.dex, ctx.orig_types, idx).unwrap_or_default()
+        })
+        .to_string();
+    let params = ctx
+        .dex
+        .proto(m.proto)
+        .and_then(|p| ctx.dex.type_list(p.parameters_off))
+        .map(|l| l.iter().map(|t| ctx.raw_ty(*t).to_string()).collect())
+        .unwrap_or_default();
+    (
+        name,
+        (ctx.raw_ty(m.class).to_string(), ctx.ty(m.class).to_string()),
+        params,
+    )
+}
