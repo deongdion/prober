@@ -60,6 +60,7 @@ fn main() -> anyhow::Result<()> {
             "dex_files": report.dex_files,
             "class_defs": report.class_defs,
             "duplicate_classes": report.duplicate_classes,
+            "renamed_classes": report.renamed_classes,
             "classes": s.classes,
             "fields": s.fields,
             "methods": s.methods,

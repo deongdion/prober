@@ -43,6 +43,7 @@ pub struct Report {
     pub dex_files: usize,
     pub class_defs: u64,
     pub duplicate_classes: u64,
+    pub renamed_classes: u64,
     pub stats: Stats,
     pub failures: Vec<ClassFailure>,
     pub timings: Timings,
@@ -94,8 +95,8 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     let dexes = crate::input::load(input)?;
     report.dex_files = dexes.len();
 
-    // Java names for every type id, per dex.
-    let types: Vec<Vec<Box<str>>> = dexes
+    // Original Java names for every type id, per dex.
+    let orig_types: Vec<Vec<Box<str>>> = dexes
         .par_iter()
         .map(|dex| {
             (0..dex.type_count())
@@ -106,6 +107,37 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
                 .collect()
         })
         .collect();
+
+    // Valid, unique aliases for app classes (load order), applied to every type table.
+    let mut seen_classes = HashSet::new();
+    let mut class_order: Vec<&str> = Vec::new();
+    for (di, dex) in dexes.iter().enumerate() {
+        for d in 0..dex.class_def_count() {
+            if let Ok(def) = dex.class_def(d) {
+                if let Some(n) = orig_types[di].get(def.class as usize) {
+                    if seen_classes.insert(&**n) {
+                        class_order.push(n);
+                    }
+                }
+            }
+        }
+    }
+    let aliases = crate::rename::plan_class_aliases(class_order.into_iter());
+    let types: Vec<Vec<Box<str>>> = orig_types
+        .par_iter()
+        .map(|list| {
+            list.iter()
+                .map(|n| {
+                    let base = n.trim_end_matches("[]");
+                    match aliases.get(base) {
+                        Some(a) => format!("{a}{}", &n[base.len()..]).into_boxed_str(),
+                        None => n.clone(),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    report.renamed_classes = aliases.len() as u64;
     report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let th = Instant::now();
@@ -165,7 +197,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
             |buf, p| {
                 buf.clear();
                 let dex: &DexFile = &dexes[p.dex];
-                let ctx = Ctx { dex, types: &types[p.dex], hierarchy: &hierarchy };
+                let ctx = Ctx { dex, types: &types[p.dex], orig_types: &orig_types[p.dex], hierarchy: &hierarchy };
                 let mut stats = Stats::default();
                 let r = dex.class_def(p.def).and_then(|def| fallback::write_class(&ctx, &def, buf, &mut stats));
                 let r = r.and_then(|_| {

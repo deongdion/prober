@@ -22,6 +22,8 @@ use crate::{
 pub struct Ctx<'a> {
     pub dex: &'a DexFile,
     pub types: &'a [Box<str>],
+    /// Names before aliasing, for "renamed from" comments.
+    pub orig_types: &'a [Box<str>],
     pub hierarchy: &'a crate::hierarchy::Hierarchy,
 }
 
@@ -328,6 +330,10 @@ pub fn write_class(ctx: &Ctx, def: &ClassDef, out: &mut String, stats: &mut Stat
     if !pkg.is_empty() {
         let _ = writeln!(out, "package {pkg};\n");
     }
+    let orig = ctx.orig_types.get(def.class as usize).map(|s| &**s).unwrap_or(name);
+    if orig != name {
+        let _ = writeln!(out, "/* renamed from: {orig} */");
+    }
     let _ = writeln!(out, "/* loaded from: {} */", dex.name());
     if def.source_file != NO_INDEX {
         let sf = dex.string(def.source_file)?;
@@ -572,7 +578,13 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
     match info.format {
         F11n | F21s | F21h | F31i | F22b | F22s | F51l => {
             sep(out);
-            let _ = write!(out, "{:#x}", insn.literal);
+            // Non-wide literals are 32-bit values.
+            let wide = matches!(insn.opcode, 0x16..=0x19);
+            if wide {
+                let _ = write!(out, "{:#x}", insn.literal);
+            } else {
+                let _ = write!(out, "{:#x}", insn.literal as i32);
+            }
             if insn.literal < 0 || insn.literal > 9 {
                 let _ = write!(out, " /* {} */", insn.literal);
             }
