@@ -43,6 +43,13 @@ jadx의 무엇이 문제이고, redex에서 그 문제를 **어디서 어떻게*
 
 ---
 
+**플랫폼: Windows와 macOS 모두 지원 (필수)**
+- 대상: Windows x86_64, macOS aarch64(Apple Silicon)와 x86_64(Intel). Linux는 덤으로 컴파일만 유지한다.
+- `engine`은 플랫폼 독립 crate만 쓴다. OS별 코드는 `#[cfg]`로 분리하고 양쪽을 다 구현한다.
+- 변경마다 `cargo check --target aarch64-apple-darwin`과 `--target x86_64-apple-darwin`이 통과해야 한다(Windows에서 크로스 검사). 실제 맥 실행 검증은 맥 기기나 macOS CI에서 한다.
+- 출력 경로는 대소문자를 구분하지 않는 파일시스템(Windows NTFS, macOS APFS 기본값)을 전제로 충돌을 피한다.
+- 측정 스크립트는 POSIX sh로 작성하고 Windows 전용 도구(`cygpath`, `.exe`)는 감지해서 쓴다.
+
 ### 0.2 실측 규칙 (필수)
 
 **상태 표시**
