@@ -176,14 +176,31 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     let first_list: Vec<(&str, usize, u32)> = order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
     let members = crate::members::MemberNames::plan(&dexes, &orig_types, &first_list);
     // Type parameters of every generic app class, for the scope of nested classes.
-    let class_tparams: HashMap<&str, Vec<(String, String)>> = first_list
+    // Type parameters of generic app classes and of the methods enclosing local classes,
+    // for the scope of nested declarations.
+    let class_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
         .par_iter()
         .filter_map(|&(raw, di, d)| {
             let s = fallback::class_signature(&dexes[di], &orig_types[di], d)?;
             let cs = crate::signature::parse_class(&s).ok()?;
-            let mut scope = Vec::new();
-            fallback::push_type_params(&mut scope, &cs.params);
-            Some((raw, scope))
+            (!cs.params.is_empty()).then_some((raw, cs.params))
+        })
+        .collect();
+    let method_tparams: HashMap<&str, Vec<crate::signature::TypeParam>> = first_list
+        .par_iter()
+        .filter(|(raw, _, _)| raw.contains('$'))
+        .filter_map(|&(raw, di, d)| {
+            let dex = &dexes[di];
+            let m = fallback::enclosing_method(dex, &orig_types[di], d)?;
+            let owner = orig_types[di].get(dex.method(m).ok()?.class as usize)?;
+            // The method index is only meaningful in the dex that holds the owner's definition.
+            let &(odi, odef) = first.get(&**owner)?;
+            if odi != di {
+                return None;
+            }
+            let s = fallback::method_signature(dex, &orig_types[di], odef, m)?;
+            let ms = crate::signature::parse_method(&s).ok()?;
+            (!ms.params.is_empty()).then_some((raw, ms.params))
         })
         .collect();
     report.renamed_fields = members.renamed_fields;
@@ -250,7 +267,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, class_tparams: &class_tparams, first: &first, inner: &inner };
+    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, class_tparams: &class_tparams, method_tparams: &method_tparams, first: &first, inner: &inner };
     let results: Vec<(Stats, Vec<ClassFailure>)> = planned
         .par_iter()
         .map_init(
@@ -285,7 +302,8 @@ struct Program<'a> {
     hierarchy: &'a crate::hierarchy::Hierarchy,
     names: &'a crate::rename::ClassNames,
     members: &'a crate::members::MemberNames,
-    class_tparams: &'a HashMap<&'a str, Vec<(String, String)>>,
+    class_tparams: &'a HashMap<&'a str, Vec<crate::signature::TypeParam>>,
+    method_tparams: &'a HashMap<&'a str, Vec<crate::signature::TypeParam>>,
     first: &'a HashMap<&'a str, ClassRef>,
     inner: &'a HashMap<&'a str, Vec<ClassRef>>,
 }
@@ -320,15 +338,26 @@ impl Program<'_> {
                 }
             }
         }
-        // Type variables of enclosing classes, outermost first.
-        let mut chain = Vec::new();
+        // Type variables visible in this class, outermost first: for every enclosing class
+        // the parameters of its enclosing method, then its own; for this class only the
+        // enclosing method's (its own are added while writing it).
+        let mut chain = vec![raw];
         let mut cur = raw;
         while let Some(o) = self.names.outer.get(cur) {
             chain.push(&**o);
             cur = o;
         }
-        let outer_scope: Vec<(String, String)> =
-            chain.iter().rev().flat_map(|c| self.class_tparams.get(c).cloned().unwrap_or_default()).collect();
+        let mut outer_scope: Vec<(String, String)> = Vec::new();
+        for &c in chain.iter().rev() {
+            if let Some(p) = self.method_tparams.get(c) {
+                fallback::push_type_params(&mut outer_scope, p);
+            }
+            if c != raw {
+                if let Some(p) = self.class_tparams.get(c) {
+                    fallback::push_type_params(&mut outer_scope, p);
+                }
+            }
+        }
         let outer_origin = self.names.outer.get(raw).and_then(|o| {
             let &(odi, odef) = self.first.get(&**o)?;
             let odex = &self.dexes[odi];

@@ -167,6 +167,9 @@ def parse_redex(root, display_to_raw):
                     pending = {}
                     body = None
                     continue
+                # Comments before a member belong to it, not to the next class.
+                if line.strip() and not line.strip().startswith(("/*", "@")):
+                    pending = {}
                 if not stack:
                     continue
                 if line == " " * stack[-1][0] + "}":

@@ -57,6 +57,23 @@ fn type_params_in_scope(params: &[sig::TypeParam], scope: &[(&str, &str)]) -> bo
     params.iter().all(|p| p.bounds.iter().all(|b| b.vars_in_scope(scope)))
 }
 
+/// For each descriptor interface, the index of the signature interface with the same erasure.
+/// `None` unless the two lists match one to one.
+fn interface_order(ctx: &Ctx, cs: &sig::ClassSig, interfaces: &[u32], scope: &[(&str, &str)]) -> Option<Vec<usize>> {
+    if cs.interfaces.len() != interfaces.len() {
+        return None;
+    }
+    let mut used = vec![false; interfaces.len()];
+    let mut order = Vec::with_capacity(interfaces.len());
+    for &i in interfaces {
+        let raw = ctx.raw_ty(i);
+        let k = (0..cs.interfaces.len()).find(|&k| !used[k] && checked(ctx, &cs.interfaces[k], raw, scope).is_some())?;
+        used[k] = true;
+        order.push(k);
+    }
+    Some(order)
+}
+
 /// Generic type `t` if its erasure is `raw` and every variable is in scope.
 fn checked(ctx: &Ctx, t: &sig::Type, raw: &str, scope: &[(&str, &str)]) -> Option<String> {
     (t.vars_in_scope(scope) && t.erasure(scope).as_deref() == Some(raw)).then(|| ctx.render(t))
@@ -358,6 +375,7 @@ const SIGNATURE: &str = "dalvik.annotation.Signature";
 const THROWS: &str = "dalvik.annotation.Throws";
 const INNER_CLASS: &str = "dalvik.annotation.InnerClass";
 const ENCLOSING_CLASS: &str = "dalvik.annotation.EnclosingClass";
+const ENCLOSING_METHOD: &str = "dalvik.annotation.EnclosingMethod";
 const MEMBER_CLASSES: &str = "dalvik.annotation.MemberClasses";
 const ANNOTATION_DEFAULT: &str = "dalvik.annotation.AnnotationDefault";
 const ANNOTATION: &str = "java.lang.annotation.Annotation";
@@ -509,10 +527,18 @@ pub fn write_class(
         push_type_params(&mut sc, &cs.params);
         let r = scope_refs(&sc);
         let sup_ok = def.superclass == NO_INDEX || checked(ctx, &cs.superclass, ctx.raw_ty(def.superclass), &r).is_some();
-        let ifs_ok = cs.interfaces.len() == interfaces.len()
-            && cs.interfaces.iter().zip(interfaces.iter()).all(|(t, i)| checked(ctx, t, ctx.raw_ty(*i), &r).is_some());
+        let ifs_ok = interface_order(ctx, cs, &interfaces, &r).is_some();
         sup_ok && ifs_ok && type_params_in_scope(&cs.params, &r)
     });
+    // Signature interface for each descriptor interface (shrinkers may reorder the list).
+    let iface_sig: Vec<usize> = class_sig
+        .as_ref()
+        .and_then(|cs| {
+            let mut sc = ctx.outer_scope.to_vec();
+            push_type_params(&mut sc, &cs.params);
+            interface_order(ctx, cs, &interfaces, &scope_refs(&sc))
+        })
+        .unwrap_or_default();
     match (&class_sig, &sys.signature) {
         (Some(cs), _) => push_type_params(&mut scope, &cs.params),
         (None, Some(s)) => {
@@ -550,7 +576,7 @@ pub fn write_class(
                 out.push_str(", ");
             }
             match &class_sig {
-                Some(cs) => out.push_str(&ctx.render(&cs.interfaces[i])),
+                Some(cs) => out.push_str(&ctx.render(&cs.interfaces[iface_sig[i]])),
                 None => out.push_str(ctx.ty(interfaces[i])),
             }
         }
@@ -945,7 +971,31 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
 pub fn class_signature(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Option<String> {
     let def = dex.class_def(def_idx).ok()?;
     let dir = dex.annotations_directory(def.annotations_off).ok()?;
+    joined_signature(dex, types, &dir.class)
+}
+
+/// Method index from the class's `dalvik.annotation.EnclosingMethod`, if any.
+pub fn enclosing_method(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Option<u32> {
+    let def = dex.class_def(def_idx).ok()?;
+    let dir = dex.annotations_directory(def.annotations_off).ok()?;
     let a = dir.class.iter().find(|a| {
+        a.visibility == VISIBILITY_SYSTEM && types.get(a.type_ as usize).map(|s| &**s) == Some(ENCLOSING_METHOD)
+    })?;
+    match a.elements.first() {
+        Some((_, EncodedValue::Method(m))) => Some(*m),
+        _ => None,
+    }
+}
+
+/// Joined signature of method `method_idx` declared by class `owner_def` of the same dex.
+pub fn method_signature(dex: &DexFile, types: &[Box<str>], owner_def: u32, method_idx: u32) -> Option<String> {
+    let def = dex.class_def(owner_def).ok()?;
+    let dir = dex.annotations_directory(def.annotations_off).ok()?;
+    joined_signature(dex, types, dir.method(method_idx))
+}
+
+fn joined_signature(dex: &DexFile, types: &[Box<str>], anns: &[Annotation]) -> Option<String> {
+    let a = anns.iter().find(|a| {
         a.visibility == VISIBILITY_SYSTEM && types.get(a.type_ as usize).map(|s| &**s) == Some(SIGNATURE)
     })?;
     let mut sig = String::new();

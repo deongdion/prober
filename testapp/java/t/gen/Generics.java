@@ -60,4 +60,33 @@ public class Generics<K extends Comparable<K>, V extends Number & Serializable> 
     }
 
     public static <T extends Object & Comparable<? super T>> void objectBound(List<? super T> sink) {}
+
+    /** Local and anonymous classes see the type variables of their enclosing method. */
+    public static <S extends CharSequence> java.util.function.Supplier<S> local(S value) {
+        class Box implements java.util.function.Supplier<S> {
+            public S held = value;
+
+            @Override
+            public S get() {
+                return held;
+            }
+        }
+        return new Box();
+    }
+
+    public <M extends Number> java.util.function.Supplier<java.util.Map<K, M>> anonymous() {
+        return new java.util.function.Supplier<java.util.Map<K, M>>() {
+            @Override
+            public java.util.Map<K, M> get() {
+                return null;
+            }
+        };
+    }
+
+    /** Nested type parameter bounded by an outer one: T's erasure is V's (Number). */
+    public class Holder<T extends V> {
+        public class Deep {
+            public T value;
+        }
+    }
 }
