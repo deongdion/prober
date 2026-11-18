@@ -560,7 +560,8 @@ redex/
 | ProGuard/R8 매핑(이름, 소스 파일, 줄 번호, `residualsignature` — retrace와 같은 해석), `--deobf`(오버라이드 그룹 단위 이름) | 완료 | testapp `obf.apk` 3종 |
 | Kotlin 이름(`kotlin.Metadata` 클래스, data class `toString` 필드) | 완료 | testapp `kotlin.apk` |
 | 종료 코드(0/1/3), `-q`/`-v`, `--class`, `-j 1` | 완료 | testapp `--class` 3종, `all.apk -j 1` |
-| smali 입력, 진행률 표시 | 남음 | |
+| 진행률 표시(터미널일 때만, `--no-progress`) | 완료 | ConPTY에서 Direct APK 실행 |
+| smali 입력 | 남음 | |
 | M2~M6 구조 복원 Java | 남음 | |
 
 각 단계에서 **jadx보다 나쁜 카테고리가 있으면 원인을 이 문서 2장 표에 추가**한 뒤 진행한다.

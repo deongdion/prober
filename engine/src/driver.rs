@@ -48,6 +48,8 @@ pub struct Options {
     pub kotlin_names: bool,
     /// Method bodies as Java-like statements with `goto` (`simple` mode).
     pub simple: bool,
+    /// Counters updated while running, for a progress display.
+    pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
 }
 
 /// True if `class` (a dotted top-level name) is selected by `pattern` (see
@@ -276,12 +278,21 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 let t = Instant::now();
                 let mut part = Report::default();
                 let mut zip_out = zip_out;
+                let progress = opts.progress.as_deref();
                 if let Some(res) = &resources {
+                    if let Some(p) = progress {
+                        p.add_total(res.len() as u64);
+                    }
                     match &mut zip_out {
-                        Some(out) => write_resources_zip(out, res, opts.zip_level, &mut part)?,
-                        None => {
-                            emit_resources_dir(res, &opts.output_dir.join("resources"), &mut part)?
+                        Some(out) => {
+                            write_resources_zip(out, res, opts.zip_level, &mut part, progress)?
                         }
+                        None => emit_resources_dir(
+                            res,
+                            &opts.output_dir.join("resources"),
+                            &mut part,
+                            progress,
+                        )?,
                     }
                 }
                 drop(resources);
@@ -361,6 +372,9 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             }
         }
         report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(p) = &opts.progress {
+            p.set_stage(crate::progress::Stage::Plan);
+        }
 
         let clsp = std::sync::Arc::new(crate::clsp::Classpath::core()?);
         let th = Instant::now();
@@ -698,6 +712,11 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             simple: opts.simple,
             mapping: opts.mapping.as_ref(),
         };
+        let progress = opts.progress.as_deref();
+        if let Some(p) = progress {
+            p.add_total((planned.len() + jvm_files.len()) as u64);
+            p.set_stage(crate::progress::Stage::Write);
+        }
         if let Some(out) = zip_out {
             emit_zip(
                 &prog,
@@ -706,6 +725,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 out,
                 opts.zip_level,
                 &mut report,
+                progress,
             )?;
             report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0 + resources_ms;
             report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -732,6 +752,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                             error,
                         });
                     }
+                    crate::progress::tick(progress);
                     (stats, failures)
                 },
             )
@@ -744,6 +765,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             .par_iter()
             .filter_map(|(rel, text)| {
                 let path = root.join(rel);
+                crate::progress::tick(progress);
                 fs::write(&path, text).err().map(|source| ClassFailure {
                     class: rel.to_string_lossy().into_owned(),
                     error: Error::Io { path, source },
@@ -758,7 +780,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
 }
 
 /// Writes every resource file under `root`, in parallel.
-fn emit_resources_dir(res: &crate::res::Resources, root: &Path, report: &mut Report) -> Result<()> {
+fn emit_resources_dir(
+    res: &crate::res::Resources,
+    root: &Path,
+    report: &mut Report,
+    progress: Option<&crate::progress::Progress>,
+) -> Result<()> {
     let dirs: HashSet<&str> = (0..res.len())
         .filter_map(|i| res.path(i).rsplit_once('/').map(|(d, _)| d))
         .collect();
@@ -779,6 +806,7 @@ fn emit_resources_dir(res: &crate::res::Resources, root: &Path, report: &mut Rep
                 .render(i, &archive)
                 .and_then(|data| fs::write(&path, data))
                 .map_err(|source| Error::Io { path, source });
+            crate::progress::tick(progress);
             r.err().map(|e| (res.path(i).to_string(), e))
         })
         .collect();
@@ -806,6 +834,7 @@ fn emit_zip(
     mut out: crate::zipout::ZipOut,
     level: u32,
     report: &mut Report,
+    progress: Option<&crate::progress::Progress>,
 ) -> Result<()> {
     const BATCH: usize = 4096;
     for chunk in planned.chunks(BATCH) {
@@ -844,6 +873,7 @@ fn emit_zip(
             )
             .collect();
         for (e, s, f) in done {
+            crate::progress::tick(progress);
             if let Some(e) = e {
                 out.add(&e)?;
             }
@@ -854,6 +884,7 @@ fn emit_zip(
     for (rel, text) in jvm_files {
         let name = format!("sources/{}", rel.to_string_lossy().replace('\\', "/"));
         out.add(&crate::zipout::entry(name, text.as_bytes(), level))?;
+        crate::progress::tick(progress);
     }
     out.finish()
 }
@@ -865,6 +896,7 @@ fn write_resources_zip(
     res: &crate::res::Resources,
     level: u32,
     report: &mut Report,
+    progress: Option<&crate::progress::Progress>,
 ) -> Result<()> {
     const BATCH: usize = 4096;
     {
@@ -899,6 +931,7 @@ fn write_resources_zip(
                 })
                 .collect();
             for (i, e) in done {
+                crate::progress::tick(progress);
                 match e {
                     Ok(e) => {
                         out.add(&e)?;

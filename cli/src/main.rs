@@ -100,6 +100,9 @@ struct Args {
     /// Print only errors.
     #[arg(short, long, conflicts_with = "verbose")]
     quiet: bool,
+    /// Do not show the progress line (shown only when stderr is a terminal).
+    #[arg(long)]
+    no_progress: bool,
     /// Print every failure and warning (default: the first 10 failures).
     #[arg(short, long)]
     verbose: bool,
@@ -122,11 +125,65 @@ fn main() {
     }
 }
 
+/// Runs `f`, redrawing a one-line progress display on stderr from `progress` every
+/// 200 ms; the line is erased when `f` returns.
+fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let Some(p) = progress else { return f() };
+    let stop = AtomicBool::new(false);
+    let lock = std::sync::Mutex::new(());
+    let wake = std::sync::Condvar::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut width = 0;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                guard = wake
+                    .wait_timeout(guard, std::time::Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                let mut err = std::io::stderr().lock();
+                if stop.load(Relaxed) {
+                    let _ = write!(err, "\r{:width$}\r", "");
+                    let _ = err.flush();
+                    return;
+                }
+                let line = match p.stage() {
+                    engine::progress::Stage::Load => "loading...".to_string(),
+                    engine::progress::Stage::Plan => "planning classes...".to_string(),
+                    engine::progress::Stage::Write => {
+                        let (done, total) = p.counts();
+                        let pct = (done * 100).checked_div(total).unwrap_or(0);
+                        format!("writing {done} of {total} files ({pct}%)")
+                    }
+                };
+                let pad = width.saturating_sub(line.len());
+                let _ = write!(err, "\r{line}{:pad$}", "");
+                let _ = err.flush();
+                width = line.len();
+            }
+        });
+        let out = f();
+        // Under the lock, so the display thread cannot miss the wake-up.
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            stop.store(true, Relaxed);
+        }
+        wake.notify_all();
+        out
+    })
+}
+
 /// Returns the exit code: 0, or [`EXIT_INCOMPLETE`] if a class or method body was lost.
 fn run() -> anyhow::Result<i32> {
     let args = Args::parse();
     let start = Instant::now();
+    use std::io::IsTerminal;
+    let progress = (!args.quiet && !args.no_progress && std::io::stderr().is_terminal())
+        .then(|| std::sync::Arc::new(engine::progress::Progress::new()));
     let opts = engine::driver::Options {
+        progress: progress.clone(),
         output_dir: args.output_dir.clone().unwrap_or_default(),
         zip: args.zip.clone(),
         zip_level: args.zip_level,
@@ -164,8 +221,10 @@ fn run() -> anyhow::Result<i32> {
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let report = engine::driver::decompile_fallback(&args.input, &opts)
-        .with_context(|| format!("failed to decompile {inputs}"))?;
+    let report = with_progress(progress.as_deref(), || {
+        engine::driver::decompile_fallback(&args.input, &opts)
+    })
+    .with_context(|| format!("failed to decompile {inputs}"))?;
     let s = &report.stats;
     let failed = !report.failures.is_empty()
         || s.method_decode_errors > 0
