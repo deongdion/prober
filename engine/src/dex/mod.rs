@@ -144,13 +144,23 @@ impl AnnotationsDirectory {
 }
 
 const HEADER_SIZE: usize = 0x70;
+const ENDIAN_CONSTANT: u32 = 0x1234_5678;
 
 impl DexFile {
     /// Parses the header and validates the id section bounds.
     pub fn parse(name: String, data: Box<[u8]>) -> Result<Self> {
         let err = |offset: usize, kind: DexErrorKind| Error::InvalidDex { dex: name.clone(), offset, kind };
-        if data.len() < HEADER_SIZE || &data[0..4] != b"dex\n" {
+        if data.len() < 4 && b"dex\n".starts_with(&data) {
+            return Err(err(data.len(), DexErrorKind::Truncated));
+        }
+        if data.get(0..4) != Some(&b"dex\n"[..]) {
             return Err(err(0, DexErrorKind::BadMagic));
+        }
+        if data.len() < HEADER_SIZE {
+            return Err(err(data.len(), DexErrorKind::Truncated));
+        }
+        if u32_at(&data, 0x28).ok() != Some(ENDIAN_CONSTANT) {
+            return Err(err(0x28, DexErrorKind::BadEndian));
         }
         let r = |off: usize| -> Result<Range> {
             let size = u32_at(&data, off).map_err(|e| err(e.offset, e.kind))?;
@@ -176,8 +186,8 @@ impl DexFile {
             (dex.class_defs, 32),
         ];
         for (range, item) in checks {
-            let end = range.off as usize + range.size as usize * item;
-            if range.size > 0 && end > dex.data.len() {
+            let end = (range.off as u64).saturating_add(range.size as u64 * item as u64);
+            if range.size > 0 && end > dex.data.len() as u64 {
                 return Err(err(range.off as usize, DexErrorKind::Truncated));
             }
         }
@@ -186,6 +196,17 @@ impl DexFile {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// True if the header checksum (Adler-32 over everything after it) matches.
+    pub fn checksum_ok(&self) -> bool {
+        let stored = u32_at(&self.data, 8).unwrap_or(0);
+        adler32(&self.data[12..]) == stored
+    }
+
+    /// `file_size` from the header.
+    pub fn header_file_size(&self) -> u32 {
+        u32_at(&self.data, 0x20).unwrap_or(0)
     }
 
     pub fn data(&self) -> &[u8] {
@@ -494,5 +515,29 @@ pub fn descriptor_to_java(desc: &str) -> Cow<'_, str> {
             s.push_str("[]");
         }
         s.into()
+    }
+}
+
+/// Adler-32 as used by the dex header checksum.
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    // 5552 is the largest block whose sums cannot overflow u32 before reduction.
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+#[cfg(test)]
+mod adler_tests {
+    #[test]
+    fn known_value() {
+        assert_eq!(super::adler32(b"Wikipedia"), 0x11E6_0398);
     }
 }

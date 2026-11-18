@@ -1,0 +1,150 @@
+"""Packages built dex files into test inputs and writes out/cases.json.
+
+Each case states what a correct decompiler does with it:
+  "load": the listed dex files load in this order; "warn" lists the expected warning
+          kinds (exactly these); "first_wins" maps a class to the dex it must come from.
+  "error": the input is rejected with an error of "kind" (never a crash or hang).
+  "partial": damaged input; loading what is readable or rejecting it are both correct,
+          a crash, hang or silent success without a warning is not.
+Malformed variants follow issues reported against jadx (numbers in "ref").
+"""
+
+import hashlib
+import json
+import struct
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+work, out = Path(sys.argv[1]), Path(sys.argv[2])
+cases = []
+
+
+def read(name):
+    return (work / name).read_bytes()
+
+
+def fix_header(d: bytearray) -> bytearray:
+    """Recomputes signature and checksum."""
+    d[12:32] = hashlib.sha1(d[32:]).digest()
+    d[8:12] = struct.pack("<I", zlib.adler32(bytes(d[12:])) & 0xFFFFFFFF)
+    return d
+
+
+def apk(name, entries, expect, ref=None, compression=zipfile.ZIP_DEFLATED, zip64=False):
+    path = out / name
+    with zipfile.ZipFile(path, "w", compression) as z:
+        for entry, data in entries:
+            info = zipfile.ZipInfo(entry, date_time=(2020, 1, 1, 0, 0, 0))
+            info.compress_type = compression
+            with z.open(info, "w", force_zip64=zip64) as f:
+                f.write(data)
+    cases.append({"input": name, "ref": ref, **expect})
+    return path
+
+
+def raw(name, data, expect, ref=None):
+    (out / name).write_bytes(bytes(data))
+    cases.append({"input": name, "ref": ref, **expect})
+
+
+java = {api: read(f"java-api{api}/classes.dex") for api in (21, 26, 28, 34)}
+names, code = read("names.dex"), read("code.dex")
+md1, md2, md10 = read("md1.dex"), read("md2.dex"), read("md10.dex")
+LOAD = {"expect": "load"}
+
+# Well-formed inputs.
+for api, d in java.items():
+    apk(f"java-api{api}.apk", [("classes.dex", d)], {**LOAD, "dexes": ["classes.dex"]})
+apk("smali-names.apk", [("classes.dex", names)], {**LOAD, "dexes": ["classes.dex"]})
+apk("smali-code.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"]})
+apk(
+    "all.apk",
+    [("classes.dex", java[26]), ("classes2.dex", names), ("classes3.dex", code)],
+    {**LOAD, "dexes": ["classes.dex", "classes2.dex", "classes3.dex"]},
+)
+raw("names.dex", names, {**LOAD, "dexes": ["names.dex"]})
+
+# Multi-dex: numeric order (classes10 after classes2), first definition wins, inner class in another dex.
+apk(
+    "multidex.apk",
+    [("classes10.dex", md10), ("classes.dex", md1), ("classes2.dex", md2)],
+    {**LOAD, "dexes": ["classes.dex", "classes2.dex", "classes10.dex"], "first_wins": {"t.md.Dup": "classes.dex"}, "warn": ["multidex_gap"]},
+    ref=[2701, 164],
+)
+apk(
+    "multidex-no-primary.apk",
+    [("classes2.dex", md2), ("classes10.dex", md10)],
+    {**LOAD, "dexes": ["classes2.dex", "classes10.dex"], "first_wins": {"t.md.Dup": "classes2.dex"}, "warn": ["multidex_gap"]},
+)
+
+# Zip-level variants.
+apk("stored.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"]}, compression=zipfile.ZIP_STORED)
+p = apk("zip64.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"]}, ref=[1962], zip64=True)
+apk(
+    "extra-entries.apk",
+    [
+        ("AndroidManifest.xml", b"\x03\x00\x08\x00"),
+        ("assets/hidden.dex", names),
+        ("Classes2.dex", names),
+        ("classes1.dex", names),
+        ("lib/classes.dex", names),
+        ("classes.dex", code),
+    ],
+    {**LOAD, "dexes": ["classes.dex"], "note": "only root classes<N>.dex entries are app code"},
+)
+apk(
+    "traversal.apk",
+    [("../../evil/classes2.dex", names), ("classes.dex", code)],
+    {**LOAD, "dexes": ["classes.dex"], "note": "path traversal entry is ignored, nothing written outside output"},
+    ref=[187, 1310, 750],
+)
+apk("no-dex.apk", [("AndroidManifest.xml", b"\x03\x00\x08\x00"), ("res/a.txt", b"x")], {"expect": "error", "kind": "no_dex"}, ref=[1534])
+apk(
+    "bad-entry.apk",
+    [("classes.dex", code), ("classes2.dex", b"not a dex file at all")],
+    {**LOAD, "dexes": ["classes.dex"], "warn": ["skipped_entry"], "note": "bad dex entry is reported and skipped"},
+    ref=[700],
+)
+# Junk before the zip (self-extracting stubs, signed bundles).
+with open(out / "prefixed.apk", "wb") as f:
+    f.write(b"MZ" + b"\0" * 4094)
+    f.write((out / "smali-code.apk").read_bytes())
+cases.append({"input": "prefixed.apk", "ref": None, **LOAD, "dexes": ["classes.dex"]})
+
+# Dex header variants.
+for ver in (b"035", b"037", b"038", b"039", b"040"):
+    d = bytearray(code)
+    d[4:7] = ver
+    raw(f"version-{ver.decode()}.dex", fix_header(d), {**LOAD, "dexes": [f"version-{ver.decode()}.dex"]}, ref=[92, 144, 152, 188, 383, 1521])
+d = bytearray(code)
+d[8:12] = b"\0\0\0\0"
+raw("bad-checksum.dex", d, {**LOAD, "dexes": ["bad-checksum.dex"], "warn": ["bad_checksum"]}, ref=[1343, 1385, 1490, 2014])
+d = bytearray(code)
+d[12:32] = b"\0" * 20
+d[8:12] = struct.pack("<I", zlib.adler32(bytes(d[12:])) & 0xFFFFFFFF)
+raw("bad-signature.dex", d, {**LOAD, "dexes": ["bad-signature.dex"], "note": "signature is not verified by ART either"})
+d = bytearray(code)
+d[0:8] = b"\0" * 8
+raw("zero-magic.dex", d, {"expect": "error", "kind": "bad_magic"}, ref=[785])
+d = bytearray(code)
+d[40:44] = b"\0\0\0\0"
+raw("zero-endian.dex", fix_header(d), {"expect": "error", "kind": "bad_endian"}, ref=[1999])
+d = bytearray(code)
+d[40:44] = struct.pack("<I", 0x78563412)
+raw("big-endian.dex", fix_header(d), {"expect": "error", "kind": "bad_endian"})
+d = bytearray(code)
+d[32:36] = struct.pack("<I", 0x7FFFFFFF)
+raw("huge-file-size.dex", fix_header(d), {**LOAD, "dexes": ["huge-file-size.dex"], "warn": ["file_size"], "truth": "code.dex"}, ref=[989, 2676, 2768])
+raw("trailing.dex", bytearray(code) + b"\xff" * 333, {**LOAD, "dexes": ["trailing.dex"], "warn": ["bad_checksum", "file_size"]})
+for cut in (0, 3, 4, 0x70 - 1):
+    raw(f"truncated-{cut}.dex", code[:cut], {"expect": "error", "kind": "truncated"})
+for cut in (0x70, len(code) // 2, len(code) - 1):
+    raw(f"truncated-{cut}.dex", code[:cut], {"expect": "partial"})
+# Out-of-range offsets in the header's string_ids table pointer.
+d = bytearray(code)
+d[60:64] = struct.pack("<I", 0x7FFFFFF0)
+raw("string-ids-oob.dex", fix_header(d), {"expect": "error", "kind": "truncated"}, ref=[1342, 2424])
+
+(out / "cases.json").write_text(json.dumps(cases, indent=1), encoding="utf-8")

@@ -41,12 +41,29 @@ pub struct Timings {
 #[derive(Debug, Default)]
 pub struct Report {
     pub dex_files: usize,
+    pub dex_names: Vec<String>,
     pub class_defs: u64,
     pub duplicate_classes: u64,
     pub renamed_classes: u64,
     pub stats: Stats,
     pub failures: Vec<ClassFailure>,
+    pub warnings: Vec<crate::input::Warning>,
+    /// Every written class (including nested ones), in load order.
+    pub index: Vec<ClassIndex>,
     pub timings: Timings,
+}
+
+/// Where a class was written.
+#[derive(Debug, Clone)]
+pub struct ClassIndex {
+    /// Java name as in the input, with `$`.
+    pub raw: String,
+    /// Name used in the output.
+    pub display: String,
+    /// Output file, relative to the `sources` directory.
+    pub file: PathBuf,
+    /// Dex file the class was loaded from.
+    pub dex: String,
 }
 
 struct Planned {
@@ -95,7 +112,10 @@ type ClassRef = (usize, u32);
 fn run(input: &Path, opts: &Options) -> Result<Report> {
     let mut report = Report::default();
     let t0 = Instant::now();
-    let dexes = crate::input::load(input)?;
+    let loaded = crate::input::load(input)?;
+    report.warnings = loaded.warnings;
+    let dexes = loaded.dexes;
+    report.dex_names = dexes.iter().map(|d| d.name().to_string()).collect();
     report.dex_files = dexes.len();
 
     // Raw Java names (with `$`) for every type id, per dex.
@@ -151,11 +171,14 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
     let mut planned = Vec::new();
     let mut used_paths: HashMap<String, u32> = HashMap::new();
+    let mut planned_raw: Vec<Option<(&str, usize)>> = Vec::with_capacity(order.len());
     for &raw in &order {
         if let Some(outer) = names.outer.get(raw) {
             inner.entry(&**outer).or_default().push(first[raw]);
+            planned_raw.push(None);
             continue;
         }
+        planned_raw.push(Some((raw, planned.len())));
         let class = names.display(raw).into_owned();
         let mut rel = PathBuf::new();
         let mut parts = class.split('.').peekable();
@@ -173,6 +196,21 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         }
         let (dex, def) = first[raw];
         planned.push(Planned { dex, def, class, rel_path: rel });
+    }
+    let file_of: HashMap<&str, &Path> =
+        order.iter().zip(&planned_raw).filter_map(|(_, r)| r.map(|(raw, i)| (raw, planned[i].rel_path.as_path()))).collect();
+    for &raw in &order {
+        let mut top = raw;
+        while let Some(o) = names.outer.get(top) {
+            top = o;
+        }
+        let (di, _) = first[raw];
+        report.index.push(ClassIndex {
+            raw: raw.to_string(),
+            display: names.display(raw).into_owned(),
+            file: file_of.get(top).map(|p| p.to_path_buf()).unwrap_or_default(),
+            dex: dexes[di].name().to_string(),
+        });
     }
     let dirs: HashSet<PathBuf> = planned.iter().filter_map(|p| p.rel_path.parent().map(Path::to_path_buf)).collect();
     let root = opts.output_dir.join("sources");

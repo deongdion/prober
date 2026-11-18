@@ -32,6 +32,8 @@ pub enum Error {
 #[non_exhaustive]
 pub enum DexErrorKind {
     BadMagic,
+    /// `endian_tag` is not the little-endian constant.
+    BadEndian,
     Truncated,
     BadLeb128,
     IndexOutOfRange { section: Section, index: u32 },

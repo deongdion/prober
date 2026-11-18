@@ -69,6 +69,9 @@ pub fn fix_package_segment(seg: &str) -> Option<String> {
     })
 }
 
+/// Package for classes declared in the default package.
+pub const DEFAULT_PACKAGE: &str = "defpackage";
+
 /// Splits `pkg.Short` at the last dot.
 fn split(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -104,7 +107,47 @@ struct Planner {
     memo: HashMap<String, String>,
     taken_top: HashSet<String>,
     siblings: HashMap<String, HashSet<String>>,
+    /// Original package prefix -> alias prefix.
     packages: HashMap<String, String>,
+    /// Case-folded alias of every package prefix in use.
+    packages_folded: HashSet<String>,
+}
+
+impl Planner {
+    /// Valid package alias, unique per case-folded prefix (case-insensitive file systems).
+    fn package(&mut self, pkg: &str) -> String {
+        if pkg.is_empty() {
+            // Classes in the default package cannot be imported; move them (as jadx does).
+            return self.package(DEFAULT_PACKAGE);
+        }
+        if let Some(a) = self.packages.get(pkg) {
+            return a.clone();
+        }
+        let mut orig = String::new();
+        let mut alias = String::new();
+        for seg in pkg.split('.') {
+            if !orig.is_empty() {
+                orig.push('.');
+            }
+            orig.push_str(seg);
+            if let Some(a) = self.packages.get(&orig) {
+                alias = a.clone();
+                continue;
+            }
+            let base = fix_package_segment(seg).unwrap_or_else(|| seg.to_string());
+            let join = |s: &str| if alias.is_empty() { s.to_string() } else { format!("{alias}.{s}") };
+            let mut cand = join(&base);
+            let mut n = 1;
+            while self.packages_folded.contains(&cand.to_lowercase()) {
+                cand = join(&format!("{base}_{n}"));
+                n += 1;
+            }
+            self.packages_folded.insert(cand.to_lowercase());
+            self.packages.insert(orig.clone(), cand.clone());
+            alias = cand;
+        }
+        alias
+    }
 }
 
 impl ClassNames {
@@ -126,6 +169,12 @@ impl ClassNames {
             }
         }
         let mut p = Planner::default();
+        // Packages first, so class names can avoid every package name.
+        for &c in &order {
+            if !names.outer.contains_key(c) {
+                p.package(split(c).0);
+            }
+        }
         for &c in &order {
             names.resolve(c, &mut p);
         }
@@ -152,11 +201,11 @@ impl ClassNames {
                 let taken = p.siblings.entry(outer_disp.clone()).or_default();
                 let mut cand = base.clone();
                 let mut n = 1;
-                while taken.contains(&cand.to_lowercase()) || enclosing.contains(&cand) {
+                while taken.contains(&cand) || enclosing.contains(&cand) {
                     cand = format!("{base}_{n}");
                     n += 1;
                 }
-                taken.insert(cand.to_lowercase());
+                taken.insert(cand.clone());
                 if fixed.is_some() || cand != base {
                     self.renamed.insert(raw.into());
                 }
@@ -164,21 +213,13 @@ impl ClassNames {
             }
             None => {
                 let (pkg, short) = split(raw);
-                let pkg_alias = p
-                    .packages
-                    .entry(pkg.to_string())
-                    .or_insert_with(|| {
-                        pkg.split('.')
-                            .map(|s| fix_package_segment(s).unwrap_or_else(|| s.to_string()))
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    })
-                    .clone();
+                let pkg_alias = p.package(pkg);
                 let short_alias = fix_class_name(short).unwrap_or_else(|| short.to_string());
                 let join = |s: &str| if pkg_alias.is_empty() { s.to_string() } else { format!("{pkg_alias}.{s}") };
                 let mut full = join(&short_alias);
                 let mut n = 1;
-                while p.taken_top.contains(&full.to_lowercase()) {
+                // Unique on case-insensitive file systems and never equal to a package name.
+                while p.taken_top.contains(&full.to_lowercase()) || p.packages_folded.contains(&full.to_lowercase()) {
                     full = join(&format!("{short_alias}_{n}"));
                     n += 1;
                 }
@@ -257,5 +298,15 @@ mod tests {
         assert_eq!(n.outer.get("a.Outer$In$In").map(|s| &**s), Some("a.Outer$In"));
         assert!(!n.renamed.contains("a.Outer$In"));
         assert!(n.renamed.contains("a.Outer$1"));
+        let d = ClassNames::plan(["Top", "Top$In"].into_iter(), |_, _| false);
+        assert_eq!(d.display("Top"), "defpackage.Top");
+        assert_eq!(d.display("Top$In"), "defpackage.Top.In");
+        let c = ClassNames::plan(["t.Pkg.Z", "t.pkg.Z", "t.clash", "t.clash.In", "a.B$x", "a.B$X", "a.B"].into_iter(), |_, _| false);
+        assert_eq!(c.display("t.Pkg.Z"), "t.Pkg.Z");
+        assert_eq!(c.display("t.pkg.Z"), "t.pkg_1.Z");
+        assert_eq!(c.display("t.clash"), "t.clash_1");
+        assert_eq!(c.display("t.clash.In"), "t.clash.In");
+        assert_eq!(c.display("a.B$x"), "a.B.x");
+        assert_eq!(c.display("a.B$X"), "a.B.X");
     }
 }

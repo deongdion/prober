@@ -1,0 +1,328 @@
+"""Runs redex over every case in out/cases.json and checks it against ground truth.
+
+Ground truth for code is AOSP dexdump (-d): per class, every method with code gives
+registers/ins/outs, each instruction offset and opcode, payload offsets and sizes, and
+try ranges with handler addresses. redex output is parsed back into classes by raw name
+(the "renamed from" comment or the declared name plus nesting).
+
+Usage: check.py <redex-cli> [case-name-substring]
+Exit status 0 only if every check passes.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE / "out"
+CLI = sys.argv[1]
+ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
+ERROR_TEXT = {"no_dex": "no dex entries", "bad_magic": "BadMagic", "bad_endian": "BadEndian", "truncated": "Truncated"}
+
+
+def find_dexdump():
+    if os.environ.get("DEXDUMP"):
+        return os.environ["DEXDUMP"]
+    for sdk in (os.environ.get("ANDROID_SDK"), os.environ.get("ANDROID_HOME"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk"),
+                os.path.expanduser("~/Library/Android/sdk"), os.path.expanduser("~/Android/Sdk")):
+        if sdk and os.path.isdir(os.path.join(sdk, "build-tools")):
+            for ver in sorted(os.listdir(os.path.join(sdk, "build-tools")), reverse=True):
+                for exe in ("dexdump.exe", "dexdump"):
+                    p = os.path.join(sdk, "build-tools", ver, exe)
+                    if os.path.isfile(p):
+                        return p
+    sys.exit("dexdump not found; set DEXDUMP")
+
+
+DEXDUMP = find_dexdump()
+
+
+def desc_to_java(d):
+    dims = len(d) - len(d.lstrip("["))
+    d = d[dims:]
+    prim = {"V": "void", "Z": "boolean", "B": "byte", "S": "short", "C": "char", "I": "int", "J": "long", "F": "float", "D": "double"}
+    base = prim.get(d) or d[1:-1].replace("/", ".")
+    return base + "[]" * dims
+
+
+# ---------- dexdump ----------
+
+def dexdump(path):
+    """Classes from dexdump: {raw: {"methods": [method...], "fields": n, "flags": int}}."""
+    text = subprocess.run([DEXDUMP, "-d", "-i", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    classes = {}
+    cls = meth = None
+    in_catches = False
+    section = "field"
+    rng = (0, 0)
+    for line in text.splitlines():
+        m = re.match(r"  Class descriptor  : '(.*)'", line)
+        if m:
+            cls = {"methods": [], "fields": 0}
+            classes[desc_to_java(m.group(1))] = cls
+            meth = None
+            continue
+        if cls is None:
+            continue
+        m = re.match(r"  Access flags      : 0x([0-9a-f]+)", line)
+        if m:
+            cls["flags"] = int(m.group(1), 16)
+        if re.match(r"  (Static|Instance) fields", line):
+            section = "field"
+        elif re.match(r"  (Direct|Virtual) methods", line):
+            section = "method"
+        m = re.match(r"    #\d+\s+: \(in ", line)
+        if m:
+            if section == "field":
+                cls["fields"] += 1
+                meth = None
+            else:
+                meth = {"name": None, "code": None}
+                cls["methods"].append(meth)
+            in_catches = False
+            continue
+        if meth is None:
+            continue
+        m = re.match(r"      name          : '(.*)'", line)
+        if m:
+            meth["name"] = m.group(1)
+        m = re.match(r"      (registers|ins|outs)\s+: (\d+)", line)
+        if m:
+            meth["code"] = meth["code"] or {"insns": [], "catches": []}
+            meth["code"][m.group(1)] = int(m.group(2))
+        m = re.match(r"[0-9a-f]{6}: [0-9a-f .]*\|([0-9a-f]{4}): (\S+)", line)
+        if m and meth["code"] is not None:
+            off, op = int(m.group(1), 16), m.group(2)
+            pm = re.match(r"\|[0-9a-f]{4}: (?:packed-switch|sparse-switch|array)-data \((\d+) units\)", line[line.index("|"):])
+            if pm:
+                meth["code"]["insns"].append((off, "payload", int(pm.group(1))))
+            else:
+                meth["code"]["insns"].append((off, op))
+        if re.match(r"      catches       : \d+", line):
+            in_catches = True
+        if in_catches:
+            m = re.match(r"        0x([0-9a-f]{4}) - 0x([0-9a-f]{4})", line)
+            if m:
+                rng = (int(m.group(1), 16), int(m.group(2), 16))
+            m = re.match(r"          (\S+) -> 0x([0-9a-f]{4})", line)
+            if m:
+                ty = "*" if m.group(1) == "<any>" else desc_to_java(m.group(1))
+                meth["code"]["catches"].append((rng[0], rng[1], ty, int(m.group(2), 16)))
+    return classes
+
+
+# ---------- redex output ----------
+
+DECL = re.compile(r"^(\s*)(?:(?:public|private|protected|static|final|abstract|/\* [a-z ]+ \*/) )*(?:class|interface|enum|@interface) (\S+?)(?:<|\s|\{|$)")
+REN = re.compile(r"^\s*/\* renamed from: (\S+) \*/")
+INSN = re.compile(r"^\s+([0-9a-f]{4}): (\S+)")
+PAYLOAD = re.compile(r"^\s+([0-9a-f]{4}): /\* payload, (\d+) code units \*/")
+REGS = re.compile(r"^\s+/\* registers: (\d+), ins: (\d+), outs: (\d+)")
+CATCH = re.compile(r"^\s+catch (\S+) \{([0-9a-f]{4})\.\.([0-9a-f]{4})\} -> ([0-9a-f]{4})")
+LOADED = re.compile(r"^\s*/\* loaded from: (\S+) \*/")
+
+
+def parse_redex(root, display_to_raw):
+    """{raw: {"bodies": [code...], "file": path, "loaded_from": dex, "display": name}}."""
+    classes = {}
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(d, f)
+            lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
+            pkg = ""
+            stack = []  # (indent, raw)
+            pending = {}
+            body = None
+            for line in lines:
+                if line.startswith("package "):
+                    pkg = line[8:].strip().rstrip(";")
+                m = REN.match(line)
+                if m:
+                    pending["raw"] = m.group(1)
+                    continue
+                m = LOADED.match(line)
+                if m:
+                    pending["loaded"] = m.group(1)
+                    continue
+                m = DECL.match(line)
+                if m and not INSN.match(line):
+                    ind = len(m.group(1))
+                    while stack and stack[-1][0] >= ind:
+                        stack.pop()
+                    name = m.group(2)
+                    display = (stack[-1][2] + "." + name) if stack else ((pkg + "." if pkg else "") + name)
+                    raw = display_to_raw.get(display, display)
+                    classes[raw] = {"bodies": [], "file": p, "loaded_from": pending.get("loaded"), "display": display,
+                                    "renamed_from": pending.get("raw")}
+                    stack.append((ind, raw, display))
+                    pending = {}
+                    body = None
+                    continue
+                if not stack:
+                    continue
+                if line == " " * stack[-1][0] + "}":
+                    stack.pop()
+                    body = None
+                    continue
+                owner = classes[stack[-1][1]]
+                m = REGS.match(line)
+                if m:
+                    body = {"registers": int(m.group(1)), "ins": int(m.group(2)), "outs": int(m.group(3)), "insns": [], "catches": []}
+                    owner["bodies"].append(body)
+                    continue
+                if body is None:
+                    continue
+                m = PAYLOAD.match(line)
+                if m:
+                    body["insns"].append((int(m.group(1), 16), "payload", int(m.group(2))))
+                    continue
+                m = INSN.match(line)
+                if m:
+                    body["insns"].append((int(m.group(1), 16), m.group(2)))
+                    continue
+                m = CATCH.match(line)
+                if m:
+                    body["catches"].append((int(m.group(2), 16), int(m.group(3), 16), m.group(1), int(m.group(4), 16)))
+                    continue
+                if line.strip() == "}":
+                    body = None
+    return classes
+
+
+# ---------- checks ----------
+
+def dex_entries(path):
+    """(name, bytes) of the dex files a case loads, in its expected order."""
+    if path.suffix == ".dex":
+        return [(path.name, path.read_bytes())]
+    with zipfile.ZipFile(path) as z:
+        return [(n, z.read(n)) for n in z.namelist()]
+
+
+def check_case(case, failures):
+    name = case["input"]
+    src = OUT / name
+    dst = Path(tempfile.mkdtemp(prefix="redex-check-"))
+    report_path = dst / "report.json"
+    try:
+        try:
+            p = subprocess.run([CLI, str(src), "-d", str(dst / "o"), "--report", str(report_path), "--index", str(dst / "index.jsonl")],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name}: timed out")
+            return
+        err = p.stderr + p.stdout
+        if "panicked" in err:
+            failures.append(f"{name}: panic: {err.strip()[:300]}")
+            return
+        exp = case["expect"]
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
+        if exp == "error":
+            if p.returncode == 0:
+                failures.append(f"{name}: expected error {case['kind']}, got success")
+            elif ERROR_TEXT[case["kind"]] not in err:
+                failures.append(f"{name}: expected error {case['kind']}, got: {err.strip()[:200]}")
+            return
+        if exp == "partial":
+            if p.returncode == 0 and not (report and (report["warnings"] or report["failed_classes"])):
+                failures.append(f"{name}: damaged input loaded without any warning or failure")
+            return
+        if p.returncode != 0 or report is None:
+            failures.append(f"{name}: expected load, got exit {p.returncode}: {err.strip()[:200]}")
+            return
+        if report["dex_names"] != case["dexes"]:
+            failures.append(f"{name}: dex order {report['dex_names']} != {case['dexes']}")
+        got_warn = sorted(w["kind"] for w in report["warnings"])
+        if got_warn != sorted(case.get("warn", [])):
+            failures.append(f"{name}: warnings {got_warn} != {sorted(case.get('warn', []))}")
+        if report["failed_classes"] or report["method_decode_errors"]:
+            failures.append(f"{name}: {report['failed_classes']} failed classes, {report['method_decode_errors']} undecodable bodies")
+
+        # Ground truth: first definition of each class in load order.
+        truth = {}
+        origin = {}
+        entries = dict(dex_entries(src))
+        tmp = dst / "dex"
+        tmp.mkdir()
+        for dn in case["dexes"]:
+            f = tmp / dn
+            # Variants whose header dexdump rejects are checked against their source dex.
+            f.write_bytes((OUT / ".work" / case["truth"]).read_bytes() if "truth" in case else entries[dn])
+            for raw, c in dexdump(f).items():
+                if raw not in truth:
+                    truth[raw] = c
+                    origin[raw] = dn
+        index = [json.loads(l) for l in (dst / "index.jsonl").read_text(encoding="utf-8").splitlines()]
+        got = parse_redex(dst / "o" / "sources", {c["display"]: c["raw"] for c in index})
+        for c in index:
+            g = got.get(c["raw"])
+            if g is None:
+                continue
+            if Path(g["file"]).relative_to(dst / "o" / "sources").as_posix() != c["file"]:
+                failures.append(f"{name}: {c['raw']} is in {g['file']}, index says {c['file']}")
+            if g["renamed_from"] not in (None, c["raw"]):
+                failures.append(f"{name}: {c['raw']} has renamed-from {g['renamed_from']}")
+            if g["loaded_from"] != c["dex"]:
+                failures.append(f"{name}: {c['raw']} loaded-from comment {g['loaded_from']}, index says {c['dex']}")
+        missing = sorted(set(truth) - set(got))
+        extra = sorted(set(got) - set(truth))
+        if missing:
+            failures.append(f"{name}: {len(missing)} classes missing from output, e.g. {missing[:5]}")
+        if extra:
+            failures.append(f"{name}: {len(extra)} unexpected classes, e.g. {extra[:5]}")
+        for raw, want in truth.items():
+            have = got.get(raw)
+            if have is None:
+                continue
+            if have["loaded_from"] != origin[raw]:
+                failures.append(f"{name}: {raw} loaded from {have['loaded_from']}, expected {origin[raw]}")
+            want_bodies = [m["code"] for m in want["methods"] if m["code"] is not None]
+            if len(want_bodies) != len(have["bodies"]):
+                failures.append(f"{name}: {raw}: {len(have['bodies'])} method bodies, expected {len(want_bodies)}")
+                continue
+            for i, (w, h) in enumerate(zip(want_bodies, have["bodies"])):
+                where = f"{name}: {raw} body #{i}"
+                for k in ("registers", "ins", "outs"):
+                    if w.get(k) != h[k]:
+                        failures.append(f"{where}: {k} {h[k]} != {w.get(k)}")
+                if w["insns"] != h["insns"]:
+                    diff = next((j for j, (a, b) in enumerate(zip(w["insns"], h["insns"])) if a != b), min(len(w["insns"]), len(h["insns"])))
+                    failures.append(f"{where}: instruction #{diff}: got {h['insns'][diff:diff + 2]} expected {w['insns'][diff:diff + 2]}")
+                wc = [(a, b, c) for a, b, _, c in w["catches"]]
+                hc = [(a, b, c) for a, b, _, c in h["catches"]]
+                if sorted(wc) != sorted(hc):
+                    failures.append(f"{where}: catches {sorted(hc)} != {sorted(wc)}")
+        for cls, dex in case.get("first_wins", {}).items():
+            if got.get(cls, {}).get("loaded_from") != dex:
+                failures.append(f"{name}: {cls} should come from {dex}")
+    finally:
+        shutil.rmtree(dst, ignore_errors=True)
+
+
+def main():
+    cases = json.loads((OUT / "cases.json").read_text(encoding="utf-8"))
+    failures = []
+    n = 0
+    for case in cases:
+        if ONLY and ONLY not in case["input"]:
+            continue
+        n += 1
+        before = len(failures)
+        check_case(case, failures)
+        status = "ok" if len(failures) == before else "FAIL"
+        print(f"{status:4} {case['input']}")
+    print()
+    for f in failures:
+        print("  " + f)
+    print(f"\n{n} cases, {len(failures)} failures")
+    sys.exit(1 if failures else 0)
+
+
+main()

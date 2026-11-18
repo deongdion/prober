@@ -1,3 +1,4 @@
+use engine::input::Warning;
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::Context;
@@ -26,6 +27,9 @@ struct Args {
     /// Write a JSON summary report to this path.
     #[arg(long)]
     report: Option<PathBuf>,
+    /// Write one JSON line per class (raw name, output name, file, dex) to this path.
+    #[arg(long)]
+    index: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,10 +58,30 @@ fn main() -> anyhow::Result<()> {
     for f in report.failures.iter().take(10) {
         eprintln!("  failed: {} ({})", f.class, f.error);
     }
+    let warnings: Vec<serde_json::Value> = report.warnings.iter().map(warning_json).collect();
+    for w in &report.warnings {
+        eprintln!("  warning: {}", warning_text(w));
+    }
+    if let Some(path) = &args.index {
+        let mut text = String::new();
+        for c in &report.index {
+            let line = serde_json::json!({
+                "raw": c.raw,
+                "display": c.display,
+                "file": c.file.to_string_lossy().replace('\\', "/"),
+                "dex": c.dex,
+            });
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        std::fs::write(path, text).with_context(|| format!("failed to write index {}", path.display()))?;
+    }
     if let Some(path) = args.report {
         let t = &report.timings;
         let json = serde_json::json!({
             "dex_files": report.dex_files,
+            "dex_names": report.dex_names,
+            "warnings": warnings,
             "class_defs": report.class_defs,
             "duplicate_classes": report.duplicate_classes,
             "renamed_classes": report.renamed_classes,
@@ -78,4 +102,30 @@ fn main() -> anyhow::Result<()> {
             .with_context(|| format!("failed to write report {}", path.display()))?;
     }
     Ok(())
+}
+
+fn warning_text(w: &Warning) -> String {
+    match w {
+        Warning::BadChecksum { dex } => format!("{dex}: header checksum does not match the content"),
+        Warning::FileSize { dex, header, actual } => {
+            format!("{dex}: header file_size is {header} bytes but the file has {actual}")
+        }
+        Warning::MultidexGap { missing } => {
+            format!("classes{missing}.dex is missing; Android stops loading at this gap, later dex files are shown anyway")
+        }
+        Warning::SkippedEntry { error } => format!("skipped: {error}"),
+        _ => format!("{w:?}"),
+    }
+}
+
+fn warning_json(w: &Warning) -> serde_json::Value {
+    match w {
+        Warning::BadChecksum { dex } => serde_json::json!({"kind": "bad_checksum", "dex": dex}),
+        Warning::FileSize { dex, header, actual } => {
+            serde_json::json!({"kind": "file_size", "dex": dex, "header": header, "actual": actual})
+        }
+        Warning::MultidexGap { missing } => serde_json::json!({"kind": "multidex_gap", "missing": missing}),
+        Warning::SkippedEntry { error } => serde_json::json!({"kind": "skipped_entry", "error": error.to_string()}),
+        _ => serde_json::json!({"kind": "other", "debug": format!("{w:?}")}),
+    }
 }
