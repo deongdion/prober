@@ -85,6 +85,8 @@ fn main() -> anyhow::Result<()> {
             "class_defs": report.class_defs,
             "duplicate_classes": report.duplicate_classes,
             "renamed_classes": report.renamed_classes,
+            "renamed_fields": report.renamed_fields,
+            "renamed_methods": report.renamed_methods,
             "classes": s.classes,
             "fields": s.fields,
             "methods": s.methods,

@@ -8,6 +8,7 @@ pub mod driver;
 mod error;
 pub mod hierarchy;
 pub mod input;
+pub mod members;
 pub mod rename;
 
 pub use error::{DexErrorKind, Error, Result, Section};

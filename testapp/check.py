@@ -299,6 +299,15 @@ def check_case(case, failures):
                 hc = [(a, b, c) for a, b, _, c in h["catches"]]
                 if sorted(wc) != sorted(hc):
                     failures.append(f"{where}: catches {sorted(hc)} != {sorted(wc)}")
+        for cls, lines in case.get("asserts", {}).items():
+            g = got.get(cls)
+            if g is None:
+                failures.append(f"{name}: assert target {cls} not found")
+                continue
+            text = {l.strip() for l in open(g["file"], encoding="utf-8").read().split("\n")}
+            for want_line in lines:
+                if want_line not in text:
+                    failures.append(f"{name}: {cls}: missing line: {want_line}")
         for cls, dex in case.get("first_wins", {}).items():
             if got.get(cls, {}).get("loaded_from") != dex:
                 failures.append(f"{name}: {cls} should come from {dex}")

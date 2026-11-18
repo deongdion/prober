@@ -57,14 +57,51 @@ LOAD = {"expect": "load"}
 # Well-formed inputs.
 for api, d in java.items():
     apk(f"java-api{api}.apk", [("classes.dex", d)], {**LOAD, "dexes": ["classes.dex"]})
-apk("smali-names.apk", [("classes.dex", names)], {**LOAD, "dexes": ["classes.dex"]})
+# Output assertions: each class's file must contain every listed line (whitespace-trimmed).
+NAME_ASSERTS = {
+    "t.names.Members": [
+        "public int a;",
+        "public long a_1;",
+        "public java.lang.String a_2;",
+        "public static int fdo = 1;",
+        "public static int f0x = 0;",
+        "public static int ab = 0;",
+        "public int a() {",
+        "public long a_1() {",
+        "public java.lang.String a_2() {",
+        "public void mif() {",
+        "public int toArgb8_81llA(long v2) {",
+        "0002: iget-wide v1, v3, t.names.Members.a_1:long",
+        "000a: invoke-static {v3}, t.names.Members.m$$Nest$mrun(t.names.Members):void",
+    ],
+    "t.names.SubMembers": [
+        "public long a_1() {",
+        "public void mif() {",
+        "0000: invoke-virtual {v2}, t.names.SubMembers.a_1():long",
+        "0003: invoke-virtual {v2}, t.names.SubMembers.a():int",
+        "0006: iget-object v0, v2, t.names.SubMembers.a_2:java.lang.String",
+        "0008: sget v0, t.names.SubMembers.fdo:int",
+    ],
+    "t.names.0abc": ["public class C0abc {"],
+    "t.names.do": ["public class Cdo {"],
+    "t.names.Outer$1": ["class AnonymousClass1 {"],
+    "t.names.Outer$Outer": ["class Outer_1 {"],
+    "t.names.Outer$run$1": ["class AnonymousClass1_1 {"],
+    "t.names.Lone$Inner": ["public class Lone$Inner {"],
+    "TopLevel": ["package defpackage;", "public class TopLevel {"],
+    "t.native.X": ["package t.pnative;"],
+    "t.1pkg.Y": ["package t.p1pkg;"],
+    "t.pkg.Z": ["package t.pkg_1;"],
+    "t.clash": ["public class clash_1 {"],
+}
+apk("smali-names.apk", [("classes.dex", names)], {**LOAD, "dexes": ["classes.dex"], "asserts": NAME_ASSERTS})
 apk("smali-code.apk", [("classes.dex", code)], {**LOAD, "dexes": ["classes.dex"]})
 apk(
     "all.apk",
     [("classes.dex", java[26]), ("classes2.dex", names), ("classes3.dex", code)],
     {**LOAD, "dexes": ["classes.dex", "classes2.dex", "classes3.dex"]},
 )
-raw("names.dex", names, {**LOAD, "dexes": ["names.dex"]})
+raw("names.dex", names, {**LOAD, "dexes": ["names.dex"], "asserts": NAME_ASSERTS})
 
 # Multi-dex: numeric order (classes10 after classes2), first definition wins, inner class in another dex.
 apk(

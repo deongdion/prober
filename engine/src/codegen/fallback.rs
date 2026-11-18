@@ -26,6 +26,7 @@ pub struct Ctx<'a> {
     pub orig_types: &'a [Box<str>],
     pub hierarchy: &'a crate::hierarchy::Hierarchy,
     pub names: &'a crate::rename::ClassNames,
+    pub members: &'a crate::members::MemberNames,
 }
 
 /// Counters accumulated while emitting.
@@ -74,6 +75,7 @@ impl Ctx<'_> {
         match self.dex.field(idx) {
             Ok(f) => {
                 let name = self.dex.string(f.name).unwrap_or_default();
+                let name = self.members.field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
                 let _ = write!(out, "{}.{}:{}", self.ty(f.class), name, self.ty(f.type_));
             }
             Err(_) => {
@@ -104,6 +106,8 @@ impl Ctx<'_> {
         match self.dex.method(idx) {
             Ok(m) => {
                 let name = self.dex.string(m.name).unwrap_or_default();
+                let desc = crate::members::method_descriptor(self.dex, self.orig_types, idx).unwrap_or_default();
+                let name = self.members.method(self.raw_ty(m.class), &name, &desc);
                 let _ = write!(out, "{}.{}", self.ty(m.class), name);
                 self.proto_sig(out, m.proto);
             }
@@ -428,6 +432,11 @@ pub fn write_class(
 
     for (i, f) in data.static_fields.iter().chain(&data.instance_fields).enumerate() {
         let fid = dex.field(f.field)?;
+        let orig_name = dex.string(fid.name)?;
+        let fname = ctx.members.field(ctx.raw_ty(def.class), &orig_name, ctx.raw_ty(fid.type_));
+        if fname != orig_name {
+            let _ = writeln!(out, "    /* renamed from: {orig_name} */");
+        }
         ctx.annotations(out, annotations.field(f.field), "    ", &[]);
         out.push_str("    ");
         let extra = extra_flags(f.access_flags, false);
@@ -435,7 +444,7 @@ pub fn write_class(
             let _ = write!(out, "/* {} */ ", extra.join(" "));
         }
         modifiers(out, f.access_flags, false, true);
-        let _ = write!(out, "{} {}", ctx.ty(fid.type_), dex.string(fid.name)?);
+        let _ = write!(out, "{} {}", ctx.ty(fid.type_), fname);
         if i < data.static_fields.len() {
             if let Some(v) = static_values.get(i) {
                 out.push_str(" = ");
@@ -503,6 +512,11 @@ fn write_method(
             stats.overrides += 1;
         }
     }
+    let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method).unwrap_or_default();
+    let mname = ctx.members.method(ctx.raw_ty(mid.class), &name, &desc);
+    if mname != name {
+        let _ = writeln!(out, "    /* renamed from: {name} */");
+    }
     let sys = ctx.annotations(out, annotations.method(m.method), "    ", &[]);
     let param_anns = annotations.parameters(m.method);
     out.push_str("    ");
@@ -517,7 +531,7 @@ fn write_method(
         if name == "<init>" {
             out.push_str(class_simple);
         } else {
-            let _ = write!(out, "{} {}", ctx.ty(proto.return_type), name);
+            let _ = write!(out, "{} {}", ctx.ty(proto.return_type), mname);
         }
         out.push('(');
         for (i, t) in params.iter().enumerate() {

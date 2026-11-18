@@ -45,6 +45,8 @@ pub struct Report {
     pub class_defs: u64,
     pub duplicate_classes: u64,
     pub renamed_classes: u64,
+    pub renamed_fields: u64,
+    pub renamed_methods: u64,
     pub stats: Stats,
     pub failures: Vec<ClassFailure>,
     pub warnings: Vec<crate::input::Warning>,
@@ -159,6 +161,10 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
 
     let names = crate::rename::ClassNames::plan(order.iter().copied(), |c, m| hierarchy.has_method_named(c, m));
     report.renamed_classes = names.renamed.len() as u64;
+    let first_list: Vec<(&str, usize, u32)> = order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
+    let members = crate::members::MemberNames::plan(&dexes, &orig_types, &first_list);
+    report.renamed_fields = members.renamed_fields;
+    report.renamed_methods = members.renamed_methods;
     let types: Vec<Vec<Box<str>>> = orig_types
         .par_iter()
         .map(|list| list.iter().map(|n| names.display(n).into_owned().into_boxed_str()).collect())
@@ -221,7 +227,7 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, inner: &inner };
+    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, inner: &inner };
     let results: Vec<(Stats, Vec<ClassFailure>)> = planned
         .par_iter()
         .map_init(
@@ -255,6 +261,7 @@ struct Program<'a> {
     orig_types: &'a [Vec<Box<str>>],
     hierarchy: &'a crate::hierarchy::Hierarchy,
     names: &'a crate::rename::ClassNames,
+    members: &'a crate::members::MemberNames,
     inner: &'a HashMap<&'a str, Vec<ClassRef>>,
 }
 
@@ -294,6 +301,7 @@ impl Program<'_> {
             orig_types: &self.orig_types[di],
             hierarchy: self.hierarchy,
             names: self.names,
+            members: self.members,
         };
         fallback::write_class(&ctx, &def, nested, &children, out, stats)
     }
