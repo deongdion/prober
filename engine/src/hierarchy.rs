@@ -10,15 +10,61 @@ use crate::{
     dex::{DexFile, NO_INDEX},
 };
 
+/// One app method: 128-bit hash of its key `name(params)`, access flags and return kind.
+/// 128 bits make a false match practically impossible (about 2^-100 for this many keys).
+#[derive(Clone, Copy)]
 struct AppMethod {
-    ret: Box<str>,
+    key: u128,
     flags: u32,
+    ret: RetKind,
+}
+
+/// Return type as far as overriding cares: reference types are all alike (covariant
+/// returns), primitives must match exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RetKind(u8);
+
+impl RetKind {
+    fn of(ty: &str) -> Self {
+        const PRIMS: [&str; 9] = [
+            "boolean", "byte", "short", "char", "int", "long", "float", "double", "void",
+        ];
+        RetKind(
+            PRIMS
+                .iter()
+                .position(|p| *p == ty)
+                .map_or(0, |i| i as u8 + 1),
+        )
+    }
 }
 
 struct AppClass {
-    package: Box<str>,
-    parents: Vec<Box<str>>,
-    methods: HashMap<Box<str>, AppMethod>,
+    parents: Box<[Box<str>]>,
+    /// Sorted by key.
+    methods: Box<[AppMethod]>,
+    /// Sorted 128-bit hashes of the method names.
+    method_names: Box<[u128]>,
+}
+
+impl AppClass {
+    fn method(&self, key: u128) -> Option<&AppMethod> {
+        self.methods
+            .binary_search_by(|m| m.key.cmp(&key))
+            .ok()
+            .map(|i| &self.methods[i])
+    }
+}
+
+/// Deterministic 128-bit hash: two SipHash-1-3 runs with different prefixes.
+fn hash128(s: &str) -> u128 {
+    use std::hash::{DefaultHasher, Hasher};
+    let half = |salt: u8| {
+        let mut h = DefaultHasher::new();
+        h.write_u8(salt);
+        h.write(s.as_bytes());
+        h.finish()
+    };
+    ((half(1) as u128) << 64) | half(2) as u128
 }
 
 pub struct Hierarchy {
@@ -30,12 +76,12 @@ fn package_of(name: &str) -> &str {
     name.rfind('.').map(|i| &name[..i]).unwrap_or("")
 }
 
-fn is_primitive(ty: &str) -> bool {
-    matches!(ty, "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double" | "void")
-}
-
 /// Method key `name(param,types)` in Java names.
-pub fn method_key(dex: &DexFile, types: &[Box<str>], method_idx: u32) -> Option<(String, Box<str>)> {
+pub fn method_key(
+    dex: &DexFile,
+    types: &[Box<str>],
+    method_idx: u32,
+) -> Option<(String, Box<str>)> {
     let m = dex.method(method_idx).ok()?;
     let p = dex.proto(m.proto).ok()?;
     let params = dex.type_list(p.parameters_off).ok()?;
@@ -72,13 +118,32 @@ impl Hierarchy {
                         }
                         parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
                         let data = dex.class_data(def.class_data_off).ok()?;
-                        let mut methods = HashMap::new();
+                        let mut methods: Vec<AppMethod> = Vec::new();
+                        let mut method_names: Vec<u128> = Vec::new();
                         for m in data.direct_methods.iter().chain(&data.virtual_methods) {
                             if let Some((key, ret)) = method_key(dex, types, m.method) {
-                                methods.entry(key.into_boxed_str()).or_insert(AppMethod { ret, flags: m.access_flags });
+                                method_names
+                                    .push(hash128(&key[..key.find('(').unwrap_or(key.len())]));
+                                methods.push(AppMethod {
+                                    key: hash128(&key),
+                                    flags: m.access_flags,
+                                    ret: RetKind::of(&ret),
+                                });
                             }
                         }
-                        Some((name.clone(), AppClass { package: package_of(&name).into(), parents, methods }))
+                        // The first definition of a key wins, as before.
+                        methods.sort_by_key(|m| m.key);
+                        methods.dedup_by_key(|m| m.key);
+                        method_names.sort_unstable();
+                        method_names.dedup();
+                        Some((
+                            name,
+                            AppClass {
+                                parents: parents.into(),
+                                methods: methods.into(),
+                                method_names: method_names.into(),
+                            },
+                        ))
                     })
                     .collect()
             })
@@ -94,9 +159,9 @@ impl Hierarchy {
 
     /// True if app class `class` declares a method called `name`.
     pub fn has_method_named(&self, class: &str, name: &str) -> bool {
-        self.app.get(class).is_some_and(|c| {
-            c.methods.keys().any(|k| k.len() > name.len() && k.starts_with(name) && k.as_bytes()[name.len()] == b'(')
-        })
+        self.app
+            .get(class)
+            .is_some_and(|c| c.method_names.binary_search(&hash128(name)).is_ok())
     }
 
     /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
@@ -110,8 +175,8 @@ impl Hierarchy {
                 _ => {}
             }
             let parents = match self.app.get(cur) {
-                Some(c) => &c.parents,
-                None => &self.clsp.get(cur)?.parents,
+                Some(c) => &c.parents[..],
+                None => &self.clsp.get(cur)?.parents[..],
             };
             // Interfaces have no superclass entry here: they are never throwable.
             cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
@@ -121,12 +186,23 @@ impl Hierarchy {
 
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
-    pub fn overridden_in<'s>(&'s self, class: &'s str, key: &str, ret: &str, flags: u32) -> Overrides {
+    pub fn overridden_in<'s>(
+        &'s self,
+        class: &'s str,
+        key: &str,
+        ret: &str,
+        flags: u32,
+    ) -> Overrides {
         let mut found = Overrides::default();
-        if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0 || key.starts_with("<init>(") || key.starts_with("<clinit>(") {
+        if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0
+            || key.starts_with("<init>(")
+            || key.starts_with("<clinit>(")
+        {
             return found;
         }
         let package = package_of(class);
+        let key_hash = hash128(key);
+        let ret_kind = RetKind::of(ret);
         let mut queue: VecDeque<&'s str> = VecDeque::new();
         let mut seen: HashSet<&'s str> = HashSet::new();
         let push_parents = |q: &mut VecDeque<&'s str>, name: &str| {
@@ -142,18 +218,20 @@ impl Hierarchy {
                 continue;
             }
             if let Some(c) = self.app.get(sup) {
-                if let Some(m) = c.methods.get(key) {
+                if let Some(m) = c.method(key_hash) {
                     let visible = m.flags & F::PRIVATE == 0
-                        && (m.flags & (F::PUBLIC | F::PROTECTED) != 0 || &*c.package == package);
-                    let ret_ok = &*m.ret == ret || (!is_primitive(&m.ret) && !is_primitive(ret));
+                        && (m.flags & (F::PUBLIC | F::PROTECTED) != 0
+                            || package_of(sup) == package);
+                    let ret_ok = m.ret == ret_kind;
                     if m.flags & F::STATIC == 0 && visible && ret_ok {
                         found.add(sup, m.flags);
                     }
                 }
             } else if let Some(c) = self.clsp.get(sup)
-                && let Some(&f) = c.methods.get(key) {
-                    found.add(sup, f);
-                }
+                && let Some(&f) = c.methods.get(key)
+            {
+                found.add(sup, f);
+            }
             push_parents(&mut queue, sup);
         }
         found

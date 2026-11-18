@@ -243,6 +243,23 @@ def check_case(case, failures):
         if p.returncode != 0 or report is None:
             failures.append(f"{name}: expected load, got exit {p.returncode}: {err.strip()[:200]}")
             return
+        # --zip must hold exactly the files of the directory output, byte for byte.
+        zp = dst / "out.zip"
+        z = subprocess.run([CLI, str(src), "--zip", str(zp), "--zip-level", "6"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        if z.returncode != 0:
+            failures.append(f"{name}: --zip failed: {(z.stderr + z.stdout).strip()[:200]}")
+        else:
+            src_root = dst / "o" / "sources"
+            on_disk = {f.relative_to(src_root).as_posix(): f.read_bytes() for f in src_root.rglob("*") if f.is_file()}
+            with zipfile.ZipFile(zp) as zf:
+                bad = zf.testzip()
+                in_zip = {i.filename: zf.read(i) for i in zf.infolist()}
+            if bad is not None:
+                failures.append(f"{name}: --zip entry {bad} fails its CRC")
+            if in_zip != on_disk:
+                diff = sorted(set(in_zip) ^ set(on_disk)) or sorted(k for k in in_zip if in_zip[k] != on_disk.get(k))
+                failures.append(f"{name}: --zip differs from directory output, e.g. {diff[:3]}")
         if report["dex_names"] != case["dexes"]:
             failures.append(f"{name}: dex order {report['dex_names']} != {case['dexes']}")
         got_warn = sorted(w["kind"] for w in report["warnings"])

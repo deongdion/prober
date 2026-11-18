@@ -43,9 +43,19 @@ impl Insn {
 /// Switch / array payload pseudo-instructions.
 #[derive(Debug, Clone)]
 pub enum Payload<'a> {
-    PackedSwitch { first_key: i32, targets: Vec<i32> },
-    SparseSwitch { keys: Vec<i32>, targets: Vec<i32> },
-    FillArrayData { element_width: u16, count: u32, data: &'a [u8] },
+    PackedSwitch {
+        first_key: i32,
+        targets: Vec<i32>,
+    },
+    SparseSwitch {
+        keys: Vec<i32>,
+        targets: Vec<i32>,
+    },
+    FillArrayData {
+        element_width: u16,
+        count: u32,
+        data: &'a [u8],
+    },
 }
 
 pub const PACKED_SWITCH_IDENT: u16 = 0x0100;
@@ -72,11 +82,17 @@ impl<'a> Insns<'a> {
         self.bytes
             .get(i..i + 2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .ok_or(ReadError { offset: self.file_offset + i, kind: DexErrorKind::Truncated })
+            .ok_or(ReadError {
+                offset: self.file_offset + i,
+                kind: DexErrorKind::Truncated,
+            })
     }
 
     fn err(&self, at: u32, kind: DexErrorKind) -> ReadError {
-        ReadError { offset: self.file_offset + at as usize * 2, kind }
+        ReadError {
+            offset: self.file_offset + at as usize * 2,
+            kind,
+        }
     }
 
     /// Size in code units of the payload starting at `at`, if one starts there.
@@ -103,14 +119,19 @@ impl<'a> Insns<'a> {
             PACKED_SWITCH_IDENT => {
                 let size = self.unit(at + 1)? as u32;
                 let first_key = i32_at(at + 2)?;
-                let targets = (0..size).map(|k| i32_at(at + 4 + k * 2)).collect::<ReadResult<_>>()?;
+                let targets = (0..size)
+                    .map(|k| i32_at(at + 4 + k * 2))
+                    .collect::<ReadResult<_>>()?;
                 Ok(Payload::PackedSwitch { first_key, targets })
             }
             SPARSE_SWITCH_IDENT => {
                 let size = self.unit(at + 1)? as u32;
-                let keys = (0..size).map(|k| i32_at(at + 2 + k * 2)).collect::<ReadResult<_>>()?;
-                let targets =
-                    (0..size).map(|k| i32_at(at + 2 + size * 2 + k * 2)).collect::<ReadResult<_>>()?;
+                let keys = (0..size)
+                    .map(|k| i32_at(at + 2 + k * 2))
+                    .collect::<ReadResult<_>>()?;
+                let targets = (0..size)
+                    .map(|k| i32_at(at + 2 + size * 2 + k * 2))
+                    .collect::<ReadResult<_>>()?;
                 Ok(Payload::SparseSwitch { keys, targets })
             }
             FILL_ARRAY_IDENT => {
@@ -122,7 +143,11 @@ impl<'a> Insns<'a> {
                     .bytes
                     .get(start..start + len)
                     .ok_or_else(|| self.err(at, DexErrorKind::BadPayload))?;
-                Ok(Payload::FillArrayData { element_width, count, data })
+                Ok(Payload::FillArrayData {
+                    element_width,
+                    count,
+                    data,
+                })
             }
             _ => Err(self.err(at, DexErrorKind::BadPayload)),
         }
@@ -246,7 +271,10 @@ impl<'a> Insns<'a> {
 
     /// Linear sweep: every instruction and payload, in order.
     pub fn iter(&self) -> InsnIter<'a> {
-        InsnIter { insns: *self, at: 0 }
+        InsnIter {
+            insns: *self,
+            at: 0,
+        }
     }
 }
 

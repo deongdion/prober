@@ -11,12 +11,60 @@ use std::{
 };
 
 const RESERVED: &[&str] = &[
-    "_", "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
-    "const", "continue", "default", "do", "double", "else", "enum", "extends", "false", "final",
-    "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
-    "interface", "long", "native", "new", "null", "package", "private", "protected", "public",
-    "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw",
-    "throws", "transient", "true", "try", "void", "volatile", "while",
+    "_",
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "true",
+    "try",
+    "void",
+    "volatile",
+    "while",
 ];
 
 fn is_start(c: char) -> bool {
@@ -39,7 +87,9 @@ pub fn is_valid_identifier(s: &str) -> bool {
 
 /// Keeps identifier characters only.
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|&c| is_part(c) && !c.is_control()).collect()
+    s.chars()
+        .filter(|&c| is_part(c) && !c.is_control())
+        .collect()
 }
 
 /// Valid alias for a class short name, or `None` if it is already valid.
@@ -87,7 +137,11 @@ fn split_inner(name: &str) -> Option<(String, &str)> {
     if sep == 0 || sep == short.len() - 1 {
         return None;
     }
-    let outer = if pkg.is_empty() { short[..sep].to_string() } else { format!("{pkg}.{}", &short[..sep]) };
+    let outer = if pkg.is_empty() {
+        short[..sep].to_string()
+    } else {
+        format!("{pkg}.{}", &short[..sep])
+    };
     Some((outer, &short[sep + 1..]))
 }
 
@@ -137,7 +191,13 @@ impl Planner {
                 continue;
             }
             let base = fix_package_segment(seg).unwrap_or_else(|| seg.to_string());
-            let join = |s: &str| if alias.is_empty() { s.to_string() } else { format!("{alias}.{s}") };
+            let join = |s: &str| {
+                if alias.is_empty() {
+                    s.to_string()
+                } else {
+                    format!("{alias}.{s}")
+                }
+            };
             let mut cand = join(&base);
             let mut n = 1;
             while self.packages_folded.contains(&cand.to_lowercase()) {
@@ -156,7 +216,10 @@ impl ClassNames {
     /// Plans names for app classes given in load order (first definition wins).
     /// `has_method(class, name)` tells whether app class `class` declares a method `name`;
     /// it places local classes `Outer$method$1` into `Outer` when `Outer$method` is no class.
-    pub fn plan<'a>(classes: impl Iterator<Item = &'a str>, has_method: impl Fn(&str, &str) -> bool) -> Self {
+    pub fn plan<'a>(
+        classes: impl Iterator<Item = &'a str>,
+        has_method: impl Fn(&str, &str) -> bool,
+    ) -> Self {
         Self::plan_with(classes, has_method, |_| None)
     }
 
@@ -169,24 +232,32 @@ impl ClassNames {
         source_name: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let order: Vec<&str> = classes.collect();
-        let mut names = ClassNames { app: order.iter().map(|&c| c.into()).collect(), ..Default::default() };
+        let mut names = ClassNames {
+            app: order.iter().map(|&c| c.into()).collect(),
+            ..Default::default()
+        };
         for &c in &order {
             if let Some((outer, _)) = split_inner(c) {
                 if names.app.contains(outer.as_str()) {
                     names.outer.insert(c.into(), outer.into_boxed_str());
                 } else if let Some((upper, method)) = split_inner(&outer)
-                    && names.app.contains(upper.as_str()) && has_method(&upper, method) {
-                        names.outer.insert(c.into(), upper.into_boxed_str());
-                    }
+                    && names.app.contains(upper.as_str())
+                    && has_method(&upper, method)
+                {
+                    names.outer.insert(c.into(), upper.into_boxed_str());
+                }
             }
         }
         let mut p = Planner::default();
         for &c in &order {
             if names.outer.contains_key(c)
                 && let (Some(n), Some((_, short))) = (source_name(c), split_inner(c))
-                    && is_valid_identifier(&n) && short != n && short.ends_with(n.as_str()) {
-                        p.source.insert(c.to_string(), n);
-                    }
+                && is_valid_identifier(&n)
+                && short != n
+                && short.ends_with(n.as_str())
+            {
+                p.source.insert(c.to_string(), n);
+            }
         }
         // Packages first, so class names can avoid every package name.
         for &c in &order {
@@ -199,7 +270,9 @@ impl ClassNames {
         }
         for (raw, disp) in p.memo {
             if raw != disp {
-                names.display.insert(raw.into_boxed_str(), disp.into_boxed_str());
+                names
+                    .display
+                    .insert(raw.into_boxed_str(), disp.into_boxed_str());
             }
         }
         names
@@ -234,11 +307,19 @@ impl ClassNames {
                 let (pkg, short) = split(raw);
                 let pkg_alias = p.package(pkg);
                 let short_alias = fix_class_name(short).unwrap_or_else(|| short.to_string());
-                let join = |s: &str| if pkg_alias.is_empty() { s.to_string() } else { format!("{pkg_alias}.{s}") };
+                let join = |s: &str| {
+                    if pkg_alias.is_empty() {
+                        s.to_string()
+                    } else {
+                        format!("{pkg_alias}.{s}")
+                    }
+                };
                 let mut full = join(&short_alias);
                 let mut n = 1;
                 // Unique on case-insensitive file systems and never equal to a package name.
-                while p.taken_top.contains(&full.to_lowercase()) || p.packages_folded.contains(&full.to_lowercase()) {
+                while p.taken_top.contains(&full.to_lowercase())
+                    || p.packages_folded.contains(&full.to_lowercase())
+                {
                     full = join(&format!("{short_alias}_{n}"));
                     n += 1;
                 }
@@ -263,7 +344,11 @@ impl ClassNames {
         let base = raw.trim_end_matches("[]");
         let dims = &raw[base.len()..];
         if let Some(d) = self.display.get(base) {
-            return if dims.is_empty() { Cow::Borrowed(d) } else { Cow::Owned(format!("{d}{dims}")) };
+            return if dims.is_empty() {
+                Cow::Borrowed(d)
+            } else {
+                Cow::Owned(format!("{d}{dims}"))
+            };
         }
         if self.app.contains(base) {
             return Cow::Borrowed(raw);
@@ -286,14 +371,20 @@ mod tests {
     #[test]
     fn class_names() {
         assert_eq!(fix_class_name("Foo"), None);
-        assert_eq!(fix_class_name("0668").as_deref(), Some("AnonymousClass0668"));
+        assert_eq!(
+            fix_class_name("0668").as_deref(),
+            Some("AnonymousClass0668")
+        );
         assert_eq!(fix_class_name("08X7").as_deref(), Some("C08X7"));
         assert_eq!(fix_class_name("int").as_deref(), Some("Cint"));
     }
 
     #[test]
     fn case_collisions_get_unique_aliases() {
-        let n = ClassNames::plan(["X.08X7", "X.08x7", "X.Foo", "X.foo"].into_iter(), |_, _| false);
+        let n = ClassNames::plan(
+            ["X.08X7", "X.08x7", "X.Foo", "X.foo"].into_iter(),
+            |_, _| false,
+        );
         assert_eq!(n.display("X.08X7"), "X.C08X7");
         assert_eq!(n.display("X.08x7"), "X.C08x7_1");
         assert_eq!(n.display("X.Foo"), "X.Foo");
@@ -303,7 +394,16 @@ mod tests {
     #[test]
     fn inner_classes() {
         let n = ClassNames::plan(
-            ["a.Outer$1", "a.Outer", "a.Outer$In", "a.Outer$In$In", "a.Lone$X", "a.B$$Lambda0", "a.Outer$run$1"].into_iter(),
+            [
+                "a.Outer$1",
+                "a.Outer",
+                "a.Outer$In",
+                "a.Outer$In$In",
+                "a.Lone$X",
+                "a.B$$Lambda0",
+                "a.Outer$run$1",
+            ]
+            .into_iter(),
             |c, m| c == "a.Outer" && m == "run",
         );
         assert_eq!(n.display("a.Outer$run$1"), "a.Outer.AnonymousClass1_1");
@@ -313,22 +413,44 @@ mod tests {
         assert_eq!(n.display("a.Outer$In[][]"), "a.Outer.In[][]");
         assert_eq!(n.display("a.Lone$X"), "a.Lone$X");
         assert_eq!(n.display("a.B$$Lambda0"), "a.B$$Lambda0");
-        assert_eq!(n.display("android.os.Build$VERSION"), "android.os.Build.VERSION");
-        assert_eq!(n.outer.get("a.Outer$In$In").map(|s| &**s), Some("a.Outer$In"));
+        assert_eq!(
+            n.display("android.os.Build$VERSION"),
+            "android.os.Build.VERSION"
+        );
+        assert_eq!(
+            n.outer.get("a.Outer$In$In").map(|s| &**s),
+            Some("a.Outer$In")
+        );
         assert!(!n.renamed.contains("a.Outer$In"));
         assert!(n.renamed.contains("a.Outer$1"));
         let d = ClassNames::plan(["Top", "Top$In"].into_iter(), |_, _| false);
         assert_eq!(d.display("Top"), "defpackage.Top");
         assert_eq!(d.display("Top$In"), "defpackage.Top.In");
-        let l = ClassNames::plan_with(["a.O", "a.O$1Local", "a.O$2Local", "a.O$1"].into_iter(), |_, _| false, |c| match c {
-            "a.O$1Local" | "a.O$2Local" => Some("Local".into()),
-            "a.O$1" => Some("Bogus".into()),
-            _ => None,
-        });
+        let l = ClassNames::plan_with(
+            ["a.O", "a.O$1Local", "a.O$2Local", "a.O$1"].into_iter(),
+            |_, _| false,
+            |c| match c {
+                "a.O$1Local" | "a.O$2Local" => Some("Local".into()),
+                "a.O$1" => Some("Bogus".into()),
+                _ => None,
+            },
+        );
         assert_eq!(l.display("a.O$1Local"), "a.O.Local");
         assert_eq!(l.display("a.O$2Local"), "a.O.Local_1");
         assert_eq!(l.display("a.O$1"), "a.O.AnonymousClass1");
-        let c = ClassNames::plan(["t.Pkg.Z", "t.pkg.Z", "t.clash", "t.clash.In", "a.B$x", "a.B$X", "a.B"].into_iter(), |_, _| false);
+        let c = ClassNames::plan(
+            [
+                "t.Pkg.Z",
+                "t.pkg.Z",
+                "t.clash",
+                "t.clash.In",
+                "a.B$x",
+                "a.B$X",
+                "a.B",
+            ]
+            .into_iter(),
+            |_, _| false,
+        );
         assert_eq!(c.display("t.Pkg.Z"), "t.Pkg.Z");
         assert_eq!(c.display("t.pkg.Z"), "t.pkg_1.Z");
         assert_eq!(c.display("t.clash"), "t.clash_1");

@@ -13,7 +13,10 @@ pub type ReadResult<T> = std::result::Result<T, ReadError>;
 
 #[inline]
 fn truncated(offset: usize) -> ReadError {
-    ReadError { offset, kind: DexErrorKind::Truncated }
+    ReadError {
+        offset,
+        kind: DexErrorKind::Truncated,
+    }
 }
 
 #[inline]
@@ -70,7 +73,10 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub fn bytes(&mut self, n: usize) -> ReadResult<&'a [u8]> {
-        let s = self.data.get(self.pos..self.pos + n).ok_or_else(|| truncated(self.pos))?;
+        let s = self
+            .data
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| truncated(self.pos))?;
         self.pos += n;
         Ok(s)
     }
@@ -86,7 +92,10 @@ impl<'a> Cursor<'a> {
                 return Ok(result);
             }
         }
-        Err(ReadError { offset: start, kind: DexErrorKind::BadLeb128 })
+        Err(ReadError {
+            offset: start,
+            kind: DexErrorKind::BadLeb128,
+        })
     }
 
     #[inline]
@@ -104,6 +113,9 @@ impl<'a> Cursor<'a> {
                 return Ok(result);
             }
         }
-        Err(ReadError { offset: start, kind: DexErrorKind::BadLeb128 })
+        Err(ReadError {
+            offset: start,
+            kind: DexErrorKind::BadLeb128,
+        })
     }
 }

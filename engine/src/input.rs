@@ -17,7 +17,11 @@ pub enum Warning {
     /// Header checksum does not match the content.
     BadChecksum { dex: String },
     /// Header `file_size` differs from the actual size.
-    FileSize { dex: String, header: u32, actual: usize },
+    FileSize {
+        dex: String,
+        header: u32,
+        actual: usize,
+    },
     /// `classes<N>.dex` numbering has a gap; ART stops loading at `missing`.
     MultidexGap { missing: u32 },
     /// A dex entry could not be read or parsed and was skipped.
@@ -30,7 +34,10 @@ pub struct Loaded {
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
-    move |source| Error::Io { path: path.to_path_buf(), source }
+    move |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 /// Load order for root `classes.dex` (1), `classes2.dex` (2), ...; `None` for other entries.
@@ -48,11 +55,17 @@ pub fn dex_order(name: &str) -> Option<u32> {
 
 fn header_warnings(dex: &DexFile, out: &mut Vec<Warning>) {
     if !dex.checksum_ok() {
-        out.push(Warning::BadChecksum { dex: dex.name().to_string() });
+        out.push(Warning::BadChecksum {
+            dex: dex.name().to_string(),
+        });
     }
     let header = dex.header_file_size();
     if header as usize != dex.data().len() {
-        out.push(Warning::FileSize { dex: dex.name().to_string(), header, actual: dex.data().len() });
+        out.push(Warning::FileSize {
+            dex: dex.name().to_string(),
+            header,
+            actual: dex.data().len(),
+        });
     }
 }
 
@@ -61,13 +74,20 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let file = fs::File::open(path).map_err(io(path))?;
     // SAFETY: the input file is treated as read-only and not modified while mapped.
     let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io(path))?;
-    let file_name = || path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = || {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
     let mut warnings = Vec::new();
 
     let single = |warnings: &mut Vec<Warning>| -> Result<Loaded> {
         let dex = DexFile::parse(file_name(), map.to_vec().into_boxed_slice())?;
         header_warnings(&dex, warnings);
-        Ok(Loaded { dexes: vec![dex], warnings: std::mem::take(warnings) })
+        Ok(Loaded {
+            dexes: vec![dex],
+            warnings: std::mem::take(warnings),
+        })
     };
     if map.starts_with(b"dex\n") {
         return single(&mut warnings);
@@ -75,10 +95,18 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let archive = match zip::ZipArchive::new(std::io::Cursor::new(&map[..])) {
         Ok(a) => a,
         // Not a zip: report it as a dex unless it looks like a broken zip.
-        Err(source) if map.starts_with(b"PK") => return Err(Error::Zip { path: path.to_path_buf(), source }),
+        Err(source) if map.starts_with(b"PK") => {
+            return Err(Error::Zip {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
         Err(_) => return single(&mut warnings),
     };
-    let zip_err = |source| Error::Zip { path: path.to_path_buf(), source };
+    let zip_err = |source| Error::Zip {
+        path: path.to_path_buf(),
+        source,
+    };
     let mut entries: Vec<(u32, usize, String)> = (0..archive.len())
         .filter_map(|i| {
             let name = archive.name_for_index(i)?.ok()?.to_string();
@@ -89,7 +117,9 @@ pub fn load(path: &Path) -> Result<Loaded> {
     entries.dedup_by_key(|e| e.0);
     for (k, e) in entries.iter().enumerate() {
         if e.0 != k as u32 + 1 {
-            warnings.push(Warning::MultidexGap { missing: k as u32 + 1 });
+            warnings.push(Warning::MultidexGap {
+                missing: k as u32 + 1,
+            });
             break;
         }
     }
@@ -116,13 +146,17 @@ pub fn load(path: &Path) -> Result<Loaded> {
     }
     if dexes.is_empty() {
         // Surface the first entry error, if any, instead of a bare "no dex".
-        return Err(match warnings.into_iter().find_map(|w| match w {
-            Warning::SkippedEntry { error } => Some(error),
-            _ => None,
-        }) {
-            Some(e) => e,
-            None => Error::NoDex { path: path.to_path_buf() },
-        });
+        return Err(
+            match warnings.into_iter().find_map(|w| match w {
+                Warning::SkippedEntry { error } => Some(error),
+                _ => None,
+            }) {
+                Some(e) => e,
+                None => Error::NoDex {
+                    path: path.to_path_buf(),
+                },
+            },
+        );
     }
     Ok(Loaded { dexes, warnings })
 }

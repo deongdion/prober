@@ -11,6 +11,7 @@ pub mod input;
 pub mod members;
 pub mod rename;
 pub mod signature;
+pub mod zipout;
 
 pub use error::{DexErrorKind, Error, Result, Section};
 

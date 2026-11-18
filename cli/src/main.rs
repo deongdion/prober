@@ -16,10 +16,22 @@ struct Args {
     /// Input APK, zip or dex file.
     input: PathBuf,
     /// Output directory.
-    #[arg(short = 'd', long = "output-dir")]
-    output_dir: PathBuf,
+    #[arg(short = 'd', long = "output-dir", required_unless_present = "zip")]
+    output_dir: Option<PathBuf>,
+    /// Write sources into this zip file instead of one file per class (much faster on
+    /// file systems where creating files is slow, such as NTFS).
+    #[arg(long, conflicts_with = "output_dir")]
+    zip: Option<PathBuf>,
+    /// Deflate level for --zip: 0 stores, 9 is smallest.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=9))]
+    zip_level: u32,
     /// Decompilation mode.
-    #[arg(short = 'm', long = "decompilation-mode", value_enum, default_value = "fallback")]
+    #[arg(
+        short = 'm',
+        long = "decompilation-mode",
+        value_enum,
+        default_value = "fallback"
+    )]
     mode: Mode,
     /// Worker threads (default: all logical CPUs).
     #[arg(short = 'j', long = "threads-count")]
@@ -35,7 +47,13 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let start = Instant::now();
-    let opts = engine::driver::Options { output_dir: args.output_dir.clone(), threads: args.threads };
+    let opts = engine::driver::Options {
+        output_dir: args.output_dir.clone().unwrap_or_default(),
+        zip: args.zip.clone(),
+        zip_level: args.zip_level,
+        index: args.index.is_some(),
+        threads: args.threads,
+    };
     let report = match args.mode {
         Mode::Fallback => engine::driver::decompile_fallback(&args.input, &opts)
             .with_context(|| format!("failed to decompile {}", args.input.display()))?,
@@ -74,7 +92,8 @@ fn main() -> anyhow::Result<()> {
             text.push_str(&line.to_string());
             text.push('\n');
         }
-        std::fs::write(path, text).with_context(|| format!("failed to write index {}", path.display()))?;
+        std::fs::write(path, text)
+            .with_context(|| format!("failed to write index {}", path.display()))?;
     }
     if let Some(path) = args.report {
         let t = &report.timings;
@@ -108,12 +127,20 @@ fn main() -> anyhow::Result<()> {
 
 fn warning_text(w: &Warning) -> String {
     match w {
-        Warning::BadChecksum { dex } => format!("{dex}: header checksum does not match the content"),
-        Warning::FileSize { dex, header, actual } => {
+        Warning::BadChecksum { dex } => {
+            format!("{dex}: header checksum does not match the content")
+        }
+        Warning::FileSize {
+            dex,
+            header,
+            actual,
+        } => {
             format!("{dex}: header file_size is {header} bytes but the file has {actual}")
         }
         Warning::MultidexGap { missing } => {
-            format!("classes{missing}.dex is missing; Android stops loading at this gap, later dex files are shown anyway")
+            format!(
+                "classes{missing}.dex is missing; Android stops loading at this gap, later dex files are shown anyway"
+            )
         }
         Warning::SkippedEntry { error } => format!("skipped: {error}"),
         _ => format!("{w:?}"),
@@ -123,11 +150,19 @@ fn warning_text(w: &Warning) -> String {
 fn warning_json(w: &Warning) -> serde_json::Value {
     match w {
         Warning::BadChecksum { dex } => serde_json::json!({"kind": "bad_checksum", "dex": dex}),
-        Warning::FileSize { dex, header, actual } => {
+        Warning::FileSize {
+            dex,
+            header,
+            actual,
+        } => {
             serde_json::json!({"kind": "file_size", "dex": dex, "header": header, "actual": actual})
         }
-        Warning::MultidexGap { missing } => serde_json::json!({"kind": "multidex_gap", "missing": missing}),
-        Warning::SkippedEntry { error } => serde_json::json!({"kind": "skipped_entry", "error": error.to_string()}),
+        Warning::MultidexGap { missing } => {
+            serde_json::json!({"kind": "multidex_gap", "missing": missing})
+        }
+        Warning::SkippedEntry { error } => {
+            serde_json::json!({"kind": "skipped_entry", "error": error.to_string()})
+        }
         _ => serde_json::json!({"kind": "other", "debug": format!("{w:?}")}),
     }
 }

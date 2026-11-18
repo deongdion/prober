@@ -71,14 +71,22 @@ impl R<'_> {
     }
     fn string(&mut self) -> Result<String> {
         let len = self.u8()? as usize;
-        let b = self.d.get(self.p..self.p + len).ok_or_else(|| bad(self.p))?;
+        let b = self
+            .d
+            .get(self.p..self.p + len)
+            .ok_or_else(|| bad(self.p))?;
         self.p += len;
         Ok(String::from_utf8_lossy(b).into_owned())
     }
 
     fn arg_type(&mut self, names: &[Box<str>]) -> Result<Ty> {
         let ord = self.i8()?;
-        let name = |i: i32| names.get(i as usize).map(|s| s.to_string()).unwrap_or_default();
+        let name = |i: i32| {
+            names
+                .get(i as usize)
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        };
         Ok(match ord {
             -1 => Ty::Null,
             // WILDCARD: bound, then bound type unless unbound.
@@ -99,7 +107,12 @@ impl R<'_> {
             2 => {
                 self.string()?;
                 let bounds = self.arg_list(names)?;
-                Ty::Name(bounds.into_iter().next().unwrap_or_else(|| "java.lang.Object".into()))
+                Ty::Name(
+                    bounds
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "java.lang.Object".into()),
+                )
             }
             // OUTER_GENERIC: outer, inner; erased to inner.
             3 => {
@@ -184,11 +197,22 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             r.arg_list(&names)?; // type parameters
             let flags = r.i32()? as u32;
             r.arg_list(&names)?; // throws
-            methods.insert(format!("{mname}({})", args.join(",")).into_boxed_str(), flags);
+            methods.insert(
+                format!("{mname}({})", args.join(",")).into_boxed_str(),
+                flags,
+            );
         }
-        classes.push(ClspClass { name: name.clone(), parents, methods });
+        classes.push(ClspClass {
+            name: name.clone(),
+            parents,
+            methods,
+        });
     }
-    let by_name = classes.iter().enumerate().map(|(i, c)| (c.name.clone(), i as u32)).collect();
+    let by_name = classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.clone(), i as u32))
+        .collect();
     Ok(Classpath { classes, by_name })
 }
 
@@ -199,7 +223,11 @@ mod tests {
         let cp = super::Classpath::core().unwrap();
         let obj = cp.get("java.lang.Object").unwrap();
         assert!(obj.methods.contains_key("toString()"));
-        assert_eq!(obj.methods["clone()"] & 0x4, 0x4, "Object.clone is protected");
+        assert_eq!(
+            obj.methods["clone()"] & 0x4,
+            0x4,
+            "Object.clone is protected"
+        );
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
     }

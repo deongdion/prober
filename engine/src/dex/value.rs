@@ -20,7 +20,10 @@ pub enum EncodedValue {
     Method(u32),
     Enum(u32),
     Array(Vec<EncodedValue>),
-    Annotation { type_: u32, elements: Vec<(u32, EncodedValue)> },
+    Annotation {
+        type_: u32,
+        elements: Vec<(u32, EncodedValue)>,
+    },
     Null,
     Boolean(bool),
 }
@@ -41,7 +44,10 @@ pub fn read_value(c: &mut Cursor) -> ReadResult<EncodedValue> {
     let head = c.u8()?;
     let arg = (head >> 5) as usize;
     let n = arg + 1;
-    let bad = || ReadError { offset: start, kind: DexErrorKind::BadEncodedValue };
+    let bad = || ReadError {
+        offset: start,
+        kind: DexErrorKind::BadEncodedValue,
+    };
     Ok(match head & 0x1f {
         0x00 => EncodedValue::Byte(sign_extend(read_sized(c, n)?, n) as i8),
         0x02 => EncodedValue::Short(sign_extend(read_sized(c, n)?, n) as i16),
@@ -49,7 +55,9 @@ pub fn read_value(c: &mut Cursor) -> ReadResult<EncodedValue> {
         0x04 => EncodedValue::Int(sign_extend(read_sized(c, n)?, n) as i32),
         0x06 => EncodedValue::Long(sign_extend(read_sized(c, n)?, n)),
         // Floating point values are zero-extended to the right.
-        0x10 => EncodedValue::Float(f32::from_bits((read_sized(c, n)? << ((4 - n.min(4)) * 8)) as u32)),
+        0x10 => EncodedValue::Float(f32::from_bits(
+            (read_sized(c, n)? << ((4 - n.min(4)) * 8)) as u32,
+        )),
         0x11 => EncodedValue::Double(f64::from_bits(read_sized(c, n)? << ((8 - n) * 8))),
         0x15 => EncodedValue::MethodType(read_sized(c, n)? as u32),
         0x16 => EncodedValue::MethodHandle(read_sized(c, n)? as u32),
@@ -77,6 +85,8 @@ pub fn read_array_body(c: &mut Cursor) -> ReadResult<Vec<EncodedValue>> {
 pub fn read_annotation_body(c: &mut Cursor) -> ReadResult<(u32, Vec<(u32, EncodedValue)>)> {
     let type_ = c.uleb128()?;
     let size = c.uleb128()?;
-    let elements = (0..size).map(|_| Ok((c.uleb128()?, read_value(c)?))).collect::<ReadResult<_>>()?;
+    let elements = (0..size)
+        .map(|_| Ok((c.uleb128()?, read_value(c)?)))
+        .collect::<ReadResult<_>>()?;
     Ok((type_, elements))
 }

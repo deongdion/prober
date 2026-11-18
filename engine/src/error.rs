@@ -24,7 +24,11 @@ pub enum Error {
     #[error("invalid bundled classpath data at {offset:#x}")]
     InvalidClasspath { offset: usize },
     #[error("invalid dex {dex}: {kind:?} at {offset:#x}")]
-    InvalidDex { dex: String, offset: usize, kind: DexErrorKind },
+    InvalidDex {
+        dex: String,
+        offset: usize,
+        kind: DexErrorKind,
+    },
 }
 
 /// Structural problems found while reading a dex file.
@@ -36,7 +40,10 @@ pub enum DexErrorKind {
     BadEndian,
     Truncated,
     BadLeb128,
-    IndexOutOfRange { section: Section, index: u32 },
+    IndexOutOfRange {
+        section: Section,
+        index: u32,
+    },
     BadPayload,
     BadEncodedValue,
 }

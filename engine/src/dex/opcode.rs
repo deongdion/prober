@@ -68,7 +68,11 @@ pub struct OpInfo {
 }
 
 const fn op(name: &'static str, format: Format, index: IndexKind) -> OpInfo {
-    OpInfo { name, format, index }
+    OpInfo {
+        name,
+        format,
+        index,
+    }
 }
 
 use Format::*;
@@ -126,7 +130,13 @@ const fn build() -> [OpInfo; 256] {
     t[0x2a] = op("goto/32", F30t, I::None);
     t[0x2b] = op("packed-switch", F31t, I::None);
     t[0x2c] = op("sparse-switch", F31t, I::None);
-    let cmp = ["cmpl-float", "cmpg-float", "cmpl-double", "cmpg-double", "cmp-long"];
+    let cmp = [
+        "cmpl-float",
+        "cmpg-float",
+        "cmpl-double",
+        "cmpg-double",
+        "cmp-long",
+    ];
     let mut i = 0;
     while i < cmp.len() {
         t[0x2d + i] = op(cmp[i], F23x, I::None);
@@ -141,16 +151,52 @@ const fn build() -> [OpInfo; 256] {
         i += 1;
     }
     let arr = [
-        "aget", "aget-wide", "aget-object", "aget-boolean", "aget-byte", "aget-char", "aget-short",
-        "aput", "aput-wide", "aput-object", "aput-boolean", "aput-byte", "aput-char", "aput-short",
+        "aget",
+        "aget-wide",
+        "aget-object",
+        "aget-boolean",
+        "aget-byte",
+        "aget-char",
+        "aget-short",
+        "aput",
+        "aput-wide",
+        "aput-object",
+        "aput-boolean",
+        "aput-byte",
+        "aput-char",
+        "aput-short",
     ];
     let inst = [
-        "iget", "iget-wide", "iget-object", "iget-boolean", "iget-byte", "iget-char", "iget-short",
-        "iput", "iput-wide", "iput-object", "iput-boolean", "iput-byte", "iput-char", "iput-short",
+        "iget",
+        "iget-wide",
+        "iget-object",
+        "iget-boolean",
+        "iget-byte",
+        "iget-char",
+        "iget-short",
+        "iput",
+        "iput-wide",
+        "iput-object",
+        "iput-boolean",
+        "iput-byte",
+        "iput-char",
+        "iput-short",
     ];
     let stat = [
-        "sget", "sget-wide", "sget-object", "sget-boolean", "sget-byte", "sget-char", "sget-short",
-        "sput", "sput-wide", "sput-object", "sput-boolean", "sput-byte", "sput-char", "sput-short",
+        "sget",
+        "sget-wide",
+        "sget-object",
+        "sget-boolean",
+        "sget-byte",
+        "sget-char",
+        "sget-short",
+        "sput",
+        "sput-wide",
+        "sput-object",
+        "sput-boolean",
+        "sput-byte",
+        "sput-char",
+        "sput-short",
     ];
     i = 0;
     while i < 14 {
@@ -159,7 +205,13 @@ const fn build() -> [OpInfo; 256] {
         t[0x60 + i] = op(stat[i], F21c, I::Field);
         i += 1;
     }
-    let inv = ["invoke-virtual", "invoke-super", "invoke-direct", "invoke-static", "invoke-interface"];
+    let inv = [
+        "invoke-virtual",
+        "invoke-super",
+        "invoke-direct",
+        "invoke-static",
+        "invoke-interface",
+    ];
     let invr = [
         "invoke-virtual/range",
         "invoke-super/range",
@@ -174,10 +226,27 @@ const fn build() -> [OpInfo; 256] {
         i += 1;
     }
     let un = [
-        "neg-int", "not-int", "neg-long", "not-long", "neg-float", "neg-double", "int-to-long",
-        "int-to-float", "int-to-double", "long-to-int", "long-to-float", "long-to-double",
-        "float-to-int", "float-to-long", "float-to-double", "double-to-int", "double-to-long",
-        "double-to-float", "int-to-byte", "int-to-char", "int-to-short",
+        "neg-int",
+        "not-int",
+        "neg-long",
+        "not-long",
+        "neg-float",
+        "neg-double",
+        "int-to-long",
+        "int-to-float",
+        "int-to-double",
+        "long-to-int",
+        "long-to-float",
+        "long-to-double",
+        "float-to-int",
+        "float-to-long",
+        "float-to-double",
+        "double-to-int",
+        "double-to-long",
+        "double-to-float",
+        "int-to-byte",
+        "int-to-char",
+        "int-to-short",
     ];
     i = 0;
     while i < un.len() {
@@ -185,20 +254,72 @@ const fn build() -> [OpInfo; 256] {
         i += 1;
     }
     let bin = [
-        "add-int", "sub-int", "mul-int", "div-int", "rem-int", "and-int", "or-int", "xor-int",
-        "shl-int", "shr-int", "ushr-int", "add-long", "sub-long", "mul-long", "div-long",
-        "rem-long", "and-long", "or-long", "xor-long", "shl-long", "shr-long", "ushr-long",
-        "add-float", "sub-float", "mul-float", "div-float", "rem-float", "add-double",
-        "sub-double", "mul-double", "div-double", "rem-double",
+        "add-int",
+        "sub-int",
+        "mul-int",
+        "div-int",
+        "rem-int",
+        "and-int",
+        "or-int",
+        "xor-int",
+        "shl-int",
+        "shr-int",
+        "ushr-int",
+        "add-long",
+        "sub-long",
+        "mul-long",
+        "div-long",
+        "rem-long",
+        "and-long",
+        "or-long",
+        "xor-long",
+        "shl-long",
+        "shr-long",
+        "ushr-long",
+        "add-float",
+        "sub-float",
+        "mul-float",
+        "div-float",
+        "rem-float",
+        "add-double",
+        "sub-double",
+        "mul-double",
+        "div-double",
+        "rem-double",
     ];
     let bin2 = [
-        "add-int/2addr", "sub-int/2addr", "mul-int/2addr", "div-int/2addr", "rem-int/2addr",
-        "and-int/2addr", "or-int/2addr", "xor-int/2addr", "shl-int/2addr", "shr-int/2addr",
-        "ushr-int/2addr", "add-long/2addr", "sub-long/2addr", "mul-long/2addr", "div-long/2addr",
-        "rem-long/2addr", "and-long/2addr", "or-long/2addr", "xor-long/2addr", "shl-long/2addr",
-        "shr-long/2addr", "ushr-long/2addr", "add-float/2addr", "sub-float/2addr",
-        "mul-float/2addr", "div-float/2addr", "rem-float/2addr", "add-double/2addr",
-        "sub-double/2addr", "mul-double/2addr", "div-double/2addr", "rem-double/2addr",
+        "add-int/2addr",
+        "sub-int/2addr",
+        "mul-int/2addr",
+        "div-int/2addr",
+        "rem-int/2addr",
+        "and-int/2addr",
+        "or-int/2addr",
+        "xor-int/2addr",
+        "shl-int/2addr",
+        "shr-int/2addr",
+        "ushr-int/2addr",
+        "add-long/2addr",
+        "sub-long/2addr",
+        "mul-long/2addr",
+        "div-long/2addr",
+        "rem-long/2addr",
+        "and-long/2addr",
+        "or-long/2addr",
+        "xor-long/2addr",
+        "shl-long/2addr",
+        "shr-long/2addr",
+        "ushr-long/2addr",
+        "add-float/2addr",
+        "sub-float/2addr",
+        "mul-float/2addr",
+        "div-float/2addr",
+        "rem-float/2addr",
+        "add-double/2addr",
+        "sub-double/2addr",
+        "mul-double/2addr",
+        "div-double/2addr",
+        "rem-double/2addr",
     ];
     i = 0;
     while i < 32 {
@@ -207,8 +328,14 @@ const fn build() -> [OpInfo; 256] {
         i += 1;
     }
     let lit16 = [
-        "add-int/lit16", "rsub-int", "mul-int/lit16", "div-int/lit16", "rem-int/lit16",
-        "and-int/lit16", "or-int/lit16", "xor-int/lit16",
+        "add-int/lit16",
+        "rsub-int",
+        "mul-int/lit16",
+        "div-int/lit16",
+        "rem-int/lit16",
+        "and-int/lit16",
+        "or-int/lit16",
+        "xor-int/lit16",
     ];
     i = 0;
     while i < 8 {
@@ -216,8 +343,16 @@ const fn build() -> [OpInfo; 256] {
         i += 1;
     }
     let lit8 = [
-        "add-int/lit8", "rsub-int/lit8", "mul-int/lit8", "div-int/lit8", "rem-int/lit8",
-        "and-int/lit8", "or-int/lit8", "xor-int/lit8", "shl-int/lit8", "shr-int/lit8",
+        "add-int/lit8",
+        "rsub-int/lit8",
+        "mul-int/lit8",
+        "div-int/lit8",
+        "rem-int/lit8",
+        "and-int/lit8",
+        "or-int/lit8",
+        "xor-int/lit8",
+        "shl-int/lit8",
+        "shr-int/lit8",
         "ushr-int/lit8",
     ];
     i = 0;

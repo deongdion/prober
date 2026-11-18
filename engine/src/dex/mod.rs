@@ -163,13 +163,25 @@ pub struct AnnotationsDirectory {
 
 impl AnnotationsDirectory {
     pub fn field(&self, idx: u32) -> &[Annotation] {
-        self.fields.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+        self.fields
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, a)| a.as_slice())
+            .unwrap_or(&[])
     }
     pub fn method(&self, idx: u32) -> &[Annotation] {
-        self.methods.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+        self.methods
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, a)| a.as_slice())
+            .unwrap_or(&[])
     }
     pub fn parameters(&self, idx: u32) -> &[Vec<Annotation>] {
-        self.parameters.iter().find(|(i, _)| *i == idx).map(|(_, a)| a.as_slice()).unwrap_or(&[])
+        self.parameters
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, a)| a.as_slice())
+            .unwrap_or(&[])
     }
 }
 
@@ -179,7 +191,11 @@ const ENDIAN_CONSTANT: u32 = 0x1234_5678;
 impl DexFile {
     /// Parses the header and validates the id section bounds.
     pub fn parse(name: String, data: Box<[u8]>) -> Result<Self> {
-        let err = |offset: usize, kind: DexErrorKind| Error::InvalidDex { dex: name.clone(), offset, kind };
+        let err = |offset: usize, kind: DexErrorKind| Error::InvalidDex {
+            dex: name.clone(),
+            offset,
+            kind,
+        };
         if data.len() < 4 && b"dex\n".starts_with(&data) {
             return Err(err(data.len(), DexErrorKind::Truncated));
         }
@@ -237,11 +253,19 @@ impl DexFile {
     fn read_map(&mut self) {
         const CALL_SITE_ID: u16 = 0x0007;
         const METHOD_HANDLE: u16 = 0x0008;
-        let Ok(map_off) = u32_at(&self.data, 0x34) else { return };
-        let Ok(count) = u32_at(&self.data, map_off as usize) else { return };
+        let Ok(map_off) = u32_at(&self.data, 0x34) else {
+            return;
+        };
+        let Ok(count) = u32_at(&self.data, map_off as usize) else {
+            return;
+        };
         for k in 0..count.min(64) as usize {
             let o = map_off as usize + 4 + k * 12;
-            let (Ok(ty), Ok(size), Ok(off)) = (u16_at(&self.data, o), u32_at(&self.data, o + 4), u32_at(&self.data, o + 8)) else {
+            let (Ok(ty), Ok(size), Ok(off)) = (
+                u16_at(&self.data, o),
+                u32_at(&self.data, o + 4),
+                u32_at(&self.data, o + 8),
+            ) else {
                 return;
             };
             let item = match ty {
@@ -267,7 +291,10 @@ impl DexFile {
         }
         let o = self.method_handles.off as usize + idx as usize * 8;
         let r = (|| -> ReadResult<MethodHandleItem> {
-            Ok(MethodHandleItem { kind: u16_at(&self.data, o)?, target: u16_at(&self.data, o + 4)? as u32 })
+            Ok(MethodHandleItem {
+                kind: u16_at(&self.data, o)?,
+                target: u16_at(&self.data, o + 4)? as u32,
+            })
         })();
         r.map_err(|e| self.error(e))
     }
@@ -301,7 +328,11 @@ impl DexFile {
 
     /// Converts a low-level read error into an engine error for this file.
     pub fn error(&self, e: ReadError) -> Error {
-        Error::InvalidDex { dex: self.name.clone(), offset: e.offset, kind: e.kind }
+        Error::InvalidDex {
+            dex: self.name.clone(),
+            offset: e.offset,
+            kind: e.kind,
+        }
     }
 
     fn index_err(&self, section: Section, index: u32) -> Error {
@@ -332,10 +363,13 @@ impl DexFile {
             let mut c = Cursor::new(&self.data, off);
             c.uleb128()?;
             let start = c.pos;
-            let len = self.data[start..].iter().position(|&b| b == 0).ok_or(ReadError {
-                offset: start,
-                kind: DexErrorKind::Truncated,
-            })?;
+            let len = self.data[start..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(ReadError {
+                    offset: start,
+                    kind: DexErrorKind::Truncated,
+                })?;
             Ok(&self.data[start..start + len])
         })();
         r.map_err(|e| self.error(e))
@@ -446,7 +480,10 @@ impl DexFile {
                 (0..n)
                     .map(|_| {
                         idx = idx.wrapping_add(c.uleb128()?);
-                        Ok(EncodedField { field: idx, access_flags: c.uleb128()? })
+                        Ok(EncodedField {
+                            field: idx,
+                            access_flags: c.uleb128()?,
+                        })
                     })
                     .collect()
             };
@@ -455,7 +492,11 @@ impl DexFile {
                 (0..n)
                     .map(|_| {
                         idx = idx.wrapping_add(c.uleb128()?);
-                        Ok(EncodedMethod { method: idx, access_flags: c.uleb128()?, code_off: c.uleb128()? })
+                        Ok(EncodedMethod {
+                            method: idx,
+                            access_flags: c.uleb128()?,
+                            code_off: c.uleb128()?,
+                        })
                     })
                     .collect()
             };
@@ -480,7 +521,11 @@ impl DexFile {
                 let mut c = Cursor::new(&self.data, item as usize);
                 let visibility = c.u8()?;
                 let (type_, elements) = value::read_annotation_body(&mut c)?;
-                Ok(Annotation { visibility, type_, elements })
+                Ok(Annotation {
+                    visibility,
+                    type_,
+                    elements,
+                })
             })
             .collect()
     }
@@ -498,13 +543,21 @@ impl DexFile {
             let mut p = o + 16;
             let mut pairs = |n: usize| -> ReadResult<Vec<(u32, u32)>> {
                 let v = (0..n)
-                    .map(|k| Ok((u32_at(&self.data, p + k * 8)?, u32_at(&self.data, p + k * 8 + 4)?)))
+                    .map(|k| {
+                        Ok((
+                            u32_at(&self.data, p + k * 8)?,
+                            u32_at(&self.data, p + k * 8 + 4)?,
+                        ))
+                    })
                     .collect::<ReadResult<Vec<_>>>()?;
                 p += n * 8;
                 Ok(v)
             };
             let (f, m, pa) = (pairs(nf)?, pairs(nm)?, pairs(np)?);
-            let mut dir = AnnotationsDirectory { class: self.annotation_set_raw(class_off)?, ..Default::default() };
+            let mut dir = AnnotationsDirectory {
+                class: self.annotation_set_raw(class_off)?,
+                ..Default::default()
+            };
             for (idx, off) in f {
                 dir.fields.push((idx, self.annotation_set_raw(off)?));
             }
@@ -514,7 +567,12 @@ impl DexFile {
             for (idx, off) in pa {
                 let size = u32_at(&self.data, off as usize)?;
                 let sets = (0..size)
-                    .map(|k| self.annotation_set_raw(u32_at(&self.data, off as usize + 4 + k as usize * 4)?))
+                    .map(|k| {
+                        self.annotation_set_raw(u32_at(
+                            &self.data,
+                            off as usize + 4 + k as usize * 4,
+                        )?)
+                    })
                     .collect::<ReadResult<Vec<_>>>()?;
                 dir.parameters.push((idx, sets));
             }
@@ -536,7 +594,10 @@ impl DexFile {
             let bytes = self
                 .data
                 .get(start..start + insns_size * 2)
-                .ok_or(ReadError { offset: start, kind: DexErrorKind::Truncated })?;
+                .ok_or(ReadError {
+                    offset: start,
+                    kind: DexErrorKind::Truncated,
+                })?;
             let mut tries = Vec::with_capacity(tries_size as usize);
             if tries_size > 0 {
                 let mut tries_off = start + insns_size * 2;
@@ -555,12 +616,22 @@ impl DexFile {
                     for _ in 0..size.unsigned_abs() {
                         let type_ = c.uleb128()?;
                         let addr = c.uleb128()?;
-                        handlers.push(CatchHandler { type_: Some(type_), addr });
+                        handlers.push(CatchHandler {
+                            type_: Some(type_),
+                            addr,
+                        });
                     }
                     if size <= 0 {
-                        handlers.push(CatchHandler { type_: None, addr: c.uleb128()? });
+                        handlers.push(CatchHandler {
+                            type_: None,
+                            addr: c.uleb128()?,
+                        });
                     }
-                    tries.push(TryBlock { start: start_addr, count, handlers });
+                    tries.push(TryBlock {
+                        start: start_addr,
+                        count,
+                        handlers,
+                    });
                 }
             }
             Ok(CodeItem {
@@ -568,7 +639,10 @@ impl DexFile {
                 ins,
                 outs,
                 debug_info_off,
-                insns: insn::Insns { bytes, file_offset: start },
+                insns: insn::Insns {
+                    bytes,
+                    file_offset: start,
+                },
                 tries,
             })
         })();

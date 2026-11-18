@@ -13,7 +13,10 @@ pub enum Type {
     Var(String),
     Array(Box<Type>),
     /// Class type; `parts` are the outer-to-inner segments `Outer<..>.Inner<..>`.
-    Class { package: String, parts: Vec<(String, Vec<Arg>)> },
+    Class {
+        package: String,
+        parts: Vec<(String, Vec<Arg>)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +73,11 @@ impl<'a> P<'a> {
         }
     }
     fn expect(&mut self, c: u8) -> R<()> {
-        if self.eat(c) { Ok(()) } else { Err(SigError(self.i)) }
+        if self.eat(c) {
+            Ok(())
+        } else {
+            Err(SigError(self.i))
+        }
     }
     fn err<T>(&self) -> R<T> {
         Err(SigError(self.i))
@@ -87,7 +94,9 @@ impl<'a> P<'a> {
         if self.i == start {
             return self.err();
         }
-        std::str::from_utf8(&self.s[start..self.i]).map(str::to_string).map_err(|_| SigError(start))
+        std::str::from_utf8(&self.s[start..self.i])
+            .map(str::to_string)
+            .map_err(|_| SigError(start))
     }
 
     fn type_params(&mut self) -> R<Vec<TypeParam>> {
@@ -130,7 +139,10 @@ impl<'a> P<'a> {
     /// True if the input continues with `Identifier:` (a type parameter).
     fn at_param_name(&self) -> bool {
         let rest = &self.s[self.i..];
-        let n = rest.iter().take_while(|c| !matches!(c, b'.' | b';' | b'[' | b'/' | b'<' | b'>' | b':')).count();
+        let n = rest
+            .iter()
+            .take_while(|c| !matches!(c, b'.' | b';' | b'[' | b'/' | b'<' | b'>' | b':'))
+            .count();
         n > 0 && rest.get(n) == Some(&b':')
     }
 
@@ -215,12 +227,19 @@ impl<'a> P<'a> {
     }
 
     fn end(&self) -> R<()> {
-        if self.i == self.s.len() { Ok(()) } else { self.err() }
+        if self.i == self.s.len() {
+            Ok(())
+        } else {
+            self.err()
+        }
     }
 }
 
 pub fn parse_class(s: &str) -> Result<ClassSig, SigError> {
-    let mut p = P { s: s.as_bytes(), i: 0 };
+    let mut p = P {
+        s: s.as_bytes(),
+        i: 0,
+    };
     let params = p.type_params()?;
     let superclass = p.class_type()?;
     let mut interfaces = Vec::new();
@@ -228,18 +247,28 @@ pub fn parse_class(s: &str) -> Result<ClassSig, SigError> {
         interfaces.push(p.class_type()?);
     }
     p.end()?;
-    Ok(ClassSig { params, superclass, interfaces })
+    Ok(ClassSig {
+        params,
+        superclass,
+        interfaces,
+    })
 }
 
 pub fn parse_field(s: &str) -> Result<Type, SigError> {
-    let mut p = P { s: s.as_bytes(), i: 0 };
+    let mut p = P {
+        s: s.as_bytes(),
+        i: 0,
+    };
     let t = p.field_type()?;
     p.end()?;
     Ok(t)
 }
 
 pub fn parse_method(s: &str) -> Result<MethodSig, SigError> {
-    let mut p = P { s: s.as_bytes(), i: 0 };
+    let mut p = P {
+        s: s.as_bytes(),
+        i: 0,
+    };
     let params = p.type_params()?;
     p.expect(b'(')?;
     let mut args = Vec::new();
@@ -249,13 +278,22 @@ pub fn parse_method(s: &str) -> Result<MethodSig, SigError> {
         }
         args.push(p.java_type()?);
     }
-    let ret = if p.eat(b'V') { Type::Primitive("void") } else { p.java_type()? };
+    let ret = if p.eat(b'V') {
+        Type::Primitive("void")
+    } else {
+        p.java_type()?
+    };
     let mut throws = Vec::new();
     while p.eat(b'^') {
         throws.push(p.field_type()?);
     }
     p.end()?;
-    Ok(MethodSig { params, args, ret, throws })
+    Ok(MethodSig {
+        params,
+        args,
+        ret,
+        throws,
+    })
 }
 
 /// Type variables in scope with their erasures (raw Java names), innermost last.
@@ -286,7 +324,11 @@ impl Type {
     pub fn erasure(&self, scope: &Scope) -> Option<String> {
         match self {
             Type::Primitive(p) => Some(p.to_string()),
-            Type::Var(v) => scope.iter().rev().find(|(n, _)| n == v).map(|(_, e)| e.to_string()),
+            Type::Var(v) => scope
+                .iter()
+                .rev()
+                .find(|(n, _)| n == v)
+                .map(|(_, e)| e.to_string()),
             Type::Array(t) => t.erasure(scope).map(|e| format!("{e}[]")),
             Type::Class { .. } => self.raw_class(),
         }
@@ -318,7 +360,10 @@ impl Type {
                         out.push_str(&d);
                     } else {
                         // Only the inner simple name; the outer part is already written.
-                        let simple = d.strip_prefix(&prev_display).and_then(|s| s.strip_prefix('.')).unwrap_or(n);
+                        let simple = d
+                            .strip_prefix(&prev_display)
+                            .and_then(|s| s.strip_prefix('.'))
+                            .unwrap_or(n);
                         out.push('.');
                         out.push_str(simple);
                     }
@@ -367,7 +412,10 @@ impl Type {
 
 /// Erasure of a type parameter: its first bound, or `java.lang.Object`.
 pub fn param_erasure(p: &TypeParam, scope: &Scope) -> String {
-    p.bounds.first().and_then(|b| b.erasure(scope)).unwrap_or_else(|| "java.lang.Object".to_string())
+    p.bounds
+        .first()
+        .and_then(|b| b.erasure(scope))
+        .unwrap_or_else(|| "java.lang.Object".to_string())
 }
 
 /// Writes `<A, B extends X & Y>`; bounds equal to `java.lang.Object` alone are omitted.
@@ -381,7 +429,8 @@ pub fn write_params(params: &[TypeParam], out: &mut String, display: &dyn Fn(&st
             out.push_str(", ");
         }
         out.push_str(&p.name);
-        let only_object = p.bounds.len() == 1 && p.bounds[0].raw_class().as_deref() == Some("java.lang.Object");
+        let only_object =
+            p.bounds.len() == 1 && p.bounds[0].raw_class().as_deref() == Some("java.lang.Object");
         if !p.bounds.is_empty() && !only_object {
             out.push_str(" extends ");
             for (k, b) in p.bounds.iter().enumerate() {
@@ -413,8 +462,14 @@ mod tests {
         .unwrap();
         let mut s = String::new();
         write_params(&c.params, &mut s, &|r: &str| r.to_string());
-        assert_eq!(s, "<K extends java.lang.Comparable<K>, V extends java.lang.Number & java.io.Serializable>");
-        assert_eq!(show(&c.superclass), "java.util.ArrayList<java.util.Map<K, java.util.List<V>>>");
+        assert_eq!(
+            s,
+            "<K extends java.lang.Comparable<K>, V extends java.lang.Number & java.io.Serializable>"
+        );
+        assert_eq!(
+            show(&c.superclass),
+            "java.util.ArrayList<java.util.Map<K, java.util.List<V>>>"
+        );
         assert_eq!(show(&c.interfaces[0]), "java.util.function.Function<K, V>");
     }
 
@@ -422,22 +477,43 @@ mod tests {
     fn method_and_inner() {
         let m = parse_method("<R:Ljava/lang/Object;E:Ljava/lang/Exception;>(Ljava/util/function/Function<-TV;+TR;>;TV;)TR;^TE;").unwrap();
         assert_eq!(m.args.len(), 2);
-        assert_eq!(show(&m.args[0]), "java.util.function.Function<? super V, ? extends R>");
+        assert_eq!(
+            show(&m.args[0]),
+            "java.util.function.Function<? super V, ? extends R>"
+        );
         assert_eq!(m.throws, vec![Type::Var("E".into())]);
         let t = parse_field("Lt/gen/Generics<TK;TV;>.Node<TV;>;").unwrap();
         assert_eq!(t.raw_class().as_deref(), Some("t.gen.Generics$Node"));
         assert_eq!(show(&t), "t.gen.Generics<K, V>.Node<V>");
-        assert_eq!(show(&parse_field("[Ljava/util/List<*>;").unwrap()), "java.util.List<?>[]");
+        assert_eq!(
+            show(&parse_field("[Ljava/util/List<*>;").unwrap()),
+            "java.util.List<?>[]"
+        );
     }
 
     #[test]
     fn malformed_signatures_fail_fast() {
-        for s in ["Ljava/lang/Object;Ljava/lang/Runnable<", "<>Ljava/lang/Object;", "Ljava/util/List<>;", "(I", "TT", "L;", "<T>Ljava/lang/Object;", ""] {
-            assert!(parse_class(s).is_err() || parse_field(s).is_err() || parse_method(s).is_err(), "{s}");
+        for s in [
+            "Ljava/lang/Object;Ljava/lang/Runnable<",
+            "<>Ljava/lang/Object;",
+            "Ljava/util/List<>;",
+            "(I",
+            "TT",
+            "L;",
+            "<T>Ljava/lang/Object;",
+            "",
+        ] {
+            assert!(
+                parse_class(s).is_err() || parse_field(s).is_err() || parse_method(s).is_err(),
+                "{s}"
+            );
         }
         assert!(parse_class("Ljava/lang/Object;Ljava/lang/Runnable<TT;").is_err());
         assert!(parse_method("()TU;").is_ok());
-        let p = parse_class("<T::Ljava/lang/Comparable<TT;>;L:Ljava/lang/Object;>Ljava/lang/Object;").unwrap().params;
+        let p =
+            parse_class("<T::Ljava/lang/Comparable<TT;>;L:Ljava/lang/Object;>Ljava/lang/Object;")
+                .unwrap()
+                .params;
         assert_eq!(p.len(), 2);
         assert_eq!(p[1].name, "L");
         assert_eq!(parse_method("()TU;").unwrap().ret.erasure(&[]), None);

@@ -66,7 +66,11 @@ fn fix_member(name: &str, prefix: char) -> String {
     }
 }
 
-fn method_sig(dex: &DexFile, types: &[Box<str>], method_idx: u32) -> Option<(Box<str>, String, usize)> {
+fn method_sig(
+    dex: &DexFile,
+    types: &[Box<str>],
+    method_idx: u32,
+) -> Option<(Box<str>, String, usize)> {
     let m = dex.method(method_idx).ok()?;
     let p = dex.proto(m.proto).ok()?;
     let params = dex.type_list(p.parameters_off).ok()?;
@@ -84,74 +88,159 @@ fn method_sig(dex: &DexFile, types: &[Box<str>], method_idx: u32) -> Option<(Box
     Some((dex.string(m.name).ok()?.into(), sig, params_len))
 }
 
+/// Members of one class, read from its dex. `None` if the class data is unreadable.
+fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers> {
+    let ty = |i: u32| types.get(i as usize).cloned().unwrap_or_else(|| "?".into());
+    let def = dex.class_def(d).ok()?;
+    let mut parents = Vec::new();
+    if def.superclass != NO_INDEX {
+        parents.push(ty(def.superclass));
+    }
+    parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
+    let data = dex.class_data(def.class_data_off).ok()?;
+    let fields = data
+        .static_fields
+        .iter()
+        .chain(&data.instance_fields)
+        .filter_map(|f| {
+            let fid = dex.field(f.field).ok()?;
+            Some(Member {
+                name: dex.string(fid.name).ok()?.into(),
+                sig: ty(fid.type_),
+                params_len: 0,
+                flags: f.access_flags,
+            })
+        })
+        .collect();
+    let methods = data
+        .direct_methods
+        .iter()
+        .chain(&data.virtual_methods)
+        .filter_map(|m| {
+            let (name, sig, params_len) = method_sig(dex, types, m.method)?;
+            Some(Member {
+                name,
+                sig: sig.into(),
+                params_len,
+                flags: m.access_flags,
+            })
+        })
+        .collect();
+    Some(ClassMembers {
+        parents,
+        fields,
+        methods,
+    })
+}
+
+impl ClassMembers {
+    /// True if a member needs a new name even without inherited aliases: an invalid name,
+    /// two fields with one name, or two methods with one Java key (name and parameters).
+    fn locally_dirty(&self) -> bool {
+        let mut seen = HashSet::new();
+        if self
+            .fields
+            .iter()
+            .any(|f| !is_valid_identifier(&f.name) || !seen.insert(&*f.name))
+        {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        self.methods.iter().any(|m| {
+            let special = &*m.name == "<init>" || &*m.name == "<clinit>";
+            !special
+                && (!is_valid_identifier(&m.name)
+                    || !seen.insert((&*m.name, &m.sig[..m.params_len])))
+        })
+    }
+}
+
 impl MemberNames {
     /// Plans member names. `first` lists each app class once: raw name, dex index, class_def index.
+    ///
+    /// Only classes that rename something locally, and their subtypes (which may inherit an
+    /// alias), are planned in full; every other class keeps all its names, so its members
+    /// are never held in memory together.
     pub fn plan(dexes: &[DexFile], types: &[Vec<Box<str>>], first: &[(&str, usize, u32)]) -> Self {
-        let classes: HashMap<&str, ClassMembers> = first
+        let scanned: Vec<Option<(Vec<Box<str>>, bool)>> = first
             .par_iter()
-            .filter_map(|&(raw, di, d)| {
-                let dex = &dexes[di];
-                let types = &types[di];
-                let ty = |i: u32| types.get(i as usize).cloned().unwrap_or_else(|| "?".into());
-                let def = dex.class_def(d).ok()?;
-                let mut parents = Vec::new();
-                if def.superclass != NO_INDEX {
-                    parents.push(ty(def.superclass));
-                }
-                parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
-                let data = dex.class_data(def.class_data_off).ok()?;
-                let fields = data
-                    .static_fields
-                    .iter()
-                    .chain(&data.instance_fields)
-                    .filter_map(|f| {
-                        let fid = dex.field(f.field).ok()?;
-                        Some(Member {
-                            name: dex.string(fid.name).ok()?.into(),
-                            sig: ty(fid.type_),
-                            params_len: 0,
-                            flags: f.access_flags,
-                        })
-                    })
-                    .collect();
-                let methods = data
-                    .direct_methods
-                    .iter()
-                    .chain(&data.virtual_methods)
-                    .filter_map(|m| {
-                        let (name, sig, params_len) = method_sig(dex, types, m.method)?;
-                        Some(Member { name, sig: sig.into(), params_len, flags: m.access_flags })
-                    })
-                    .collect();
-                Some((raw, ClassMembers { parents, fields, methods }))
+            .map(|&(_, di, d)| {
+                let c = read_class(&dexes[di], &types[di], d)?;
+                let dirty = c.locally_dirty();
+                Some((c.parents, dirty))
             })
             .collect();
-
         let mut names = MemberNames::default();
-        for (raw, c) in &classes {
-            names.parents.insert((*raw).into(), c.parents.clone());
+        let mut children: HashMap<Box<str>, Vec<&str>> = HashMap::new();
+        let mut pending: Vec<&str> = Vec::new();
+        for (&(raw, _, _), s) in first.iter().zip(scanned) {
+            let Some((parents, dirty)) = s else { continue };
+            for p in &parents {
+                children.entry(p.clone()).or_default().push(raw);
+            }
+            names.parents.insert(raw.into(), parents);
+            if dirty {
+                pending.push(raw);
+            }
         }
+        // Dirty classes and everything below them.
+        let mut needed: HashSet<&str> = HashSet::new();
+        while let Some(c) = pending.pop() {
+            if needed.insert(c) {
+                pending.extend(children.get(c).into_iter().flatten().copied());
+            }
+        }
+        let at: HashMap<&str, (usize, u32)> =
+            first.iter().map(|&(r, di, d)| (r, (di, d))).collect();
+        let classes: HashMap<&str, ClassMembers> = needed
+            .par_iter()
+            .filter_map(|&raw| {
+                let (di, d) = at[raw];
+                Some((raw, read_class(&dexes[di], &types[di], d)?))
+            })
+            .collect();
         let mut done: HashSet<&str> = HashSet::new();
         for &(raw, _, _) in first {
             names.plan_class(raw, &classes, &mut done);
         }
-        for (raw, c) in &classes {
-            for f in &c.fields {
-                if names.renamed_field_names.contains(&f.name) {
-                    names.declared.insert(key(raw, &f.name, &f.sig));
-                }
-            }
-            for m in &c.methods {
-                if names.renamed_method_names.contains(&m.name) {
-                    names.declared.insert(key(raw, &m.name, &m.sig));
-                }
-            }
+        drop(classes);
+        if names.renamed_field_names.is_empty() && names.renamed_method_names.is_empty() {
+            return names;
         }
+        // Declarations of renamed names anywhere, for reference resolution.
+        let declared: Vec<String> = first
+            .par_iter()
+            .flat_map_iter(|&(raw, di, d)| {
+                let c = read_class(&dexes[di], &types[di], d);
+                let mut out = Vec::new();
+                if let Some(c) = c {
+                    for f in &c.fields {
+                        if names.renamed_field_names.contains(&f.name) {
+                            out.push(key(raw, &f.name, &f.sig));
+                        }
+                    }
+                    for m in &c.methods {
+                        if names.renamed_method_names.contains(&m.name) {
+                            out.push(key(raw, &m.name, &m.sig));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        names.declared.extend(declared);
         names
     }
 
-    fn plan_class<'c>(&mut self, raw: &'c str, classes: &'c HashMap<&'c str, ClassMembers>, done: &mut HashSet<&'c str>) {
-        let Some((&raw, c)) = classes.get_key_value(raw) else { return };
+    fn plan_class<'c>(
+        &mut self,
+        raw: &'c str,
+        classes: &'c HashMap<&'c str, ClassMembers>,
+        done: &mut HashSet<&'c str>,
+    ) {
+        let Some((&raw, c)) = classes.get_key_value(raw) else {
+            return;
+        };
         if !done.insert(raw) {
             return;
         }
@@ -172,7 +261,11 @@ impl MemberNames {
             if keep[i] {
                 continue;
             }
-            let base = if is_valid_identifier(&f.name) { f.name.to_string() } else { fix_member(&f.name, 'f') };
+            let base = if is_valid_identifier(&f.name) {
+                f.name.to_string()
+            } else {
+                fix_member(&f.name, 'f')
+            };
             let mut cand = base.clone();
             let mut n = 1;
             while seen.contains(&cand) {
@@ -180,7 +273,8 @@ impl MemberNames {
                 n += 1;
             }
             seen.insert(cand.clone());
-            self.fields.insert(key(raw, &f.name, &f.sig), cand.into_boxed_str());
+            self.fields
+                .insert(key(raw, &f.name, &f.sig), cand.into_boxed_str());
             self.renamed_field_names.insert(f.name.clone());
             self.renamed_fields += 1;
         }
@@ -205,14 +299,17 @@ impl MemberNames {
         // Then valid names: non-synthetic methods before synthetic ones (bridges get renamed).
         for synthetic_pass in [false, true] {
             for (i, m) in c.methods.iter().enumerate() {
-                if alias[i].is_some() || keep[i] || (m.flags & F::SYNTHETIC != 0) != synthetic_pass {
+                if alias[i].is_some() || keep[i] || (m.flags & F::SYNTHETIC != 0) != synthetic_pass
+                {
                     continue;
                 }
                 if is_special(m) {
                     keep[i] = true;
                     continue;
                 }
-                if is_valid_identifier(&m.name) && seen.insert(format!("{}{}", m.name, &m.sig[..m.params_len])) {
+                if is_valid_identifier(&m.name)
+                    && seen.insert(format!("{}{}", m.name, &m.sig[..m.params_len]))
+                {
                     keep[i] = true;
                 }
             }
@@ -224,7 +321,11 @@ impl MemberNames {
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
-                    let base = if is_valid_identifier(&m.name) { m.name.to_string() } else { fix_member(&m.name, 'm') };
+                    let base = if is_valid_identifier(&m.name) {
+                        m.name.to_string()
+                    } else {
+                        fix_member(&m.name, 'm')
+                    };
                     let mut cand = base.clone();
                     let mut n = 1;
                     while seen.contains(&format!("{cand}{}", &m.sig[..m.params_len])) {
@@ -236,7 +337,8 @@ impl MemberNames {
                 }
             };
             if chosen != *m.name {
-                self.methods.insert(key(raw, &m.name, &m.sig), chosen.into_boxed_str());
+                self.methods
+                    .insert(key(raw, &m.name, &m.sig), chosen.into_boxed_str());
                 self.renamed_method_names.insert(m.name.clone());
                 self.renamed_methods += 1;
             }
@@ -248,7 +350,11 @@ impl MemberNames {
         if !self.renamed_method_names.contains(name) {
             return None;
         }
-        let mut stack: Vec<&str> = self.parents.get(class).map(|v| v.iter().map(|s| &**s).collect()).unwrap_or_default();
+        let mut stack: Vec<&str> = self
+            .parents
+            .get(class)
+            .map(|v| v.iter().map(|s| &**s).collect())
+            .unwrap_or_default();
         let mut seen = HashSet::new();
         while let Some(p) = stack.pop() {
             if !seen.insert(p) {
@@ -266,12 +372,14 @@ impl MemberNames {
 
     /// Output name of field `name: ty` referenced through `class`.
     pub fn field<'a>(&'a self, class: &str, name: &'a str, ty: &str) -> &'a str {
-        self.resolve(&self.fields, &self.renamed_field_names, class, name, ty).unwrap_or(name)
+        self.resolve(&self.fields, &self.renamed_field_names, class, name, ty)
+            .unwrap_or(name)
     }
 
     /// Output name of method `name sig` referenced through `class`.
     pub fn method<'a>(&'a self, class: &str, name: &'a str, sig: &str) -> &'a str {
-        self.resolve(&self.methods, &self.renamed_method_names, class, name, sig).unwrap_or(name)
+        self.resolve(&self.methods, &self.renamed_method_names, class, name, sig)
+            .unwrap_or(name)
     }
 
     fn resolve<'a>(

@@ -18,6 +18,13 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Options {
     pub output_dir: PathBuf,
+    /// Write sources into this zip (entries relative to the sources root) instead of
+    /// `output_dir/sources`: one file instead of one per class.
+    pub zip: Option<PathBuf>,
+    /// Deflate level for `zip` (0 stores, 9 is smallest).
+    pub zip_level: u32,
+    /// Fill [`Report::index`] (one entry per class).
+    pub index: bool,
     /// Worker threads; `None` uses all logical CPUs.
     pub threads: Option<usize>,
 }
@@ -71,8 +78,19 @@ pub struct ClassIndex {
 struct Planned {
     dex: usize,
     def: u32,
-    class: String,
     rel_path: PathBuf,
+}
+
+impl Planned {
+    /// Output name of the class, for failure reports.
+    fn class_name(&self, prog: &Program) -> String {
+        let dex = &prog.dexes[self.dex];
+        dex.class_def(self.def)
+            .ok()
+            .and_then(|d| prog.types[self.dex].get(d.class as usize))
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
 }
 
 const RESERVED: [&str; 22] = [
@@ -84,7 +102,13 @@ const RESERVED: [&str; 22] = [
 fn sanitize_segment(s: &str) -> String {
     let mut out: String = s
         .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     if out.is_empty() {
         out.push('_');
@@ -141,7 +165,9 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
             report.class_defs += 1;
             match dex.class_def(d) {
                 Ok(def) => {
-                    let Some(n) = orig_types[di].get(def.class as usize) else { continue };
+                    let Some(n) = orig_types[di].get(def.class as usize) else {
+                        continue;
+                    };
                     if first.contains_key(&**n) {
                         report.duplicate_classes += 1;
                     } else {
@@ -149,14 +175,18 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
                         order.push(n);
                     }
                 }
-                Err(error) => report.failures.push(ClassFailure { class: format!("{}#{d}", dex.name()), error }),
+                Err(error) => report.failures.push(ClassFailure {
+                    class: format!("{}#{d}", dex.name()),
+                    error,
+                }),
             }
         }
     }
     report.timings.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let th = Instant::now();
-    let hierarchy = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, crate::clsp::Classpath::core()?);
+    let hierarchy =
+        crate::hierarchy::Hierarchy::build(&dexes, &orig_types, crate::clsp::Classpath::core()?);
     report.timings.hierarchy_ms = th.elapsed().as_secs_f64() * 1000.0;
 
     let source_names: HashMap<&str, String> = order
@@ -164,7 +194,10 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         .filter(|r| r.contains('$'))
         .filter_map(|&r| {
             let (di, d) = first[r];
-            Some((r, fallback::inner_class_name(&dexes[di], &orig_types[di], d)?))
+            Some((
+                r,
+                fallback::inner_class_name(&dexes[di], &orig_types[di], d)?,
+            ))
         })
         .collect();
     let names = crate::rename::ClassNames::plan_with(
@@ -173,7 +206,8 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
         |c| source_names.get(c).cloned(),
     );
     report.renamed_classes = names.renamed.len() as u64;
-    let first_list: Vec<(&str, usize, u32)> = order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
+    let first_list: Vec<(&str, usize, u32)> =
+        order.iter().map(|&r| (r, first[r].0, first[r].1)).collect();
     let members = crate::members::MemberNames::plan(&dexes, &orig_types, &first_list);
     // Type parameters of every generic app class, for the scope of nested classes.
     // Type parameters of generic app classes and of the methods enclosing local classes,
@@ -207,9 +241,12 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     report.renamed_methods = members.renamed_methods;
     let types: Vec<Vec<Box<str>>> = orig_types
         .par_iter()
-        .map(|list| list.iter().map(|n| names.display(n).into_owned().into_boxed_str()).collect())
+        .map(|list| {
+            list.iter()
+                .map(|n| names.display(n).into_owned().into_boxed_str())
+                .collect()
+        })
         .collect();
-
 
     // Plan: top-level classes get files with unique case-insensitive paths; inner classes
     // are written inside their outer class, in load order.
@@ -235,39 +272,78 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
             } else {
                 let key = rel.join(&seg).to_string_lossy().to_lowercase();
                 let n = used_paths.entry(key).or_insert(0);
-                let file = if *n == 0 { format!("{seg}.java") } else { format!("{seg}_{n}.java") };
+                let file = if *n == 0 {
+                    format!("{seg}.java")
+                } else {
+                    format!("{seg}_{n}.java")
+                };
                 *n += 1;
                 rel.push(file);
             }
         }
         let (dex, def) = first[raw];
-        planned.push(Planned { dex, def, class, rel_path: rel });
-    }
-    let file_of: HashMap<&str, &Path> =
-        order.iter().zip(&planned_raw).filter_map(|(_, r)| r.map(|(raw, i)| (raw, planned[i].rel_path.as_path()))).collect();
-    for &raw in &order {
-        let mut top = raw;
-        while let Some(o) = names.outer.get(top) {
-            top = o;
-        }
-        let (di, _) = first[raw];
-        report.index.push(ClassIndex {
-            raw: raw.to_string(),
-            display: names.display(raw).into_owned(),
-            file: file_of.get(top).map(|p| p.to_path_buf()).unwrap_or_default(),
-            dex: dexes[di].name().to_string(),
+        planned.push(Planned {
+            dex,
+            def,
+            rel_path: rel,
         });
     }
-    let dirs: HashSet<PathBuf> = planned.iter().filter_map(|p| p.rel_path.parent().map(Path::to_path_buf)).collect();
+    drop(used_paths);
+    if opts.index {
+        let file_of: HashMap<&str, &Path> = order
+            .iter()
+            .zip(&planned_raw)
+            .filter_map(|(_, r)| r.map(|(raw, i)| (raw, planned[i].rel_path.as_path())))
+            .collect();
+        for &raw in &order {
+            let mut top = raw;
+            while let Some(o) = names.outer.get(top) {
+                top = o;
+            }
+            let (di, _) = first[raw];
+            report.index.push(ClassIndex {
+                raw: raw.to_string(),
+                display: names.display(raw).into_owned(),
+                file: file_of
+                    .get(top)
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_default(),
+                dex: dexes[di].name().to_string(),
+            });
+        }
+    }
+    drop(planned_raw);
     let root = opts.output_dir.join("sources");
-    dirs.par_iter().try_for_each(|d| {
-        let p = root.join(d);
-        fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
-    })?;
+    if opts.zip.is_none() {
+        let dirs: HashSet<PathBuf> = planned
+            .iter()
+            .filter_map(|p| p.rel_path.parent().map(Path::to_path_buf))
+            .collect();
+        dirs.par_iter().try_for_each(|d| {
+            let p = root.join(d);
+            fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
+        })?;
+    }
     report.timings.plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = Instant::now();
-    let prog = Program { dexes: &dexes, types: &types, orig_types: &orig_types, hierarchy: &hierarchy, names: &names, members: &members, class_tparams: &class_tparams, method_tparams: &method_tparams, first: &first, inner: &inner };
+    let prog = Program {
+        dexes: &dexes,
+        types: &types,
+        orig_types: &orig_types,
+        hierarchy: &hierarchy,
+        names: &names,
+        members: &members,
+        class_tparams: &class_tparams,
+        method_tparams: &method_tparams,
+        first: &first,
+        inner: &inner,
+    };
+    if let Some(zip) = &opts.zip {
+        emit_zip(&prog, &planned, zip, opts.zip_level, &mut report)?;
+        report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        return Ok(report);
+    }
     let results: Vec<(Stats, Vec<ClassFailure>)> = planned
         .par_iter()
         .map_init(
@@ -276,12 +352,18 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
                 buf.clear();
                 let mut stats = Stats::default();
                 let mut failures = Vec::new();
-                let r = prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures).and_then(|_| {
-                    let path = root.join(&p.rel_path);
-                    fs::write(&path, buf.as_bytes()).map_err(|source| Error::Io { path, source })
-                });
+                let r = prog
+                    .render(p.dex, p.def, false, buf, &mut stats, &mut failures)
+                    .and_then(|_| {
+                        let path = root.join(&p.rel_path);
+                        fs::write(&path, buf.as_bytes())
+                            .map_err(|source| Error::Io { path, source })
+                    });
                 if let Err(error) = r {
-                    failures.push(ClassFailure { class: p.class.clone(), error });
+                    failures.push(ClassFailure {
+                        class: p.class_name(&prog),
+                        error,
+                    });
                 }
                 (stats, failures)
             },
@@ -293,6 +375,62 @@ fn run(input: &Path, opts: &Options) -> Result<Report> {
     }
     report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0;
     Ok(report)
+}
+
+/// Renders and deflates classes in parallel, a bounded batch at a time, and appends them
+/// to the zip in plan order.
+fn emit_zip(
+    prog: &Program,
+    planned: &[Planned],
+    path: &Path,
+    level: u32,
+    report: &mut Report,
+) -> Result<()> {
+    const BATCH: usize = 4096;
+    let mut out = crate::zipout::ZipOut::create(path)?;
+    for chunk in planned.chunks(BATCH) {
+        let done: Vec<(Option<crate::zipout::Entry>, Stats, Vec<ClassFailure>)> = chunk
+            .par_iter()
+            .map_init(
+                || String::with_capacity(64 * 1024),
+                |buf, p| {
+                    buf.clear();
+                    let mut stats = Stats::default();
+                    let mut failures = Vec::new();
+                    match prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures) {
+                        Ok(()) => {
+                            let name = p
+                                .rel_path
+                                .iter()
+                                .map(|s| s.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            (
+                                Some(crate::zipout::entry(name, buf.as_bytes(), level)),
+                                stats,
+                                failures,
+                            )
+                        }
+                        Err(error) => {
+                            failures.push(ClassFailure {
+                                class: p.class_name(prog),
+                                error,
+                            });
+                            (None, stats, failures)
+                        }
+                    }
+                },
+            )
+            .collect();
+        for (e, s, f) in done {
+            if let Some(e) = e {
+                out.add(&e)?;
+            }
+            report.stats.add(&s);
+            report.failures.extend(f);
+        }
+    }
+    out.finish()
 }
 
 struct Program<'a> {
@@ -322,7 +460,10 @@ impl Program<'_> {
     ) -> Result<()> {
         let dex = &self.dexes[di];
         let def = dex.class_def(def_idx)?;
-        let raw = self.orig_types[di].get(def.class as usize).map(|s| &**s).unwrap_or("");
+        let raw = self.orig_types[di]
+            .get(def.class as usize)
+            .map(|s| &**s)
+            .unwrap_or("");
         let mut children = Vec::new();
         for &(cdi, cdef) in self.inner.get(raw).map(Vec::as_slice).unwrap_or(&[]) {
             let mut s = String::new();
@@ -361,7 +502,11 @@ impl Program<'_> {
         let outer_origin = self.names.outer.get(raw).and_then(|o| {
             let &(odi, odef) = self.first.get(&**o)?;
             let odex = &self.dexes[odi];
-            let sf = odex.class_def(odef).ok().filter(|d| d.source_file != crate::dex::NO_INDEX).and_then(|d| odex.string(d.source_file).ok());
+            let sf = odex
+                .class_def(odef)
+                .ok()
+                .filter(|d| d.source_file != crate::dex::NO_INDEX)
+                .and_then(|d| odex.string(d.source_file).ok());
             Some((odex.name(), sf.map(|s| s.into_owned())))
         });
         let ctx = Ctx {
