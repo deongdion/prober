@@ -339,18 +339,23 @@ impl Resources {
                 };
                 let buf = crate::input::read_entry(&mut e, &input, &[], &self.budget)
                     .map_err(std::io::Error::other)?;
-                if axml::is_binary_xml(&buf)
-                    && let Some(text) = axml::decode(&buf, &self.names)
-                {
-                    // Decoded text can be much larger than the entry: it counts against
-                    // what the input may expand to.
-                    if !self.budget.take(text.len() as u64) {
+                if axml::is_binary_xml(&buf) {
+                    // Decoded text can be much larger than the entry: it is taken from what
+                    // the input may expand to as it is written.
+                    let mut refused = false;
+                    let text = axml::decode_within(&buf, &self.names, &mut |n| {
+                        refused = !self.budget.take(n as u64);
+                        !refused
+                    });
+                    if refused {
                         return Err(std::io::Error::other(format!(
                             "{}: decoded XML beyond what the input may expand to",
                             self.files[i].0
                         )));
                     }
-                    return Ok(text.into_bytes());
+                    if let Some(text) = text {
+                        return Ok(text.into_bytes());
+                    }
                 }
                 Ok(buf)
             }

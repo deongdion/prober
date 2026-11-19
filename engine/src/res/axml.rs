@@ -35,6 +35,25 @@ pub fn is_binary_xml(d: &[u8]) -> bool {
 /// Decodes a binary XML document; `None` if it is not one. Malformed nodes end the
 /// document early; open elements are closed so the text stays well-formed.
 pub fn decode(d: &[u8], names: &Names) -> Option<String> {
+    decode_within(d, names, &mut |_| true)
+}
+
+/// [`decode`], asking `grow` for every 64 KiB of text as it is written (and the rest at
+/// the end); `None` once it refuses.
+pub fn decode_within(
+    d: &[u8],
+    names: &Names,
+    grow: &mut dyn FnMut(usize) -> bool,
+) -> Option<String> {
+    let mut granted = 0usize;
+    let mut within = |len: usize, grow: &mut dyn FnMut(usize) -> bool| -> bool {
+        if len <= granted + (64 << 10) {
+            return true;
+        }
+        let ok = grow(len - granted);
+        granted = len;
+        ok
+    };
     let top = Chunk::at(d, 0)?;
     if top.ty != XML {
         return None;
@@ -66,7 +85,7 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     };
     while o < top.size {
         let Some(c) = Chunk::at(d, o) else { break };
-        if out.len() > MAX_TEXT {
+        if out.len() > MAX_TEXT || !within(out.len(), grow) {
             return None;
         }
         let ext = o + c.header;
@@ -158,7 +177,7 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                 let mut seen: HashSet<String> = HashSet::new();
                 let mut next_suffix: HashMap<String, usize> = HashMap::new();
                 for k in 0..attr_count {
-                    if out.len() > MAX_TEXT {
+                    if out.len() > MAX_TEXT || !within(out.len(), grow) {
                         return None;
                     }
                     // Attributes are inside this chunk.
@@ -279,7 +298,7 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
         }
         out.insert_str(at, &extra);
     }
-    Some(out)
+    (out.len() <= granted || grow(out.len() - granted)).then_some(out)
 }
 
 fn indent(out: &mut String, depth: usize) {
