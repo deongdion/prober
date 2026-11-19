@@ -138,7 +138,10 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                 let attr_start = u16_at(d, ext + 8)? as usize;
                 let attr_size = (u16_at(d, ext + 10)? as usize).max(20);
                 let attr_count = u16_at(d, ext + 12)? as usize;
-                indent(&mut out, stack.len());
+                // Right after text, indentation would become part of it.
+                if !had_text {
+                    indent(&mut out, stack.len());
+                }
                 out.push('<');
                 out.push_str(&name);
                 if root_at.is_none() {
