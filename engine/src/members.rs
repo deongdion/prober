@@ -186,35 +186,36 @@ fn bridge_target(
     code_off: u32,
     class: u32,
     name: &str,
-    own_sig: &str,
 ) -> Option<Box<str>> {
     if code_off == 0 {
         return None;
     }
     let code = dex.code_item(code_off).ok()?;
-    let params = own_sig
-        .split(')')
-        .next()
-        .map(|p| p.matches(',').count() + usize::from(p.len() > 1));
+    let params = code.registers.checked_sub(code.ins)? as u32..code.registers as u32;
     for item in code.insns.iter() {
         let Ok(crate::dex::insn::Item::Insn(insn)) = item else {
             return None;
         };
-        // invoke-virtual/super/direct/interface and their /range forms.
-        // The target is in the class or a superclass, with as many parameters.
-        if matches!(insn.opcode, 0x6e..=0x72 | 0x74..=0x78)
-            && let Ok(m) = dex.method(insn.index)
-            && (m.class == class || insn.opcode == 0x6f || insn.opcode == 0x75)
-            && dex.string(m.name).ok()?.as_ref() == name
-            && let Some((_, sig, _)) = method_sig(dex, types, insn.index)
-            && params
-                == sig
-                    .split(')')
-                    .next()
-                    .map(|p| p.matches(',').count() + usize::from(p.len() > 1))
-        {
-            return Some(sig.into());
+        // invoke-virtual/super/direct/interface and their /range forms, passing the
+        // bridge's own `this` and parameters in order: a method of the same name in the
+        // class (or a superclass, through invoke-super).
+        if !matches!(insn.opcode, 0x6e..=0x70 | 0x72 | 0x74..=0x76 | 0x78) {
+            continue;
         }
+        let args: Vec<u32> = match insn.range {
+            Some((first, n)) => (first..first + n as u32).collect(),
+            None => insn.regs().to_vec(),
+        };
+        if !args.iter().copied().eq(params.clone()) {
+            continue;
+        }
+        let m = dex.method(insn.index).ok()?;
+        if (m.class == class || matches!(insn.opcode, 0x6f | 0x75))
+            && dex.string(m.name).ok()?.as_ref() == name
+        {
+            return method_sig(dex, types, insn.index).map(|(_, sig, _)| sig.into());
+        }
+        return None;
     }
     None
 }
@@ -251,7 +252,7 @@ fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers>
         .filter_map(|m| {
             let (name, sig, params_len) = method_sig(dex, types, m.method)?;
             let bridge = (m.access_flags & F::BRIDGE != 0)
-                .then(|| bridge_target(dex, types, m.code_off, def.class, &name, &sig))
+                .then(|| bridge_target(dex, types, m.code_off, def.class, &name))
                 .flatten();
             Some(Member {
                 name,
@@ -476,12 +477,33 @@ impl MemberNames {
             .collect();
         // A name already chosen for the override group wins; non-synthetic methods first,
         // so a bridge with the same Java key is the one renamed.
-        let order: Vec<usize> = (0..c.methods.len())
-            .filter(|&i| c.methods[i].flags & F::SYNTHETIC == 0)
-            .chain((0..c.methods.len()).filter(|&i| c.methods[i].flags & F::SYNTHETIC != 0))
-            .collect();
+        // A method with the descriptor of a bridge in its group yields too (a subclass
+        // overriding both the bridge and its target, without the bridge flag).
+        let rank = |i: usize| {
+            let m = &c.methods[i];
+            let synthetic = m.flags & F::SYNTHETIC != 0;
+            let bridge_desc = group[i].is_some_and(|g| {
+                self.groups
+                    .bridge_desc
+                    .contains(&(g, Box::<str>::from(&*m.sig)))
+            });
+            (synthetic, bridge_desc)
+        };
+        let mut order: Vec<usize> = (0..c.methods.len()).collect();
+        order.sort_by_key(|&i| rank(i));
         for &i in &order {
             let m = &c.methods[i];
+            // A synthetic method never takes a name from a non-synthetic method of its
+            // class with the same Java key; it is renamed instead.
+            let shadowed = m.flags & F::SYNTHETIC != 0
+                && c.methods.iter().any(|x| {
+                    x.flags & F::SYNTHETIC == 0
+                        && x.name == m.name
+                        && x.sig.get(..x.params_len) == m.sig.get(..m.params_len)
+                });
+            if shadowed {
+                continue;
+            }
             if let Some(g) = group[i]
                 && let Some(a) = self.groups.name[g].clone()
             {
@@ -549,8 +571,6 @@ impl MemberNames {
             if keep[i] {
                 continue;
             }
-            // A synthetic method renamed only to avoid a clash does not name its group.
-            let mut suffixed = false;
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
@@ -566,7 +586,6 @@ impl MemberNames {
                     while seen.contains(&format!("{cand}{}", &m.sig[..m.params_len])) {
                         cand = format!("{base}_{n}");
                         n += 1;
-                        suffixed = true;
                     }
                     seen.insert(format!("{cand}{}", &m.sig[..m.params_len]));
                     cand
@@ -574,7 +593,6 @@ impl MemberNames {
             };
             if let Some(g) = group[i]
                 && self.groups.name[g].is_none()
-                && !(suffixed && m.flags & F::SYNTHETIC != 0)
             {
                 self.groups.name[g] = Some(chosen.clone());
             }
@@ -652,6 +670,10 @@ struct Groups {
     /// Per root: the name chosen for the group, once a member is planned.
     name: Vec<Option<String>>,
     library: Vec<bool>,
+    /// Bridge members (key) whose target is in their group; after `build`, per root the
+    /// descriptors of bridges, which yield the group's name to other descriptors.
+    bridge_keys: Vec<String>,
+    bridge_desc: HashSet<(usize, Box<str>)>,
 }
 
 impl Groups {
@@ -759,13 +781,32 @@ impl Groups {
                 }
             }
             // A bridge stands for the method it calls (declared here or inherited): one
-            // name for both.
+            // name for both. A bridge whose body was inlined (it calls no such method)
+            // stands for the method of its class with its name and parameters.
             for m in c.methods.iter().filter(|m| overridable(m)) {
-                if let Some(t) = &m.bridge
-                    && let Some(&target) = visible.get(&(&*m.name, &**t))
+                if m.flags & F::BRIDGE == 0 {
+                    continue;
+                }
+                let params = &m.sig[..m.params_len];
+                // A bridge calling the superclass method of its own descriptor stands for
+                // the method of its class too.
+                let t = m.bridge.as_deref().filter(|t| *t != &*m.sig).or_else(|| {
+                    c.methods
+                        .iter()
+                        .find(|x| {
+                            x.flags & F::SYNTHETIC == 0
+                                && x.name == m.name
+                                && x.sig != m.sig
+                                && x.sig.get(..x.params_len) == Some(params)
+                        })
+                        .map(|x| &*x.sig)
+                });
+                if let Some(t) = t
+                    && let Some(&target) = visible.get(&(&*m.name, t))
                 {
                     let me = g.id(key(raw, &m.name, &m.sig));
                     g.union(me, target);
+                    g.bridge_keys.push(key(raw, &m.name, &m.sig));
                 }
             }
             // A visible method that a platform supertype of this class declares overrides
@@ -787,6 +828,15 @@ impl Groups {
                     let r = g.root(me);
                     g.library[r] = true;
                 }
+            }
+        }
+        for k in std::mem::take(&mut g.bridge_keys) {
+            if let Some(r) = g.find(&k) {
+                let sig = k
+                    .rsplit_once('\0')
+                    .map(|(_, s)| s.to_string())
+                    .unwrap_or_default();
+                g.bridge_desc.insert((r, sig.into()));
             }
         }
         g
