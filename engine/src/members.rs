@@ -490,12 +490,56 @@ impl MemberNames {
                     .contains(&(g, Box::<str>::from(&*m.sig)))
             });
             let implements = self.groups.overrides.contains(&key(raw, &m.name, &m.sig));
-            (synthetic, bridge_desc, !implements)
+            (bridge_desc, !implements, synthetic)
         };
         let mut order: Vec<usize> = (0..c.methods.len()).collect();
         order.sort_by_key(|&i| rank(i));
         for &i in &order {
             let m = &c.methods[i];
+            // The name the method it overrides has (its descriptor in the nearest supertype
+            // declaring it), if free: before the group's name, so that bridges renamed
+            // `m_1`, `m_2` keep their numbers down a hierarchy.
+            if group[i].is_some() {
+                let mut queue: std::collections::VecDeque<&str> =
+                    c.parents.iter().map(|p| &**p).collect();
+                let mut visited: HashSet<&str> = HashSet::new();
+                let mut inherited = None;
+                while let Some(p) = queue.pop_front() {
+                    if !visited.insert(p) {
+                        continue;
+                    }
+                    let Some(oc) = classes.get(p) else { continue };
+                    if oc
+                        .methods
+                        .iter()
+                        .any(|x| x.name == m.name && x.sig == m.sig)
+                    {
+                        inherited = Some(
+                            self.methods
+                                .get(&key(p, &m.name, &m.sig))
+                                .map_or_else(|| m.name.to_string(), |a| a.to_string()),
+                        );
+                        break;
+                    }
+                    queue.extend(oc.parents.iter().map(|x| &**x));
+                }
+                if let Some(n) = inherited {
+                    let shadowed = m.flags & F::SYNTHETIC != 0
+                        && c.methods.iter().any(|x| {
+                            x.flags & F::SYNTHETIC == 0
+                                && *x.name == *n
+                                && x.sig.get(..x.params_len) == m.sig.get(..m.params_len)
+                        });
+                    if !shadowed && seen.insert(format!("{n}{}", &m.sig[..m.params_len])) {
+                        if n == *m.name {
+                            keep[i] = true;
+                        } else {
+                            alias[i] = Some(n);
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Some(g) = group[i]
                 && let Some(a) = self.groups.name[g].clone()
             {
