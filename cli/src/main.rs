@@ -164,14 +164,24 @@ fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnc
                 width = line.len();
             }
         });
-        let out = f();
-        // Under the lock, so the display thread cannot miss the wake-up.
-        {
-            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            stop.store(true, Relaxed);
+        // Stops the display thread when `f` returns or unwinds: the scope waits for it.
+        struct Stop<'a>(
+            &'a AtomicBool,
+            &'a std::sync::Mutex<()>,
+            &'a std::sync::Condvar,
+        );
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                // Under the lock, so the display thread cannot miss the wake-up.
+                {
+                    let _g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+                    self.0.store(true, Relaxed);
+                }
+                self.2.notify_all();
+            }
         }
-        wake.notify_all();
-        out
+        let _stop = Stop(&stop, &lock, &wake);
+        f()
     })
 }
 
