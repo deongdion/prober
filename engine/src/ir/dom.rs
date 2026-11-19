@@ -1,5 +1,5 @@
-//! Dominators (Cooper, Harvey, Kennedy: "A Simple, Fast Dominance Algorithm") and
-//! dominance frontiers. Every block of a [`Cfg`] is reachable from block 0.
+//! Dominators (semi-NCA: Georgiadis, "Linear-Time Algorithms for Dominators and Related
+//! Problems") and dominance frontiers. Every block of a [`Cfg`] is reachable from block 0.
 
 use super::cfg::Cfg;
 
@@ -18,18 +18,25 @@ pub struct Dom {
 
 impl Dom {
     pub fn new(cfg: &Cfg) -> Dom {
+        const NONE: u32 = u32::MAX;
         let n = cfg.blocks.len();
-        // Reverse postorder by an explicit depth-first walk.
+        // Depth-first walk: preorder numbers (`num`, `vert`), tree parents, postorder.
+        let mut num = vec![NONE; n];
+        let mut vert: Vec<u32> = Vec::with_capacity(n);
+        let mut parent: Vec<u32> = Vec::with_capacity(n);
         let mut post_order: Vec<u32> = Vec::with_capacity(n);
-        let mut seen = vec![false; n];
         let mut stack: Vec<(u32, usize)> = vec![(0, 0)];
-        seen[0] = true;
+        num[0] = 0;
+        vert.push(0);
+        parent.push(0);
         while let Some(&mut (b, ref mut k)) = stack.last_mut() {
             let succs = &cfg.blocks[b as usize].succs;
             if let Some(e) = succs.get(*k) {
                 *k += 1;
-                if !seen[e.to as usize] {
-                    seen[e.to as usize] = true;
+                if num[e.to as usize] == NONE {
+                    num[e.to as usize] = vert.len() as u32;
+                    parent.push(num[b as usize]);
+                    vert.push(e.to);
                     stack.push((e.to, 0));
                 }
             } else {
@@ -38,42 +45,53 @@ impl Dom {
             }
         }
         let rpo: Vec<u32> = post_order.iter().rev().copied().collect();
-        let mut order = vec![u32::MAX; n];
-        for (k, &b) in rpo.iter().enumerate() {
-            order[b as usize] = k as u32;
-        }
-        const UNDEF: u32 = u32::MAX;
-        let mut idom = vec![UNDEF; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new = UNDEF;
-                for &(p, _) in &cfg.blocks[b as usize].preds {
-                    if idom[p as usize] == UNDEF {
-                        continue;
+        // Semi-NCA (Georgiadis): semidominators by Lengauer-Tarjan's evaluation with path
+        // compression, then each immediate dominator as the nearest ancestor of the tree
+        // parent not below the semidominator. All numbers are preorder numbers.
+        let m = vert.len();
+        let mut semi: Vec<u32> = (0..m as u32).collect();
+        let mut label: Vec<u32> = (0..m as u32).collect();
+        let mut ancestor = vec![NONE; m];
+        let mut path: Vec<u32> = Vec::new();
+        for w in (1..m).rev() {
+            for &(p, _) in &cfg.blocks[vert[w] as usize].preds {
+                let v = num[p as usize];
+                if v == NONE {
+                    continue;
+                }
+                let u = if ancestor[v as usize] == NONE {
+                    v
+                } else {
+                    // Compress the path from `v` to the root of its tree.
+                    let mut x = v;
+                    while ancestor[ancestor[x as usize] as usize] != NONE {
+                        path.push(x);
+                        x = ancestor[x as usize];
                     }
-                    new = if new == UNDEF {
-                        p
-                    } else {
-                        let (mut x, mut y) = (p, new);
-                        while x != y {
-                            while order[x as usize] > order[y as usize] {
-                                x = idom[x as usize];
-                            }
-                            while order[y as usize] > order[x as usize] {
-                                y = idom[y as usize];
-                            }
+                    while let Some(y) = path.pop() {
+                        let a = ancestor[y as usize];
+                        if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
+                            label[y as usize] = label[a as usize];
                         }
-                        x
-                    };
-                }
-                if idom[b as usize] != new {
-                    idom[b as usize] = new;
-                    changed = true;
-                }
+                        ancestor[y as usize] = ancestor[a as usize];
+                    }
+                    label[v as usize]
+                };
+                semi[w] = semi[w].min(semi[u as usize]);
             }
+            ancestor[w] = parent[w];
+        }
+        let mut inum = vec![0u32; m];
+        for w in 1..m {
+            let mut d = parent[w];
+            while d > semi[w] {
+                d = inum[d as usize];
+            }
+            inum[w] = d;
+        }
+        let mut idom = vec![NONE; n];
+        for w in 0..m {
+            idom[vert[w] as usize] = vert[inum[w] as usize];
         }
         let mut children = vec![Vec::new(); n];
         for &b in rpo.iter().skip(1) {
@@ -121,9 +139,11 @@ impl Dom {
                 let mut runner = p;
                 while runner != self.idom[b] {
                     let f = &mut df[runner as usize];
-                    if f.last() != Some(&(b as u32)) {
-                        f.push(b as u32);
+                    // Reached by an earlier predecessor of `b`: so is the rest of the walk.
+                    if f.last() == Some(&(b as u32)) {
+                        break;
                     }
+                    f.push(b as u32);
                     runner = self.idom[runner as usize];
                 }
             }
@@ -131,15 +151,19 @@ impl Dom {
         df
     }
 
-    /// Checks the dominator tree against its definition on small graphs: `idom(b)`
-    /// dominates every predecessor path into `b`. The first wrong block.
+    /// Checks the dominator tree: `idom(b)` dominates every predecessor of `b`, and on
+    /// graphs of at most [`FULL_CHECK`] blocks, the tree's dominance relation equals the
+    /// one found by the iterative set equations. The first wrong block.
     pub fn verify(&self, cfg: &Cfg) -> Result<(), String> {
+        let n = cfg.blocks.len();
+        if self.rpo.len() != n || self.rpo.first() != Some(&0) {
+            return Err("reverse postorder does not cover the graph".into());
+        }
         for &b in self.rpo.iter().skip(1) {
             let d = self.idom[b as usize];
-            if d == u32::MAX || d == b {
+            if d as usize >= n || d == b || !self.dominates(d, b) {
                 return Err(format!("block {b}: no immediate dominator"));
             }
-            // Every predecessor is dominated by idom(b).
             for &(p, _) in &cfg.blocks[b as usize].preds {
                 if !self.dominates(d, p) {
                     return Err(format!(
@@ -148,6 +172,63 @@ impl Dom {
                 }
             }
         }
+        if n > FULL_CHECK {
+            return Ok(());
+        }
+        // dom(b) = {b} + the intersection of dom(p) over predecessors p, to a fixed point.
+        let words = n.div_ceil(64);
+        let mut sets = vec![u64::MAX; n * words];
+        sets[..words].fill(0);
+        sets[0] |= 1;
+        let mut changed = true;
+        let mut acc = vec![0u64; words];
+        while changed {
+            changed = false;
+            for &b in self.rpo.iter().skip(1) {
+                let b = b as usize;
+                acc.fill(u64::MAX);
+                for &(p, _) in &cfg.blocks[b].preds {
+                    let ps = &sets[p as usize * words..(p as usize + 1) * words];
+                    for (a, x) in acc.iter_mut().zip(ps) {
+                        *a &= x;
+                    }
+                }
+                acc[b / 64] |= 1 << (b % 64);
+                let cur = &mut sets[b * words..(b + 1) * words];
+                if *cur != acc[..] {
+                    cur.copy_from_slice(&acc);
+                    changed = true;
+                }
+            }
+        }
+        let count = |b: usize| {
+            sets[b * words..(b + 1) * words]
+                .iter()
+                .map(|w| w.count_ones())
+                .sum::<u32>()
+        };
+        for b in 1..n {
+            // The immediate dominator is the strict dominator with the most dominators.
+            let want = (0..n)
+                .filter(|&a| a != b && sets[b * words + a / 64] >> (a % 64) & 1 == 1)
+                .max_by_key(|&a| count(a));
+            if want != Some(self.idom[b] as usize) {
+                return Err(format!("block {b}: immediate dominator is {want:?}"));
+            }
+        }
+        for b in 0..n {
+            for a in 0..n {
+                let by_sets = sets[b * words + a / 64] >> (a % 64) & 1 == 1;
+                if by_sets != self.dominates(a as u32, b as u32) {
+                    return Err(format!(
+                        "block {b}: tree and set equations disagree on block {a}"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
+
+/// Largest graph whose dominators [`Dom::verify`] recomputes by set equations.
+const FULL_CHECK: usize = 1024;

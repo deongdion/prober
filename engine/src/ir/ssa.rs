@@ -158,6 +158,7 @@ impl Ssa {
             effects.push(e);
         }
         let live = liveness(cfg, dom, &effects);
+        let slots = cfg.pred_slots();
         // Blocks writing each register.
         let mut def_blocks: Vec<Vec<u32>> = vec![Vec::new(); nregs as usize];
         for r in cfg.registers - cfg.ins..cfg.registers {
@@ -304,16 +305,11 @@ impl Ssa {
                         values: &mut Vec<Value>,
                         top: &mut TopFn<'_>,
                         exceptional: bool| {
-                for e in &blk.succs {
+                for (k, e) in blk.succs.iter().enumerate() {
                     if (e.kind == EdgeKind::Exception) != exceptional {
                         continue;
                     }
-                    let s = &cfg.blocks[e.to as usize];
-                    let slot = s
-                        .preds
-                        .iter()
-                        .position(|&p| p == (b, e.kind))
-                        .expect("mirrored edge");
+                    let slot = slots[b as usize][k] as usize;
                     for p in block_phis[e.to as usize].clone() {
                         let r = phis[p as usize].reg;
                         let v = top(current, values, r);
@@ -438,6 +434,7 @@ impl Ssa {
         if !Self::fully_checked(cfg) {
             return Ok(());
         }
+        let slots = cfg.pred_slots();
         let undef_of = |v: u32, r: u32| {
             self.values
                 .get(v as usize)
@@ -549,18 +546,16 @@ impl Ssa {
                 state[ph.reg as usize] = ph.value;
             }
             run(b, &mut state, &mut before, true)?;
-            for edge in &blk.succs {
+            for (k, edge) in blk.succs.iter().enumerate() {
                 let out = if edge.kind == EdgeKind::Exception {
                     &before
                 } else {
                     &state
                 };
-                let s = &cfg.blocks[edge.to as usize];
-                let slot = s
-                    .preds
-                    .iter()
-                    .position(|&p| p == (b as u32, edge.kind))
-                    .ok_or("unmirrored edge")?;
+                let slot = slots[b][k] as usize;
+                if slot == u32::MAX as usize {
+                    return Err("unmirrored edge".into());
+                }
                 for p in self.block_phis[edge.to as usize].clone() {
                     let ph = &self.phis[p as usize];
                     let want = out[ph.reg as usize];

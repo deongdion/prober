@@ -70,13 +70,43 @@ pub enum CfgError {
     FallsOff(u32),
     #[error("handler not at an instruction, for the try at {0:#x}")]
     Handler(u32),
-    #[error("more than 2^31 instructions")]
+    #[error("execution runs into a payload after {0:#x}")]
+    IntoPayload(u32),
+    #[error("more parameter registers than registers")]
+    Ins,
+    #[error("too large to analyse")]
     TooLarge,
 }
 
 const NONE: u32 = u32::MAX;
 
+/// Most blocks times registers of a method analysed (bits of one per-block register set:
+/// 32 MiB).
+const MAX_STATES: usize = 1 << 28;
+
 impl Cfg {
+    /// For every block, the slot of each of its successor edges in the successor's
+    /// predecessor list.
+    pub fn pred_slots(&self) -> Vec<Vec<u32>> {
+        let mut at: std::collections::HashMap<(u32, u32, EdgeKind), u32> =
+            std::collections::HashMap::new();
+        for (t, blk) in self.blocks.iter().enumerate() {
+            for (k, &(p, kind)) in blk.preds.iter().enumerate() {
+                at.insert((p, t as u32, kind), k as u32);
+            }
+        }
+        self.blocks
+            .iter()
+            .enumerate()
+            .map(|(b, blk)| {
+                blk.succs
+                    .iter()
+                    .map(|e| at.get(&(b as u32, e.to, e.kind)).copied().unwrap_or(NONE))
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn block_of(&self) -> Vec<u32> {
         let mut of = vec![NONE; self.insns.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -98,12 +128,23 @@ impl Cfg {
 
     pub fn build(code: &CodeItem<'_>) -> Result<Cfg, CfgError> {
         let registers = code.registers as u32;
+        if code.ins > code.registers {
+            return Err(CfgError::Ins);
+        }
         let mut all: Vec<Insn> = Vec::new();
+        // Instructions followed by a payload: execution must not run into it.
+        let mut payload_after: Vec<bool> = Vec::new();
         let len = code.insns.len_units();
         for item in code.insns.iter() {
             match item {
-                Ok(Item::Insn(i)) => all.push(i),
-                Ok(Item::Payload(..)) => {}
+                Ok(Item::Insn(i)) => {
+                    all.push(i);
+                    payload_after.push(false);
+                }
+                Ok(Item::Payload(at, _)) => match payload_after.last_mut() {
+                    Some(p) => *p = true,
+                    None => return Err(CfgError::IntoPayload(at)),
+                },
                 Err(e) => return Err(CfgError::Decode(e.offset as u32)),
             }
         }
@@ -190,7 +231,8 @@ impl Cfg {
             for &t in &targets[k] {
                 leader[t as usize] = true;
             }
-            if sem::flow(i.opcode) != Flow::Next || handlers[k].is_some() {
+            // A payload ends the block before it, so running into it is seen.
+            if sem::flow(i.opcode) != Flow::Next || handlers[k].is_some() || payload_after[k] {
                 leader[k + 1] = true;
             }
         }
@@ -225,7 +267,7 @@ impl Cfg {
                 }
             };
             let next = |add: &mut dyn FnMut(u32, EdgeKind), falls: &mut bool| {
-                if last + 1 < all.len() {
+                if last + 1 < all.len() && !payload_after[last] {
                     add(raw_of[last + 1], EdgeKind::Normal);
                 } else {
                     *falls = true;
@@ -261,11 +303,20 @@ impl Cfg {
         for b in 0..nraw {
             if reach[b] {
                 if falls_off[b] {
-                    return Err(CfgError::FallsOff(all[starts[b + 1] as usize - 1].offset));
+                    let last = starts[b + 1] as usize - 1;
+                    return Err(if payload_after[last] {
+                        CfgError::IntoPayload(all[last].offset)
+                    } else {
+                        CfgError::FallsOff(all[last].offset)
+                    });
                 }
                 id[b] = n;
                 n += 1;
             }
+        }
+        // The analyses keep a register set per block.
+        if (n as usize).saturating_mul(registers as usize + 1) > MAX_STATES {
+            return Err(CfgError::TooLarge);
         }
         let mut blocks: Vec<Block> = vec![Block::default(); n as usize];
         blocks[0].succs.push(Edge {

@@ -2,6 +2,8 @@
 
 pub mod cfg;
 pub mod dom;
+#[cfg(test)]
+mod review_tests;
 pub mod sem;
 pub mod ssa;
 
