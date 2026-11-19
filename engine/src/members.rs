@@ -23,6 +23,9 @@ struct Member {
     /// Method parameter part `(params)`; empty for fields.
     params_len: usize,
     flags: u32,
+    /// For a bridge method: the descriptor of the method of the same name it calls in its
+    /// class (the method it stands for).
+    bridge: Option<Box<str>>,
 }
 
 struct ClassMembers {
@@ -175,6 +178,35 @@ fn method_sig(
     Some((dex.string(m.name).ok()?.into(), sig, params_len))
 }
 
+/// Descriptor of the method named `name` of class type `class` that the code at
+/// `code_off` invokes (the target of a bridge method).
+fn bridge_target(
+    dex: &DexFile,
+    types: &[Box<str>],
+    code_off: u32,
+    class: u32,
+    name: &str,
+) -> Option<Box<str>> {
+    if code_off == 0 {
+        return None;
+    }
+    let code = dex.code_item(code_off).ok()?;
+    for item in code.insns.iter() {
+        let Ok(crate::dex::insn::Item::Insn(insn)) = item else {
+            return None;
+        };
+        // invoke-virtual/super/direct/interface and their /range forms.
+        if matches!(insn.opcode, 0x6e..=0x72 | 0x74..=0x78)
+            && let Ok(m) = dex.method(insn.index)
+            && m.class == class
+            && dex.string(m.name).ok()?.as_ref() == name
+        {
+            return method_sig(dex, types, insn.index).map(|(_, sig, _)| sig.into());
+        }
+    }
+    None
+}
+
 /// Members of one class, read from its dex. `None` if the class data is unreadable.
 fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers> {
     let ty = |i: u32| types.get(i as usize).cloned().unwrap_or_else(|| "?".into());
@@ -196,6 +228,7 @@ fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers>
                 sig: ty(fid.type_),
                 params_len: 0,
                 flags: f.access_flags,
+                bridge: None,
             })
         })
         .collect();
@@ -205,11 +238,15 @@ fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers>
         .chain(&data.virtual_methods)
         .filter_map(|m| {
             let (name, sig, params_len) = method_sig(dex, types, m.method)?;
+            let bridge = (m.access_flags & F::BRIDGE != 0)
+                .then(|| bridge_target(dex, types, m.code_off, def.class, &name))
+                .flatten();
             Some(Member {
                 name,
                 sig: sig.into(),
                 params_len,
                 flags: m.access_flags,
+                bridge,
             })
         })
         .collect();
@@ -425,8 +462,14 @@ impl MemberNames {
             .iter()
             .map(|m| self.groups.find(&key(raw, &m.name, &m.sig)))
             .collect();
-        // A name already chosen for the override group wins.
-        for (i, m) in c.methods.iter().enumerate() {
+        // A name already chosen for the override group wins; non-synthetic methods first,
+        // so a bridge with the same Java key is the one renamed.
+        let order: Vec<usize> = (0..c.methods.len())
+            .filter(|&i| c.methods[i].flags & F::SYNTHETIC == 0)
+            .chain((0..c.methods.len()).filter(|&i| c.methods[i].flags & F::SYNTHETIC != 0))
+            .collect();
+        for &i in &order {
+            let m = &c.methods[i];
             if let Some(g) = group[i]
                 && let Some(a) = self.groups.name[g].clone()
             {
@@ -677,6 +720,18 @@ impl Groups {
                     stack.extend(lc.parents.iter().map(|s| &**s));
                 } else if p != "java.lang.Object" {
                     unknown = true;
+                }
+            }
+            // A bridge stands for the method it calls: one name for both.
+            for m in c.methods.iter().filter(|m| overridable(m)) {
+                if let Some(t) = &m.bridge
+                    && c.methods
+                        .iter()
+                        .any(|x| x.name == m.name && x.sig == *t && overridable(x))
+                {
+                    let a = g.id(key(raw, &m.name, &m.sig));
+                    let b = g.id(key(raw, &m.name, t));
+                    g.union(a, b);
                 }
             }
             // Every overridable method visible in this class, declared here or inherited:

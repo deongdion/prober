@@ -175,6 +175,9 @@ struct Planner {
     /// Set while planning a name taken from a mapping file: original names are not
     /// renamed by `deobf`.
     original: bool,
+    /// Classes with a preferred name (also when it equals the raw name, as for classes a
+    /// mapping keeps): their names are original.
+    mapped: HashSet<String>,
 }
 
 /// True for an Android resource class (`R`, `R$id`, ...), which `deobf` leaves alone as
@@ -298,8 +301,11 @@ impl ClassNames {
             ..Default::default()
         };
         for &c in &order {
-            if let Some(a) = alias(c).filter(|a| a != c) {
-                p.alias.insert(c.to_string(), a);
+            if let Some(a) = alias(c) {
+                p.mapped.insert(c.to_string());
+                if a != c {
+                    p.alias.insert(c.to_string(), a);
+                }
             }
         }
         for &c in &order {
@@ -312,11 +318,17 @@ impl ClassNames {
                 p.source.insert(c.to_string(), n);
             }
         }
-        // Packages first, so class names can avoid every package name.
-        for &c in &order {
-            if !names.outer.contains_key(c) {
-                let name = p.alias.get(c).cloned().unwrap_or_else(|| c.to_string());
-                p.package(split(&name).0);
+        // Packages first, so class names can avoid every package name; packages of mapped
+        // classes before the others, so that an original package name is never replaced
+        // by a `deobf` alias planned for an unmapped class.
+        for mapped_pass in [true, false] {
+            for &c in &order {
+                if !names.outer.contains_key(c) && p.mapped.contains(c) == mapped_pass {
+                    let name = p.alias.get(c).cloned().unwrap_or_else(|| c.to_string());
+                    p.original = mapped_pass;
+                    p.package(split(&name).0);
+                    p.original = false;
+                }
             }
         }
         for &c in &order {
@@ -354,7 +366,7 @@ impl ClassNames {
                         fix_class_name(&m).unwrap_or(m)
                     }
                 });
-                let is_mapped = mapped.is_some();
+                let is_mapped = p.mapped.contains(raw);
                 let r_class = is_r_class(&outer_raw);
                 let fixed = mapped
                     .filter(|m| is_valid_identifier(m))
@@ -383,9 +395,8 @@ impl ClassNames {
                 format!("{outer_disp}.{cand}")
             }
             None => {
-                let mapped = p.alias.get(raw).cloned();
-                let is_mapped = mapped.is_some();
-                let name = mapped.unwrap_or_else(|| raw.to_string());
+                let is_mapped = p.mapped.contains(raw);
+                let name = p.alias.get(raw).cloned().unwrap_or_else(|| raw.to_string());
                 let (pkg, short) = split(&name);
                 p.original = is_mapped;
                 let pkg_alias = p.package(pkg);
