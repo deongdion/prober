@@ -403,7 +403,7 @@ fn check_dom(cfg: &Cfg, dom: &Dom) -> Result<(), String> {
             }
         }
     }
-    let df = dom.frontiers(cfg);
+    let df = dom.frontiers(cfg, usize::MAX).expect("no limit");
     for x in 0..n {
         let mut want: Vec<u32> = (0..n)
             .filter(|&y| {
@@ -773,7 +773,7 @@ fn phase_times_try_chain() {
         let t1 = t.elapsed();
         let dom = Dom::new(&cfg);
         let t2 = t.elapsed();
-        let _df = dom.frontiers(&cfg);
+        let _df = dom.frontiers(&cfg, usize::MAX);
         let t3 = t.elapsed();
         let ssa = Ssa::build(&cfg, &dom);
         let t4 = t.elapsed();
@@ -787,5 +787,134 @@ fn phase_times_try_chain() {
             t4 - t3,
             t5 - t4
         );
+    }
+}
+
+/// Packed-switch payload: (key 0) targets relative to the switch at `from`.
+fn packed(targets: &[u32], from: u32) -> Vec<u16> {
+    let mut u = vec![0x0100, targets.len() as u16, 0, 0];
+    for &t in targets {
+        let d = t.wrapping_sub(from);
+        u.extend([d as u16, (d >> 16) as u16]);
+    }
+    u
+}
+
+/// Fan: a switch to `m` leaves, a chain of `k` blocks, a second switch to the same leaves.
+/// Every chain block's dominance frontier holds every leaf (k times m entries).
+fn fan(k: usize, m: usize) -> Vec<u16> {
+    let b = 3 + 2 * k as u32;
+    let l0 = b + 4;
+    let mut p1 = l0 + m as u32;
+    p1 += p1 % 2;
+    let p2 = p1 + 4 + 2 * m as u32;
+    let leaves: Vec<u32> = (0..m as u32).map(|j| l0 + j).collect();
+    let mut u = vec![0x002b, p1 as u16, (p1 >> 16) as u16];
+    for _ in 0..k {
+        u.extend([0x0038, 2]);
+    }
+    let d = p2 - b;
+    u.extend([0x002b, d as u16, (d >> 16) as u16, 0x000e]);
+    u.extend(std::iter::repeat_n(0x000e, m));
+    if u.len() % 2 == 1 {
+        u.push(0);
+    }
+    u.extend(packed(&leaves, 0));
+    u.extend(packed(&leaves, b));
+    u
+}
+
+#[test]
+fn fan_frontiers_are_refused_quickly() {
+    let b = bytes(&fan(20000, 20000));
+    let cfg = Cfg::build(&item(&b, 1, 0, vec![])).unwrap();
+    let t = std::time::Instant::now();
+    let dom = Dom::new(&cfg);
+    assert!(Ssa::try_build(&cfg, &dom).is_none());
+    assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
+    // Small fans are built.
+    let b = bytes(&fan(50, 50));
+    let cfg = Cfg::build(&item(&b, 1, 0, vec![])).unwrap();
+    let dom = Dom::new(&cfg);
+    assert!(Ssa::try_build(&cfg, &dom).is_some());
+    dom.verify(&cfg).unwrap();
+}
+
+/// `m` nested loop headers around a block writing `r` registers, all read after the loops:
+/// a phi for every register at every header.
+fn phi_bomb(m: u32, r: u32) -> Vec<u16> {
+    let mut u: Vec<u16> = Vec::new();
+    let heads: Vec<u32> = (0..m).collect();
+    u.extend(std::iter::repeat_n(0x0000, m as usize)); // nop headers
+    let defs = 3 * r;
+    // if-nez v0 to the writes; else goto/32 over them.
+    u.extend([0x0039, 5, 0x002a]);
+    let over = 3 + defs;
+    u.extend([over as u16, (over >> 16) as u16]);
+    for x in 1..=r {
+        u.extend([0x0003, x as u16, 0]);
+    }
+    // Back edges, innermost first: if-eqz v0 +4 (skip), goto/32 header.
+    for k in (0..m).rev() {
+        let at = u.len() as u32;
+        u.extend([0x0038, 5]);
+        let back = heads[k as usize].wrapping_sub(at + 2);
+        u.extend([0x002a, back as u16, (back >> 16) as u16]);
+    }
+    for x in 1..=r {
+        u.extend([0x0003, 0, x as u16]);
+    }
+    u.push(0x000e);
+    u
+}
+
+#[test]
+fn phi_bomb_is_refused() {
+    // Small: a phi per register per header.
+    let b = bytes(&phi_bomb(20, 50));
+    let cfg = Cfg::build(&item(&b, 51, 0, vec![])).unwrap();
+    let dom = Dom::new(&cfg);
+    let ssa = Ssa::try_build(&cfg, &dom).unwrap();
+    assert!(ssa.phis.len() >= 20 * 50, "{}", ssa.phis.len());
+    ssa.verify(&cfg, &dom).unwrap();
+    let (m, r) = (100u32, 65000u32);
+    let b = bytes(&phi_bomb(m, r));
+    let cfg = Cfg::build(&item(&b, (r + 1) as u16, 0, vec![])).unwrap();
+    let t = std::time::Instant::now();
+    let dom = Dom::new(&cfg);
+    assert!(Ssa::try_build(&cfg, &dom).is_none());
+    assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+}
+
+#[test]
+fn many_blocks_are_too_large() {
+    let mut u: Vec<u16> = Vec::new();
+    for _ in 0..300_000 {
+        u.extend([0x0038, 2]);
+    }
+    u.push(0x000e);
+    let b = bytes(&u);
+    assert!(matches!(
+        Cfg::build(&item(&b, 1, 0, vec![])),
+        Err(crate::ir::cfg::CfgError::TooLarge)
+    ));
+}
+
+#[test]
+fn verify_catches_flat_tree_above_1024() {
+    for n in [1025usize, 5000] {
+        let mut u: Vec<u16> = Vec::new();
+        for _ in 0..n {
+            u.extend([0x0038, 2]);
+        }
+        u.push(0x000e);
+        let b = bytes(&u);
+        let cfg = Cfg::build(&item(&b, 1, 0, vec![])).unwrap();
+        let mut dom = Dom::new(&cfg);
+        dom.verify(&cfg).unwrap();
+        for b in 2..dom.idom.len() {
+            dom.idom[b] = 1;
+        }
+        assert!(dom.verify(&cfg).is_err(), "n={n}");
     }
 }

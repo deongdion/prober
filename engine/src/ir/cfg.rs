@@ -81,8 +81,9 @@ pub enum CfgError {
 const NONE: u32 = u32::MAX;
 
 /// Most blocks times registers of a method analysed (bits of one per-block register set:
-/// 32 MiB).
+/// 32 MiB), each block counting [`BLOCK_COST`] registers more for what it holds besides.
 const MAX_STATES: usize = 1 << 28;
+const BLOCK_COST: usize = 1024;
 
 impl Cfg {
     /// For every block, the slot of each of its successor edges in the successor's
@@ -315,7 +316,7 @@ impl Cfg {
             }
         }
         // The analyses keep a register set per block.
-        if (n as usize).saturating_mul(registers as usize + 1) > MAX_STATES {
+        if (n as usize).saturating_mul(registers as usize + 1 + BLOCK_COST) > MAX_STATES {
             return Err(CfgError::TooLarge);
         }
         let mut blocks: Vec<Block> = vec![Block::default(); n as usize];

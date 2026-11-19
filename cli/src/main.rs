@@ -207,11 +207,12 @@ fn run() -> anyhow::Result<i32> {
             c.largest_method
         );
         println!(
-            "{} invalid graphs, {} verifier failures, {} methods reading unset registers, {} too large for the data-flow check",
+            "{} invalid graphs, {} verifier failures, {} methods reading unset registers, {} too large for the data-flow check, {} beyond the analysis limits",
             c.cfg_errors,
             c.verify_failures.len(),
             c.undefined.len(),
-            c.unchecked
+            c.unchecked,
+            c.too_large
         );
         for (m, e) in c.cfg_error_samples.iter().take(10) {
             println!("  graph: {m}: {e}");

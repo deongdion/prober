@@ -148,8 +148,20 @@ fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
 }
 
 impl Ssa {
+    /// SSA form of `cfg`. Panics past the analysis limits; see [`Ssa::try_build`].
     pub fn build(cfg: &Cfg, dom: &Dom) -> Ssa {
+        Self::try_build(cfg, dom).expect("method within the analysis limits")
+    }
+
+    /// SSA form of `cfg`; `None` if its dominance frontiers, the work of placing phis, or
+    /// the phis themselves grow far beyond the method's size.
+    pub fn try_build(cfg: &Cfg, dom: &Dom) -> Option<Ssa> {
         let n = cfg.blocks.len();
+        let edges: usize = cfg.blocks.iter().map(|b| b.succs.len()).sum();
+        let size = cfg.insns.len() + n + edges;
+        let most = size.saturating_mul(16).saturating_add(1 << 20);
+        let mut work_left: usize = 1 << 27;
+        let mut phi_count = 0usize;
         let nregs = cfg.registers + 1;
         let mut effects: Vec<sem::Effect> = Vec::with_capacity(cfg.insns.len());
         for i in &cfg.insns {
@@ -175,7 +187,7 @@ impl Ssa {
             }
         }
         // Phi placement on iterated dominance frontiers, where the register is live.
-        let df = dom.frontiers(cfg);
+        let df = dom.frontiers(cfg, most)?;
         let mut phi_regs: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut has_phi = vec![UNSET; n];
         let mut queued = vec![UNSET; n];
@@ -207,6 +219,7 @@ impl Ssa {
                 if has_phi[y as usize] != r {
                     has_phi[y as usize] = r;
                     phi_regs[y as usize].push(r);
+                    phi_count += 1;
                     if queued[y as usize] != r {
                         queued[y as usize] = r;
                         work.push(y);
@@ -214,10 +227,15 @@ impl Ssa {
                 }
             }
             while let Some(b) = work.pop() {
+                work_left = work_left.checked_sub(df[b as usize].len() + 1)?;
                 for &y in &df[b as usize] {
                     if has_phi[y as usize] != r && live[y as usize].get(r) {
                         has_phi[y as usize] = r;
                         phi_regs[y as usize].push(r);
+                        phi_count += 1;
+                        if phi_count > most {
+                            return None;
+                        }
                         if queued[y as usize] != r {
                             queued[y as usize] = r;
                             work.push(y);
@@ -349,7 +367,7 @@ impl Ssa {
         }
         use_at[cfg.insns.len()] = uses.len() as u32;
         def_at[cfg.insns.len()] = defs.len() as u32;
-        Ssa {
+        Some(Ssa {
             values,
             phis,
             block_phis,
@@ -357,7 +375,7 @@ impl Ssa {
             use_at,
             defs,
             def_at,
-        }
+        })
     }
 
     /// Reads of registers no write reaches (none in verified code).

@@ -29,6 +29,8 @@ pub struct IrCheck {
     pub unchecked: u64,
     /// Methods whose code is not a valid graph (malformed or unverifiable code).
     pub cfg_errors: u64,
+    /// Methods beyond the analysis limits.
+    pub too_large: u64,
     /// Methods failing a verifier: these are IR bugs.
     pub verify_failures: Vec<(String, String)>,
     /// Methods reading a register no write reaches.
@@ -44,7 +46,7 @@ pub struct IrCheck {
 pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
     let loaded = crate::input::load_all(input)?;
     let t = Instant::now();
-    let counts: [AtomicU64; 7] = Default::default();
+    let counts: [AtomicU64; 8] = Default::default();
     let failures =
         std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new(), (0f64, String::new())));
     let jobs: Vec<(&DexFile, u32)> = loaded
@@ -78,6 +80,10 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             let tm = Instant::now();
             let cfg = match cfg::Cfg::build(&code) {
                 Ok(c) => c,
+                Err(cfg::CfgError::TooLarge) => {
+                    counts[7].fetch_add(1, Relaxed);
+                    continue;
+                }
                 Err(e) => {
                     counts[4].fetch_add(1, Relaxed);
                     let mut f = failures.lock().expect("lock");
@@ -88,7 +94,10 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 }
             };
             let dom = dom::Dom::new(&cfg);
-            let ssa = ssa::Ssa::build(&cfg, &dom);
+            let Some(ssa) = ssa::Ssa::try_build(&cfg, &dom) else {
+                counts[7].fetch_add(1, Relaxed);
+                continue;
+            };
             let ms = tm.elapsed().as_secs_f64() * 1000.0;
             let r = cfg
                 .verify()
@@ -132,6 +141,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
         cfg_errors: counts[4].load(Relaxed),
         unreachable_insns: counts[5].load(Relaxed),
         unchecked: counts[6].load(Relaxed),
+        too_large: counts[7].load(Relaxed),
         verify_failures,
         undefined,
         build_ms: t.elapsed().as_secs_f64() * 1000.0,

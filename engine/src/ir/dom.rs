@@ -128,9 +128,11 @@ impl Dom {
             && self.post[b as usize] <= self.post[a as usize]
     }
 
-    /// Dominance frontier of every block.
-    pub fn frontiers(&self, cfg: &Cfg) -> Vec<Vec<u32>> {
+    /// Dominance frontier of every block; `None` past `limit` entries in all (frontiers
+    /// can hold blocks times blocks entries).
+    pub fn frontiers(&self, cfg: &Cfg, limit: usize) -> Option<Vec<Vec<u32>>> {
         let mut df: Vec<Vec<u32>> = vec![Vec::new(); cfg.blocks.len()];
+        let mut total = 0usize;
         for (b, blk) in cfg.blocks.iter().enumerate() {
             if blk.preds.len() < 2 {
                 continue;
@@ -144,11 +146,15 @@ impl Dom {
                         break;
                     }
                     f.push(b as u32);
+                    total += 1;
+                    if total > limit {
+                        return None;
+                    }
                     runner = self.idom[runner as usize];
                 }
             }
         }
-        df
+        Some(df)
     }
 
     /// Checks the dominator tree: `idom(b)` dominates every predecessor of `b`, and on
@@ -173,7 +179,11 @@ impl Dom {
             }
         }
         if n > FULL_CHECK {
-            return Ok(());
+            return if n <= ITERATIVE_CHECK {
+                self.verify_iterative(cfg)
+            } else {
+                Ok(())
+            };
         }
         // dom(b) = {b} + the intersection of dom(p) over predecessors p, to a fixed point.
         let words = n.div_ceil(64);
@@ -232,3 +242,56 @@ impl Dom {
 
 /// Largest graph whose dominators [`Dom::verify`] recomputes by set equations.
 const FULL_CHECK: usize = 1024;
+/// Largest graph whose immediate dominators [`Dom::verify`] recomputes by the iterative
+/// algorithm (Cooper, Harvey, Kennedy), independent of the semi-NCA construction.
+const ITERATIVE_CHECK: usize = 1 << 14;
+
+impl Dom {
+    fn verify_iterative(&self, cfg: &Cfg) -> Result<(), String> {
+        const UNDEF: u32 = u32::MAX;
+        let n = cfg.blocks.len();
+        let mut order = vec![UNDEF; n];
+        for (k, &b) in self.rpo.iter().enumerate() {
+            order[b as usize] = k as u32;
+        }
+        let mut idom = vec![UNDEF; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in self.rpo.iter().skip(1) {
+                let mut new = UNDEF;
+                for &(p, _) in &cfg.blocks[b as usize].preds {
+                    if idom[p as usize] == UNDEF {
+                        continue;
+                    }
+                    new = if new == UNDEF {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x as usize] > order[y as usize] {
+                                x = idom[x as usize];
+                            }
+                            while order[y as usize] > order[x as usize] {
+                                y = idom[y as usize];
+                            }
+                        }
+                        x
+                    };
+                }
+                if idom[b as usize] != new {
+                    idom[b as usize] = new;
+                    changed = true;
+                }
+            }
+        }
+        match (0..n).find(|&b| idom[b] != self.idom[b]) {
+            Some(b) => Err(format!(
+                "block {b}: immediate dominator {} by the iterative algorithm, {} here",
+                idom[b], self.idom[b]
+            )),
+            None => Ok(()),
+        }
+    }
+}
