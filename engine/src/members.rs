@@ -186,22 +186,34 @@ fn bridge_target(
     code_off: u32,
     class: u32,
     name: &str,
+    own_sig: &str,
 ) -> Option<Box<str>> {
     if code_off == 0 {
         return None;
     }
     let code = dex.code_item(code_off).ok()?;
+    let params = own_sig
+        .split(')')
+        .next()
+        .map(|p| p.matches(',').count() + usize::from(p.len() > 1));
     for item in code.insns.iter() {
         let Ok(crate::dex::insn::Item::Insn(insn)) = item else {
             return None;
         };
         // invoke-virtual/super/direct/interface and their /range forms.
+        // The target is in the class or a superclass, with as many parameters.
         if matches!(insn.opcode, 0x6e..=0x72 | 0x74..=0x78)
             && let Ok(m) = dex.method(insn.index)
-            && m.class == class
+            && (m.class == class || insn.opcode == 0x6f || insn.opcode == 0x75)
             && dex.string(m.name).ok()?.as_ref() == name
+            && let Some((_, sig, _)) = method_sig(dex, types, insn.index)
+            && params
+                == sig
+                    .split(')')
+                    .next()
+                    .map(|p| p.matches(',').count() + usize::from(p.len() > 1))
         {
-            return method_sig(dex, types, insn.index).map(|(_, sig, _)| sig.into());
+            return Some(sig.into());
         }
     }
     None
@@ -239,7 +251,7 @@ fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers>
         .filter_map(|m| {
             let (name, sig, params_len) = method_sig(dex, types, m.method)?;
             let bridge = (m.access_flags & F::BRIDGE != 0)
-                .then(|| bridge_target(dex, types, m.code_off, def.class, &name))
+                .then(|| bridge_target(dex, types, m.code_off, def.class, &name, &sig))
                 .flatten();
             Some(Member {
                 name,
@@ -523,10 +535,22 @@ impl MemberNames {
                 }
             }
         }
+        // Kept names fix the name of their group first, so that a renamed bridge in the
+        // group does not.
+        for (i, m) in c.methods.iter().enumerate() {
+            if keep[i]
+                && let Some(g) = group[i]
+                && self.groups.name[g].is_none()
+            {
+                self.groups.name[g] = Some(m.name.to_string());
+            }
+        }
         for (i, m) in c.methods.iter().enumerate() {
             if keep[i] {
                 continue;
             }
+            // A synthetic method renamed only to avoid a clash does not name its group.
+            let mut suffixed = false;
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
@@ -542,6 +566,7 @@ impl MemberNames {
                     while seen.contains(&format!("{cand}{}", &m.sig[..m.params_len])) {
                         cand = format!("{base}_{n}");
                         n += 1;
+                        suffixed = true;
                     }
                     seen.insert(format!("{cand}{}", &m.sig[..m.params_len]));
                     cand
@@ -549,6 +574,7 @@ impl MemberNames {
             };
             if let Some(g) = group[i]
                 && self.groups.name[g].is_none()
+                && !(suffixed && m.flags & F::SYNTHETIC != 0)
             {
                 self.groups.name[g] = Some(chosen.clone());
             }
@@ -557,15 +583,6 @@ impl MemberNames {
                     .insert(key(raw, &m.name, &m.sig), chosen.into_boxed_str());
                 self.renamed_method_names.insert(m.name.clone());
                 self.renamed_methods += 1;
-            }
-        }
-        // Kept names fix the name of their group too.
-        for (i, m) in c.methods.iter().enumerate() {
-            if keep[i]
-                && let Some(g) = group[i]
-                && self.groups.name[g].is_none()
-            {
-                self.groups.name[g] = Some(m.name.to_string());
             }
         }
     }
@@ -722,18 +739,6 @@ impl Groups {
                     unknown = true;
                 }
             }
-            // A bridge stands for the method it calls: one name for both.
-            for m in c.methods.iter().filter(|m| overridable(m)) {
-                if let Some(t) = &m.bridge
-                    && c.methods
-                        .iter()
-                        .any(|x| x.name == m.name && x.sig == *t && overridable(x))
-                {
-                    let a = g.id(key(raw, &m.name, &m.sig));
-                    let b = g.id(key(raw, &m.name, t));
-                    g.union(a, b);
-                }
-            }
             // Every overridable method visible in this class, declared here or inherited:
             // methods with one name and descriptor must keep one name (also when two
             // unrelated supertypes meet here, such as a superclass and an interface).
@@ -751,6 +756,16 @@ impl Groups {
                             visible.insert((&x.name, &x.sig), id);
                         }
                     }
+                }
+            }
+            // A bridge stands for the method it calls (declared here or inherited): one
+            // name for both.
+            for m in c.methods.iter().filter(|m| overridable(m)) {
+                if let Some(t) = &m.bridge
+                    && let Some(&target) = visible.get(&(&*m.name, &**t))
+                {
+                    let me = g.id(key(raw, &m.name, &m.sig));
+                    g.union(me, target);
                 }
             }
             // A visible method that a platform supertype of this class declares overrides

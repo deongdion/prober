@@ -261,6 +261,7 @@ impl<'a> Insns<'a> {
                 }
             }
             Format::F51l => {
+                set(&mut insn, &[aa]);
                 let lo = u32_from(1)? as u64;
                 let hi = u32_from(3)? as u64;
                 insn.literal = (lo | hi << 32) as i64;

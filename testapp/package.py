@@ -86,7 +86,8 @@ JAVA_ASSERTS = {
         "public abstract java.lang.Class<?> type() default java.lang.Object.class;",
         "public abstract java.lang.String value() default \"none\";",
     ],
-    "t.decl.Kinds$Planet": ["public static enum Planet {"],
+    # A 64-bit literal (format 51l) keeps its register.
+    "t.decl.Kinds$Planet": ["public static enum Planet {", "0002: const-wide v5, 0x41429d0a00000000 /* 4702493627203452928 */"],
     "t.nest.Nesting$1Local": ["class Local {"],
     "t.nest.Nesting$2Local": ["class Local_1 {"],
 }
