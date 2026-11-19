@@ -513,6 +513,8 @@ impl MemberNames {
                         .methods
                         .iter()
                         .any(|x| x.name == m.name && x.sig == m.sig)
+                        // The same override group: not a private or static namesake.
+                        && self.groups.find(&key(p, &m.name, &m.sig)) == group[i]
                     {
                         inherited = Some(
                             self.methods
