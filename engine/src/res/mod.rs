@@ -342,6 +342,14 @@ impl Resources {
                 if axml::is_binary_xml(&buf)
                     && let Some(text) = axml::decode(&buf, &self.names)
                 {
+                    // Decoded text can be much larger than the entry: it counts against
+                    // what the input may expand to.
+                    if !self.budget.take(text.len() as u64) {
+                        return Err(std::io::Error::other(format!(
+                            "{}: decoded XML beyond what the input may expand to",
+                            self.files[i].0
+                        )));
+                    }
                     return Ok(text.into_bytes());
                 }
                 Ok(buf)

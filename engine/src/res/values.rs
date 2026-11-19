@@ -409,6 +409,10 @@ fn styled(t: &Table, idx: u32) -> String {
                 || (sp.last.wrapping_add(1) == sp.first && (sp.first as usize) <= units.len())
         })
         .take(most);
+    // Crossing spans are closed and opened again at each bound, which grows with their
+    // number squared: beyond this the string is written without its styles.
+    let most_out = units.len().saturating_mul(16).saturating_add(64 << 10);
+    let mut tags_len = 0usize;
     let mut list: Vec<(u32, u32, String, String)> = Vec::new();
     for sp in valid {
         let raw = t
@@ -433,6 +437,11 @@ fn styled(t: &Table, idx: u32) -> String {
                 let _ = write!(open, " {k}=\"{}\"", escape_attr(v));
             }
         }
+        // Each span writes its tags at least once.
+        tags_len += tag.len() + open.len() + 5;
+        if tags_len > most_out {
+            return android_escape(&text);
+        }
         list.push((sp.first, sp.last.wrapping_add(1), tag, open));
     }
     // Outer spans first: by start, then longest.
@@ -445,9 +454,6 @@ fn styled(t: &Table, idx: u32) -> String {
     // Open spans, innermost last: (end, index into `list`).
     let mut stack: Vec<(u32, usize)> = Vec::new();
     let mut next = 0;
-    // Crossing spans are closed and opened again at each bound, which grows with their
-    // number squared: beyond this the string is written without its styles.
-    let most_out = units.len().saturating_mul(16).saturating_add(64 << 10);
     for b in bounds {
         if o.len() > most_out {
             return android_escape(&text);
@@ -463,6 +469,9 @@ fn styled(t: &Table, idx: u32) -> String {
         if stack.iter().any(|&(end, _)| end <= b) {
             let mut reopen = Vec::new();
             while stack.iter().any(|&(end, _)| end <= b) {
+                if o.len() > most_out {
+                    return android_escape(&text);
+                }
                 let (end, i) = stack.pop().expect("non-empty");
                 let _ = write!(o, "</{}>", list[i].2);
                 if end > b {

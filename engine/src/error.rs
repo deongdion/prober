@@ -57,6 +57,9 @@ pub enum DexErrorKind {
     BadEncodedValue,
     /// A method prototype with more parameters than a method has registers (65535).
     TooManyParameters,
+    /// Prototypes and classes refer to more type list entries in all than the file could
+    /// plausibly hold (one large list shared by every reference).
+    TypeListsTooLarge,
 }
 
 /// Dex id sections, used in error data.

@@ -296,6 +296,38 @@ impl DexFile {
                 return Err(err(range.off as usize, DexErrorKind::Truncated));
             }
         }
+        // Every reference to a type list is read and written out again (a method's
+        // parameters at each use of the method): their total is bounded by the file's
+        // size, as lists are shared by few references.
+        let list_len = |at: usize| -> u64 {
+            match u32_at(&dex.data, at).unwrap_or(0) {
+                0 => 0,
+                off => u32_at(&dex.data, off as usize).unwrap_or(0) as u64,
+            }
+        };
+        let params: Vec<u64> = (0..dex.protos.size as usize)
+            .map(|i| list_len(dex.protos.off as usize + i * 12 + 8))
+            .collect();
+        let mut total: u64 = params.iter().sum();
+        for i in 0..dex.class_defs.size as usize {
+            total += list_len(dex.class_defs.off as usize + i * 32 + 12);
+        }
+        for i in 0..dex.methods.size as usize {
+            let at = dex.methods.off as usize + i * 8 + 2;
+            let proto = dex
+                .data
+                .get(at..at + 2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+            total += params.get(proto as usize).copied().unwrap_or(0);
+        }
+        // Real files refer to far fewer entries than they have bytes (densest dex of GitHub,
+        // rapym and Direct: one per 52 bytes, under 4% of this bound).
+        if total > dex.data.len() as u64 / 2 + (1 << 16) {
+            return Err(err(
+                dex.protos.off as usize,
+                DexErrorKind::TypeListsTooLarge,
+            ));
+        }
         let mut dex = dex;
         dex.read_map();
         Ok(dex)

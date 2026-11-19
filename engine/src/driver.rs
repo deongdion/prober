@@ -617,9 +617,13 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             // `--class` patterns that match a class file: its top-level class or a class
             // nested in it, by name or package (as for dex classes).
             let jvm_match = |pat: &str, f: &crate::jvm::RenderedFile| {
-                std::iter::once(&f.name)
-                    .chain(&f.nested)
-                    .any(|n| pat == n || package_match(pat, n))
+                std::iter::once(&f.name).chain(&f.nested).any(|n| {
+                    let display = n.replace('$', ".");
+                    pat == n
+                        || pat == display
+                        || package_match(pat, n)
+                        || package_match(pat, &display)
+                })
             };
             for f in files {
                 let crate::jvm::RenderedFile { name, nested, text } = &f;

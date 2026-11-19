@@ -68,7 +68,7 @@ const MAX_RESERVE: u64 = 64 << 20;
 
 /// What the entries of one input may expand to in total: [`BUDGET_BASE`] bytes plus
 /// [`BUDGET_RATIO`] times the input's size.
-const BUDGET_BASE: u64 = 256 << 20;
+const BUDGET_BASE: u64 = 64 << 20;
 const BUDGET_RATIO: u64 = 64;
 
 /// Bytes the entries read from one input may still take. Entries that overlap in the
@@ -88,11 +88,16 @@ impl Budget {
     }
 
     /// Takes `n` bytes; `false` (taking nothing) if fewer are left.
-    fn take(&self, n: u64) -> bool {
+    pub(crate) fn take(&self, n: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.0
             .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(n))
             .is_ok()
+    }
+
+    /// Gives back `n` bytes taken for memory that was freed.
+    fn give(&self, n: u64) {
+        self.0.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -122,15 +127,37 @@ pub(crate) fn read_entry<R: Read>(
     if entry.size() > limit {
         return Err(too_large(entry.size()));
     }
-    let mut buf = Vec::with_capacity(entry.size().min(MAX_RESERVE) as usize);
-    buf.extend_from_slice(prefix);
-    (&mut *entry)
-        .take(limit + 1 - prefix.len() as u64)
-        .read_to_end(&mut buf)
-        .map_err(io(path))?;
-    if buf.len() as u64 > limit || !budget.take(buf.len() as u64) {
-        return Err(too_large(buf.len() as u64));
+    // Memory is taken from the budget as it is used, so entries read at once cannot
+    // together go beyond it.
+    let cap = entry.size().min(MAX_RESERVE).max(prefix.len() as u64);
+    if !budget.take(cap) {
+        return Err(too_large(entry.size()));
     }
+    let mut charged = cap;
+    let mut buf = Vec::with_capacity(cap as usize);
+    buf.extend_from_slice(prefix);
+    let mut reader = (&mut *entry).take(limit + 1 - prefix.len() as u64);
+    let mut chunk = vec![0u8; 64 << 10];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                budget.give(charged);
+                return Err(io(path)(e));
+            }
+        };
+        let need = (buf.len() + n) as u64;
+        if need > limit || (need > charged && !budget.take(need - charged)) {
+            budget.give(charged);
+            return Err(too_large(need));
+        }
+        charged = charged.max(need);
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    // Keep what the entry holds charged; give back the unused reservation.
+    budget.give(charged - buf.len() as u64);
     Ok(buf)
 }
 
