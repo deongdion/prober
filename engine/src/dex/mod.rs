@@ -330,13 +330,13 @@ impl DexFile {
         }
         // Each reference writes out the names it holds: a type list read at every method
         // reference, with long type names, can hold far more text than the file. The
-        // weight is names' lengths summed over the references (densest real dex: 1.3 per
-        // byte of file).
+        // weight is names' lengths summed over the references. Real apps hold 1.3 per byte
+        // of file; a valid dex of interfaces with many long parameter lists, about 11.
         let weight = dex.reference_weight(&params_offsets(&dex));
         if weight
             > (dex.data.len() as u64)
-                .saturating_mul(8)
-                .saturating_add(1 << 20)
+                .saturating_mul(64)
+                .saturating_add(16 << 20)
         {
             return Err(err(
                 dex.protos.off as usize,
@@ -356,20 +356,22 @@ impl DexFile {
     /// and class references.
     fn reference_weight(&self, params_off: &[u32]) -> u64 {
         let d = &self.data;
-        let string_len = |i: u32| -> u64 {
-            let Ok(off) = u32_at(d, self.strings.off as usize + i as usize * 4) else {
-                return 0;
-            };
-            let (mut r, mut shift, mut o) = (0u64, 0, off as usize);
-            while let Some(&b) = d.get(o) {
-                r |= ((b & 0x7f) as u64) << shift;
-                o += 1;
-                shift += 7;
-                if b < 0x80 || shift > 28 {
-                    break;
+        // Bytes up to the terminating NUL, as strings are read (the declared length is
+        // not trusted); each string is measured once.
+        let mut measured: std::collections::HashMap<u32, u64> = Default::default();
+        let mut string_len = |i: u32| -> u64 {
+            *measured.entry(i).or_insert_with(|| {
+                let Ok(off) = u32_at(d, self.strings.off as usize + i as usize * 4) else {
+                    return 0;
+                };
+                let mut o = off as usize;
+                while d.get(o).is_some_and(|&b| b >= 0x80) {
+                    o += 1;
                 }
-            }
-            r
+                o += 1;
+                let rest = d.get(o..).unwrap_or(&[]);
+                rest.iter().position(|&b| b == 0).unwrap_or(rest.len()) as u64
+            })
         };
         let type_len: Vec<u64> = (0..self.types.size as usize)
             .map(|t| u32_at(d, self.types.off as usize + t * 4).map_or(0, |s| string_len(s) + 2))
