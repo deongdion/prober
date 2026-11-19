@@ -169,7 +169,10 @@ fn run() -> anyhow::Result<i32> {
     let s = &report.stats;
     let failed = !report.failures.is_empty()
         || s.method_decode_errors > 0
-        || !report.resource_failures.is_empty();
+        || !report.resource_failures.is_empty()
+        || report
+            .resource_warnings
+            .contains(&engine::res::ResWarning::ValuesTruncated);
     if !args.quiet {
         eprintln!(
             "{} {}: {} dex files, {} classes written ({} duplicates skipped), {} methods ({} with code), {} instructions, {} failed classes, {} undecodable method bodies, {} resource files in {:.1}s",
@@ -215,6 +218,8 @@ fn run() -> anyhow::Result<i32> {
                         "resources.arsc could not be read; resource files keep their archive paths",
                     engine::res::ResWarning::ProtoResources =>
                         "app bundle resources are protocol buffers and are copied undecoded",
+                    engine::res::ResWarning::ValuesTruncated =>
+                        "resources.arsc expands to too much values text; values files are incomplete",
                     _ => "resource warning",
                 }
             );

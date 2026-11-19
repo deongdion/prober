@@ -50,6 +50,8 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     // Where the root element's namespace declarations go, and prefixes used without one.
     let mut root_at: Option<usize> = None;
     let mut used: Vec<String> = Vec::new();
+    // Namespaces declared after the root element started: declared on the root at the end.
+    let mut late_ns: Vec<(String, String)> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     // Whether the innermost open element has children (decides `/>`).
     let mut open_tag = false;
@@ -83,13 +85,21 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
             START_NAMESPACE => {
                 let prefix = s(&strings, u32_at(d, ext)?);
                 let uri = s(&strings, u32_at(d, ext + 4)?);
+                // A URI keeps the prefix it got first; every declaration is written on the
+                // root element, so a redeclaration on a later sibling needs nothing.
                 if prefixes.contains_key(&uri) {
                     o += c.size;
                     continue;
                 }
+                let reserved =
+                    prefix.eq_ignore_ascii_case("xml") || prefix.eq_ignore_ascii_case("xmlns");
                 let mut prefix = if uri == ANDROID_NS {
                     "android".to_string()
-                } else if prefix.is_empty() || !is_xml_name(&prefix) || prefix.contains(':') {
+                } else if prefix.is_empty()
+                    || !is_xml_name(&prefix)
+                    || prefix.contains(':')
+                    || reserved
+                {
                     format!("ns{}", prefixes.len())
                 } else {
                     prefix
@@ -103,7 +113,11 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                 }
                 declared.insert(prefix.clone(), uri.clone());
                 prefixes.insert(uri.clone(), prefix.clone());
-                pending_ns.push((prefix, uri));
+                if root_at.is_none() {
+                    pending_ns.push((prefix, uri));
+                } else {
+                    late_ns.push((prefix, uri));
+                }
             }
             END_NAMESPACE => {}
             START_ELEMENT => {
@@ -137,7 +151,11 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                     let _ = write!(out, "xmlns:{prefix}=\"{}\"", escape_attr(&uri));
                 }
                 let mut seen: HashSet<String> = HashSet::new();
+                let mut next_suffix: HashMap<String, usize> = HashMap::new();
                 for k in 0..attr_count {
+                    if out.len() > MAX_TEXT {
+                        return None;
+                    }
                     // Attributes are inside this chunk.
                     let a = ext + attr_start + k * attr_size;
                     if a + 20 > end {
@@ -160,18 +178,26 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                         &prefixes,
                     );
                     // Duplicate names (obfuscators add them) would make the XML invalid.
-                    let base = qname.clone();
-                    let mut n = k;
-                    while seen.contains(&qname) {
-                        qname = format!("{base}_{n}");
-                        n += 1;
+                    if seen.contains(&qname) {
+                        let base = qname.clone();
+                        let n = next_suffix.entry(base.clone()).or_insert(1);
+                        while seen.contains(&qname) {
+                            qname = format!("{base}_{n}");
+                            *n += 1;
+                        }
                     }
                     seen.insert(qname.clone());
                     if let Some((p, _)) = qname.split_once(':') {
                         used.push(p.to_string());
                     }
                     let value = if raw != NONE {
-                        s(&strings, raw)
+                        let text = s(&strings, raw);
+                        // A literal string starting like a reference keeps a backslash.
+                        if ty == 0x03 && text.starts_with(['@', '?']) {
+                            format!("\\{text}")
+                        } else {
+                            text
+                        }
                     } else {
                         let v = Value { ty, data };
                         let named = matches!(ty, 0x10 | 0x11)
@@ -227,6 +253,9 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     // the root so the XML is well-formed.
     if let Some(at) = root_at {
         let mut extra = String::new();
+        for (p, uri) in &late_ns {
+            let _ = write!(extra, "\n    xmlns:{p}=\"{}\"", escape_attr(uri));
+        }
         let mut done: HashSet<&str> = HashSet::new();
         for p in &used {
             if p == "xmlns" || declared.contains_key(p) || !done.insert(p) {
@@ -318,7 +347,7 @@ pub fn escape_attr(s: &str) -> String {
             '\t' => o.push_str("&#9;"),
             '\r' => o.push_str("&#13;"),
             c if (c as u32) < 0x20 => {
-                let _ = write!(o, "&#x{:x};", c as u32);
+                let _ = write!(o, "\\u{:04x}", c as u32);
             }
             c => o.push(c),
         }
@@ -335,7 +364,7 @@ pub fn escape_text(s: &str) -> String {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             c if (c as u32) < 0x20 && !matches!(c, '\n' | '\t' | '\r') => {
-                let _ = write!(o, "&#x{:x};", c as u32);
+                let _ = write!(o, "\\u{:04x}", c as u32);
             }
             c => o.push(c),
         }

@@ -34,12 +34,13 @@ pub fn path_part(s: &str) -> String {
 
 /// Values files of the app packages, one per (qualifiers, type), entries in id order.
 /// `is_file` tells whether an archive entry exists.
-pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Vec<ValuesFile> {
+pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Values {
     // (qualifiers, type name) -> lines.
     let mut groups: BTreeMap<(String, String), String> = BTreeMap::new();
     // Each entry once per file, although a malformed table may repeat it.
     let mut seen: HashSet<(String, String, u32)> = HashSet::new();
     let mut styled_cache: HashMap<u32, String> = HashMap::new();
+    let mut total = 0usize;
     for pkg in &t.packages {
         for chunk in &pkg.chunks {
             let ty = t.type_name(pkg, chunk.type_id).into_owned();
@@ -57,6 +58,11 @@ pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Vec<Va
                 if line.is_empty() {
                     continue;
                 }
+                // A table that expands far beyond any real one is malformed: stop there.
+                total += line.len();
+                if total > MAX_VALUES_TEXT {
+                    return out_of(groups, true);
+                }
                 groups
                     .entry((
                         chunk.qualifiers.clone(),
@@ -67,7 +73,14 @@ pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Vec<Va
             }
         }
     }
-    groups
+    out_of(groups, false)
+}
+
+/// Generated values text, in all files, beyond which the table is not decoded further.
+pub const MAX_VALUES_TEXT: usize = 64 << 20;
+
+fn out_of(groups: BTreeMap<(String, String), String>, truncated: bool) -> Values {
+    let files = groups
         .into_iter()
         .map(|((q, ty), body)| ValuesFile {
             path: format!("values{}/{}.xml", path_part(&q), path_part(&file_name(&ty))),
@@ -75,7 +88,14 @@ pub fn files(t: &Table, names: &Names, is_file: &dyn Fn(&str) -> bool) -> Vec<Va
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n{body}</resources>\n"
             ),
         })
-        .collect()
+        .collect();
+    Values { files, truncated }
+}
+
+/// Values files, and whether generation stopped at [`MAX_VALUES_TEXT`].
+pub struct Values {
+    pub files: Vec<ValuesFile>,
+    pub truncated: bool,
 }
 
 fn file_type<'a>(ty: &'a str, _v: &EntryValue) -> &'a str {
@@ -130,6 +150,10 @@ fn entry_xml(
                 },
             };
             match ty {
+                // An id is empty (a boolean false), or names another resource.
+                "id" if matches!(value.ty, 0x01 | 0x07) => {
+                    let _ = writeln!(o, "    <item type=\"id\" name=\"{name}\">{text}</item>");
+                }
                 "id" => {
                     let _ = writeln!(o, "    <item type=\"id\" name=\"{name}\" />");
                 }
@@ -176,14 +200,29 @@ fn entry_xml(
                             .name(*key)
                             .map(|n| n.replacen("attr/", "", 1))
                             .unwrap_or_else(|| format!("0x{key:08x}"));
-                        let text = names
-                            .value(*value, &t.strings)
-                            .unwrap_or_else(|| "@null".into());
+                        let named = matches!(value.ty, 0x10 | 0x11)
+                            .then(|| {
+                                names
+                                    .attr_values(&key_name)
+                                    .and_then(|a| a.decode(value.data))
+                            })
+                            .flatten();
+                        let text = match named {
+                            Some(n) => escape_text(&n),
+                            None if value.ty == 0x03 => cache
+                                .entry(value.data)
+                                .or_insert_with(|| styled(t, value.data))
+                                .clone(),
+                            None => escape_text(
+                                &names
+                                    .value(*value, &t.strings)
+                                    .unwrap_or_else(|| "@null".into()),
+                            ),
+                        };
                         let _ = writeln!(
                             o,
-                            "        <item name=\"{}\">{}</item>",
+                            "        <item name=\"{}\">{text}</item>",
                             escape_attr(&key_name),
-                            escape_text(&text)
                         );
                     }
                     o.push_str("    </style>\n");
@@ -242,12 +281,18 @@ fn entry_xml(
                 let _ = writeln!(o, "    <item type=\"{ty_attr}\" name=\"{name}\">");
                 for (key, value) in items {
                     let key_name = names.name(*key).unwrap_or_else(|| format!("0x{key:08x}"));
-                    let text = names.value(*value, &t.strings).unwrap_or_default();
+                    let text = if value.ty == 0x03 {
+                        cache
+                            .entry(value.data)
+                            .or_insert_with(|| styled(t, value.data))
+                            .clone()
+                    } else {
+                        escape_text(&names.value(*value, &t.strings).unwrap_or_default())
+                    };
                     let _ = writeln!(
                         o,
-                        "        <item name=\"{}\">{}</item>",
+                        "        <item name=\"{}\">{text}</item>",
                         escape_attr(&key_name),
-                        escape_text(&text)
                     );
                 }
                 o.push_str("    </item>\n");
@@ -343,15 +388,19 @@ fn styled(t: &Table, idx: u32) -> String {
     let quote = needs_quotes(&text);
     // Span bounds are UTF-16 indexes.
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut opens: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut closes: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    // (first, end) and tag, open text per span; ends are exclusive.
     // Spans in order; closing tags at one position close the latest opened first. Spans
     // outside the text, and more than a few per character, are malformed.
     let most = units.len().saturating_mul(4) + 16;
     let valid = spans
         .iter()
-        .filter(|sp| sp.first <= sp.last && (sp.last as usize) < units.len())
+        // An empty span (`a<b></b>c`) ends just before it starts.
+        .filter(|sp| {
+            (sp.first <= sp.last && (sp.last as usize) < units.len())
+                || (sp.last.wrapping_add(1) == sp.first && (sp.first as usize) <= units.len())
+        })
         .take(most);
+    let mut list: Vec<(u32, u32, String, String)> = Vec::new();
     for sp in valid {
         let raw = t
             .strings
@@ -366,43 +415,62 @@ fn styled(t: &Table, idx: u32) -> String {
             .unwrap_or("span")
             .to_string();
         let mut open = tag.clone();
+        let mut keys: HashSet<&str> = HashSet::new();
         for p in parts {
             if let Some((k, v)) = p.split_once('=')
                 && super::axml::is_xml_name(k)
+                && keys.insert(k)
             {
                 let _ = write!(open, " {k}=\"{}\"", escape_attr(v));
             }
         }
-        opens.entry(sp.first).or_default().push(open);
-        closes
-            .entry(sp.last.saturating_add(1))
-            .or_default()
-            .push(tag);
+        list.push((sp.first, sp.last.wrapping_add(1), tag, open));
     }
-    for c in closes.values_mut() {
-        c.reverse();
-    }
+    // Outer spans first: by start, then longest.
+    list.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+    let mut bounds: Vec<u32> = list.iter().flat_map(|s| [s.0, s.1]).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
     let mut o = String::new();
     let mut start = 0usize;
-    let bounds: std::collections::BTreeSet<u32> =
-        opens.keys().chain(closes.keys()).copied().collect();
+    // Open spans, innermost last: (end, index into `list`).
+    let mut stack: Vec<(u32, usize)> = Vec::new();
+    let mut next = 0;
     for b in bounds {
-        let b = (b as usize).min(units.len());
-        if b > start {
-            let piece = String::from_utf16_lossy(&units[start..b]);
+        let bu = (b as usize).min(units.len());
+        if bu > start {
+            let piece = String::from_utf16_lossy(&units[start..bu]);
             o.push_str(&escape_chars(&piece, start == 0));
-            start = b;
+            start = bu;
         }
-        if let Some(c) = closes.get(&(b as u32)) {
-            for tag in c {
-                let _ = write!(o, "</{tag}>");
+        // Close every span ending here; spans opened inside one and still running (they
+        // cross it) are closed too and opened again.
+        if stack.iter().any(|&(end, _)| end <= b) {
+            let mut reopen = Vec::new();
+            while stack.iter().any(|&(end, _)| end <= b) {
+                let (end, i) = stack.pop().expect("non-empty");
+                let _ = write!(o, "</{}>", list[i].2);
+                if end > b {
+                    reopen.push((end, i));
+                }
+            }
+            for (end, i) in reopen.into_iter().rev() {
+                let _ = write!(o, "<{}>", list[i].3);
+                stack.push((end, i));
             }
         }
-        if let Some(op) = opens.get(&(b as u32)) {
-            for tag in op.iter().rev() {
-                let _ = write!(o, "<{tag}>");
+        while next < list.len() && list[next].0 == b {
+            let _ = write!(o, "<{}>", list[next].3);
+            if list[next].1 == b {
+                let _ = write!(o, "</{}>", list[next].2);
+            } else {
+                stack.push((list[next].1, next));
             }
+            next += 1;
         }
+    }
+    while let Some((_, i)) = stack.pop() {
+        let _ = write!(o, "</{}>", list[i].2);
     }
     if start < units.len() {
         let piece = String::from_utf16_lossy(&units[start..]);

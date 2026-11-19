@@ -151,6 +151,14 @@ pub fn write_body(
                 }
             }
         }
+        // A `new` is not folded into a constructor call across a try boundary.
+        if code
+            .tries
+            .iter()
+            .any(|tr| tr.start == insn.offset || tr.start + tr.count as u32 == insn.offset)
+        {
+            pending_new.clear();
+        }
         for (ti, tr) in code.tries.iter().enumerate() {
             if tr.start == insn.offset {
                 opened[ti] = true;

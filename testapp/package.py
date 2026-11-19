@@ -313,6 +313,10 @@ RES_FILES = {
         '<string name="path">res/raw/notafile</string>',
         # Spaces aapt would collapse stay quoted.
         '<string name="spaces">"  two  spaces "</string>',
+        # Spans starting (or also ending) together nest properly; empty spans stay.
+        '<string name="nest_start"><b><i>x</i>yy</b></string>',
+        '<string name="nest_both"><b><i>xy</i></b></string>',
+        '<string name="empty_span">a<b></b>c</string>',
     ],
     # Grammatical gender qualifier (API 34) keeps its own directory.
     "resources/res/values-v34/strings.xml": ['<string name="greet">Welcome v34</string>'],
@@ -330,7 +334,10 @@ RES_FILES = {
     "resources/res/values/integers.xml": ['<integer name="count">42</integer>'],
     "resources/res/values/ids.xml": ['<item type="id" name="marker" />', '<item type="id" name="title" />'],
     "resources/res/values/attrs.xml": ['<attr name="mode">', '<enum name="two" value="2" />', '<attr name="sides">', '<flag name="bottom" value="0x00000002" />'],
-    "resources/res/values/styles.xml": ['<style name="Theme.Test" parent="@style/Base">', '<item name="android:windowNoTitle">true</item>', '<item name="android:colorAccent">@color/accent</item>'],
+    "resources/res/values/styles.xml": ['<style name="Theme.Test" parent="@style/Base">', '<item name="android:windowNoTitle">true</item>', '<item name="android:colorAccent">@color/accent</item>',
+                                         # Enum and flag values by name (masks may overlap: 0x15); strings escaped.
+                                         '<item name="android:gravity">center|right</item>', '<item name="android:orientation">horizontal</item>',
+                                         r'<item name="android:fontFamily">It\'s @font</item>'],
     "resources/res/layout/main.xml": [
         # Several names for one value: the last declared (as jadx).
         'android:layout_width="match_parent"',
@@ -341,6 +348,8 @@ RES_FILES = {
         'app:sides="bottom|top"',
         'android:id="@id/title"',
         'android:textColor="?android:attr/textColorPrimary"',
+        # Flags that share bits (the input class) still decode by name.
+        'android:inputType="textMultiLine|textEmailAddress"',
     ],
     "resources/res/layout-land/main.xml": ['<FrameLayout'],
     "resources/res/drawable/shape.xml": ['android:shape="oval"', 'android:color="@color/accent"'],

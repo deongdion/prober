@@ -511,6 +511,16 @@ impl DexFile {
         }
         let r = (|| -> ReadResult<Vec<u32>> {
             let size = u32_at(&self.data, off as usize)?;
+            // The whole list must be in the file before anything is read.
+            let end = (off as usize)
+                .checked_add(4)
+                .and_then(|o| o.checked_add(size as usize * 2));
+            if end.is_none_or(|e| e > self.data.len()) {
+                return Err(ReadError {
+                    offset: off as usize,
+                    kind: DexErrorKind::Truncated,
+                });
+            }
             (0..size)
                 .map(|i| Ok(u16_at(&self.data, off as usize + 4 + i as usize * 2)? as u32))
                 .collect()

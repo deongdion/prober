@@ -61,7 +61,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
 /// Largest archive entry read into memory.
 const MAX_ENTRY: u64 = 1 << 30;
 /// Entries larger than this must not expand more than [`MAX_RATIO`] times (zip bombs).
-const RATIO_FROM: u64 = 64 << 20;
+const RATIO_FROM: u64 = 4 << 20;
 const MAX_RATIO: u64 = 200;
 /// Memory reserved up front for an entry; the header's size is not trusted beyond this.
 const MAX_RESERVE: u64 = 64 << 20;

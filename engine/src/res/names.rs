@@ -41,20 +41,48 @@ impl AttrValues {
         }
         let mut sorted: Vec<&(u32, Box<str>)> = last.into_values().collect();
         sorted.sort_by_key(|e| (std::cmp::Reverse(e.0), e.1.clone()));
+        if let Some((_, n)) = sorted.iter().find(|e| e.0 == value) {
+            return Some(n.to_string());
+        }
+        // As jadx: take disjoint masks, largest first.
         let mut rest = value;
         let mut parts = Vec::new();
-        for (mask, name) in sorted {
-            if rest == *mask {
-                parts.push(&**name);
-                rest = 0;
-                break;
-            }
+        for (mask, name) in &sorted {
             if *mask != 0 && rest & mask == *mask {
                 parts.push(&**name);
                 rest ^= mask;
             }
         }
-        (rest == 0 && !parts.is_empty()).then(|| parts.join("|"))
+        if rest == 0 && !parts.is_empty() {
+            return Some(parts.join("|"));
+        }
+        // Masks may share bits (`textEmailAddress|textMultiLine` share the input class):
+        // the masks inside the value that add bits, then without those the others cover.
+        let mut picked: Vec<&(u32, Box<str>)> = Vec::new();
+        let mut covered = 0u32;
+        for e in &sorted {
+            if e.0 != 0 && value & e.0 == e.0 && e.0 & !covered != 0 {
+                picked.push(e);
+                covered |= e.0;
+            }
+        }
+        if covered != value || picked.is_empty() {
+            return None;
+        }
+        let mut k = 0;
+        while k < picked.len() {
+            let others = picked
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != k)
+                .fold(0, |m, (_, e)| m | e.0);
+            if others == value {
+                picked.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        Some(picked.iter().map(|e| &*e.1).collect::<Vec<_>>().join("|"))
     }
 }
 
@@ -375,6 +403,11 @@ mod tests {
         let g = f.attr("gravity").expect("gravity");
         assert_eq!(g.decode(0x11).as_deref(), Some("center"));
         assert_eq!(g.decode(0x30 | 0x3).as_deref(), Some("top|left"));
+        let t = f.attr("inputType").expect("inputType");
+        assert_eq!(
+            t.decode(0x21 | 0x20000).as_deref(),
+            Some("textMultiLine|textEmailAddress")
+        );
         let w = f.attr("layout_width").expect("layout_width");
         assert_eq!(w.decode(-1i32 as u32).as_deref(), Some("match_parent"));
     }

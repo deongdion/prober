@@ -171,7 +171,47 @@ fn sanitize_segment(s: &str) -> String {
     if out.ends_with('.') || out.ends_with(' ') {
         out.push('_');
     }
+    // File systems limit a name to 255 bytes (UTF-16 units on Windows): long names keep
+    // their start and a hash of the whole name.
+    const MAX_SEGMENT: usize = 200;
+    if out.len() > MAX_SEGMENT {
+        let hash = out.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        let ext = out
+            .rfind('.')
+            .filter(|&i| out.len() - i <= 16)
+            .map(|i| out[i..].to_string())
+            .unwrap_or_default();
+        let mut cut = MAX_SEGMENT - 17 - ext.len();
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out = format!("{}_{hash:016x}{ext}", &out[..cut]);
+    }
     out
+}
+
+/// Sets its flag when dropped.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// When dropped, runs pool jobs on this thread until its flag is set.
+struct WaitFor<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for WaitFor<'_> {
+    fn drop(&mut self) {
+        while !self.0.load(std::sync::atomic::Ordering::Acquire) {
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }
 }
 
 /// Runs the fallback pipeline over `input` and writes one `.java` file per class.
@@ -223,11 +263,15 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         Some(z) => Some(crate::zipout::ZipOut::create(z)?),
         None => None,
     };
+    // Set when the resources job ends (also by an error or a panic); see `WaitFor`.
+    let res_done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         // Resources are written on their own thread (first in the zip) while code is planned;
         // afterwards only their names are kept, for `R.type.name` comments in code, so the
         // table, values text and mapped archive are freed before classes are rendered.
+        let res_done = &res_done;
         let res_task = scope.spawn(move || {
+            let _done = SetOnDrop(res_done);
             pool.install(|| -> Result<(Option<crate::zipout::ZipOut>, Report, f64)> {
                 let t = Instant::now();
                 let mut part = Report::default();
@@ -244,6 +288,9 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 Ok((zip_out, part, t.elapsed().as_secs_f64() * 1000.0))
             })
         });
+        // An early return (an error) must not block this pool thread on the scope's join
+        // while the resources job waits in the pool's queue.
+        let _wait = WaitFor(res_done);
         let join_resources = |report: &mut Report| -> Result<(Option<crate::zipout::ZipOut>, f64)> {
             // This thread is a worker of `pool`, and the resources job waits in the pool's
             // queue: keep running pool jobs while waiting (with one thread, this thread is
@@ -556,11 +603,13 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             // `--class` patterns that match a class file (a top-level class, or a class
             // nested in it).
             let jvm_match = |pat: &str, name: &str| {
+                let wildcard = pat.ends_with(".*") || pat.ends_with(".**");
                 pat == name
                     || package_match(pat, name)
-                    || pat
-                        .strip_prefix(name)
-                        .is_some_and(|r| r.starts_with(['.', '$']))
+                    || (!wildcard
+                        && pat
+                            .strip_prefix(name)
+                            .is_some_and(|r| r.starts_with(['.', '$'])))
             };
             for (name, text) in files {
                 if first.contains_key(name.as_str()) {
@@ -595,6 +644,14 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                             n += 1;
                         }
                     }
+                }
+                if opts.index {
+                    report.index.push(ClassIndex {
+                        raw: name.clone(),
+                        display: name.clone(),
+                        file: rel.clone(),
+                        dex: String::new(),
+                    });
                 }
                 jvm_files.push((rel, text));
             }

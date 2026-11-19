@@ -8,6 +8,9 @@
     <string name="path">res/raw/notafile</string>
     <string name="spaces">"  two  spaces "</string>
     <string name="greet">Welcome</string>
+    <string name="nest_start"><b><i>x</i>yy</b></string>
+    <string name="nest_both"><b><i>xy</i></b></string>
+    <string name="empty_span">a<b></b>c</string>
     <plurals name="items">
         <item quantity="one">%d item</item>
         <item quantity="other">%d items</item>

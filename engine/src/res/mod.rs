@@ -43,7 +43,7 @@ enum Source {
 }
 
 /// Problems with resources that do not stop decompilation.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResWarning {
     /// The table could not be parsed; files keep their archive paths and references
@@ -51,6 +51,9 @@ pub enum ResWarning {
     BadTable,
     /// An app bundle (`.aab`) stores resources as protocol buffers, which are copied as is.
     ProtoResources,
+    /// The resource table expands to more values text than any real app has; values
+    /// files are written up to that size.
+    ValuesTruncated,
 }
 
 pub struct Resources {
@@ -227,7 +230,11 @@ impl Resources {
                 Some(t) => {
                     names = Names::new(&t);
                     let is_file = |p: &str| archive.index_for_name(p).is_some();
-                    values = values::files(&t, &names, &is_file);
+                    let v = values::files(&t, &names, &is_file);
+                    if v.truncated {
+                        warnings.push(ResWarning::ValuesTruncated);
+                    }
+                    values = v.files;
                     for pkg in &t.packages {
                         for chunk in &pkg.chunks {
                             for e in &chunk.entries {
