@@ -616,8 +616,11 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             + class_files.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
         let text_budget =
             crate::input::Budget::new((256u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
+        // Failed attempts: 64 MiB plus 64 times the code read.
+        let wasted =
+            crate::input::Budget::new((64u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
         if opts.sources && !class_files.is_empty() {
-            let (files, failed) = crate::jvm::render_all(&class_files, &text_budget);
+            let (files, failed) = crate::jvm::render_all(&class_files, &text_budget, &wasted);
             let taken: HashSet<String> = planned
                 .iter()
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
@@ -715,6 +718,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         let t2 = Instant::now();
         let prog = Program {
             budget: &text_budget,
+            wasted: &wasted,
             dexes: &dexes,
             types: &types,
             orig_types: &orig_types,
@@ -987,7 +991,12 @@ struct Program<'a> {
     mapping: Option<&'a crate::mapping::Mapping>,
     /// What the classes' text may take in all.
     budget: &'a crate::input::Budget,
+    /// What attempts that fail may write in all.
+    wasted: &'a crate::input::Budget,
 }
+
+/// Limit of a class's first attempt (real classes past it: about one in 20000).
+const FIRST_ATTEMPT: usize = 256 << 10;
 
 impl Program<'_> {
     /// Writes one class with its inner classes nested. A failing inner class is reported
@@ -1056,32 +1065,70 @@ impl Program<'_> {
         // text is copied in here, indented (at most three times as long).
         let children_len: usize = children.iter().map(String::len).sum();
         let left = usize::try_from(self.budget.left()).unwrap_or(usize::MAX);
-        let ctx = Ctx {
-            limit: fallback::MAX_CLASS_TEXT
-                .min(left.saturating_add(children_len.saturating_mul(3))),
+        if left == 0 {
+            return Err(Error::OutputLimit);
+        }
+        let nested_room = children_len.saturating_mul(3);
+        let full = fallback::MAX_CLASS_TEXT.min(left.saturating_add(nested_room));
+        // A first attempt within a small limit, which nearly every class fits; a class
+        // past it is written again within the full limit while failed attempts have not
+        // used up their own budget. Text of failed attempts is taken from that budget,
+        // not from the run's: classes that cannot be written do not starve the others.
+        let mut limit = full.min(FIRST_ATTEMPT.saturating_add(nested_room));
+        let start = out.len();
+        loop {
+            let mut ctx = self.ctx(di, dex, &outer_scope, &outer_origin);
+            ctx.limit = limit;
+            let mut st = Stats::default();
+            let written = fallback::write_class(&ctx, &def, nested, &children, out, &mut st);
+            // Its own text; that of nested classes was spent when they were written.
+            let own = (out.len() - start).saturating_sub(children_len) as u64;
+            match written {
+                Ok(()) => {
+                    stats.add(&st);
+                    if !self.budget.spend(own) {
+                        return Err(Error::OutputLimit);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let had = self.wasted.spend(own);
+                    if matches!(e, Error::OutputLimit)
+                        && limit < full
+                        && had
+                        && self.wasted.left() > 0
+                    {
+                        out.truncate(start);
+                        limit = full;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn ctx<'c>(
+        &'c self,
+        di: usize,
+        dex: &'c DexFile,
+        outer_scope: &'c [(String, String)],
+        outer_origin: &'c Option<(&'c str, Option<String>)>,
+    ) -> Ctx<'c> {
+        Ctx {
+            limit: 0,
             dex,
             types: &self.types[di],
             orig_types: &self.orig_types[di],
             hierarchy: self.hierarchy,
             names: self.names,
             members: self.members,
-            outer_scope: &outer_scope,
+            outer_scope,
             outer_origin: outer_origin.as_ref().map(|(d, s)| (*d, s.as_deref())),
             debug_info: self.debug_info,
             resources: self.res_names,
             simple: self.simple,
             mapping: self.mapping,
-        };
-        let written = fallback::write_class(&ctx, &def, nested, &children, out, stats);
-        // Its own text, written or not (a class failing at its limit still did the work);
-        // that of nested classes was spent when they were written.
-        let within = self
-            .budget
-            .spend(out.len().saturating_sub(children_len) as u64);
-        written?;
-        if !within {
-            return Err(Error::OutputLimit);
         }
-        Ok(())
     }
 }

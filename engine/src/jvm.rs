@@ -12,6 +12,9 @@ pub enum ClassErrorKind {
     BadConstant,
     /// The class's text grows beyond its limit.
     OutputLimit,
+    /// Its members and interfaces name far more text than the file holds (one long
+    /// constant named again and again).
+    NamesTooLarge,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +107,12 @@ fn attrs<'a>(r: &mut R<'a>, pool: &[Const]) -> Res<Vec<Attr<'a>>> {
     let n = r.u2()?;
     let mut v = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        let name = utf8(pool, r.u2()?).unwrap_or_default();
+        // Attributes are looked up by short names only: a long one (copied for every
+        // attribute naming it) is left empty.
+        let name = match pool.get(r.u2()? as usize) {
+            Some(Const::Utf8(s)) if s.len() <= 64 => s.clone(),
+            _ => String::new(),
+        };
         let len = r.u4()? as usize;
         v.push(Attr {
             name,
@@ -195,11 +203,22 @@ impl<'a> ClassFile<'a> {
             .class_name(this)
             .unwrap_or_else(|| format!("class@{this}"));
         cf.super_name = (sup != 0).then(|| cf.class_name(sup)).flatten();
+        // Names are copied for every use: their total is bounded by the file's size.
+        let most = d.len().saturating_mul(16).saturating_add(1 << 20);
+        let mut copied = 0usize;
+        let mut count = |s: &str| -> Result<(), ClassErrorKind> {
+            copied += s.len();
+            if copied > most {
+                return Err(ClassErrorKind::NamesTooLarge);
+            }
+            Ok(())
+        };
         let n = r.u2()?;
         for _ in 0..n {
             let i = r.u2()?;
-            cf.interfaces
-                .push(cf.class_name(i).unwrap_or_else(|| format!("class@{i}")));
+            let name = cf.class_name(i).unwrap_or_else(|| format!("class@{i}"));
+            count(&name)?;
+            cf.interfaces.push(name);
         }
         for k in 0..2 {
             let n = r.u2()?;
@@ -207,6 +226,8 @@ impl<'a> ClassFile<'a> {
                 let access = r.u2()?;
                 let name = utf8(&cf.pool, r.u2()?).unwrap_or_default();
                 let desc = utf8(&cf.pool, r.u2()?).unwrap_or_default();
+                count(&name)?;
+                count(&desc)?;
                 let a = attrs(&mut r, &cf.pool)?;
                 let m = Member {
                     access,
@@ -970,12 +991,19 @@ pub fn render(
     {
         let _ = write!(out, " extends {}", java_name(s));
     }
-    let ifaces: Vec<String> = cf
+    let mut ifaces: Vec<String> = Vec::new();
+    let mut len = out.len();
+    for i in cf
         .interfaces
         .iter()
         .filter(|i| !(kind == "@interface" && *i == "java/lang/annotation/Annotation"))
-        .map(|i| java_name(i))
-        .collect();
+    {
+        len += i.len() + 2;
+        if len > limit {
+            return false;
+        }
+        ifaces.push(java_name(i));
+    }
     if !ifaces.is_empty() {
         let kw = if kind == "interface" || kind == "@interface" {
             "extends"
@@ -1056,10 +1084,16 @@ pub fn render(
         if let Some(d) = ClassFile::attr(&m.attrs, "Exceptions") {
             let mut r = R { d, p: 0 };
             if let Ok(n) = r.u2() {
-                let list: Vec<String> = (0..n)
-                    .filter_map(|_| r.u2().ok())
-                    .map(|i| java_name(&cf.class_name(i).unwrap_or_default()))
-                    .collect();
+                let mut list: Vec<String> = Vec::new();
+                let mut len = out.len();
+                for i in (0..n).filter_map(|_| r.u2().ok()) {
+                    let name = java_name(&cf.class_name(i).unwrap_or_default());
+                    len += name.len() + 2;
+                    if len > limit {
+                        return false;
+                    }
+                    list.push(name);
+                }
                 if !list.is_empty() {
                     let _ = write!(out, " throws {}", list.join(", "));
                 }
@@ -1109,7 +1143,11 @@ pub struct RenderedFile {
 }
 
 /// Renders every top-level class with its nested ones; each takes its text from `budget`.
-pub(crate) fn render_all(classes: &[(String, Vec<u8>)], budget: &crate::input::Budget) -> Rendered {
+pub(crate) fn render_all(
+    classes: &[(String, Vec<u8>)],
+    budget: &crate::input::Budget,
+    wasted: &crate::input::Budget,
+) -> Rendered {
     use rayon::prelude::*;
     let mut failed = Vec::new();
     let mut parsed: Vec<ClassFile> = Vec::new();
@@ -1159,10 +1197,24 @@ pub(crate) fn render_all(classes: &[(String, Vec<u8>)], budget: &crate::input::B
         .par_iter()
         .map(|cf| {
             let mut out = String::new();
+            // As for dex classes: a small first attempt, then the full limit while failed
+            // attempts have budget left; they do not take from the run's budget.
             let left = usize::try_from(budget.left()).unwrap_or(usize::MAX);
-            let limit = crate::codegen::fallback::MAX_CLASS_TEXT.min(left);
-            let fits = render(cf, &children, 0, limit, &mut out);
-            if !budget.spend(out.len() as u64) || !fits {
+            let full = crate::codegen::fallback::MAX_CLASS_TEXT.min(left);
+            let mut limit = full.min(256 << 10);
+            loop {
+                out.clear();
+                if render(cf, &children, 0, limit, &mut out) {
+                    if !budget.spend(out.len() as u64) {
+                        return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
+                    }
+                    break;
+                }
+                let had = wasted.spend(out.len() as u64);
+                if limit < full && had && wasted.left() > 0 {
+                    limit = full;
+                    continue;
+                }
                 return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
             }
             let mut nested = Vec::new();
