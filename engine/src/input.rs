@@ -77,6 +77,11 @@ const BUDGET_RATIO: u64 = 64;
 pub(crate) struct Budget(std::sync::atomic::AtomicU64);
 
 impl Budget {
+    /// A budget of `total` bytes.
+    pub(crate) fn new(total: u64) -> Budget {
+        Budget(std::sync::atomic::AtomicU64::new(total))
+    }
+
     pub(crate) fn for_input(len: u64) -> Budget {
         Budget(std::sync::atomic::AtomicU64::new(
             BUDGET_BASE.saturating_add(len.saturating_mul(BUDGET_RATIO)),

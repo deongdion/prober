@@ -124,7 +124,17 @@ pub fn write_body(
     // Try ranges whose start and end comments were written.
     let mut opened = vec![false; code.tries.len()];
     let mut closed = vec![false; code.tries.len()];
+    let (mut counted, mut text_len) = (0usize, 0usize);
     for (k, item) in items.iter().enumerate() {
+        text_len += lines[counted..].iter().map(|l| l.text.len()).sum::<usize>();
+        counted = lines.len();
+        if text_len > super::MAX_METHOD_TEXT {
+            failed = Some(crate::dex::reader::ReadError {
+                offset: code.insns.file_offset,
+                kind: crate::DexErrorKind::BodyTooLarge,
+            });
+            break;
+        }
         let insn = match item {
             Ok(Item::Insn(i)) => *i,
             Ok(Item::Payload(..)) => continue,

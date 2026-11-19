@@ -821,6 +821,9 @@ pub fn write_class(
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         out.push('\n');
         write_method(ctx, m, &class, &annotations, out, stats)?;
+        if out.len() > MAX_CLASS_TEXT {
+            return Err(crate::Error::OutputLimit);
+        }
     }
     out.push_str("}\n");
     stats.classes += 1;
@@ -1157,6 +1160,13 @@ fn write_method(
                 }
                 write_insn(ctx, &code.insns, &insn, &mut body);
                 count += 1;
+                if body.len() > MAX_METHOD_TEXT {
+                    failed = Some(crate::dex::reader::ReadError {
+                        offset: code.insns.file_offset + insn.offset as usize * 2,
+                        kind: crate::DexErrorKind::BodyTooLarge,
+                    });
+                    break;
+                }
             }
             Ok(Item::Payload(at, units)) => {
                 let _ = writeln!(body, "        {at:04x}: /* payload, {units} code units */");
@@ -1191,6 +1201,11 @@ fn write_method(
     out.push_str("    }\n");
     Ok(())
 }
+
+/// Most text of one method body; the rest is left out with a comment.
+pub(crate) const MAX_METHOD_TEXT: usize = 8 << 20;
+/// Most text of one class with its nested classes.
+const MAX_CLASS_TEXT: usize = 32 << 20;
 
 /// One debug event as a comment line before the instruction it applies to.
 fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>, out: &mut String) {

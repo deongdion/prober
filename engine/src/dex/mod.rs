@@ -328,6 +328,21 @@ impl DexFile {
                 DexErrorKind::TypeListsTooLarge,
             ));
         }
+        // Each reference writes out the names it holds: a type list read at every method
+        // reference, with long type names, can hold far more text than the file. The
+        // weight is names' lengths summed over the references (densest real dex: 1.3 per
+        // byte of file).
+        let weight = dex.reference_weight(&params_offsets(&dex));
+        if weight
+            > (dex.data.len() as u64)
+                .saturating_mul(8)
+                .saturating_add(1 << 20)
+        {
+            return Err(err(
+                dex.protos.off as usize,
+                DexErrorKind::TypeListsTooLarge,
+            ));
+        }
         let mut dex = dex;
         dex.read_map();
         Ok(dex)
@@ -335,6 +350,73 @@ impl DexFile {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Names' lengths (in UTF-16 units, plus 2 per name) summed over the method, field
+    /// and class references.
+    fn reference_weight(&self, params_off: &[u32]) -> u64 {
+        let d = &self.data;
+        let string_len = |i: u32| -> u64 {
+            let Ok(off) = u32_at(d, self.strings.off as usize + i as usize * 4) else {
+                return 0;
+            };
+            let (mut r, mut shift, mut o) = (0u64, 0, off as usize);
+            while let Some(&b) = d.get(o) {
+                r |= ((b & 0x7f) as u64) << shift;
+                o += 1;
+                shift += 7;
+                if b < 0x80 || shift > 28 {
+                    break;
+                }
+            }
+            r
+        };
+        let type_len: Vec<u64> = (0..self.types.size as usize)
+            .map(|t| u32_at(d, self.types.off as usize + t * 4).map_or(0, |s| string_len(s) + 2))
+            .collect();
+        let ty = |t: u32| type_len.get(t as usize).copied().unwrap_or(0);
+        let u16_at_ = |o: usize| {
+            d.get(o..o + 2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+        };
+        let list = |off: u32| -> u64 {
+            if off == 0 {
+                return 0;
+            }
+            let n = u32_at(d, off as usize).unwrap_or(0) as usize;
+            (0..n)
+                .map(|k| ty(u16_at_(off as usize + 4 + k * 2) as u32))
+                .sum()
+        };
+        let protos: Vec<u64> = (0..self.protos.size as usize)
+            .map(|i| {
+                let o = self.protos.off as usize + i * 12;
+                ty(u32_at(d, o + 4).unwrap_or(u32::MAX)) + list(params_off[i])
+            })
+            .collect();
+        let mut w = 0u64;
+        for i in 0..self.methods.size as usize {
+            let o = self.methods.off as usize + i * 8;
+            w += ty(u16_at_(o) as u32)
+                + protos.get(u16_at_(o + 2) as usize).copied().unwrap_or(0)
+                + string_len(u32_at(d, o + 4).unwrap_or(u32::MAX));
+        }
+        for i in 0..self.fields.size as usize {
+            let o = self.fields.off as usize + i * 8;
+            w += ty(u16_at_(o) as u32)
+                + ty(u16_at_(o + 2) as u32)
+                + string_len(u32_at(d, o + 4).unwrap_or(u32::MAX));
+        }
+        for i in 0..self.class_defs.size as usize {
+            let o = self.class_defs.off as usize + i * 32;
+            w += ty(u32_at(d, o).unwrap_or(u32::MAX)) + list(u32_at(d, o + 12).unwrap_or(0));
+        }
+        w
+    }
+
+    /// Size of the file holding this dex (the whole container for a v41 container dex).
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
     }
 
     /// Reads call site and method handle sections from the map list. A missing or broken
@@ -829,6 +911,13 @@ fn adler32(data: &[u8]) -> u32 {
         b %= MOD;
     }
     (b << 16) | a
+}
+
+/// `parameters_off` of every prototype (0 where unreadable).
+fn params_offsets(dex: &DexFile) -> Vec<u32> {
+    (0..dex.protos.size as usize)
+        .map(|i| u32_at(&dex.data, dex.protos.off as usize + i * 12 + 8).unwrap_or(0))
+        .collect()
 }
 
 #[cfg(test)]

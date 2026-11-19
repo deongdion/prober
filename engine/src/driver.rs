@@ -685,6 +685,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             }
             report.stats.classes += jvm_files.len() as u64;
         }
+        let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
         drop(class_files);
         drop(planned_raw);
         let root = opts.output_dir.join("sources");
@@ -704,7 +705,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
 
         let (zip_out, resources_ms) = join_resources(&mut report)?;
         let t2 = Instant::now();
+        // Source text: 256 MiB plus 64 times the code read (real apps write a few times it).
+        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>() + class_bytes;
+        let text_budget =
+            crate::input::Budget::new((256u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
         let prog = Program {
+            budget: &text_budget,
             dexes: &dexes,
             types: &types,
             orig_types: &orig_types,
@@ -975,6 +981,8 @@ struct Program<'a> {
     res_names: Option<&'a crate::res::Names>,
     simple: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
+    /// What the classes' text may take in all.
+    budget: &'a crate::input::Budget,
 }
 
 impl Program<'_> {
@@ -1054,6 +1062,11 @@ impl Program<'_> {
             simple: self.simple,
             mapping: self.mapping,
         };
-        fallback::write_class(&ctx, &def, nested, &children, out, stats)
+        fallback::write_class(&ctx, &def, nested, &children, out, stats)?;
+        // A top-level class carries its nested ones: its text counts once.
+        if !nested && !self.budget.take(out.len() as u64) {
+            return Err(Error::OutputLimit);
+        }
+        Ok(())
     }
 }
