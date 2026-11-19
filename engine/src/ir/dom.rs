@@ -1,5 +1,5 @@
-//! Dominators (semi-NCA: Georgiadis, "Linear-Time Algorithms for Dominators and Related
-//! Problems") and dominance frontiers. Every block of a [`Cfg`] is reachable from block 0.
+//! Dominators (Lengauer and Tarjan, "A Fast Algorithm for Finding Dominators in a
+//! Flowgraph", with path compression) and dominance frontiers. Every block of a [`Cfg`] is reachable from block 0.
 
 use super::cfg::Cfg;
 
@@ -45,49 +45,68 @@ impl Dom {
             }
         }
         let rpo: Vec<u32> = post_order.iter().rev().copied().collect();
-        // Semi-NCA (Georgiadis): semidominators by Lengauer-Tarjan's evaluation with path
-        // compression, then each immediate dominator as the nearest ancestor of the tree
-        // parent not below the semidominator. All numbers are preorder numbers.
+        // Lengauer-Tarjan with path compression: semidominators, then each immediate
+        // dominator from the vertex of least semidominator on the tree path, found while
+        // the tree is linked (no walk up the dominator tree: that is quadratic on wide
+        // graphs). All numbers are preorder numbers.
         let m = vert.len();
         let mut semi: Vec<u32> = (0..m as u32).collect();
         let mut label: Vec<u32> = (0..m as u32).collect();
         let mut ancestor = vec![NONE; m];
         let mut path: Vec<u32> = Vec::new();
+        // Vertices by semidominator, as linked lists.
+        let mut bucket = vec![NONE; m];
+        let mut next = vec![NONE; m];
+        let mut inum = vec![0u32; m];
+        // Vertex of least semidominator on the path from `v` up to the root of its tree.
+        let eval =
+            |v: u32, ancestor: &mut [u32], label: &mut [u32], semi: &[u32], path: &mut Vec<u32>| {
+                if ancestor[v as usize] == NONE {
+                    return v;
+                }
+                let mut x = v;
+                while ancestor[ancestor[x as usize] as usize] != NONE {
+                    path.push(x);
+                    x = ancestor[x as usize];
+                }
+                while let Some(y) = path.pop() {
+                    let a = ancestor[y as usize];
+                    if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
+                        label[y as usize] = label[a as usize];
+                    }
+                    ancestor[y as usize] = ancestor[a as usize];
+                }
+                label[v as usize]
+            };
         for w in (1..m).rev() {
             for &(p, _) in &cfg.blocks[vert[w] as usize].preds {
                 let v = num[p as usize];
                 if v == NONE {
                     continue;
                 }
-                let u = if ancestor[v as usize] == NONE {
-                    v
-                } else {
-                    // Compress the path from `v` to the root of its tree.
-                    let mut x = v;
-                    while ancestor[ancestor[x as usize] as usize] != NONE {
-                        path.push(x);
-                        x = ancestor[x as usize];
-                    }
-                    while let Some(y) = path.pop() {
-                        let a = ancestor[y as usize];
-                        if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
-                            label[y as usize] = label[a as usize];
-                        }
-                        ancestor[y as usize] = ancestor[a as usize];
-                    }
-                    label[v as usize]
-                };
+                let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
                 semi[w] = semi[w].min(semi[u as usize]);
             }
-            ancestor[w] = parent[w];
-        }
-        let mut inum = vec![0u32; m];
-        for w in 1..m {
-            let mut d = parent[w];
-            while d > semi[w] {
-                d = inum[d as usize];
+            let s = semi[w] as usize;
+            next[w] = bucket[s];
+            bucket[s] = w as u32;
+            let pw = parent[w];
+            ancestor[w] = pw;
+            let mut v = std::mem::replace(&mut bucket[pw as usize], NONE);
+            while v != NONE {
+                let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
+                inum[v as usize] = if semi[u as usize] < semi[v as usize] {
+                    u
+                } else {
+                    pw
+                };
+                v = next[v as usize];
             }
-            inum[w] = d;
+        }
+        for w in 1..m {
+            if inum[w] != semi[w] {
+                inum[w] = inum[inum[w] as usize];
+            }
         }
         let mut idom = vec![NONE; n];
         for w in 0..m {

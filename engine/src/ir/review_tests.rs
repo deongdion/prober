@@ -918,3 +918,17 @@ fn verify_catches_flat_tree_above_1024() {
         assert!(dom.verify(&cfg).is_err(), "n={n}");
     }
 }
+
+#[test]
+fn wide_fan_dominators_are_quick() {
+    // Each of `k` branches joins every one of `m` leaves: walking up the dominator tree
+    // for every vertex took O(k * m).
+    let b = bytes(&fan(50000, 50000));
+    let cfg = Cfg::build(&item(&b, 1, 0, vec![])).unwrap();
+    let t = std::time::Instant::now();
+    let dom = Dom::new(&cfg);
+    let took = t.elapsed();
+    eprintln!("fan 50000: {took:?}");
+    assert!(took.as_secs_f64() < 1.0, "{took:?}");
+    dom.verify(&cfg).unwrap();
+}
