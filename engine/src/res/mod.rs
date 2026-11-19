@@ -342,11 +342,18 @@ impl Resources {
                 if axml::is_binary_xml(&buf) {
                     // Decoded text can be much larger than the entry: it is taken from what
                     // the input may expand to as it is written.
-                    let mut refused = false;
+                    let (mut refused, mut taken) = (false, 0u64);
                     let text = axml::decode_within(&buf, &self.names, &mut |n| {
                         refused = !self.budget.take(n as u64);
+                        if !refused {
+                            taken += n as u64;
+                        }
                         !refused
                     });
+                    // A document refused or not decoded keeps none of what it took.
+                    if refused || text.is_none() {
+                        self.budget.give(taken);
+                    }
                     if refused {
                         return Err(std::io::Error::other(format!(
                             "{}: decoded XML beyond what the input may expand to",
