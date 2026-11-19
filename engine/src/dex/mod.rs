@@ -361,8 +361,11 @@ impl DexFile {
         // the last down, each scan stopping at the next start, so the data is read once.
         let data_start = |i: usize| -> Option<usize> {
             let mut o = u32_at(d, self.strings.off as usize + i * 4).ok()? as usize;
-            while d.get(o).is_some_and(|&b| b >= 0x80) {
+            // A uleb128 length: at most 5 bytes.
+            let mut k = 0;
+            while k < 4 && d.get(o).is_some_and(|&b| b >= 0x80) {
                 o += 1;
+                k += 1;
             }
             Some(o + 1)
         };

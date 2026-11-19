@@ -46,6 +46,8 @@ pub struct Ctx<'a> {
     /// Most text this class may write (its share of the run's budget); checked as it is
     /// written, so one annotation, field list or method cannot run far past it.
     pub limit: usize,
+    /// Most text of one method body; the rest of it is left out with a comment.
+    pub method_limit: usize,
 }
 
 /// Type variables in scope: name and erasure (raw Java name).
@@ -539,7 +541,7 @@ impl Ctx<'_> {
                         if let EncodedValue::String(i) = p {
                             sig.push_str(&self.dex.string(*i).unwrap_or_default());
                         }
-                        if sig.len() > MAX_METHOD_TEXT {
+                        if sig.len() > self.method_limit {
                             break;
                         }
                     }
@@ -551,7 +553,7 @@ impl Ctx<'_> {
                     for p in parts {
                         if let EncodedValue::Type(i) = p {
                             len += self.ty(*i).len() + 2;
-                            if len > self.limit.min(MAX_METHOD_TEXT) {
+                            if len > self.limit.min(self.method_limit) {
                                 break;
                             }
                             info.throws.push(self.ty(*i).to_string());
@@ -1160,7 +1162,7 @@ fn write_method(
     let events = debug.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
     // A body stopped by the class's limit, not its own, fails the class (which may be
     // written again within a larger limit) instead of being cut short.
-    let class_bound = ctx.limit.saturating_sub(out.len()) < MAX_METHOD_TEXT;
+    let class_bound = ctx.limit.saturating_sub(out.len()) < ctx.method_limit;
     let cut_by_class = |f: &Option<crate::dex::reader::ReadError>| {
         class_bound && f.is_some_and(|e| e.kind == crate::DexErrorKind::BodyTooLarge)
     };
@@ -1194,7 +1196,7 @@ fn write_method(
     let mut line: Option<u32> = None;
     // Text this body may take: checked before each instruction and debug event, as one
     // can write a long signature or name.
-    let room = MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len()));
+    let room = ctx.method_limit.min(ctx.limit.saturating_sub(out.len()));
     'insns: for item in code.insns.iter() {
         match item {
             Ok(Item::Insn(insn)) => {
@@ -1262,11 +1264,6 @@ fn write_method(
     out.push_str("    }\n");
     Ok(())
 }
-
-/// Most text of one method body; the rest is left out with a comment.
-pub(crate) const MAX_METHOD_TEXT: usize = 8 << 20;
-/// Most text of one class with its nested classes.
-pub(crate) const MAX_CLASS_TEXT: usize = 32 << 20;
 
 /// One debug event as a comment line before the instruction it applies to.
 fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>, out: &mut String) {

@@ -71,6 +71,58 @@ const MAX_RESERVE: u64 = 64 << 20;
 const BUDGET_BASE: u64 = 64 << 20;
 const BUDGET_RATIO: u64 = 64;
 
+/// Source text a unit of code may write: what written classes take, and apart from it
+/// what attempts that fail take (so classes that cannot be written do not starve the
+/// others).
+#[derive(Debug)]
+pub(crate) struct TextBudget {
+    written: Budget,
+    wasted: Budget,
+}
+
+impl TextBudget {
+    /// `base` plus 64 times the `code` bytes, for each (real dex files write about 8
+    /// times their size).
+    pub(crate) fn new(base: u64, code: u64) -> TextBudget {
+        let total = base.saturating_add(code.saturating_mul(64));
+        TextBudget {
+            written: Budget::new(total),
+            wasted: Budget::new(total),
+        }
+    }
+}
+
+/// A unit's budget within the run's: both are spent, the smaller left counts. A unit
+/// that writes far beyond its size (one dex) uses up its own budget, not its
+/// neighbours'.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Texts<'a> {
+    pub(crate) run: &'a TextBudget,
+    pub(crate) unit: &'a TextBudget,
+}
+
+impl Texts<'_> {
+    /// Text a class may still write.
+    pub(crate) fn left(&self) -> usize {
+        let n = self.run.written.left().min(self.unit.written.left());
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// Spends text written; `false` if it went beyond either budget.
+    pub(crate) fn spend(&self, n: u64) -> bool {
+        let a = self.run.written.spend(n);
+        let b = self.unit.written.spend(n);
+        a && b
+    }
+
+    /// Spends text of a failed attempt; `true` if another attempt may still be made.
+    pub(crate) fn waste(&self, n: u64) -> bool {
+        let a = self.run.wasted.spend(n);
+        let b = self.unit.wasted.spend(n);
+        a && b && self.run.wasted.left() > 0 && self.unit.wasted.left() > 0
+    }
+}
+
 /// Bytes the entries read from one input may still take. Entries that overlap in the
 /// archive, or many entries each under the per-entry limits, are refused beyond it.
 #[derive(Debug)]

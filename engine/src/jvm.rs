@@ -941,6 +941,7 @@ pub fn render(
     children: &Children,
     indent: usize,
     limit: usize,
+    method_limit: usize,
     out: &mut String,
 ) -> bool {
     let pad = "    ".repeat(indent);
@@ -1103,8 +1104,7 @@ pub fn render(
             Some(code) => {
                 out.push_str(" {\n");
                 let mut body = String::new();
-                let room =
-                    crate::codegen::fallback::MAX_METHOD_TEXT.min(limit.saturating_sub(out.len()));
+                let room = method_limit.min(limit.saturating_sub(out.len()));
                 if let Err(e) = write_code(cf, code, room, &mut body) {
                     let _ = writeln!(body, "        /* decode failed: {e:?} */");
                 }
@@ -1121,7 +1121,7 @@ pub fn render(
     }
     for n in children.get(&cf.name).map(|v| v.as_slice()).unwrap_or(&[]) {
         out.push('\n');
-        if !render(n, children, indent + 1, limit, out) {
+        if !render(n, children, indent + 1, limit, method_limit, out) {
             return false;
         }
     }
@@ -1145,8 +1145,8 @@ pub struct RenderedFile {
 /// Renders every top-level class with its nested ones; each takes its text from `budget`.
 pub(crate) fn render_all(
     classes: &[(String, Vec<u8>)],
-    budget: &crate::input::Budget,
-    wasted: &crate::input::Budget,
+    texts: crate::input::Texts,
+    limits: crate::driver::TextLimits,
 ) -> Rendered {
     use rayon::prelude::*;
     let mut failed = Vec::new();
@@ -1199,19 +1199,17 @@ pub(crate) fn render_all(
             let mut out = String::new();
             // As for dex classes: a small first attempt, then the full limit while failed
             // attempts have budget left; they do not take from the run's budget.
-            let left = usize::try_from(budget.left()).unwrap_or(usize::MAX);
-            let full = crate::codegen::fallback::MAX_CLASS_TEXT.min(left);
+            let full = limits.class.min(texts.left());
             let mut limit = full.min(256 << 10);
             loop {
                 out.clear();
-                if render(cf, &children, 0, limit, &mut out) {
-                    if !budget.spend(out.len() as u64) {
+                if render(cf, &children, 0, limit, limits.method, &mut out) {
+                    if !texts.spend(out.len() as u64) {
                         return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
                     }
                     break;
                 }
-                let had = wasted.spend(out.len() as u64);
-                if limit < full && had && wasted.left() > 0 {
+                if texts.waste(out.len() as u64) && limit < full {
                     limit = full;
                     continue;
                 }

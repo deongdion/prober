@@ -50,6 +50,29 @@ pub struct Options {
     pub simple: bool,
     /// Counters updated while running, for a progress display.
     pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
+    /// Most source text of a class and of a method body.
+    pub text_limits: TextLimits,
+}
+
+/// Most source text one class (with its nested classes) and one method body may write;
+/// `usize::MAX` for no limit. A class past its limit is reported as failed; a body past
+/// its own is cut short with a comment. Text of a run is bounded besides by the size of
+/// its code, whatever these are.
+#[derive(Debug, Clone, Copy)]
+pub struct TextLimits {
+    pub class: usize,
+    pub method: usize,
+}
+
+impl Default for TextLimits {
+    /// 64 MiB a class and 16 MiB a method body: about 7 times the largest seen in real
+    /// apps (9.1 MB, a generated API model class with its nested classes).
+    fn default() -> Self {
+        TextLimits {
+            class: 64 << 20,
+            method: 16 << 20,
+        }
+    }
 }
 
 /// True if `class` (a dotted top-level name) is selected by `pattern` (see
@@ -610,17 +633,24 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         }
         // Java class files: one file per top-level class not already defined in dex.
         let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
-        // Source text of all classes: 256 MiB plus 64 times the code read (real apps write
-        // a few times it).
-        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>()
-            + class_files.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
-        let text_budget =
-            crate::input::Budget::new((256u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
-        // Failed attempts: 64 MiB plus 64 times the code read.
-        let wasted =
-            crate::input::Budget::new((64u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
+        // Source text: of the run, 256 MiB plus 64 times the code read; of each dex, and
+        // of all class files together, 4 MiB plus 64 times its size (real dex files write
+        // at most 8.2 times their size).
+        use crate::input::{TextBudget, Texts};
+        let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
+        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>() + class_bytes;
+        let run_texts = TextBudget::new(256 << 20, code_bytes);
+        let dex_texts: Vec<TextBudget> = dexes
+            .iter()
+            .map(|d| TextBudget::new(4 << 20, d.byte_len() as u64))
+            .collect();
         if opts.sources && !class_files.is_empty() {
-            let (files, failed) = crate::jvm::render_all(&class_files, &text_budget, &wasted);
+            let unit = TextBudget::new(4 << 20, class_bytes);
+            let texts = Texts {
+                run: &run_texts,
+                unit: &unit,
+            };
+            let (files, failed) = crate::jvm::render_all(&class_files, texts, opts.text_limits);
             let taken: HashSet<String> = planned
                 .iter()
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
@@ -717,8 +747,9 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         let (zip_out, resources_ms) = join_resources(&mut report)?;
         let t2 = Instant::now();
         let prog = Program {
-            budget: &text_budget,
-            wasted: &wasted,
+            run_texts: &run_texts,
+            dex_texts: &dex_texts,
+            limits: opts.text_limits,
             dexes: &dexes,
             types: &types,
             orig_types: &orig_types,
@@ -989,13 +1020,13 @@ struct Program<'a> {
     res_names: Option<&'a crate::res::Names>,
     simple: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
-    /// What the classes' text may take in all.
-    budget: &'a crate::input::Budget,
-    /// What attempts that fail may write in all.
-    wasted: &'a crate::input::Budget,
+    /// Text of the run's classes, and of each dex's.
+    run_texts: &'a crate::input::TextBudget,
+    dex_texts: &'a [crate::input::TextBudget],
+    limits: TextLimits,
 }
 
-/// Limit of a class's first attempt (real classes past it: about one in 20000).
+/// Limit of a class's first attempt (real classes past it: one in 700 to 1100).
 const FIRST_ATTEMPT: usize = 256 << 10;
 
 impl Program<'_> {
@@ -1064,12 +1095,16 @@ impl Program<'_> {
         // Nested classes took their text from the budget as they were written; their
         // text is copied in here, indented (at most three times as long).
         let children_len: usize = children.iter().map(String::len).sum();
-        let left = usize::try_from(self.budget.left()).unwrap_or(usize::MAX);
+        let texts = crate::input::Texts {
+            run: self.run_texts,
+            unit: &self.dex_texts[di],
+        };
+        let left = texts.left();
         if left == 0 {
             return Err(Error::OutputLimit);
         }
         let nested_room = children_len.saturating_mul(3);
-        let full = fallback::MAX_CLASS_TEXT.min(left.saturating_add(nested_room));
+        let full = self.limits.class.min(left.saturating_add(nested_room));
         // A first attempt within a small limit, which nearly every class fits; a class
         // past it is written again within the full limit while failed attempts have not
         // used up their own budget. Text of failed attempts is taken from that budget,
@@ -1086,18 +1121,14 @@ impl Program<'_> {
             match written {
                 Ok(()) => {
                     stats.add(&st);
-                    if !self.budget.spend(own) {
+                    if !texts.spend(own) {
                         return Err(Error::OutputLimit);
                     }
                     return Ok(());
                 }
                 Err(e) => {
-                    let had = self.wasted.spend(own);
-                    if matches!(e, Error::OutputLimit)
-                        && limit < full
-                        && had
-                        && self.wasted.left() > 0
-                    {
+                    let again = texts.waste(own);
+                    if matches!(e, Error::OutputLimit) && limit < full && again {
                         out.truncate(start);
                         limit = full;
                         continue;
@@ -1117,6 +1148,7 @@ impl Program<'_> {
     ) -> Ctx<'c> {
         Ctx {
             limit: 0,
+            method_limit: self.limits.method,
             dex,
             types: &self.types[di],
             orig_types: &self.orig_types[di],

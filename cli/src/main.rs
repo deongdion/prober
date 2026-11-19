@@ -107,6 +107,13 @@ struct Args {
     /// Do not show the progress line (shown only when stderr is a terminal).
     #[arg(long)]
     no_progress: bool,
+    /// Most source text of one class with its nested classes (e.g. 64M, 512K; 0: no
+    /// limit). A class past it is reported as failed.
+    #[arg(long, value_name = "SIZE", default_value = "64M", value_parser = parse_size)]
+    max_class_text: usize,
+    /// Most source text of one method body (0: no limit); the rest of it is left out.
+    #[arg(long, value_name = "SIZE", default_value = "16M", value_parser = parse_size)]
+    max_method_text: usize,
     /// Print every failure and warning (default: the first 10 failures).
     #[arg(short, long)]
     verbose: bool,
@@ -204,6 +211,26 @@ fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnc
     })
 }
 
+/// A size such as `64M`, `512K`, `1G` or a number of bytes; `0` for no limit.
+fn parse_size(s: &str) -> Result<usize, String> {
+    let t = s.trim();
+    let (num, shift) = match t.char_indices().last() {
+        Some((i, c)) if c.eq_ignore_ascii_case(&'k') => (&t[..i], 10),
+        Some((i, c)) if c.eq_ignore_ascii_case(&'m') => (&t[..i], 20),
+        Some((i, c)) if c.eq_ignore_ascii_case(&'g') => (&t[..i], 30),
+        _ => (t, 0),
+    };
+    let n: usize = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a size: {s} (e.g. 64M, 512K, 0 for no limit)"))?;
+    if n == 0 {
+        return Ok(usize::MAX);
+    }
+    n.checked_mul(1usize << shift)
+        .ok_or_else(|| format!("size too large: {s}"))
+}
+
 /// Columns of the terminal stderr writes to, if it is one.
 #[cfg(windows)]
 fn terminal_width() -> Option<usize> {
@@ -278,6 +305,10 @@ fn run() -> anyhow::Result<i32> {
     let progress = (!args.quiet && !args.no_progress && std::io::stderr().is_terminal())
         .then(|| std::sync::Arc::new(engine::progress::Progress::new()));
     let opts = engine::driver::Options {
+        text_limits: engine::driver::TextLimits {
+            class: args.max_class_text,
+            method: args.max_method_text,
+        },
         progress: progress.clone(),
         output_dir: args.output_dir.clone().unwrap_or_default(),
         zip: args.zip.clone(),
@@ -347,6 +378,16 @@ fn run() -> anyhow::Result<i32> {
     let shown = if args.verbose { usize::MAX } else { 10 };
     for f in report.failures.iter().take(shown) {
         eprintln!("  failed: {} ({})", f.class, error_chain(&f.error));
+    }
+    let over = report
+        .failures
+        .iter()
+        .filter(|f| matches!(f.error, engine::Error::OutputLimit))
+        .count();
+    if over > 0 {
+        eprintln!(
+            "  note: {over} classes went past --max-class-text (or the text this input may produce); a larger value writes them"
+        );
     }
     if report.failures.len() > shown {
         eprintln!(

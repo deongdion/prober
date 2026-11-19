@@ -31,9 +31,13 @@ fn args(insn: &Insn) -> Vec<u32> {
     }
 }
 
-/// Branch, switch and handler targets of the method.
-fn targets(code: &CodeItem) -> BTreeSet<u32> {
+/// Branch, switch and handler targets of the method; `None` if its switches name far
+/// more targets than it has code (one large payload shared by many switches).
+fn targets(code: &CodeItem) -> Option<BTreeSet<u32>> {
+    let units = code.insns.len_units() as u64;
+    let mut work_left = units.saturating_mul(4).saturating_add(1 << 16);
     let mut t = BTreeSet::new();
+    let within = |x: i64| (0..units as i64).contains(&x).then_some(x as u32);
     for item in code.insns.iter() {
         let Ok(Item::Insn(i)) = item else { continue };
         match i.opcode {
@@ -43,11 +47,14 @@ fn targets(code: &CodeItem) -> BTreeSet<u32> {
             0x2b | 0x2c => {
                 let at = i.target_offset();
                 match code.insns.payload(at) {
-                    Ok(Payload::PackedSwitch { targets, .. }) => {
-                        t.extend(targets.iter().map(|d| (i.offset as i64 + *d as i64) as u32));
-                    }
-                    Ok(Payload::SparseSwitch { targets, .. }) => {
-                        t.extend(targets.iter().map(|d| (i.offset as i64 + *d as i64) as u32));
+                    Ok(Payload::PackedSwitch { targets, .. })
+                    | Ok(Payload::SparseSwitch { targets, .. }) => {
+                        work_left = work_left.checked_sub(targets.len() as u64)?;
+                        t.extend(
+                            targets
+                                .iter()
+                                .filter_map(|d| within(i.offset as i64 + *d as i64)),
+                        );
                     }
                     _ => {}
                 }
@@ -60,7 +67,7 @@ fn targets(code: &CodeItem) -> BTreeSet<u32> {
             t.insert(h.addr);
         }
     }
-    t
+    Some(t)
 }
 
 const BINOPS: [&str; 11] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"];
@@ -113,7 +120,15 @@ pub fn write_body(
     events: &[(u32, Event)],
     out: &mut String,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
-    let targets = targets(code);
+    let Some(targets) = targets(code) else {
+        return (
+            0,
+            Some(crate::dex::reader::ReadError {
+                offset: code.insns.file_offset,
+                kind: crate::DexErrorKind::BodyTooLarge,
+            }),
+        );
+    };
     let mut lines: Vec<Line> = Vec::new();
     let mut count = 0u64;
     let mut failed = None;
@@ -144,7 +159,7 @@ pub fn write_body(
     }
     // Text this body may take; checked before each instruction and while its comments
     // (handlers, try ranges, debug events) are written.
-    let room = super::MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len()));
+    let room = ctx.method_limit.min(ctx.limit.saturating_sub(out.len()));
     let (mut counted, mut text_len) = (0usize, 0usize);
     for (k, item) in items.iter().enumerate() {
         text_len += lines[counted..].iter().map(|l| l.text.len()).sum::<usize>();
