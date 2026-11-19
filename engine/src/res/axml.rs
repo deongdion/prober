@@ -91,8 +91,10 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                     o += c.size;
                     continue;
                 }
-                let reserved =
-                    prefix.eq_ignore_ascii_case("xml") || prefix.eq_ignore_ascii_case("xmlns");
+                // `xml`, `xmlns` are reserved; `android` is kept for the Android namespace.
+                let reserved = prefix.eq_ignore_ascii_case("xml")
+                    || prefix.eq_ignore_ascii_case("xmlns")
+                    || prefix == "android";
                 let mut prefix = if uri == ANDROID_NS {
                     "android".to_string()
                 } else if prefix.is_empty()
@@ -346,7 +348,7 @@ pub fn escape_attr(s: &str) -> String {
             '\n' => o.push_str("&#10;"),
             '\t' => o.push_str("&#9;"),
             '\r' => o.push_str("&#13;"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || matches!(c, '\u{fffe}' | '\u{ffff}') => {
                 let _ = write!(o, "\\u{:04x}", c as u32);
             }
             c => o.push(c),
@@ -363,7 +365,9 @@ pub fn escape_text(s: &str) -> String {
             '&' => o.push_str("&amp;"),
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
-            c if (c as u32) < 0x20 && !matches!(c, '\n' | '\t' | '\r') => {
+            c if ((c as u32) < 0x20 && !matches!(c, '\n' | '\t' | '\r'))
+                || matches!(c, '\u{fffe}' | '\u{ffff}') =>
+            {
                 let _ = write!(o, "\\u{:04x}", c as u32);
             }
             c => o.push(c),

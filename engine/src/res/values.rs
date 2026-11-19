@@ -196,6 +196,9 @@ fn entry_xml(
                 } else {
                     o.push_str(">\n");
                     for (key, value) in items {
+                        if o.len() > MAX_VALUES_TEXT {
+                            break;
+                        }
                         let key_name = names
                             .name(*key)
                             .map(|n| n.replacen("attr/", "", 1))
@@ -231,6 +234,9 @@ fn entry_xml(
             "plurals" => {
                 let _ = writeln!(o, "    <plurals name=\"{name}\">");
                 for (key, value) in items {
+                    if o.len() > MAX_VALUES_TEXT {
+                        break;
+                    }
                     let q = key
                         .checked_sub(0x0100_0004)
                         .and_then(|i| ATTR_QUANTITIES.get(i as usize))
@@ -280,6 +286,9 @@ fn entry_xml(
                 // Other bags (rare): keep every key and value.
                 let _ = writeln!(o, "    <item type=\"{ty_attr}\" name=\"{name}\">");
                 for (key, value) in items {
+                    if o.len() > MAX_VALUES_TEXT {
+                        break;
+                    }
                     let key_name = names.name(*key).unwrap_or_else(|| format!("0x{key:08x}"));
                     let text = if value.ty == 0x03 {
                         cache
@@ -436,7 +445,13 @@ fn styled(t: &Table, idx: u32) -> String {
     // Open spans, innermost last: (end, index into `list`).
     let mut stack: Vec<(u32, usize)> = Vec::new();
     let mut next = 0;
+    // Crossing spans are closed and opened again at each bound, which grows with their
+    // number squared: beyond this the string is written without its styles.
+    let most_out = units.len().saturating_mul(16).saturating_add(64 << 10);
     for b in bounds {
+        if o.len() > most_out {
+            return android_escape(&text);
+        }
         let bu = (b as usize).min(units.len());
         if bu > start {
             let piece = String::from_utf16_lossy(&units[start..bu]);
@@ -512,7 +527,7 @@ fn escape_chars(s: &str, at_start: bool) -> String {
                 o.push('\\');
                 o.push(ch);
             }
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || matches!(c, '\u{fffe}' | '\u{ffff}') => {
                 let _ = write!(o, "\\u{:04x}", c as u32);
             }
             c => o.push(c),

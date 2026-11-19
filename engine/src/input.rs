@@ -61,10 +61,40 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
 /// Largest archive entry read into memory.
 const MAX_ENTRY: u64 = 1 << 30;
 /// Entries larger than this must not expand more than [`MAX_RATIO`] times (zip bombs).
-const RATIO_FROM: u64 = 4 << 20;
+const RATIO_FROM: u64 = 64 << 20;
 const MAX_RATIO: u64 = 200;
 /// Memory reserved up front for an entry; the header's size is not trusted beyond this.
 const MAX_RESERVE: u64 = 64 << 20;
+
+/// What the entries of one input may expand to in total: [`BUDGET_BASE`] bytes plus
+/// [`BUDGET_RATIO`] times the input's size.
+const BUDGET_BASE: u64 = 256 << 20;
+const BUDGET_RATIO: u64 = 64;
+
+/// Bytes the entries read from one input may still take. Entries that overlap in the
+/// archive, or many entries each under the per-entry limits, are refused beyond it.
+#[derive(Debug)]
+pub(crate) struct Budget(std::sync::atomic::AtomicU64);
+
+impl Budget {
+    pub(crate) fn for_input(len: u64) -> Budget {
+        Budget(std::sync::atomic::AtomicU64::new(
+            BUDGET_BASE.saturating_add(len.saturating_mul(BUDGET_RATIO)),
+        ))
+    }
+
+    fn left(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes `n` bytes; `false` (taking nothing) if fewer are left.
+    fn take(&self, n: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(n))
+            .is_ok()
+    }
+}
 
 /// Reads a whole archive entry after `prefix` (bytes already read from it). Entries over
 /// [`MAX_ENTRY`], or compressed entries that expand more than [`MAX_RATIO`] times beyond
@@ -73,13 +103,15 @@ pub(crate) fn read_entry<R: Read>(
     entry: &mut zip::read::ZipFile<'_, R>,
     path: &Path,
     prefix: &[u8],
+    budget: &Budget,
 ) -> Result<Vec<u8>> {
     let compressed = entry.compressed_size();
     let limit = if entry.compression() == zip::CompressionMethod::Stored {
         MAX_ENTRY
     } else {
         MAX_ENTRY.min(RATIO_FROM.max(compressed.saturating_mul(MAX_RATIO)))
-    };
+    }
+    .min(budget.left());
     let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
     let too_large = |size: u64| Error::EntryTooLarge {
         path: path.to_path_buf(),
@@ -96,7 +128,7 @@ pub(crate) fn read_entry<R: Read>(
         .take(limit + 1 - prefix.len() as u64)
         .read_to_end(&mut buf)
         .map_err(io(path))?;
-    if buf.len() as u64 > limit {
+    if buf.len() as u64 > limit || !budget.take(buf.len() as u64) {
         return Err(too_large(buf.len() as u64));
     }
     Ok(buf)
@@ -255,6 +287,7 @@ fn slot(name: &str) -> Slot {
 
 struct Scan<'p> {
     path: &'p Path,
+    budget: std::sync::Arc<Budget>,
     dexes: Vec<DexFile>,
     classes: Vec<(String, Vec<u8>)>,
     warnings: Vec<Warning>,
@@ -327,10 +360,11 @@ impl Scan<'_> {
             });
         }
 
+        let budget = self.budget.clone();
         let read = |index: usize| -> Result<Vec<u8>> {
             let mut archive = archive.clone();
             let mut entry = archive.by_index(index).map_err(zip_err)?;
-            read_entry(&mut entry, path, &[])
+            read_entry(&mut entry, path, &[], &budget)
         };
         let results: Vec<Vec<Result<DexFile>>> = standard
             .par_iter()
@@ -369,7 +403,11 @@ impl Scan<'_> {
                 if !(dex || zip) {
                     return (index, name, None);
                 }
-                (index, name, Some(read_entry(&mut entry, path, &magic[..n])))
+                (
+                    index,
+                    name,
+                    Some(read_entry(&mut entry, path, &magic[..n], &budget)),
+                )
             })
             .collect();
         let mut extra: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -461,6 +499,7 @@ fn load_one(path: &Path) -> Result<Loaded> {
     };
     let mut scan = Scan {
         path,
+        budget: std::sync::Arc::new(Budget::for_input(map.len() as u64)),
         dexes: Vec::new(),
         classes: Vec::new(),
         warnings: Vec::new(),

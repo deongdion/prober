@@ -465,11 +465,19 @@ impl DexFile {
         }
         let o = self.protos.off as usize + idx as usize * 12;
         let r = (|| -> ReadResult<ProtoId> {
-            Ok(ProtoId {
+            let p = ProtoId {
                 shorty: u32_at(&self.data, o)?,
                 return_type: u32_at(&self.data, o + 4)?,
                 parameters_off: u32_at(&self.data, o + 8)?,
-            })
+            };
+            // Parameters take one register or more each, of at most 65535.
+            if p.parameters_off != 0 && u32_at(&self.data, p.parameters_off as usize)? > 0xffff {
+                return Err(ReadError {
+                    offset: p.parameters_off as usize,
+                    kind: DexErrorKind::TooManyParameters,
+                });
+            }
+            Ok(p)
         })();
         r.map_err(|e| self.error(e))
     }
@@ -522,7 +530,21 @@ impl DexFile {
                 });
             }
             (0..size)
-                .map(|i| Ok(u16_at(&self.data, off as usize + 4 + i as usize * 2)? as u32))
+                .map(|i| {
+                    let at = off as usize + 4 + i as usize * 2;
+                    let t = u16_at(&self.data, at)? as u32;
+                    // Each entry is a type id: a list read from unrelated data is refused.
+                    if t >= self.types.size {
+                        return Err(ReadError {
+                            offset: at,
+                            kind: DexErrorKind::IndexOutOfRange {
+                                section: Section::TypeIds,
+                                index: t,
+                            },
+                        });
+                    }
+                    Ok(t)
+                })
                 .collect()
         })();
         r.map_err(|e| self.error(e))

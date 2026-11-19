@@ -66,6 +66,8 @@ pub struct Resources {
     values: Vec<values::ValuesFile>,
     files: Vec<(String, Source)>,
     pub warnings: Vec<ResWarning>,
+    /// What entries of the input may still expand to.
+    budget: crate::input::Budget,
 }
 
 fn zip_err(path: &Path) -> impl Fn(zip::result::ZipError) -> Error + '_ {
@@ -169,6 +171,7 @@ impl Resources {
         let mut bytes = Bytes::Map(map);
         let mut apk = None;
         let mut warnings = Vec::new();
+        let budget = crate::input::Budget::for_input(bytes.get().len() as u64);
         {
             let archive =
                 zip::ZipArchive::new(std::io::Cursor::new(bytes.get())).map_err(zip_err(path))?;
@@ -184,7 +187,7 @@ impl Resources {
                             .by_name("manifest.json")
                             .ok()
                             .and_then(|mut e| {
-                                crate::input::read_entry(&mut e, path, &[])
+                                crate::input::read_entry(&mut e, path, &[], &budget)
                                     .ok()
                                     .and_then(|j| crate::input::bundle_package(&j))
                             });
@@ -201,7 +204,7 @@ impl Resources {
                     };
                     let mut archive = archive.clone();
                     let mut e = archive.by_name(&base).map_err(zip_err(path))?;
-                    let v = crate::input::read_entry(&mut e, path, &[])?;
+                    let v = crate::input::read_entry(&mut e, path, &[], &budget)?;
                     drop(e);
                     apk = Some(base);
                     bytes = Bytes::Owned(v);
@@ -224,7 +227,7 @@ impl Resources {
             let buf = a
                 .by_index(i)
                 .ok()
-                .and_then(|mut e| crate::input::read_entry(&mut e, path, &[]).ok())
+                .and_then(|mut e| crate::input::read_entry(&mut e, path, &[], &budget).ok())
                 .unwrap_or_default();
             match table::Table::parse(&buf) {
                 Some(t) => {
@@ -294,6 +297,7 @@ impl Resources {
             files.push((paths.claim(p), Source::Entry(i)));
         }
         Ok(Some(Resources {
+            budget,
             bytes,
             input: path.to_path_buf(),
             apk,
@@ -333,8 +337,8 @@ impl Resources {
                     Some(apk) => self.input.join(apk),
                     None => self.input.clone(),
                 };
-                let buf =
-                    crate::input::read_entry(&mut e, &input, &[]).map_err(std::io::Error::other)?;
+                let buf = crate::input::read_entry(&mut e, &input, &[], &self.budget)
+                    .map_err(std::io::Error::other)?;
                 if axml::is_binary_xml(&buf)
                     && let Some(text) = axml::decode(&buf, &self.names)
                 {

@@ -55,6 +55,8 @@ pub enum DexErrorKind {
     },
     BadPayload,
     BadEncodedValue,
+    /// A method prototype with more parameters than a method has registers (65535).
+    TooManyParameters,
 }
 
 /// Dex id sections, used in error data.
