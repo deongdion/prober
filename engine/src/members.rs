@@ -24,7 +24,8 @@ struct Member {
     params_len: usize,
     flags: u32,
     /// For a bridge method: the descriptor of the method of the same name it calls in its
-    /// class (the method it stands for).
+    /// class (the method it stands for); empty if it passes its parameters to another
+    /// method, `None` if it calls none (its body was inlined).
     bridge: Option<Box<str>>,
 }
 
@@ -215,7 +216,8 @@ fn bridge_target(
         {
             return method_sig(dex, types, insn.index).map(|(_, sig, _)| sig.into());
         }
-        return None;
+        // Another method: the bridge stands for none of its class.
+        return Some("".into());
     }
     None
 }
@@ -487,27 +489,28 @@ impl MemberNames {
                     .bridge_desc
                     .contains(&(g, Box::<str>::from(&*m.sig)))
             });
-            (synthetic, bridge_desc)
+            let implements = self.groups.overrides.contains(&key(raw, &m.name, &m.sig));
+            (synthetic, bridge_desc, !implements)
         };
         let mut order: Vec<usize> = (0..c.methods.len()).collect();
         order.sort_by_key(|&i| rank(i));
         for &i in &order {
             let m = &c.methods[i];
-            // A synthetic method never takes a name from a non-synthetic method of its
-            // class with the same Java key; it is renamed instead.
-            let shadowed = m.flags & F::SYNTHETIC != 0
-                && c.methods.iter().any(|x| {
-                    x.flags & F::SYNTHETIC == 0
-                        && x.name == m.name
-                        && x.sig.get(..x.params_len) == m.sig.get(..m.params_len)
-                });
-            if shadowed {
-                continue;
-            }
             if let Some(g) = group[i]
                 && let Some(a) = self.groups.name[g].clone()
             {
                 let jkey = format!("{a}{}", &m.sig[..m.params_len]);
+                // A synthetic method never takes the Java key of a non-synthetic method of
+                // its class; it is renamed instead.
+                let shadowed = m.flags & F::SYNTHETIC != 0
+                    && c.methods.iter().any(|x| {
+                        x.flags & F::SYNTHETIC == 0
+                            && *x.name == *a
+                            && x.sig.get(..x.params_len) == m.sig.get(..m.params_len)
+                    });
+                if shadowed {
+                    continue;
+                }
                 if seen.insert(jkey) {
                     if a == *m.name {
                         keep[i] = true;
@@ -674,6 +677,9 @@ struct Groups {
     /// descriptors of bridges, which yield the group's name to other descriptors.
     bridge_keys: Vec<String>,
     bridge_desc: HashSet<(usize, Box<str>)>,
+    /// Methods (key) with the descriptor of a method an app supertype declares: they
+    /// implement it, and take their group's name before other methods of their class.
+    overrides: HashSet<String>,
 }
 
 impl Groups {
@@ -773,7 +779,15 @@ impl Groups {
                 for x in oc.methods.iter().filter(|m| overridable(m)) {
                     let id = g.id(key(owner, &x.name, &x.sig));
                     match visible.get(&(&*x.name, &*x.sig)) {
-                        Some(&first) => g.union(first, id),
+                        Some(&first) => {
+                            if owner != raw
+                                && x.flags & F::BRIDGE == 0
+                                && c.methods.iter().any(|y| y.name == x.name && y.sig == x.sig)
+                            {
+                                g.overrides.insert(key(raw, &x.name, &x.sig));
+                            }
+                            g.union(first, id)
+                        }
                         None => {
                             visible.insert((&x.name, &x.sig), id);
                         }
@@ -806,7 +820,18 @@ impl Groups {
                 {
                     let me = g.id(key(raw, &m.name, &m.sig));
                     g.union(me, target);
-                    g.bridge_keys.push(key(raw, &m.name, &m.sig));
+                    // The bridge's descriptor yields the group's name, unless a supertype
+                    // declares it as a real method: then the bridge implements that.
+                    let implements = app.iter().any(|o| {
+                        classes.get(o).is_some_and(|oc| {
+                            oc.methods.iter().any(|x| {
+                                x.flags & F::BRIDGE == 0 && x.name == m.name && x.sig == m.sig
+                            })
+                        })
+                    });
+                    if !implements {
+                        g.bridge_keys.push(key(raw, &m.name, &m.sig));
+                    }
                 }
             }
             // A visible method that a platform supertype of this class declares overrides
