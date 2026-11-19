@@ -88,7 +88,7 @@ impl Budget {
         ))
     }
 
-    fn left(&self) -> u64 {
+    pub(crate) fn left(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -100,8 +100,18 @@ impl Budget {
             .is_ok()
     }
 
+    /// Spends `n` bytes of work already done: all that is left if fewer; `false` then.
+    pub(crate) fn spend(&self, n: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = self
+            .0
+            .fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(n)))
+            .unwrap_or(0);
+        before >= n
+    }
+
     /// Gives back `n` bytes taken for memory that was freed.
-    fn give(&self, n: u64) {
+    pub(crate) fn give(&self, n: u64) {
         self.0.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -610,8 +610,14 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         }
         // Java class files: one file per top-level class not already defined in dex.
         let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
+        // Source text of all classes: 256 MiB plus 64 times the code read (real apps write
+        // a few times it).
+        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>()
+            + class_files.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        let text_budget =
+            crate::input::Budget::new((256u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
         if opts.sources && !class_files.is_empty() {
-            let (files, failed) = crate::jvm::render_all(&class_files);
+            let (files, failed) = crate::jvm::render_all(&class_files, &text_budget);
             let taken: HashSet<String> = planned
                 .iter()
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
@@ -680,12 +686,14 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             for (entry, kind) in failed {
                 report.failures.push(ClassFailure {
                     class: entry,
-                    error: Error::InvalidClassFile { kind },
+                    error: match kind {
+                        crate::jvm::ClassErrorKind::OutputLimit => Error::OutputLimit,
+                        kind => Error::InvalidClassFile { kind },
+                    },
                 });
             }
             report.stats.classes += jvm_files.len() as u64;
         }
-        let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
         drop(class_files);
         drop(planned_raw);
         let root = opts.output_dir.join("sources");
@@ -705,10 +713,6 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
 
         let (zip_out, resources_ms) = join_resources(&mut report)?;
         let t2 = Instant::now();
-        // Source text: 256 MiB plus 64 times the code read (real apps write a few times it).
-        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>() + class_bytes;
-        let text_budget =
-            crate::input::Budget::new((256u64 << 20).saturating_add(code_bytes.saturating_mul(64)));
         let prog = Program {
             budget: &text_budget,
             dexes: &dexes,
@@ -1048,7 +1052,13 @@ impl Program<'_> {
                 .and_then(|d| odex.string(d.source_file).ok());
             Some((odex.name(), sf.map(|s| s.into_owned())))
         });
+        // Nested classes took their text from the budget as they were written; their
+        // text is copied in here, indented (at most three times as long).
+        let children_len: usize = children.iter().map(String::len).sum();
+        let left = usize::try_from(self.budget.left()).unwrap_or(usize::MAX);
         let ctx = Ctx {
+            limit: fallback::MAX_CLASS_TEXT
+                .min(left.saturating_add(children_len.saturating_mul(3))),
             dex,
             types: &self.types[di],
             orig_types: &self.orig_types[di],
@@ -1062,9 +1072,14 @@ impl Program<'_> {
             simple: self.simple,
             mapping: self.mapping,
         };
-        fallback::write_class(&ctx, &def, nested, &children, out, stats)?;
-        // A top-level class carries its nested ones: its text counts once.
-        if !nested && !self.budget.take(out.len() as u64) {
+        let written = fallback::write_class(&ctx, &def, nested, &children, out, stats);
+        // Its own text, written or not (a class failing at its limit still did the work);
+        // that of nested classes was spent when they were written.
+        let within = self
+            .budget
+            .spend(out.len().saturating_sub(children_len) as u64);
+        written?;
+        if !within {
             return Err(Error::OutputLimit);
         }
         Ok(())

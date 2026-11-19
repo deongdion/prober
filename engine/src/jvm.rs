@@ -10,6 +10,8 @@ pub enum ClassErrorKind {
     BadMagic,
     Truncated,
     BadConstant,
+    /// The class's text grows beyond its limit.
+    OutputLimit,
 }
 
 #[derive(Debug, Clone)]
@@ -718,7 +720,8 @@ const NEWARRAY: [&str; 12] = [
     "?", "?", "?", "?", "boolean", "char", "float", "double", "byte", "short", "int", "long",
 ];
 
-fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
+/// Writes the code of a method; past `room` bytes of text the rest is left out.
+fn write_code(cf: &ClassFile, code: &[u8], room: usize, out: &mut String) -> Res<()> {
     let mut r = R { d: code, p: 0 };
     let max_stack = r.u2()?;
     let max_locals = r.u2()?;
@@ -766,6 +769,10 @@ fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
 
     let mut b = R { d: bc, p: 0 };
     while b.p < bc.len() {
+        if out.len() > room {
+            let _ = writeln!(out, "        /* code text beyond its limit */");
+            return Ok(());
+        }
         let pc = b.p as u32;
         if let Some(line) = lines.get(&pc) {
             let _ = writeln!(out, "        // line {line}");
@@ -889,6 +896,10 @@ fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
         out.push('\n');
     }
     for (s, e, h, t) in handlers {
+        if out.len() > room {
+            let _ = writeln!(out, "        /* code text beyond its limit */");
+            return Ok(());
+        }
         let ty = if t == 0 {
             "*".to_string()
         } else {
@@ -902,8 +913,15 @@ fn write_code(cf: &ClassFile, code: &[u8], out: &mut String) -> Res<()> {
 /// Member classes by outer class internal name.
 pub type Children<'c, 'a> = HashMap<String, Vec<&'c ClassFile<'a>>>;
 
-/// Renders class `cf` with its member classes nested inside it, as Java-like text.
-pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut String) {
+/// Renders class `cf` with its member classes nested inside it, as Java-like text;
+/// `false` once the text grows past `limit`.
+pub fn render(
+    cf: &ClassFile,
+    children: &Children,
+    indent: usize,
+    limit: usize,
+    out: &mut String,
+) -> bool {
     let pad = "    ".repeat(indent);
     let flags = if indent > 0 {
         cf.inner_flags().unwrap_or(cf.access)
@@ -985,6 +1003,9 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
             );
         }
         out.push_str(";\n");
+        if out.len() > limit {
+            return false;
+        }
     }
     for m in &cf.methods {
         out.push('\n');
@@ -1048,7 +1069,9 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
             Some(code) => {
                 out.push_str(" {\n");
                 let mut body = String::new();
-                if let Err(e) = write_code(cf, code, &mut body) {
+                let room =
+                    crate::codegen::fallback::MAX_METHOD_TEXT.min(limit.saturating_sub(out.len()));
+                if let Err(e) = write_code(cf, code, room, &mut body) {
                     let _ = writeln!(body, "        /* decode failed: {e:?} */");
                 }
                 for line in body.lines() {
@@ -1058,12 +1081,18 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
             }
             None => out.push_str(";\n"),
         }
+        if out.len() > limit {
+            return false;
+        }
     }
     for n in children.get(&cf.name).map(|v| v.as_slice()).unwrap_or(&[]) {
         out.push('\n');
-        render(n, children, indent + 1, out);
+        if !render(n, children, indent + 1, limit, out) {
+            return false;
+        }
     }
     let _ = writeln!(out, "{pad}}}");
+    out.len() <= limit
 }
 
 /// One output file per top-level class, and the classes that fail to parse (entry name,
@@ -1079,7 +1108,8 @@ pub struct RenderedFile {
     pub text: String,
 }
 
-pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
+/// Renders every top-level class with its nested ones; each takes its text from `budget`.
+pub(crate) fn render_all(classes: &[(String, Vec<u8>)], budget: &crate::input::Budget) -> Rendered {
     use rayon::prelude::*;
     let mut failed = Vec::new();
     let mut parsed: Vec<ClassFile> = Vec::new();
@@ -1125,11 +1155,16 @@ pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
             _ => tops.push(cf),
         }
     }
-    let files = tops
+    let rendered: Vec<Result<RenderedFile, (String, ClassErrorKind)>> = tops
         .par_iter()
         .map(|cf| {
             let mut out = String::new();
-            render(cf, &children, 0, &mut out);
+            let left = usize::try_from(budget.left()).unwrap_or(usize::MAX);
+            let limit = crate::codegen::fallback::MAX_CLASS_TEXT.min(left);
+            let fits = render(cf, &children, 0, limit, &mut out);
+            if !budget.spend(out.len() as u64) || !fits {
+                return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
+            }
             let mut nested = Vec::new();
             let mut stack = vec![cf.name.as_str()];
             while let Some(n) = stack.pop() {
@@ -1138,13 +1173,20 @@ pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
                     stack.push(&c.name);
                 }
             }
-            RenderedFile {
+            Ok(RenderedFile {
                 name: java_name(&cf.name),
                 nested,
                 text: out,
-            }
+            })
         })
         .collect();
+    let mut files = Vec::new();
+    for r in rendered {
+        match r {
+            Ok(f) => files.push(f),
+            Err(e) => failed.push(e),
+        }
+    }
     (files, failed)
 }
 

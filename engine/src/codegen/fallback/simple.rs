@@ -128,7 +128,7 @@ pub fn write_body(
     for (k, item) in items.iter().enumerate() {
         text_len += lines[counted..].iter().map(|l| l.text.len()).sum::<usize>();
         counted = lines.len();
-        if text_len > super::MAX_METHOD_TEXT {
+        if text_len >= super::MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len())) {
             failed = Some(crate::dex::reader::ReadError {
                 offset: code.insns.file_offset,
                 kind: crate::DexErrorKind::BodyTooLarge,
@@ -417,11 +417,7 @@ pub fn write_body(
                     insn.opcode - 0x6e
                 };
                 let regs = args(&insn);
-                let (name, owner, params) = method_parts(ctx, insn.index);
-                let wide: Vec<bool> = params
-                    .iter()
-                    .map(|p| matches!(p.as_str(), "long" | "double"))
-                    .collect();
+                let (name, owner, wide) = method_parts(ctx, insn.index);
                 // Receiver, then one or two registers per parameter.
                 let mut it = regs.iter();
                 let recv = if kind == 3 { None } else { it.next().copied() };
@@ -577,7 +573,8 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 }
 
 /// Output name, (raw owner, display owner) and parameter display types of a method ref.
-fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<String>) {
+/// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
+fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
     let Ok(m) = ctx.dex.method(idx) else {
         return (
             format!("method@{idx}"),
@@ -596,7 +593,11 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<String>) 
         .dex
         .proto(m.proto)
         .and_then(|p| ctx.dex.type_list(p.parameters_off))
-        .map(|l| l.iter().map(|t| ctx.raw_ty(*t).to_string()).collect())
+        .map(|l| {
+            l.iter()
+                .map(|t| matches!(ctx.raw_ty(*t), "long" | "double"))
+                .collect()
+        })
         .unwrap_or_default();
     (
         name,

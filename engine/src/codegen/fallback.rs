@@ -43,6 +43,9 @@ pub struct Ctx<'a> {
     pub simple: bool,
     /// Original source files and line numbers from a mapping file.
     pub mapping: Option<&'a crate::mapping::Mapping>,
+    /// Most text this class may write (its share of the run's budget); checked as it is
+    /// written, so one annotation, field list or method cannot run far past it.
+    pub limit: usize,
 }
 
 /// Type variables in scope: name and erasure (raw Java name).
@@ -310,6 +313,10 @@ impl Ctx<'_> {
             EncodedValue::Array(items) => {
                 out.push('{');
                 for (k, it) in items.iter().enumerate() {
+                    if out.len() > self.limit {
+                        out.push_str(" /* ... */");
+                        break;
+                    }
                     if k > 0 {
                         out.push_str(", ");
                     }
@@ -468,6 +475,10 @@ impl Ctx<'_> {
         let single_value =
             a.elements.len() == 1 && self.dex.string(a.elements[0].0).is_ok_and(|n| n == "value");
         for (k, (name, v)) in a.elements.iter().enumerate() {
+            if out.len() > self.limit {
+                out.push_str(" /* ... */");
+                break;
+            }
             if k > 0 {
                 out.push_str(", ");
             }
@@ -490,6 +501,10 @@ impl Ctx<'_> {
     ) -> SystemInfo {
         let mut info = SystemInfo::default();
         for a in anns {
+            // The caller fails the class once past its limit.
+            if out.len() > self.limit {
+                break;
+            }
             let ty = self.ty(a.type_);
             if a.visibility == VISIBILITY_SYSTEM && ty == INNER_CLASS {
                 for (name, v) in &a.elements {
@@ -523,6 +538,9 @@ impl Ctx<'_> {
                     for p in parts {
                         if let EncodedValue::String(i) = p {
                             sig.push_str(&self.dex.string(*i).unwrap_or_default());
+                        }
+                        if sig.len() > MAX_METHOD_TEXT {
+                            break;
                         }
                     }
                 }
@@ -797,6 +815,9 @@ pub fn write_class(
         }
         out.push_str(";\n");
         stats.fields += 1;
+        if out.len() > ctx.limit {
+            return Err(crate::Error::OutputLimit);
+        }
     }
 
     for cls in inner {
@@ -807,6 +828,9 @@ pub fn write_class(
                 out.push_str(line);
             }
             out.push('\n');
+        }
+        if out.len() > ctx.limit {
+            return Err(crate::Error::OutputLimit);
         }
     }
 
@@ -821,7 +845,7 @@ pub fn write_class(
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         out.push('\n');
         write_method(ctx, m, &class, &annotations, out, stats)?;
-        if out.len() > MAX_CLASS_TEXT {
+        if out.len() > ctx.limit {
             return Err(crate::Error::OutputLimit);
         }
     }
@@ -1158,15 +1182,16 @@ fn write_method(
                     next_event += 1;
                     debug_event(ctx, ev, &mut line, &mut body);
                 }
-                write_insn(ctx, &code.insns, &insn, &mut body);
-                count += 1;
-                if body.len() > MAX_METHOD_TEXT {
+                // Checked before writing: one instruction can write a long signature.
+                if body.len() >= MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len())) {
                     failed = Some(crate::dex::reader::ReadError {
                         offset: code.insns.file_offset + insn.offset as usize * 2,
                         kind: crate::DexErrorKind::BodyTooLarge,
                     });
                     break;
                 }
+                write_insn(ctx, &code.insns, &insn, &mut body);
+                count += 1;
             }
             Ok(Item::Payload(at, units)) => {
                 let _ = writeln!(body, "        {at:04x}: /* payload, {units} code units */");
@@ -1205,7 +1230,7 @@ fn write_method(
 /// Most text of one method body; the rest is left out with a comment.
 pub(crate) const MAX_METHOD_TEXT: usize = 8 << 20;
 /// Most text of one class with its nested classes.
-const MAX_CLASS_TEXT: usize = 32 << 20;
+pub(crate) const MAX_CLASS_TEXT: usize = 32 << 20;
 
 /// One debug event as a comment line before the instruction it applies to.
 fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>, out: &mut String) {
