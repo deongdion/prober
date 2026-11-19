@@ -319,6 +319,9 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             Ok((out, ms))
         };
         if !opts.sources {
+            if let Some(p) = &opts.progress {
+                p.set_stage(crate::progress::Stage::Write);
+            }
             let (zip_out, resources_ms) = join_resources(&mut report)?;
             if let Some(out) = zip_out {
                 out.finish()?;
@@ -851,7 +854,9 @@ fn emit_zip(
                     buf.clear();
                     let mut stats = Stats::default();
                     let mut failures = Vec::new();
-                    match prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures) {
+                    let r = prog.render(p.dex, p.def, false, buf, &mut stats, &mut failures);
+                    crate::progress::tick(progress);
+                    match r {
                         Ok(()) => {
                             let mut name = String::from("sources/");
                             for (k, s) in p.rel_path.iter().enumerate() {
@@ -878,7 +883,6 @@ fn emit_zip(
             )
             .collect();
         for (e, s, f) in done {
-            crate::progress::tick(progress);
             if let Some(e) = e {
                 out.add(&e)?;
             }
@@ -928,15 +932,14 @@ fn write_resources_zip(
                 .map(|&i| {
                     let name = format!("resources/{}", res.path(i));
                     let level = if precompressed(&name) { 0 } else { level };
-                    (
-                        i,
-                        res.render(i, &archive)
-                            .map(|data| crate::zipout::entry(name, &data, level)),
-                    )
+                    let e = res
+                        .render(i, &archive)
+                        .map(|data| crate::zipout::entry(name, &data, level));
+                    crate::progress::tick(progress);
+                    (i, e)
                 })
                 .collect();
             for (i, e) in done {
-                crate::progress::tick(progress);
                 match e {
                     Ok(e) => {
                         out.add(&e)?;

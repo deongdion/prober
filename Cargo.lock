@@ -152,9 +152,11 @@ dependencies = [
  "anyhow",
  "clap",
  "engine",
+ "libc",
  "libmimalloc-sys",
  "mimalloc",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

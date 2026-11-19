@@ -12,6 +12,13 @@ serde_json.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"], optional = true }
 
+# Terminal width for the progress line (both already in the build through other crates).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # Both are C libraries; without them the build is pure Rust (system allocator, zlib-rs).
 default = ["fast-alloc", "libdeflate"]

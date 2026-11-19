@@ -153,15 +153,30 @@ fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnc
                     let _ = err.flush();
                     return;
                 }
-                let line = match p.stage() {
+                let (done, total) = p.counts();
+                let mut line = match p.stage() {
                     engine::progress::Stage::Load => "loading...".to_string(),
+                    // Resources are written while classes are planned.
+                    engine::progress::Stage::Plan if total > 0 => {
+                        format!("planning classes; {done} of {total} files written")
+                    }
                     engine::progress::Stage::Plan => "planning classes...".to_string(),
                     engine::progress::Stage::Write => {
-                        let (done, total) = p.counts();
                         let pct = (done * 100).checked_div(total).unwrap_or(0);
                         format!("writing {done} of {total} files ({pct}%)")
                     }
                 };
+                // A line as wide as the terminal wraps, and `` then redraws only its
+                // last row: keep it one column short.
+                if let Some(cols) = terminal_width() {
+                    let most = cols.saturating_sub(1);
+                    if line.len() > most && total > 0 {
+                        let pct = (done * 100).checked_div(total).unwrap_or(0);
+                        line = format!("{done}/{total} ({pct}%)");
+                    }
+                    line.truncate(most);
+                    width = width.min(most);
+                }
                 let pad = width.saturating_sub(line.len());
                 let _ = write!(err, "\r{line}{:pad$}", "");
                 let _ = err.flush();
@@ -187,6 +202,36 @@ fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnc
         let _stop = Stop(&stop, &lock, &wake);
         f()
     })
+}
+
+/// Columns of the terminal stderr writes to, if it is one.
+#[cfg(windows)]
+fn terminal_width() -> Option<usize> {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE,
+    };
+    // SAFETY: plain console queries; the info struct is written by the call and read only
+    // if it succeeded.
+    unsafe {
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        (GetConsoleScreenBufferInfo(GetStdHandle(STD_ERROR_HANDLE), &mut info) != 0)
+            .then(|| (info.srWindow.Right - info.srWindow.Left + 1).max(1) as usize)
+    }
+}
+
+/// Columns of the terminal stderr writes to, if it is one.
+#[cfg(unix)]
+fn terminal_width() -> Option<usize> {
+    // SAFETY: TIOCGWINSZ writes a `winsize`, read only if the call succeeded.
+    unsafe {
+        let mut w: libc::winsize = std::mem::zeroed();
+        (libc::ioctl(2, libc::TIOCGWINSZ, &mut w) == 0 && w.ws_col > 0).then_some(w.ws_col as usize)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn terminal_width() -> Option<usize> {
+    None
 }
 
 /// Returns the exit code: 0, or [`EXIT_INCOMPLETE`] if a class or method body was lost.
