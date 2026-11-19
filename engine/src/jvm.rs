@@ -1066,10 +1066,18 @@ pub fn render(cf: &ClassFile, children: &Children, indent: usize, out: &mut Stri
     let _ = writeln!(out, "{pad}}}");
 }
 
-/// One output file per top-level class: (dotted top-level name, text). Classes that fail
-/// to parse are returned as (entry name, error).
-/// Rendered files (name, text) and classes that failed (entry, error).
-pub type Rendered = (Vec<(String, String)>, Vec<(String, ClassErrorKind)>);
+/// One output file per top-level class, and the classes that fail to parse (entry name,
+/// error).
+pub type Rendered = (Vec<RenderedFile>, Vec<(String, ClassErrorKind)>);
+
+/// A top-level class rendered with the classes nested in it.
+pub struct RenderedFile {
+    /// Dotted name of the top-level class.
+    pub name: String,
+    /// Dotted binary names (`a.B$C`) of the classes nested in it, at any depth.
+    pub nested: Vec<String>,
+    pub text: String,
+}
 
 pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
     use rayon::prelude::*;
@@ -1122,7 +1130,19 @@ pub fn render_all(classes: &[(String, Vec<u8>)]) -> Rendered {
         .map(|cf| {
             let mut out = String::new();
             render(cf, &children, 0, &mut out);
-            (java_name(&cf.name), out)
+            let mut nested = Vec::new();
+            let mut stack = vec![cf.name.as_str()];
+            while let Some(n) = stack.pop() {
+                for c in children.get(n).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    nested.push(java_name(&c.name));
+                    stack.push(&c.name);
+                }
+            }
+            RenderedFile {
+                name: java_name(&cf.name),
+                nested,
+                text: out,
+            }
         })
         .collect();
     (files, failed)

@@ -614,27 +614,25 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
                 .collect();
             let mut used: HashSet<String> = HashSet::new();
-            // `--class` patterns that match a class file (a top-level class, or a class
-            // nested in it).
-            let jvm_match = |pat: &str, name: &str| {
-                let wildcard = pat.ends_with(".*") || pat.ends_with(".**");
-                pat == name
-                    || package_match(pat, name)
-                    || (!wildcard
-                        && pat
-                            .strip_prefix(name)
-                            .is_some_and(|r| r.starts_with(['.', '$'])))
+            // `--class` patterns that match a class file: its top-level class or a class
+            // nested in it, by name or package (as for dex classes).
+            let jvm_match = |pat: &str, f: &crate::jvm::RenderedFile| {
+                std::iter::once(&f.name)
+                    .chain(&f.nested)
+                    .any(|n| pat == n || package_match(pat, n))
             };
-            for (name, text) in files {
+            for f in files {
+                let crate::jvm::RenderedFile { name, nested, text } = &f;
+                let (name, text) = (name.clone(), text.clone());
                 if first.contains_key(name.as_str()) {
                     report.duplicate_classes += 1;
                     continue;
                 }
                 if !opts.classes.is_empty() {
-                    if !opts.classes.iter().any(|p| jvm_match(p, &name)) {
+                    if !opts.classes.iter().any(|p| jvm_match(p, &f)) {
                         continue;
                     }
-                    report.unmatched_classes.retain(|p| !jvm_match(p, &name));
+                    report.unmatched_classes.retain(|p| !jvm_match(p, &f));
                 }
                 let mut rel = PathBuf::new();
                 let parts: Vec<&str> = name.split('.').collect();
@@ -660,12 +658,15 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     }
                 }
                 if opts.index {
-                    report.index.push(ClassIndex {
-                        raw: name.clone(),
-                        display: name.clone(),
-                        file: rel.clone(),
-                        dex: String::new(),
-                    });
+                    // A line for each class in the file, as for dex classes.
+                    for n in std::iter::once(&name).chain(nested) {
+                        report.index.push(ClassIndex {
+                            raw: n.clone(),
+                            display: n.replace('$', "."),
+                            file: rel.clone(),
+                            dex: String::new(),
+                        });
+                    }
                 }
                 jvm_files.push((rel, text));
             }
