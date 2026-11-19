@@ -12,6 +12,8 @@ use crate::dex::{
 };
 
 /// Statements and their labels: (offset, label before it?, text).
+use std::collections::HashMap;
+
 struct Line {
     offset: u32,
     text: String,
@@ -124,11 +126,30 @@ pub fn write_body(
     // Try ranges whose start and end comments were written.
     let mut opened = vec![false; code.tries.len()];
     let mut closed = vec![false; code.tries.len()];
+    // Try ranges starting and ending at an offset, and the types caught at a handler
+    // offset (each once): looked up per instruction instead of scanning every range.
+    let mut starts: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut ends: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut catches: HashMap<u32, Vec<&str>> = HashMap::new();
+    for (ti, tr) in code.tries.iter().enumerate() {
+        starts.entry(tr.start).or_default().push(ti);
+        ends.entry(tr.start + tr.count as u32).or_default().push(ti);
+        for h in &tr.handlers {
+            let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
+            let c = catches.entry(h.addr).or_default();
+            if !c.contains(&t) {
+                c.push(t);
+            }
+        }
+    }
+    // Text this body may take; checked before each instruction and while its comments
+    // (handlers, try ranges, debug events) are written.
+    let room = super::MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len()));
     let (mut counted, mut text_len) = (0usize, 0usize);
     for (k, item) in items.iter().enumerate() {
         text_len += lines[counted..].iter().map(|l| l.text.len()).sum::<usize>();
         counted = lines.len();
-        if text_len >= super::MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len())) {
+        if text_len >= room {
             failed = Some(crate::dex::reader::ReadError {
                 offset: code.insns.file_offset,
                 kind: crate::DexErrorKind::BodyTooLarge,
@@ -150,40 +171,50 @@ pub fn write_body(
             pending_new.clear();
             let _ = writeln!(pre, "    {}:", label(insn.offset));
             // Handler entry: each caught type once, although several ranges share it.
-            let mut caught: Vec<&str> = Vec::new();
-            for tr in &code.tries {
-                for h in &tr.handlers {
-                    let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
-                    if h.addr == insn.offset && !caught.contains(&t) {
-                        caught.push(t);
-                        let _ = writeln!(pre, "        // catch {t}");
-                    }
+            for t in catches.get(&insn.offset).map(Vec::as_slice).unwrap_or(&[]) {
+                if text_len + pre.len() >= room {
+                    break;
                 }
+                let _ = writeln!(pre, "        // catch {t}");
             }
         }
+        let (here_start, here_end) = (starts.get(&insn.offset), ends.get(&insn.offset));
         // A `new` is not folded into a constructor call across a try boundary.
-        if code
-            .tries
-            .iter()
-            .any(|tr| tr.start == insn.offset || tr.start + tr.count as u32 == insn.offset)
-        {
+        if here_start.is_some() || here_end.is_some() {
             pending_new.clear();
         }
-        for (ti, tr) in code.tries.iter().enumerate() {
+        // Ranges in their order, as before: each one's start, then its end.
+        let mut here: Vec<usize> = here_start
+            .into_iter()
+            .chain(here_end)
+            .flatten()
+            .copied()
+            .collect();
+        here.sort_unstable();
+        here.dedup();
+        for ti in here {
+            if text_len + pre.len() >= room {
+                break;
+            }
+            let tr = &code.tries[ti];
             if tr.start == insn.offset {
                 opened[ti] = true;
-                let hs: Vec<String> = tr
-                    .handlers
-                    .iter()
-                    .map(|h| {
-                        format!(
-                            "{} -> {}",
-                            h.type_.map(|i| ctx.ty(i)).unwrap_or("*"),
-                            label(h.addr)
-                        )
-                    })
-                    .collect();
-                let _ = writeln!(pre, "        // try {{ ({})", hs.join(", "));
+                let _ = write!(pre, "        // try {{ (");
+                for (j, h) in tr.handlers.iter().enumerate() {
+                    if text_len + pre.len() >= room {
+                        break;
+                    }
+                    if j > 0 {
+                        pre.push_str(", ");
+                    }
+                    let _ = write!(
+                        pre,
+                        "{} -> {}",
+                        h.type_.map(|i| ctx.ty(i)).unwrap_or("*"),
+                        label(h.addr)
+                    );
+                }
+                pre.push_str(")\n");
             }
             if tr.start + tr.count as u32 == insn.offset && opened[ti] {
                 closed[ti] = true;
@@ -191,11 +222,18 @@ pub fn write_body(
             }
         }
         while let Some((addr, ev)) = events.get(next_event) {
-            if *addr > insn.offset {
+            if *addr > insn.offset || text_len + pre.len() >= room {
                 break;
             }
             next_event += 1;
             debug_event(ctx, ev, &mut line_no, &mut pre);
+        }
+        if text_len + pre.len() >= room {
+            failed = Some(crate::dex::reader::ReadError {
+                offset: code.insns.file_offset + insn.offset as usize * 2,
+                kind: crate::DexErrorKind::BodyTooLarge,
+            });
+            break;
         }
         if skip_next {
             skip_next = false;
@@ -535,12 +573,16 @@ pub fn write_body(
         out.push_str(&l.text);
     }
     // Ranges that do not start or end on a written instruction: listed as in fallback mode.
-    for (ti, tr) in code.tries.iter().enumerate() {
+    'tries: for (ti, tr) in code.tries.iter().enumerate() {
         if opened[ti] && closed[ti] {
             continue;
         }
         let end = tr.start + tr.count as u32;
         for h in &tr.handlers {
+            // Past the limit the class fails; stop writing.
+            if out.len() > ctx.limit {
+                break 'tries;
+            }
             let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
             let _ = writeln!(
                 out,

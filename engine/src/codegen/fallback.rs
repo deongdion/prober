@@ -547,8 +547,13 @@ impl Ctx<'_> {
                 info.signature = Some(sig);
             } else if a.visibility == VISIBILITY_SYSTEM && ty == THROWS {
                 if let Some((_, EncodedValue::Array(parts))) = a.elements.first() {
+                    let mut len = 0usize;
                     for p in parts {
                         if let EncodedValue::Type(i) = p {
+                            len += self.ty(*i).len() + 2;
+                            if len > self.limit.min(MAX_METHOD_TEXT) {
+                                break;
+                            }
                             info.throws.push(self.ty(*i).to_string());
                             info.throws_raw.push(self.raw_ty(*i).to_string());
                         }
@@ -1076,12 +1081,18 @@ fn write_method(
         }
         out.push('(');
         for (i, t) in params.iter().enumerate() {
+            if out.len() > ctx.limit {
+                return Err(crate::Error::OutputLimit);
+            }
             if i > 0 {
                 out.push_str(", ");
             }
             let ty = ctx.ty(*t);
             let shown = gen_params[i].as_deref().unwrap_or(ty);
             for a in param_anns.get(i).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if out.len() > ctx.limit {
+                    return Err(crate::Error::OutputLimit);
+                }
                 if a.visibility != VISIBILITY_SYSTEM {
                     ctx.annotation(out, a);
                     out.push(' ');
@@ -1147,6 +1158,12 @@ fn write_method(
     let mut count = 0u64;
     let mut failed = None;
     let events = debug.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
+    // A body stopped by the class's limit, not its own, fails the class (which may be
+    // written again within a larger limit) instead of being cut short.
+    let class_bound = ctx.limit.saturating_sub(out.len()) < MAX_METHOD_TEXT;
+    let cut_by_class = |f: &Option<crate::dex::reader::ReadError>| {
+        class_bound && f.is_some_and(|e| e.kind == crate::DexErrorKind::BodyTooLarge)
+    };
     if ctx.simple {
         let this_reg = (!is_static).then(|| code.registers.saturating_sub(code.ins) as u32);
         let (count, failed) = simple::write_body(
@@ -1158,6 +1175,9 @@ fn write_method(
             events,
             out,
         );
+        if cut_by_class(&failed) {
+            return Err(crate::Error::OutputLimit);
+        }
         if let Some(e) = failed {
             let _ = writeln!(
                 out,
@@ -1172,18 +1192,27 @@ fn write_method(
     }
     let mut next_event = 0;
     let mut line: Option<u32> = None;
-    for item in code.insns.iter() {
+    // Text this body may take: checked before each instruction and debug event, as one
+    // can write a long signature or name.
+    let room = MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len()));
+    'insns: for item in code.insns.iter() {
         match item {
             Ok(Item::Insn(insn)) => {
                 while let Some((addr, ev)) = events.get(next_event) {
                     if *addr > insn.offset {
                         break;
                     }
+                    if body.len() >= room {
+                        failed = Some(crate::dex::reader::ReadError {
+                            offset: code.insns.file_offset + insn.offset as usize * 2,
+                            kind: crate::DexErrorKind::BodyTooLarge,
+                        });
+                        break 'insns;
+                    }
                     next_event += 1;
                     debug_event(ctx, ev, &mut line, &mut body);
                 }
-                // Checked before writing: one instruction can write a long signature.
-                if body.len() >= MAX_METHOD_TEXT.min(ctx.limit.saturating_sub(out.len())) {
+                if body.len() >= room {
                     failed = Some(crate::dex::reader::ReadError {
                         offset: code.insns.file_offset + insn.offset as usize * 2,
                         kind: crate::DexErrorKind::BodyTooLarge,
@@ -1203,9 +1232,13 @@ fn write_method(
         }
     }
     out.push_str(&body);
-    for t in &code.tries {
+    'tries: for t in &code.tries {
         let end = t.start + t.count as u32;
         for h in &t.handlers {
+            // Past the limit the class fails; stop writing.
+            if out.len() > ctx.limit {
+                break 'tries;
+            }
             let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
             let _ = writeln!(
                 out,
@@ -1213,6 +1246,9 @@ fn write_method(
                 t.start, h.addr
             );
         }
+    }
+    if cut_by_class(&failed) {
+        return Err(crate::Error::OutputLimit);
     }
     if let Some(e) = failed {
         let _ = writeln!(
