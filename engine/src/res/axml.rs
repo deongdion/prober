@@ -235,6 +235,10 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
                 if open_tag {
                     out.push('>');
                     open_tag = false;
+                } else if out.ends_with('\n') {
+                    // Text right after a child element: the line break added after the child
+                    // would become part of it.
+                    out.pop();
                 }
                 out.push_str(&escape_text(&text));
                 had_text = true;
