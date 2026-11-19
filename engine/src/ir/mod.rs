@@ -1,0 +1,250 @@
+//! Method IR: control-flow graph, dominators, SSA form, and their verifiers.
+
+pub mod cfg;
+pub mod dom;
+pub mod sem;
+pub mod ssa;
+
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
+};
+
+use rayon::prelude::*;
+
+use crate::{Result, dex::DexFile};
+
+/// Result of building and verifying the IR of every method body.
+#[derive(Debug, Default)]
+pub struct IrCheck {
+    pub methods: u64,
+    pub blocks: u64,
+    pub phis: u64,
+    pub insns: u64,
+    pub unreachable_insns: u64,
+    /// Methods too large for the data-flow check of the SSA verifier.
+    pub unchecked: u64,
+    /// Methods whose code is not a valid graph (malformed or unverifiable code).
+    pub cfg_errors: u64,
+    /// Methods failing a verifier: these are IR bugs.
+    pub verify_failures: Vec<(String, String)>,
+    /// Methods reading a register no write reaches.
+    pub undefined: Vec<String>,
+    pub build_ms: f64,
+    pub largest_method_ms: f64,
+    pub largest_method: String,
+    /// Some CFG errors, for inspection.
+    pub cfg_error_samples: Vec<(String, String)>,
+}
+
+/// Builds and verifies the CFG, dominators and SSA form of every method in `input`.
+pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
+    let loaded = crate::input::load_all(input)?;
+    let t = Instant::now();
+    let counts: [AtomicU64; 7] = Default::default();
+    let failures =
+        std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new(), (0f64, String::new())));
+    let jobs: Vec<(&DexFile, u32)> = loaded
+        .dexes
+        .iter()
+        .flat_map(|d| (0..d.class_def_count()).map(move |c| (d, c)))
+        .collect();
+    jobs.par_iter().for_each(|&(dex, c)| {
+        let Ok(def) = dex.class_def(c) else { return };
+        let Ok(data) = dex.class_data(def.class_data_off) else {
+            return;
+        };
+        for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+            if m.code_off == 0 {
+                continue;
+            }
+            let Ok(code) = dex.code_item(m.code_off) else {
+                continue;
+            };
+            counts[0].fetch_add(1, Relaxed);
+            let name = || {
+                let mid = dex.method(m.method).ok();
+                let cls = mid
+                    .and_then(|x| dex.type_descriptor(x.class).ok())
+                    .unwrap_or_default();
+                let n = mid
+                    .and_then(|x| dex.string(x.name).ok())
+                    .unwrap_or_default();
+                format!("{}: {cls}->{n}", dex.name())
+            };
+            let tm = Instant::now();
+            let cfg = match cfg::Cfg::build(&code) {
+                Ok(c) => c,
+                Err(e) => {
+                    counts[4].fetch_add(1, Relaxed);
+                    let mut f = failures.lock().expect("lock");
+                    if f.2.len() < 20 {
+                        f.2.push((name(), e.to_string()));
+                    }
+                    continue;
+                }
+            };
+            let dom = dom::Dom::new(&cfg);
+            let ssa = ssa::Ssa::build(&cfg, &dom);
+            let ms = tm.elapsed().as_secs_f64() * 1000.0;
+            let r = cfg
+                .verify()
+                .and_then(|_| dom.verify(&cfg))
+                .and_then(|_| ssa.verify(&cfg, &dom));
+            counts[1].fetch_add(cfg.blocks.len() as u64, Relaxed);
+            counts[2].fetch_add(ssa.phis.len() as u64, Relaxed);
+            counts[3].fetch_add(cfg.insns.len() as u64, Relaxed);
+            counts[5].fetch_add(cfg.unreachable as u64, Relaxed);
+            if !ssa::Ssa::fully_checked(&cfg) {
+                counts[6].fetch_add(1, Relaxed);
+            }
+            let undef = ssa.undefined_uses() > 0;
+            if r.is_err() || undef || ms > 50.0 {
+                let mut f = failures.lock().expect("lock");
+                if let Err(e) = r {
+                    f.0.push((name(), e));
+                }
+                if undef {
+                    let (r, at) = ssa.first_undefined(&cfg).unwrap_or_default();
+                    f.1.push(format!(
+                        "{} (v{r} at {at}; {} registers, {} ins)",
+                        name(),
+                        cfg.registers,
+                        cfg.ins
+                    ));
+                }
+                if ms > f.3.0 {
+                    f.3 = (ms, name());
+                }
+            }
+        }
+    });
+    let (verify_failures, undefined, cfg_error_samples, (largest_method_ms, largest_method)) =
+        failures.into_inner().expect("lock");
+    Ok(IrCheck {
+        methods: counts[0].load(Relaxed),
+        blocks: counts[1].load(Relaxed),
+        phis: counts[2].load(Relaxed),
+        insns: counts[3].load(Relaxed),
+        cfg_errors: counts[4].load(Relaxed),
+        unreachable_insns: counts[5].load(Relaxed),
+        unchecked: counts[6].load(Relaxed),
+        verify_failures,
+        undefined,
+        build_ms: t.elapsed().as_secs_f64() * 1000.0,
+        largest_method_ms,
+        largest_method,
+        cfg_error_samples,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cfg::Cfg,
+        dom::Dom,
+        ssa::{Def, Ssa},
+    };
+    use crate::dex::{CatchHandler, CodeItem, TryBlock, insn::Insns};
+
+    fn code(units: &[u16], registers: u16, tries: Vec<TryBlock>) -> (Vec<u8>, u16, Vec<TryBlock>) {
+        (
+            units.iter().flat_map(|u| u.to_le_bytes()).collect(),
+            registers,
+            tries,
+        )
+    }
+
+    fn build(c: &(Vec<u8>, u16, Vec<TryBlock>)) -> (Cfg, Dom, Ssa) {
+        let item = CodeItem {
+            registers: c.1,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &c.0,
+                file_offset: 0,
+            },
+            tries: c.2.clone(),
+        };
+        let cfg = Cfg::build(&item).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::build(&cfg, &dom);
+        cfg.verify().expect("verify cfg");
+        dom.verify(&cfg).expect("verify dom");
+        ssa.verify(&cfg, &dom).expect("verify ssa");
+        (cfg, dom, ssa)
+    }
+
+    #[test]
+    fn loop_gets_a_phi() {
+        // const/4 v0, 0; L: add-int/lit8 v0, v0, 1; if-nez v0, L; return-void
+        let c = code(
+            &[0x0012, 0x00d8, 0x0100, 0x0039, 0xfffe, 0x000e],
+            1,
+            Vec::new(),
+        );
+        let (cfg, _, ssa) = build(&c);
+        assert_eq!(cfg.blocks.len(), 4);
+        assert_eq!(ssa.phis.len(), 1);
+        let phi = &ssa.phis[0];
+        let defs: Vec<Def> = phi
+            .args
+            .iter()
+            .map(|&v| ssa.values[v as usize].def)
+            .collect();
+        assert!(defs.contains(&Def::Insn(0)) && defs.contains(&Def::Insn(1)));
+        assert_eq!(ssa.undefined_uses(), 0);
+    }
+
+    #[test]
+    fn handler_sees_registers_before_the_throw() {
+        // const/4 v0, 1; const/4 v1, 0; try { div-int/2addr v0, v1 } const/4 v0, 2;
+        // return v0; catch: move-exception v1; return v0
+        let tries = vec![TryBlock {
+            start: 2,
+            count: 1,
+            handlers: vec![CatchHandler {
+                type_: None,
+                addr: 5,
+            }],
+        }];
+        let c = code(
+            &[0x1012, 0x0112, 0x10b3, 0x2012, 0x000f, 0x010d, 0x000f],
+            2,
+            tries,
+        );
+        let (cfg, _, ssa) = build(&c);
+        // The handler's `return v0` reads the first constant, not the division.
+        let last = cfg.insns.len() - 1;
+        // (through a phi with the one argument from the exception edge).
+        let mut v = ssa.uses[ssa.use_at[last] as usize];
+        if let Def::Phi(_) = ssa.values[v as usize].def {
+            let phi = ssa.phis.iter().find(|p| p.value == v).expect("phi");
+            assert_eq!(phi.args.len(), 1);
+            v = phi.args[0];
+        }
+        assert_eq!(ssa.values[v as usize].def, Def::Insn(0));
+        // The normal path reads the constant 2.
+        let v = ssa.uses[ssa.use_at[last - 2] as usize];
+        assert_eq!(ssa.values[v as usize].def, Def::Insn(3));
+    }
+
+    #[test]
+    fn falling_off_the_end_is_an_error() {
+        let c = code(&[0x0012], 1, Vec::new());
+        let item = CodeItem {
+            registers: 1,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &c.0,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        assert!(Cfg::build(&item).is_err());
+    }
+}

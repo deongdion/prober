@@ -40,8 +40,12 @@ struct Args {
     /// jar holding dex, or dex. A class defined in several inputs is taken from the first.
     #[arg(required = true)]
     input: Vec<PathBuf>,
+    /// Builds and verifies the IR (CFG, dominators, SSA) of every method instead of
+    /// writing output (development check).
+    #[arg(long, hide = true)]
+    check_ir: bool,
     /// Output directory.
-    #[arg(short = 'd', long = "output-dir", required_unless_present = "zip")]
+    #[arg(short = 'd', long = "output-dir", required_unless_present_any = ["zip", "check_ir"])]
     output_dir: Option<PathBuf>,
     /// Write sources into this zip file instead of one file per class (much faster on
     /// file systems where creating files is slow, such as NTFS).
@@ -189,6 +193,41 @@ fn with_progress<T>(progress: Option<&engine::progress::Progress>, f: impl FnOnc
 fn run() -> anyhow::Result<i32> {
     let args = Args::parse();
     let start = Instant::now();
+    if args.check_ir {
+        let c = engine::ir::check(&args.input)?;
+        println!(
+            "{} methods, {} instructions ({} unreachable), {} blocks, {} phis in {:.0} ms (slowest {:.1} ms: {})",
+            c.methods,
+            c.insns,
+            c.unreachable_insns,
+            c.blocks,
+            c.phis,
+            c.build_ms,
+            c.largest_method_ms,
+            c.largest_method
+        );
+        println!(
+            "{} invalid graphs, {} verifier failures, {} methods reading unset registers, {} too large for the data-flow check",
+            c.cfg_errors,
+            c.verify_failures.len(),
+            c.undefined.len(),
+            c.unchecked
+        );
+        for (m, e) in c.cfg_error_samples.iter().take(10) {
+            println!("  graph: {m}: {e}");
+        }
+        for (m, e) in c.verify_failures.iter().take(20) {
+            println!("  verify: {m}: {e}");
+        }
+        for m in c.undefined.iter().take(10) {
+            println!("  unset: {m}");
+        }
+        return Ok(if c.verify_failures.is_empty() {
+            0
+        } else {
+            EXIT_INCOMPLETE
+        });
+    }
     use std::io::IsTerminal;
     let progress = (!args.quiet && !args.no_progress && std::io::stderr().is_terminal())
         .then(|| std::sync::Arc::new(engine::progress::Progress::new()));

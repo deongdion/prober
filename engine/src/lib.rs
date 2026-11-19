@@ -8,6 +8,7 @@ pub mod driver;
 mod error;
 pub mod hierarchy;
 pub mod input;
+pub mod ir;
 pub mod jvm;
 pub mod kotlin;
 pub mod mapping;

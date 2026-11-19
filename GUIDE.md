@@ -562,7 +562,8 @@ redex/
 | 종료 코드(0/1/3), `-q`/`-v`, `--class`, `-j 1` | 완료 | testapp `--class` 3종, `all.apk -j 1` |
 | 진행률 표시(터미널일 때만, `--no-progress`) | 완료 | ConPTY에서 Direct APK 실행 |
 | smali 입력 | 남음 | |
-| M2~M6 구조 복원 Java | 남음 | |
+| M2 CFG(예외 엣지)·지배자(CHK)·pruned SSA·검증기 (`engine::ir`, `--check-ir`) | 완료 | Direct 632,512 / rapym 270,456 / GitHub 463,980 메서드: 잘못된 그래프 0, 검증 실패 0, 미정의 레지스터 읽기 0 (Direct 2.2초, 최대 220MB). SSA 검증은 지배 관계가 아닌 독립 전방 데이터 흐름(예외 엣지는 던지기 전 값)으로 한다 |
+| M3~M6 구조 복원 Java | 남음 | |
 
 각 단계에서 **jadx보다 나쁜 카테고리가 있으면 원인을 이 문서 2장 표에 추가**한 뒤 진행한다.
 
