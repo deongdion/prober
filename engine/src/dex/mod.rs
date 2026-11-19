@@ -357,26 +357,44 @@ impl DexFile {
     fn reference_weight(&self, params_off: &[u32]) -> u64 {
         let d = &self.data;
         // Bytes up to the terminating NUL, as strings are read (the declared length is
-        // not trusted); each string is measured once.
-        let mut measured: std::collections::HashMap<u32, u64> = Default::default();
-        let mut string_len = |i: u32| -> u64 {
-            *measured.entry(i).or_insert_with(|| {
-                let Ok(off) = u32_at(d, self.strings.off as usize + i as usize * 4) else {
-                    return 0;
-                };
-                let mut o = off as usize;
-                while d.get(o).is_some_and(|&b| b >= 0x80) {
-                    o += 1;
-                }
+        // not trusted). Strings may start inside one another: their starts are taken from
+        // the last down, each scan stopping at the next start, so the data is read once.
+        let data_start = |i: usize| -> Option<usize> {
+            let mut o = u32_at(d, self.strings.off as usize + i * 4).ok()? as usize;
+            while d.get(o).is_some_and(|&b| b >= 0x80) {
                 o += 1;
-                let rest = d.get(o..).unwrap_or(&[]);
-                rest.iter().position(|&b| b == 0).unwrap_or(rest.len()) as u64
-            })
+            }
+            Some(o + 1)
+        };
+        let ids: Vec<Option<usize>> = (0..self.strings.size as usize).map(data_start).collect();
+        let mut starts: Vec<usize> = ids.iter().flatten().copied().collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut nul_at = vec![0usize; starts.len()];
+        let (mut next_start, mut next_nul) = (d.len(), d.len());
+        for k in (0..starts.len()).rev() {
+            let o = starts[k].min(d.len());
+            let end = next_start.max(o);
+            nul_at[k] = match d[o..end].iter().position(|&b| b == 0) {
+                Some(p) => o + p,
+                None => next_nul,
+            };
+            next_start = o;
+            next_nul = nul_at[k];
+        }
+        let string_len = |i: u32| -> u64 {
+            let Some(Some(o)) = ids.get(i as usize) else {
+                return 0;
+            };
+            let k = starts.partition_point(|&x| x < *o);
+            nul_at.get(k).map_or(0, |&n| n.saturating_sub(*o) as u64)
         };
         let type_len: Vec<u64> = (0..self.types.size as usize)
             .map(|t| u32_at(d, self.types.off as usize + t * 4).map_or(0, |s| string_len(s) + 2))
             .collect();
         let ty = |t: u32| type_len.get(t as usize).copied().unwrap_or(0);
+        // Every type name is decoded once, referenced or not.
+        let mut w: u64 = type_len.iter().sum();
         let u16_at_ = |o: usize| {
             d.get(o..o + 2)
                 .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
@@ -396,7 +414,6 @@ impl DexFile {
                 ty(u32_at(d, o + 4).unwrap_or(u32::MAX)) + list(params_off[i])
             })
             .collect();
-        let mut w = 0u64;
         for i in 0..self.methods.size as usize {
             let o = self.methods.off as usize + i * 8;
             w += ty(u16_at_(o) as u32)
