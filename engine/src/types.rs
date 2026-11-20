@@ -3,10 +3,18 @@
 //! reference, or the high half of a wide value.
 //!
 //! Every value starts with all kinds possible. What defines a value and what reads it
-//! narrow its set; a move, a phi, or an operator whose operands share a type (`and-int`,
-//! `if-eq`) make two values one class. Constants are literals: `const/4 v0, 0` may be read
-//! as `0`, `false`, `0.0f` and `null` in one method, so each read checks the constant's
-//! kinds instead of narrowing them. A class left with no kind is a conflict.
+//! narrow its set; a move, a phi, or `if-eq`/`if-ne` (whose operands share a type) make
+//! two values one class. Constants are literals: `const/4 v0, 0` may be read as `0`,
+//! `false`, `0.0f` and `null` in one method, so each read checks the constant's kinds
+//! instead of narrowing them. `and`, `or` and `xor` give a boolean of booleans and an int
+//! otherwise.
+//!
+//! Booleans are ints to the VM, both ways: a boolean may be read as an int, and an int as
+//! a boolean. Verified apps do both: d8 and R8 write `b ? 1 : 0` as `b`, and Kotlin
+//! coroutines keep a boolean in an int field (`I$0`) and pass it back to a boolean
+//! parameter as it is. Where the two meet, the class is an int, and the Java text
+//! converts (`b ? 1 : 0`, `x != 0`). A reference, a float or a wide value read as anything
+//! else is a conflict.
 
 use crate::{
     dex::{DexFile, insn::Insn},
@@ -247,29 +255,30 @@ fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
             if op <= 0x4a {
                 push(d, k);
             } else {
-                push(u, k);
+                push(u, stored(k));
             }
             u.extend([L, I]);
         }
-        0x52..=0x5f => {
-            let Some(k) = lk.field(insn.index) else {
+        0x52..=0x6d => {
+            // iget, iput, sget, sput; each in seven forms: plain, wide, object, boolean,
+            // byte, char, short.
+            let form = match (op - 0x52) % 7 {
+                0 => I | F,
+                1 => WIDE,
+                2 => L,
+                3 => Z,
+                _ => I,
+            };
+            let Some(k) = lk.field(insn.index).filter(|&k| k & form != 0) else {
                 return false;
             };
-            if op <= 0x58 {
+            if matches!(op, 0x52..=0x58 | 0x60..=0x66) {
                 push(d, k);
             } else {
-                push(u, k);
+                push(u, stored(k));
             }
-            u.push(L);
-        }
-        0x60..=0x6d => {
-            let Some(k) = lk.field(insn.index) else {
-                return false;
-            };
-            if op <= 0x66 {
-                push(d, k);
-            } else {
-                push(u, k);
+            if op <= 0x5f {
+                u.push(L);
             }
         }
         0x6e..=0x72 | 0x74..=0x78 | 0xfa | 0xfb => {
@@ -340,9 +349,14 @@ fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
     true
 }
 
-/// Kinds both `a` and `b` allow. Booleans are ints to the VM: a boolean where an int is
-/// (a phi of `isEnabled()` and `n + 1`, as R8 writes `(b ? 1 : 0) + 1`) makes an int,
-/// which the Java text gets by converting the boolean.
+/// Kinds a value stored as `k` may have: any int for a boolean or narrower int.
+fn stored(k: u8) -> u8 {
+    if k == Z || k == I { I | Z } else { k }
+}
+
+/// Kinds both `a` and `b` allow. Booleans are ints to the VM: a boolean and an int (a phi
+/// of `isEnabled()` and `n + 1`, as R8 writes `(b ? 1 : 0) + 1`; an int field passed to a
+/// boolean parameter) make an int, which the Java text gets by converting.
 fn meet(a: u8, b: u8) -> u8 {
     match a & b {
         0 if a & (I | Z) != 0 && b & (I | Z) != 0 => I,
@@ -418,23 +432,25 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             _ => {}
         }
     }
-    // A move of a literal is the literal again (`v1 = 0; v3 = v1;` sets both to `0`).
-    // Moves may come in any code order, so repeat until nothing changes.
-    let moves: Vec<usize> = (0..cfg.insns.len())
-        .filter(|&i| matches!(cfg.insns[i].opcode, 0x01..=0x09))
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &i in &moves {
+    // A move of a literal is the literal again (`v1 = 0; v3 = v1;` sets both to `0`):
+    // from each literal, follow the moves reading it.
+    let mut moved: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+    for (i, insn) in cfg.insns.iter().enumerate() {
+        if matches!(insn.opcode, 0x01..=0x09) {
             let uses = &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
             let defs = &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
             for (&d, &u) in defs.iter().zip(uses) {
-                if literal[u as usize] && !literal[d as usize] {
-                    literal[d as usize] = true;
-                    lit_kind[d as usize] = lit_kind[u as usize];
-                    changed = true;
-                }
+                moved.entry(u).or_default().push(d);
+            }
+        }
+    }
+    let mut work: Vec<u32> = (0..n as u32).filter(|&v| literal[v as usize]).collect();
+    while let Some(u) = work.pop() {
+        for &d in moved.get(&u).map_or(&[][..], Vec::as_slice) {
+            if !literal[d as usize] {
+                literal[d as usize] = true;
+                lit_kind[d as usize] = lit_kind[u as usize];
+                work.push(d);
             }
         }
     }
@@ -532,13 +548,23 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     }
     // `and`, `or` and `xor` give a boolean of booleans and an int otherwise (as ART's
     // verifier has it): settle each once its operands are settled, until none changes.
+    // Classes no longer join here, and each settles at most once (its kinds lose `I` or
+    // `Z`), so revisiting the operations reading a class when it settles is linear.
     let bit_ops: Vec<usize> = (0..cfg.insns.len())
         .filter(|&i| bit_op(&cfg.insns[i]).is_some())
         .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &i in &bit_ops {
+    let mut readers: std::collections::HashMap<u32, Vec<usize>> = Default::default();
+    for &i in &bit_ops {
+        for &u in &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize] {
+            if !literal[u as usize] {
+                let r = cl.find(u);
+                readers.entry(r).or_default().push(i);
+            }
+        }
+    }
+    let mut work: Vec<usize> = bit_ops.iter().rev().copied().collect();
+    while let Some(i) = work.pop() {
+        {
             let Some(&d) = ssa.defs.get(ssa.def_at[i] as usize) else {
                 continue;
             };
@@ -581,7 +607,9 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
                 k,
                 Some(i as u32),
             );
-            changed = true;
+            if let Some(next) = readers.get(&(r as u32)) {
+                work.extend(next.iter().rev());
+            }
         }
     }
     for (v, k, at) in lit_reads {
@@ -637,13 +665,17 @@ mod tests {
         ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
     };
 
-    struct Nothing;
+    /// Method 0 takes one parameter of kind `.0`; field 0 is of kind `.1`.
+    struct Nothing(u8, u8);
     impl Lookup for Nothing {
         fn field(&self, _: u32) -> Option<u8> {
-            None
+            Some(self.1)
         }
         fn method(&self, _: u32) -> Option<Sig> {
-            None
+            Some(Sig {
+                params: vec![self.0],
+                ret: ALL,
+            })
         }
         fn proto(&self, _: u32) -> Option<Sig> {
             None
@@ -655,6 +687,11 @@ mod tests {
 
     /// Conflicts in a method of `registers` registers, no parameters, returning `ret`.
     fn conflicts(units: &[u16], registers: u16, ret: u8) -> usize {
+        with(units, registers, ret, &Nothing(ALL, ALL)).0
+    }
+
+    /// Conflicts and unmodeled instructions, with `lk` naming what instructions name.
+    fn with(units: &[u16], registers: u16, ret: u8, lk: &Nothing) -> (usize, u32) {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let item = CodeItem {
             registers,
@@ -670,9 +707,8 @@ mod tests {
         let cfg = Cfg::build(&item).expect("cfg");
         let dom = Dom::new(&cfg);
         let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
-        let k = infer(&cfg, &ssa, &Nothing, &[], ret);
-        assert_eq!(k.unmodeled, 0);
-        k.conflicts.len()
+        let k = infer(&cfg, &ssa, lk, &[], ret);
+        (k.conflicts.len(), k.unmodeled)
     }
 
     #[test]
@@ -695,6 +731,23 @@ mod tests {
         assert_eq!(conflicts(&[0x1012, 0x0182, 0x11b0, 0x000e], 2, ALL), 1);
         // const/4 v2, 1; int-to-long v0, v2; return v0: a long as an int.
         assert_eq!(conflicts(&[0x1212, 0x2081, 0x000f], 3, I), 1);
+    }
+
+    #[test]
+    fn ints_and_booleans_stand_for_each_other() {
+        // const/4 v0, 1; add-int/lit8 v0, v0, 1; invoke-static {v0}, m(Z); return-void:
+        // an int passed as a boolean, as Kotlin coroutines do with a boolean kept in an
+        // int field, is no conflict; a float is.
+        let call = [0x1012, 0x00d8, 0x0100, 0x1071, 0x0000, 0x0000, 0x000e];
+        assert_eq!(with(&call, 1, ALL, &Nothing(Z, ALL)), (0, 0));
+        // const/4 v0, 1; int-to-float v0, v0; invoke-static {v0}, m(Z); return-void
+        let float = [0x1012, 0x0082, 0x1071, 0x0000, 0x0000, 0x000e];
+        assert_eq!(with(&float, 1, ALL, &Nothing(Z, ALL)), (1, 0));
+        // const/4 v1, 0; iget-boolean v0, v1, f: an int field read as a boolean does not
+        // match its instruction.
+        let get = [0x0112, 0x1055, 0x0000, 0x000e];
+        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, I)).1, 1);
+        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, Z)), (0, 0));
     }
 
     #[test]

@@ -131,7 +131,11 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 counts[6].fetch_add(1, Relaxed);
             }
             let tk = Instant::now();
-            let sig = crate::types::Lookup::method(dex, m.method).unwrap_or_default();
+            // A method that cannot be read returns anything.
+            let sig = crate::types::Lookup::method(dex, m.method).unwrap_or(crate::types::Sig {
+                params: Vec::new(),
+                ret: crate::types::kind::ALL,
+            });
             let params = crate::types::param_kinds(m.access_flags & 0x8 != 0, &sig);
             let k = crate::types::infer(&cfg, &ssa, dex, &params, sig.ret);
             let mut read = vec![false; ssa.values.len()];
