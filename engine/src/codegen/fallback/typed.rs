@@ -55,6 +55,8 @@ pub struct Typed {
     /// Copies written, and variables declared `Object` though not only `null` flows in.
     pub copies: u32,
     pub objects: u32,
+    /// The body as labeled blocks and loops; `None` where the graph has no such form.
+    pub flow: Option<Vec<super::flow::Node>>,
 }
 
 /// What a statement writing a literal becomes.
@@ -144,6 +146,11 @@ impl Typed {
     pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> Option<bool> {
         let (_, _, v) = self.value(offset, reg, false, None)?;
         Some(param_of(&self.cfg, &self.ssa, v) == Some(param))
+    }
+
+    /// The method's graph.
+    pub fn cfg(&self) -> &Cfg {
+        &self.cfg
     }
 
     /// Whether copies are written before or after the statement at `offset`.
@@ -419,7 +426,9 @@ pub fn build(
         }
     }
 
+    let flow = super::flow::plan(&cfg, &dom);
     let mut typed = Typed {
+        flow,
         at: cfg
             .insns
             .iter()
@@ -681,6 +690,9 @@ mod tests {
         let units: [u16; 7] = [0x0238, 0x0004, 0x2007, 0x0228, 0x2007, 0x0011, 0x0000];
         assert_eq!(phi_param(&units), Some(2));
         let units: [u16; 7] = [0x0238, 0x0004, 0x2007, 0x0228, 0x1007, 0x0011, 0x0000];
+        assert_eq!(phi_param(&units), None);
+        // The other register on the other path: either phi argument may be the odd one.
+        let units: [u16; 7] = [0x0238, 0x0004, 0x1007, 0x0228, 0x2007, 0x0011, 0x0000];
         assert_eq!(phi_param(&units), None);
     }
 

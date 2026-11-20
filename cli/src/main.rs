@@ -436,6 +436,10 @@ fn run() -> anyhow::Result<i32> {
             "  bodies with variables: {} ({} left with registers); {} phi copies; {} variables declared Object",
             s.typed_methods, s.register_methods, s.copies, s.object_vars
         );
+        eprintln!(
+            "  bodies as blocks and loops: {} ({} with goto)",
+            s.structured_methods, s.goto_methods
+        );
     }
     let shown = if args.verbose { usize::MAX } else { 10 };
     for f in report.failures.iter().take(shown) {
@@ -541,6 +545,8 @@ fn run() -> anyhow::Result<i32> {
             "overrides": s.overrides,
             "typed_methods": s.typed_methods,
             "register_methods": s.register_methods,
+            "structured_methods": s.structured_methods,
+            "goto_methods": s.goto_methods,
             "phi_copies": s.copies,
             "object_vars": s.object_vars,
             "load_ms": t.load_ms,

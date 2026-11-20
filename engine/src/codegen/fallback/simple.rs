@@ -1,6 +1,8 @@
-//! `simple` mode bodies: one Java-like statement per instruction, labels only on branch
-//! targets, `move-result` folded into its call and `new` folded into its constructor call.
-//! Control flow stays as `goto`; registers keep their `vN` names.
+//! `simple` mode bodies: one Java-like statement per instruction, `move-result` folded
+//! into its call and `new` folded into its constructor call. With the method's IR,
+//! registers are written as variables and control flow as labeled blocks and loops
+//! ([`super::flow`]); without it (or for an irreducible graph), labels on branch
+//! targets and `goto`.
 
 use std::{collections::BTreeSet, fmt::Write};
 
@@ -12,12 +14,257 @@ use crate::dex::{
     insn::{Insn, Item, Payload},
 };
 
-/// Statements and their labels: (offset, label before it?, text).
 use std::collections::HashMap;
 
+use super::flow::{Exit, Node};
+use crate::ir::cfg::{Cfg, EdgeKind};
+
+/// The text written for an instruction: its label line (the first `label` bytes), its
+/// comments, copies and statement.
 struct Line {
     offset: u32,
     text: String,
+    label: usize,
+}
+
+/// A branch, for writing as `break` or `continue`: the text of its instruction without
+/// the statement, and the statement's parts.
+struct Jump {
+    pre: String,
+    kind: JumpKind,
+}
+
+enum JumpKind {
+    Goto,
+    /// `if (..)` jumping to the offset, and the `if` of the opposite test.
+    If(String, String, u32),
+    /// `switch (..)`, and each case's key and target offset.
+    Switch(String, Vec<(i64, u32)>),
+}
+
+/// Counting nodes' blocks stops past this many.
+const SIZE_CAP: usize = 256;
+
+/// Blocks in `nodes` (those inline in them and those nested too), counted up to a little
+/// past `cap`.
+fn size_of(nodes: &[Node], cap: usize) -> usize {
+    let mut n = 0;
+    let mut work: Vec<&[Node]> = vec![nodes];
+    while let Some(ns) = work.pop() {
+        for x in ns {
+            if n > cap {
+                return n;
+            }
+            match x {
+                Node::Block { block: _, exits } => {
+                    n += 1;
+                    for (_, e) in exits {
+                        if let Exit::Inline(i) = e {
+                            work.push(i);
+                        }
+                    }
+                }
+                Node::Labeled(_, i) | Node::Loop(_, i) => work.push(i),
+            }
+        }
+    }
+    n
+}
+
+fn loop_label(off: u32) -> String {
+    format!("C{off:04x}")
+}
+
+/// Writes a body planned as labeled blocks and loops: each block's lines in plan order,
+/// its branches as `break` and `continue`, indented by nesting. `None` where the plan
+/// and the lines disagree (the caller then writes the lines as they are).
+struct Render<'a> {
+    cfg: &'a Cfg,
+    /// Block starting at an offset.
+    block_at: HashMap<u32, u32>,
+    lines: HashMap<u32, &'a Line>,
+    jumps: &'a HashMap<u32, Jump>,
+    /// Offsets whose label stays: handlers, which no `break` names.
+    keep_label: &'a dyn Fn(u32) -> bool,
+    out: String,
+    limit: usize,
+    /// Labeled blocks (false) and loops (true) open here, by the block they name: a
+    /// `break` or `continue` names one of them or the body is not written so.
+    open: Vec<(bool, u32)>,
+}
+
+impl Render<'_> {
+    fn first(&self, b: u32) -> Option<u32> {
+        let blk = self.cfg.blocks.get(b as usize)?;
+        Some(self.cfg.insns.get(blk.insns.start as usize)?.offset)
+    }
+
+    /// Text already indented by 8, indented by `depth` more levels.
+    fn put(&mut self, depth: usize, text: &str) {
+        for l in text.lines() {
+            for _ in 0..depth {
+                self.out.push_str("    ");
+            }
+            self.out.push_str(l);
+            self.out.push('\n');
+        }
+    }
+
+    fn stmt(&mut self, depth: usize, s: &str) {
+        self.put(depth, &format!("        {s}"));
+    }
+
+    fn nodes(&mut self, nodes: &[Node], depth: usize) -> Option<()> {
+        for n in nodes {
+            if self.out.len() > self.limit {
+                return None;
+            }
+            match n {
+                Node::Labeled(b, inner) => {
+                    let l = label(self.first(*b)?);
+                    self.stmt(depth, &format!("{l}: {{"));
+                    self.open.push((false, *b));
+                    self.nodes(inner, depth + 1)?;
+                    self.open.pop();
+                    self.stmt(depth, "}");
+                }
+                Node::Loop(b, inner) => {
+                    let l = loop_label(self.first(*b)?);
+                    self.stmt(depth, &format!("{l}: while (true) {{"));
+                    self.open.push((true, *b));
+                    self.nodes(inner, depth + 1)?;
+                    self.open.pop();
+                    self.stmt(depth, "}");
+                }
+                Node::Block { block, exits } => self.block(*block, exits, depth)?,
+            }
+        }
+        Some(())
+    }
+
+    fn exit_to(exits: &[(u32, Exit)], b: u32) -> Option<&Exit> {
+        exits.iter().find(|(t, _)| *t == b).map(|(_, x)| x)
+    }
+
+    /// An exit: after `head` (an `if`, the inline code in braces), or on its own.
+    fn exit(&mut self, x: &Exit, depth: usize, head: Option<&str>) -> Option<()> {
+        let h = head.map_or(String::new(), |h| format!("{h} "));
+        match x {
+            Exit::Break(t) => {
+                self.open.contains(&(false, *t)).then_some(())?;
+                self.stmt(depth, &format!("{h}break {};", label(self.first(*t)?)))
+            }
+            Exit::Continue(t) => {
+                self.open.contains(&(true, *t)).then_some(())?;
+                self.stmt(
+                    depth,
+                    &format!("{h}continue {};", loop_label(self.first(*t)?)),
+                )
+            }
+            Exit::Inline(inner) => match head {
+                None => self.nodes(inner, depth)?,
+                Some(_) => {
+                    self.stmt(depth, &format!("{h}{{"));
+                    self.nodes(inner, depth + 1)?;
+                    self.stmt(depth, "}");
+                }
+            },
+        }
+        Some(())
+    }
+
+    fn block(&mut self, b: u32, exits: &[(u32, Exit)], depth: usize) -> Option<()> {
+        let blk = self.cfg.blocks.get(b as usize)?;
+        let insns = self
+            .cfg
+            .insns
+            .get(blk.insns.start as usize..blk.insns.end as usize)?;
+        let last = insns.last().map(|i| i.offset);
+        for i in insns {
+            let jump = if Some(i.offset) == last {
+                self.jumps.get(&i.offset)
+            } else {
+                None
+            };
+            let Some(line) = self.lines.get(&i.offset).copied() else {
+                if jump.is_some() {
+                    return None;
+                }
+                continue;
+            };
+            let mut text = match jump {
+                Some(j) => j.pre.as_str(),
+                None => line.text.as_str(),
+            };
+            if !(self.keep_label)(i.offset) {
+                text = text.get(line.label..)?;
+            }
+            self.put(depth, text);
+        }
+        // The successor reached by not jumping: the first normal one (the graph adds it
+        // before any target).
+        let fall = blk
+            .succs
+            .iter()
+            .find(|e| e.kind != EdgeKind::Exception)
+            .map(|e| e.to);
+        match last.and_then(|o| self.jumps.get(&o)) {
+            Some(Jump {
+                kind: JumpKind::Goto,
+                ..
+            }) => {
+                let t = fall?;
+                self.exit(Self::exit_to(exits, t)?, depth, None)?;
+            }
+            Some(Jump {
+                kind: JumpKind::If(cond, opposite, target),
+                ..
+            }) => {
+                let t = *self.block_at.get(target)?;
+                let f = blk
+                    .succs
+                    .iter()
+                    .find(|e| e.kind != EdgeKind::Exception && e.to != t)
+                    .map_or(t, |e| e.to);
+                let (taken, fall) = (Self::exit_to(exits, t)?, Self::exit_to(exits, f)?);
+                // The shorter way tested first (in braces if inline), the longer written
+                // after it: a chain of tests stays flat instead of nesting a level each.
+                let size = |x: &Exit| match x {
+                    Exit::Inline(n) => size_of(n, SIZE_CAP),
+                    _ => 0,
+                };
+                if size(fall) < size(taken) {
+                    self.exit(fall, depth, Some(opposite))?;
+                    self.exit(taken, depth, None)?;
+                } else {
+                    self.exit(taken, depth, Some(cond))?;
+                    self.exit(fall, depth, None)?;
+                }
+            }
+            Some(Jump {
+                kind: JumpKind::Switch(head, cases),
+                ..
+            }) => {
+                self.stmt(depth, &format!("{head} {{"));
+                for (key, target) in cases {
+                    let t = *self.block_at.get(target)?;
+                    self.exit(
+                        Self::exit_to(exits, t)?,
+                        depth + 1,
+                        Some(&format!("case {key}:")),
+                    )?;
+                }
+                self.stmt(depth, "}");
+                self.exit(Self::exit_to(exits, fall?)?, depth, None)?;
+            }
+            None => {
+                if let Some(f) = fall {
+                    self.exit(Self::exit_to(exits, f)?, depth, None)?;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 fn label(off: u32) -> String {
@@ -149,6 +396,8 @@ pub fn write_body(
         );
     };
     let mut lines: Vec<Line> = Vec::new();
+    let mut jumps: HashMap<u32, Jump> = HashMap::new();
+    let mut head = String::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
         match typed
@@ -190,9 +439,7 @@ pub fn write_body(
             for c in t.decls.iter().chain(&t.entry) {
                 let _ = writeln!(text, "        {c}");
             }
-            if !text.is_empty() {
-                lines.push(Line { offset: 0, text });
-            }
+            head = text;
         }
         None => stats.register_methods += 1,
     }
@@ -226,7 +473,7 @@ pub fn write_body(
     // Text this body may take; checked before each instruction and while its comments
     // (handlers, try ranges, debug events) are written.
     let room = ctx.method_limit.min(ctx.limit.saturating_sub(out.len()));
-    let (mut counted, mut text_len) = (0usize, 0usize);
+    let (mut counted, mut text_len) = (0usize, head.len());
     for (k, item) in items.iter().enumerate() {
         text_len += lines[counted..].iter().map(|l| l.text.len()).sum::<usize>();
         counted = lines.len();
@@ -247,6 +494,7 @@ pub fn write_body(
         };
         count += 1;
         let mut pre = String::new();
+        let mut label_len = 0;
         // Copies here may read an allocation: it stays where it is.
         if typed.as_ref().is_some_and(|t| t.copies_at(insn.offset)) {
             pending_new.clear();
@@ -255,6 +503,7 @@ pub fn write_body(
             // A label ends any `new` folding: control may join here.
             pending_new.clear();
             let _ = writeln!(pre, "    {}:", label(insn.offset));
+            label_len = pre.len();
             // Handler entry: each caught type once, although several ranges share it.
             for t in catches.get(&insn.offset).map(Vec::as_slice).unwrap_or(&[]) {
                 if text_len + pre.len() >= room {
@@ -329,6 +578,7 @@ pub fn write_body(
                 lines.push(Line {
                     offset: insn.offset,
                     text: pre,
+                    label: label_len,
                 });
             }
             continue;
@@ -359,6 +609,7 @@ pub fn write_body(
             }
         }
         let mut s = String::new();
+        let mut jump: Option<JumpKind> = None;
         let r = insn.regs();
         // Operands by their variables (registers where the body has none).
         let reg = |i: usize| r.get(i).copied().unwrap_or(0);
@@ -486,13 +737,17 @@ pub fn write_body(
             }
             0x28..=0x2a => {
                 let _ = write!(s, "goto {};", label(insn.target_offset()));
+                jump = Some(JumpKind::Goto);
             }
             0x2b | 0x2c => {
-                let _ = write!(s, "switch ({}) {{", u(0));
+                let head = format!("switch ({})", u(0));
+                let _ = write!(s, "{head} {{");
                 let base = insn.offset as i64;
+                let mut cases = Vec::new();
                 match code.insns.payload(insn.target_offset()) {
                     Ok(Payload::PackedSwitch { first_key, targets }) => {
                         for (k, t) in targets.iter().enumerate() {
+                            cases.push((first_key as i64 + k as i64, (base + *t as i64) as u32));
                             let _ = write!(
                                 s,
                                 " case {}: goto {};",
@@ -503,6 +758,7 @@ pub fn write_body(
                     }
                     Ok(Payload::SparseSwitch { keys, targets }) => {
                         for (key, t) in keys.iter().zip(&targets) {
+                            cases.push((*key as i64, (base + *t as i64) as u32));
                             let _ = write!(
                                 s,
                                 " case {key}: goto {};",
@@ -515,30 +771,34 @@ pub fn write_body(
                     }
                 }
                 s.push_str(" }");
+                jump = Some(JumpKind::Switch(head, cases));
             }
             0x2d..=0x31 => {
                 let f = ["cmpl", "cmpg", "cmpl", "cmpg", "cmp"][(insn.opcode - 0x2d) as usize];
                 let _ = write!(s, "{} = {f}({}, {});", d(0), u(1), u(2));
             }
             0x32..=0x37 => {
-                let op = IF_OPS[(insn.opcode - 0x32) as usize];
-                let _ = write!(
-                    s,
-                    "if ({} {op} {}) goto {};",
-                    u(0),
-                    u(1),
-                    label(insn.target_offset())
-                );
+                let k = (insn.opcode - 0x32) as usize;
+                let test = |op: &str| format!("if ({} {op} {})", u(0), u(1));
+                let cond = test(IF_OPS[k]);
+                let _ = write!(s, "{cond} goto {};", label(insn.target_offset()));
+                jump = Some(JumpKind::If(
+                    cond,
+                    test(IF_OPS[k ^ 1]),
+                    insn.target_offset(),
+                ));
             }
             0x38..=0x3d => {
-                let op = IF_OPS[(insn.opcode - 0x38) as usize];
-                let _ = write!(
-                    s,
-                    "if ({} {op} {}) goto {};",
-                    u(0),
-                    typed.as_ref().map_or("0", |t| t.zero(insn.offset, reg(0))),
-                    label(insn.target_offset())
-                );
+                let k = (insn.opcode - 0x38) as usize;
+                let zero = typed.as_ref().map_or("0", |t| t.zero(insn.offset, reg(0)));
+                let test = |op: &str| format!("if ({} {op} {zero})", u(0));
+                let cond = test(IF_OPS[k]);
+                let _ = write!(s, "{cond} goto {};", label(insn.target_offset()));
+                jump = Some(JumpKind::If(
+                    cond,
+                    test(IF_OPS[k ^ 1]),
+                    insn.target_offset(),
+                ));
             }
             0x44..=0x4a => {
                 let _ = write!(s, "{} = {}[{}];", d(0), u(1), u(2));
@@ -689,6 +949,15 @@ pub fn write_body(
         }
         let mut text = pre;
         text.push_str(&copies(before, insn.offset));
+        if let Some(kind) = jump {
+            jumps.insert(
+                insn.offset,
+                Jump {
+                    pre: text.clone(),
+                    kind,
+                },
+            );
+        }
         if !s.is_empty() {
             let _ = writeln!(text, "        {s}");
         }
@@ -699,11 +968,49 @@ pub fn write_body(
         lines.push(Line {
             offset: insn.offset,
             text,
+            label: label_len,
         });
     }
-    for l in lines {
-        let _ = l.offset;
-        out.push_str(&l.text);
+    out.push_str(&head);
+    let flow = typed
+        .as_ref()
+        .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
+    let written = match (flow, &failed) {
+        (Some((cfg, nodes)), None) => {
+            let mut r = Render {
+                cfg,
+                block_at: cfg
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(b, blk)| {
+                        Some((cfg.insns.get(blk.insns.start as usize)?.offset, b as u32))
+                    })
+                    .collect(),
+                lines: lines.iter().map(|l| (l.offset, l)).collect(),
+                jumps: &jumps,
+                keep_label: &|o| catches.contains_key(&o),
+                out: String::new(),
+                limit: room.saturating_sub(head.len()),
+                open: Vec::new(),
+            };
+            r.nodes(nodes, 0).map(|()| r.out)
+        }
+        _ => None,
+    };
+    match written {
+        Some(text) => {
+            stats.structured_methods += 1;
+            out.push_str(&text);
+        }
+        None => {
+            if typed.is_some() {
+                stats.goto_methods += 1;
+            }
+            for l in &lines {
+                out.push_str(&l.text);
+            }
+        }
     }
     // Ranges that do not start or end on a written instruction: listed as in fallback mode.
     'tries: for (ti, tr) in code.tries.iter().enumerate() {

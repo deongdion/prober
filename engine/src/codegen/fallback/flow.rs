@@ -1,0 +1,395 @@
+//! Control flow as labeled blocks and loops instead of `goto` (after Ramsey, "Beyond
+//! Relooper", for reducible graphs).
+//!
+//! Each block's code is followed in the dominator tree by the blocks it dominates. A
+//! block entered by a forward edge from elsewhere than its immediate dominator, or by
+//! two forward edges, is a join: it comes after a labeled block holding its immediate
+//! dominator's code, and each edge to it is `break` out of that block. The others are
+//! written where the edge leaves (inline). A block that is the target of an edge from
+//! a block it dominates heads a `while (true)` loop around its code; that edge is
+//! `continue`. Joins of one immediate dominator nest by reverse postorder, the last
+//! outermost, so every forward edge leaves blocks that enclose it. A loop head's
+//! dominated blocks outside its loop (its exits) are joins outside the loop, so loops
+//! one after another do not nest. Code never runs off the end of a block or loop: every
+//! exit is written.
+//!
+//! Exception edges are not written: their handlers are placed like joins with no
+//! `break` to them. A retreating edge to a block that does not dominate its source (an
+//! irreducible graph) has no form here: [`plan`] gives `None`.
+
+use crate::ir::{
+    cfg::{Cfg, EdgeKind},
+    dom::Dom,
+};
+
+/// How a written edge leaves its block.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Out of the labeled block before the target.
+    Break(u32),
+    /// To the head of the loop of the target.
+    Continue(u32),
+    /// The target's code, written here.
+    Inline(Vec<Node>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Node {
+    /// A block's statements; how each normal successor is reached, by successor.
+    Block { block: u32, exits: Vec<(u32, Exit)> },
+    /// `L: { .. }`, left to reach the block named.
+    Labeled(u32, Vec<Node>),
+    /// `L: while (true) { .. }` headed by the block named.
+    Loop(u32, Vec<Node>),
+}
+
+/// Nesting past this many levels of the dominator tree is not planned (`None`).
+const MAX_DEPTH: usize = 400;
+
+/// The method's code as nodes; `None` for an irreducible graph or one nested too deep.
+pub fn plan(cfg: &Cfg, dom: &Dom) -> Option<Vec<Node>> {
+    let n = cfg.blocks.len();
+    if dom.idom.len() != n || dom.children.len() != n || dom.rpo.len() != n {
+        return None;
+    }
+    let mut order = vec![0u32; n];
+    for (k, &b) in dom.rpo.iter().enumerate() {
+        *order.get_mut(b as usize)? = k as u32;
+    }
+    // Normal edges into each block that are not back edges.
+    let mut forward = vec![0u32; n];
+    let mut header = vec![false; n];
+    for (b, blk) in cfg.blocks.iter().enumerate() {
+        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
+            let t = e.to as usize;
+            if t >= n {
+                return None;
+            }
+            if dom.dominates(e.to, b as u32) {
+                header[t] = true;
+            } else if order[t] <= order[b] {
+                return None;
+            } else {
+                forward[t] += 1;
+            }
+        }
+    }
+    let (loop_of, parent) = loops(cfg, &order, &header)?;
+    let p = Planner {
+        cfg,
+        dom,
+        order,
+        forward,
+        header,
+        loop_of,
+        parent,
+    };
+    p.tree(0, 0)
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Natural loops: per block the head of the innermost loop holding it (a head its own),
+/// and per head the head of the loop around it. A loop holds its head and the blocks
+/// that reach a back edge to it without passing the head.
+fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let n = cfg.blocks.len();
+    let mut loop_of = vec![NONE; n];
+    let mut parent = vec![NONE; n];
+    let mut heads: Vec<u32> = (0..n as u32).filter(|&b| header[b as usize]).collect();
+    // Inner loops first: a loop's head is dominated by, so after, the heads around it.
+    heads.sort_by_key(|&h| std::cmp::Reverse(order.get(h as usize).copied().unwrap_or(0)));
+    for &h in &heads {
+        *loop_of.get_mut(h as usize)? = h;
+    }
+    let outermost = |parent: &[u32], mut x: u32| -> Option<u32> {
+        // Each step goes out one loop: at most as many steps as heads.
+        for _ in 0..=n {
+            let p = *parent.get(x as usize)?;
+            if p == NONE {
+                return Some(x);
+            }
+            x = p;
+        }
+        None
+    };
+    for &h in &heads {
+        let blk = cfg.blocks.get(h as usize)?;
+        let mut work: Vec<u32> = blk
+            .preds
+            .iter()
+            // Back edges: with a reducible graph, those to a block no later.
+            .filter(|&&(p, k)| {
+                k != EdgeKind::Exception && order.get(h as usize) <= order.get(p as usize)
+            })
+            .map(|&(p, _)| p)
+            .collect();
+        while let Some(m) = work.pop() {
+            let l = *loop_of.get(m as usize)?;
+            if l == NONE {
+                loop_of[m as usize] = h;
+                let preds = &cfg.blocks.get(m as usize)?.preds;
+                work.extend(preds.iter().map(|&(p, _)| p));
+                continue;
+            }
+            // In a loop already found (or this one): its outermost head joins this loop.
+            let x = outermost(&parent, l)?;
+            if x != h {
+                parent[x as usize] = h;
+                let preds = &cfg.blocks.get(x as usize)?.preds;
+                work.extend(preds.iter().map(|&(p, _)| p));
+            }
+        }
+    }
+    Some((loop_of, parent))
+}
+
+struct Planner<'a> {
+    cfg: &'a Cfg,
+    dom: &'a Dom,
+    order: Vec<u32>,
+    forward: Vec<u32>,
+    header: Vec<bool>,
+    loop_of: Vec<u32>,
+    parent: Vec<u32>,
+}
+
+impl Planner<'_> {
+    /// Whether `c` is in the loop headed by `h`.
+    fn in_loop(&self, c: u32, h: u32) -> bool {
+        let mut x = self.loop_of.get(c as usize).copied().unwrap_or(NONE);
+        // Each step goes out one loop.
+        for _ in 0..=self.parent.len() {
+            if x == NONE {
+                return false;
+            }
+            if x == h {
+                return true;
+            }
+            x = self.parent.get(x as usize).copied().unwrap_or(NONE);
+        }
+        false
+    }
+
+    /// Whether `c`, dominated by `b`, is outside the loop `b` heads.
+    fn exit_of(&self, b: u32, c: u32) -> bool {
+        self.header.get(b as usize) == Some(&true) && !self.in_loop(c, b)
+    }
+
+    /// Whether the edge from `b` to `t` is written as `t`'s code there: `t` has no other
+    /// way in (a switch case too, in braces after its `case`), and is not an exit of the
+    /// loop `b` heads.
+    fn inline(&self, b: u32, t: u32) -> bool {
+        !self.exit_of(b, t)
+            && self.dom.idom.get(t as usize) == Some(&b)
+            && self.forward.get(t as usize) == Some(&1)
+            && !self.dom.dominates(t, b)
+    }
+
+    /// Whether some edge reaches `t` by `break`.
+    fn joined(&self, t: u32) -> bool {
+        self.cfg.blocks.get(t as usize).is_some_and(|blk| {
+            blk.preds.iter().any(|&(p, k)| {
+                k != EdgeKind::Exception && !self.dom.dominates(t, p) && !self.inline(p, t)
+            })
+        })
+    }
+
+    /// `b`'s code and that of the blocks it dominates.
+    fn tree(&self, b: u32, depth: usize) -> Option<Vec<Node>> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let blk = self.cfg.blocks.get(b as usize)?;
+        let mut exits: Vec<(u32, Exit)> = Vec::new();
+        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
+            if exits.iter().any(|(t, _)| *t == e.to) {
+                continue;
+            }
+            let x = if self.dom.dominates(e.to, b) {
+                Exit::Continue(e.to)
+            } else if self.inline(b, e.to) {
+                Exit::Inline(self.tree(e.to, depth + 1)?)
+            } else {
+                Exit::Break(e.to)
+            };
+            exits.push((e.to, x));
+        }
+        let mut kids: Vec<u32> = self.dom.children.get(b as usize)?.clone();
+        kids.sort_by_key(|&c| self.order.get(c as usize).copied().unwrap_or(0));
+        let mut inner = vec![Node::Block { block: b, exits }];
+        // Blocks reached only through exceptions: after the code, inside every label
+        // (and the loop, if in it).
+        let (mut joins, mut exits_out, mut thrown_out) = (Vec::new(), Vec::new(), Vec::new());
+        for c in kids {
+            let out = self.exit_of(b, c);
+            if self.joined(c) {
+                if out { &mut exits_out } else { &mut joins }.push(c);
+            } else if !self.inline(b, c) {
+                if out {
+                    thrown_out.push(c);
+                } else {
+                    inner.extend(self.tree(c, depth + 1)?);
+                }
+            }
+        }
+        for c in joins {
+            let mut next = vec![Node::Labeled(c, inner)];
+            next.extend(self.tree(c, depth + 1)?);
+            inner = next;
+        }
+        if self.header.get(b as usize) == Some(&true) {
+            inner = vec![Node::Loop(b, inner)];
+        }
+        for c in thrown_out {
+            inner.extend(self.tree(c, depth + 1)?);
+        }
+        for c in exits_out {
+            let mut next = vec![Node::Labeled(c, inner)];
+            next.extend(self.tree(c, depth + 1)?);
+            inner = next;
+        }
+        Some(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Exit, Node, plan};
+    use crate::dex::{CatchHandler, CodeItem, TryBlock, insn::Insns};
+    use crate::ir::{cfg::Cfg, dom::Dom};
+
+    /// The plan of a method, its blocks named by their first instruction's offset
+    /// (the entry block, empty, as 0xffff).
+    fn shape(units: &[u16], registers: u16, ins: u16, tries: Vec<TryBlock>) -> Option<String> {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers,
+            ins,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries,
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let name = |b: u32| {
+            let blk = &cfg.blocks[b as usize];
+            if blk.insns.is_empty() {
+                "E".to_string()
+            } else {
+                format!("{:x}", cfg.insns[blk.insns.start as usize].offset)
+            }
+        };
+        fn write(nodes: &[Node], name: &dyn Fn(u32) -> String, s: &mut String) {
+            for n in nodes {
+                match n {
+                    Node::Block { block, exits } => {
+                        s.push_str(&name(*block));
+                        for (_, x) in exits {
+                            match x {
+                                Exit::Break(t) => s.push_str(&format!(" b{}", name(*t))),
+                                Exit::Continue(t) => s.push_str(&format!(" c{}", name(*t))),
+                                Exit::Inline(inner) => {
+                                    s.push_str(" (");
+                                    write(inner, name, s);
+                                    s.push(')');
+                                }
+                            }
+                        }
+                        s.push(';');
+                    }
+                    Node::Labeled(t, inner) => {
+                        s.push_str(&format!("L{}{{", name(*t)));
+                        write(inner, name, s);
+                        s.push('}');
+                    }
+                    Node::Loop(t, inner) => {
+                        s.push_str(&format!("W{}{{", name(*t)));
+                        write(inner, name, s);
+                        s.push('}');
+                    }
+                }
+            }
+        }
+        let p = plan(&cfg, &dom)?;
+        let mut s = String::new();
+        write(&p, &name, &mut s);
+        Some(s)
+    }
+
+    #[test]
+    fn an_if_joins_after_a_labeled_block() {
+        // 0: if-eqz v0, 3; 2: const/4 v0, 1; 3: return v0. The `if` falls through to 2
+        // (inline) or leaves the block before 3, the join; so does 2.
+        let s = shape(&[0x0038, 0x0003, 0x1012, 0x000f], 1, 1, Vec::new());
+        assert_eq!(s.as_deref(), Some("E (L3{0 (2 b3;) b3;}3;);"));
+    }
+
+    #[test]
+    fn joins_nest_the_last_outermost() {
+        // 0: if-eqz v0, 4; 2: if-nez v0, 5; 4: const/4 v0, 1; 5: return v0. 4 and 5
+        // are joins of 0; 4 breaks to 5, so 5's block holds 4's code.
+        let units = [0x0038, 0x0004, 0x0039, 0x0003, 0x1012, 0x000f];
+        let s = shape(&units, 1, 1, Vec::new());
+        assert_eq!(s.as_deref(), Some("E (L5{L4{0 (2 b4 b5;) b4;}4 b5;}5;);"));
+    }
+
+    #[test]
+    fn an_if_else_writes_both_arms_inline() {
+        // 0: if-eqz v0, 4; 2: const/4 v0, 1; 3: return v0; 4: return v0.
+        let s = shape(&[0x0038, 0x0004, 0x1012, 0x000f, 0x000f], 1, 1, Vec::new());
+        assert_eq!(s.as_deref(), Some("E (0 (2;) (4;););"));
+    }
+
+    #[test]
+    fn a_loop_with_its_test_at_the_bottom() {
+        // 0: goto 3; 1: add-int/lit8 v0, v0, 1 (1-2); 3: if-nez v0, 1; 5: return v0.
+        // Entered at the test (3), not at the code before it in the file.
+        let units = [0x0328, 0x00d8, 0x0100, 0x0039, 0xfffe, 0x000f];
+        let s = shape(&units, 1, 1, Vec::new());
+        // The exit (5) after the loop, not in it.
+        assert_eq!(s.as_deref(), Some("E (0 (L5{W3{3 b5 (1 c3;);}}5;););"));
+    }
+
+    #[test]
+    fn loops_one_after_another_do_not_nest() {
+        // 0: add-int/lit8 v0, v0, 1; 2: if-nez v0, 0; 4: add-int/lit8 v0, v0, 1;
+        // 6: if-nez v0, 4; 8: return v0.
+        let units = [
+            0x00d8, 0x0100, 0x0039, 0xfffe, 0x00d8, 0x0100, 0x0039, 0xfffe, 0x000f,
+        ];
+        let s = shape(&units, 1, 1, Vec::new());
+        assert_eq!(
+            s.as_deref(),
+            Some("E (L4{W0{0 b4 c0;}}L8{W4{4 b8 c4;}}8;);")
+        );
+    }
+
+    #[test]
+    fn a_jump_into_a_loop_is_irreducible() {
+        // 0: if-eqz v0, 4; 2: add-int/lit8 v0, v0, 1 (2-3); 4: add-int/lit8 v0, v0, 1;
+        // 6: goto 2. Both 2 and 4 are entered from 0: the loop has two heads.
+        let units = [0x0038, 0x0004, 0x00d8, 0x0100, 0x00d8, 0x0100, 0xfc28];
+        assert_eq!(shape(&units, 1, 1, Vec::new()), None);
+    }
+
+    #[test]
+    fn a_handler_follows_its_code_with_no_break() {
+        // try { 0: div-int/lit8 v0, v0, 1 } catch-all 3; 2: return v0; 3: return v0.
+        let tries = vec![TryBlock {
+            start: 0,
+            count: 2,
+            handlers: vec![CatchHandler {
+                type_: None,
+                addr: 3,
+            }],
+        }];
+        let units = [0x00db, 0x0100, 0x000f, 0x000f];
+        let s = shape(&units, 1, 1, tries);
+        assert_eq!(s.as_deref(), Some("E (0 (2;);3;);"));
+    }
+}

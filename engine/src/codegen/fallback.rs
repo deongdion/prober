@@ -8,6 +8,7 @@ use std::fmt::Write;
 use super::{escape_java_string, flags as F, notes::Note};
 use crate::signature as sig;
 
+mod flow;
 mod simple;
 mod typed;
 use crate::{
@@ -121,6 +122,10 @@ pub struct Stats {
     pub register_methods: u64,
     pub copies: u64,
     pub object_vars: u64,
+    /// `simple` bodies with variables written as labeled blocks and loops, and those
+    /// keeping `goto` (an irreducible graph, or one nested too deep).
+    pub structured_methods: u64,
+    pub goto_methods: u64,
 }
 
 impl Stats {
@@ -134,6 +139,8 @@ impl Stats {
         self.overrides += o.overrides;
         self.typed_methods += o.typed_methods;
         self.register_methods += o.register_methods;
+        self.structured_methods += o.structured_methods;
+        self.goto_methods += o.goto_methods;
         self.copies += o.copies;
         self.object_vars += o.object_vars;
     }
