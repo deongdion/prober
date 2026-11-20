@@ -21,7 +21,7 @@
 //! handler, covering its own release, entered from two places). Its graph is planned
 //! without those edges, which [`Plan::uncaught`] lists; any other gives `None`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dex::{CodeItem, insn::Payload};
 use crate::ir::{
@@ -77,6 +77,102 @@ pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Plan> {
     let dom = Dom::new(&reduced);
     let nodes = plan_on(&reduced, &dom, code)?;
     Some(Plan { nodes, uncaught })
+}
+
+/// Whether `plan` writes `cfg` whole: each block once; at each, every edge (but those
+/// left uncaught) once, as a `break` out of a labeled block around it named for the
+/// target, a `continue` of a loop around it headed by the target, or the target's code
+/// inline; a labeled block followed by its block's code, a loop starting with its
+/// head's. The error says what is not so.
+pub fn verify(plan: &Plan, cfg: &Cfg) -> Result<(), String> {
+    let mut seen = vec![0u32; cfg.blocks.len()];
+    let mut scopes: Vec<(bool, u32)> = Vec::new();
+    walk(&plan.nodes, cfg, &plan.uncaught, &mut seen, &mut scopes, 0)?;
+    match seen.iter().position(|&k| k != 1) {
+        Some(b) => Err(format!(
+            "block {b} written {} times",
+            seen.get(b).copied().unwrap_or(0)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The block whose code `nodes` starts with.
+fn first_block(nodes: &[Node]) -> Option<u32> {
+    let mut nodes = nodes;
+    // Each step goes one level in: at most as many as levels.
+    for _ in 0..=MAX_DEPTH + 1 {
+        match nodes.first()? {
+            Node::Block { block, .. } => return Some(*block),
+            Node::Labeled(_, inner) | Node::Loop(_, inner) => nodes = inner,
+        }
+    }
+    None
+}
+
+fn walk(
+    nodes: &[Node],
+    cfg: &Cfg,
+    uncaught: &HashSet<(u32, u32)>,
+    seen: &mut [u32],
+    scopes: &mut Vec<(bool, u32)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH + 1 {
+        return Err("nested too deep".to_string());
+    }
+    for (k, n) in nodes.iter().enumerate() {
+        match n {
+            Node::Block { block, exits } => {
+                let b = *block;
+                *seen
+                    .get_mut(b as usize)
+                    .ok_or_else(|| format!("no block {b}"))? += 1;
+                let blk = cfg.blocks.get(b as usize).ok_or("no block")?;
+                let want: BTreeSet<u32> = blk
+                    .succs
+                    .iter()
+                    .filter(|e| e.kind != EdgeKind::Exception || !uncaught.contains(&(b, e.to)))
+                    .map(|e| e.to)
+                    .collect();
+                let have: BTreeSet<u32> = exits.iter().map(|(t, _)| *t).collect();
+                if have.len() != exits.len() || want != have {
+                    return Err(format!("block {b}: edges {want:?}, written {have:?}"));
+                }
+                for (t, x) in exits {
+                    match x {
+                        Exit::Break(c) if c == t && scopes.contains(&(false, *c)) => {}
+                        Exit::Continue(h) if h == t && scopes.contains(&(true, *h)) => {}
+                        Exit::Inline(inner) if first_block(inner) == Some(*t) => {
+                            walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
+                        }
+                        _ => return Err(format!("block {b}: edge to {t} not in place")),
+                    }
+                }
+            }
+            Node::Labeled(c, inner) => {
+                if nodes
+                    .get(k + 1)
+                    .and_then(|n| first_block(std::slice::from_ref(n)))
+                    != Some(*c)
+                {
+                    return Err(format!("labeled block {c} not followed by its code"));
+                }
+                scopes.push((false, *c));
+                walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
+                scopes.pop();
+            }
+            Node::Loop(h, inner) => {
+                if first_block(inner) != Some(*h) {
+                    return Err(format!("loop {h} not starting with its head"));
+                }
+                scopes.push((true, *h));
+                walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
+                scopes.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The exception edges from a `monitor-exit` to a handler before it that does not
@@ -420,7 +516,7 @@ impl Planner<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Exit, Node, plan};
+    use super::{Exit, Node, plan, verify};
     use crate::dex::{CatchHandler, CodeItem, TryBlock, insn::Insns};
     use crate::ir::{cfg::Cfg, dom::Dom};
 
@@ -441,7 +537,9 @@ mod tests {
         };
         let cfg = Cfg::build(&code).expect("cfg");
         let dom = Dom::new(&cfg);
-        let p = plan(&cfg, &dom, &code)?.nodes;
+        let p = plan(&cfg, &dom, &code)?;
+        assert_eq!(verify(&p, &cfg), Ok(()));
+        let p = p.nodes;
         let name = |b: u32| {
             let blk = &cfg.blocks[b as usize];
             if blk.insns.is_empty() {
@@ -605,6 +703,64 @@ mod tests {
         // Any other instruction throwing back so stays irreducible: monitor-enter.
         let units = [0x0138, 0x0003, 0x0112, 0x001d, 0x000e];
         assert_eq!(shape(&units, 2, 2, tries(2)), None);
+    }
+
+    #[test]
+    fn the_check_finds_an_edge_left_out() {
+        // 0: if-eqz v0, +3; 2: return v0; 3: return v0.
+        let units = [0x0038, 0x0003, 0x000f, 0x000f];
+        let bytes: Vec<u8> = units.iter().flat_map(|u: &u16| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 1,
+            ins: 1,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: vec![],
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let mut p = plan(&cfg, &dom, &code).expect("plan");
+        assert_eq!(verify(&p, &cfg), Ok(()));
+        // The block with the `if` loses its taken way.
+        fn drop_last_exit(nodes: &mut [Node]) -> bool {
+            for n in nodes {
+                match n {
+                    Node::Block { exits, .. } if exits.len() == 2 => {
+                        exits.pop();
+                        return true;
+                    }
+                    Node::Block { exits, .. } => {
+                        for (_, x) in exits {
+                            if let Exit::Inline(inner) = x
+                                && drop_last_exit(inner)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    Node::Labeled(_, inner) | Node::Loop(_, inner) => {
+                        if drop_last_exit(inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        assert!(drop_last_exit(&mut p.nodes));
+        assert!(verify(&p, &cfg).is_err());
+        // A block twice.
+        let mut p = plan(&cfg, &dom, &code).expect("plan");
+        let again = Node::Block {
+            block: 0,
+            exits: vec![],
+        };
+        p.nodes.push(again);
+        assert!(verify(&p, &cfg).is_err());
     }
 
     #[test]

@@ -440,6 +440,9 @@ fn run() -> anyhow::Result<i32> {
             "  bodies as blocks and loops: {} ({} with goto)",
             s.structured_methods, s.goto_methods
         );
+        if s.flow_mismatches > 0 {
+            eprintln!("  plans failing the edge check: {}", s.flow_mismatches);
+        }
     }
     let shown = if args.verbose { usize::MAX } else { 10 };
     for f in report.failures.iter().take(shown) {
@@ -547,6 +550,7 @@ fn run() -> anyhow::Result<i32> {
             "register_methods": s.register_methods,
             "structured_methods": s.structured_methods,
             "goto_methods": s.goto_methods,
+            "flow_mismatches": s.flow_mismatches,
             "phi_copies": s.copies,
             "object_vars": s.object_vars,
             "load_ms": t.load_ms,

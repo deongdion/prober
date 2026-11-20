@@ -602,6 +602,7 @@ pub fn write_body(
     match &typed {
         Some(t) => {
             stats.typed_methods += 1;
+            stats.flow_mismatches += u64::from(t.flow_mismatch);
             stats.copies += t.copies as u64;
             stats.object_vars += t.objects as u64;
             let mut text = String::new();

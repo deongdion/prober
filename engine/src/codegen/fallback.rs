@@ -127,6 +127,8 @@ pub struct Stats {
     /// or a body that indented passes the text limit (written as lines, it fits).
     pub structured_methods: u64,
     pub goto_methods: u64,
+    /// Plans failing the check that every edge is written (left with `goto`).
+    pub flow_mismatches: u64,
 }
 
 impl Stats {
@@ -142,6 +144,7 @@ impl Stats {
         self.register_methods += o.register_methods;
         self.structured_methods += o.structured_methods;
         self.goto_methods += o.goto_methods;
+        self.flow_mismatches += o.flow_mismatches;
         self.copies += o.copies;
         self.object_vars += o.object_vars;
     }

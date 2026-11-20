@@ -57,6 +57,8 @@ pub struct Typed {
     pub objects: u32,
     /// The body as labeled blocks and loops; `None` where the graph has no such form.
     pub flow: Option<super::flow::Plan>,
+    /// Whether a plan was made but failed the edge check (and so is not used).
+    pub flow_mismatch: bool,
 }
 
 /// What a statement writing a literal becomes.
@@ -427,8 +429,12 @@ pub fn build(
     }
 
     let flow = super::flow::plan(&cfg, &dom, code);
+    let flow_mismatch = flow
+        .as_ref()
+        .is_some_and(|p| super::flow::verify(p, &cfg).is_err());
     let mut typed = Typed {
-        flow,
+        flow: flow.filter(|_| !flow_mismatch),
+        flow_mismatch,
         at: cfg
             .insns
             .iter()
