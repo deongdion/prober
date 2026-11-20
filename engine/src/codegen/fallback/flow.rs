@@ -287,8 +287,8 @@ impl Planner<'_> {
         let head = self.header.get(b as usize) == Some(&true);
         // The levels each node is nested in (bounding the depth of writing and dropping
         // them): `b`'s code in all the labeled blocks and the loop; a join's code in the
-        // labeled blocks after its own (and the loop and exits' blocks, for one in the
-        // loop); an exit's in the exits' blocks after its own.
+        // joins' blocks after its own, the loop, and the exits' blocks; an exit's in the
+        // exits' blocks after its own.
         let (j, x, h) = (joins.len(), exits_out.len(), usize::from(head));
         let depth = depth + 1;
         if depth + j + x + h > MAX_DEPTH {

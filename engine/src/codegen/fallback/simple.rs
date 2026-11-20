@@ -122,11 +122,31 @@ impl Render<'_> {
             match n {
                 Node::Labeled(b, inner) => {
                     let l = label(self.first(*b)?);
+                    let start = self.out.len();
                     self.stmt(depth, &format!("{l}: {{"));
+                    let body = self.out.len();
                     self.open.push((false, *b));
                     self.nodes(inner, depth + 1)?;
                     self.open.pop();
-                    self.stmt(depth, "}");
+                    // A `break` last in the block goes where its end goes anyway.
+                    let brk = format!("break {l};");
+                    let last = format!("{}{brk}\n", " ".repeat(8 + 4 * (depth + 1)));
+                    if self.out.ends_with(&last) {
+                        self.out.truncate(self.out.len() - last.len());
+                    }
+                    match self.out.get(body..) {
+                        // No `break` left to it: the code without the block.
+                        Some(code) if !code.contains(&brk) => {
+                            let mut flat = String::with_capacity(code.len());
+                            for line in code.lines() {
+                                flat.push_str(line.strip_prefix("    ").unwrap_or(line));
+                                flat.push('\n');
+                            }
+                            self.out.truncate(start);
+                            self.out.push_str(&flat);
+                        }
+                        _ => self.stmt(depth, "}"),
+                    }
                 }
                 Node::Loop(b, inner) => {
                     let l = loop_label(self.first(*b)?);
