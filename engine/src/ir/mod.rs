@@ -79,8 +79,8 @@ pub struct RefCheck {
     /// Phis joining different types, and those left `Object` by an unknown class.
     pub joins: u64,
     pub unknown_joins: u64,
-    /// Methods whose types still changed when the rounds ran out, and those still typing
-    /// values from their reads after the last round of that.
+    /// Methods whose types still changed when the rounds ran out, and (apart) those whose
+    /// reads would still type a value after the last round of typing from reads.
     pub capped: u64,
     pub read_capped: u64,
     /// Values typed from their reads, and of those, the ones read as unrelated types and

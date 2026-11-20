@@ -109,7 +109,8 @@ pub struct Refs {
     pub unknown_joins: u32,
     /// Whether the types still changed when the rounds ran out.
     pub capped: bool,
-    /// Whether values were still typed from their reads after the last round of that.
+    /// Whether, after the last round of typing from reads, reads would still type a value
+    /// left with no type.
     pub read_capped: bool,
     /// Values typed from what reads them, and of those, the ones whose reads name no one
     /// type that is all the others (left `Object`): unrelated types, or where a class is
@@ -420,8 +421,14 @@ pub fn infer(
     let mut held = vec![NONE; n];
     let (mut from_reads_typed, mut read_conflicts, mut read_unknown) = (0, 0, 0);
     let mut read_capped = false;
+    let code = Code {
+        cfg,
+        ssa,
+        kinds,
+        lk,
+    };
     for round in 0..=MAX_READ_ROUNDS {
-        let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
+        let reads = from_reads(&code, &mut t, &mut ty, ret, true);
         if reads.typed == 0 {
             break;
         }
@@ -435,10 +442,10 @@ pub fn infer(
             }
         }
         capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &held);
-        // Still typing after the last round: what flows on from it is settled, but
-        // values it leaves with no type stay so.
+        // After the last round, whether reads would still type a value it left with no
+        // type (asked without typing it).
         if round == MAX_READ_ROUNDS {
-            read_capped = true;
+            read_capped = from_reads(&code, &mut t, &mut ty, ret, false).typed > 0;
         }
     }
     let mut args: Vec<u32> = Vec::new();
@@ -555,6 +562,15 @@ fn fall_back(held: &[u32], v: u32, x: u32) -> u32 {
     }
 }
 
+/// A method's code and what is known of it, as [`from_reads`] reads it.
+#[derive(Clone, Copy)]
+struct Code<'a> {
+    cfg: &'a Cfg,
+    ssa: &'a Ssa,
+    kinds: &'a Kinds,
+    lk: &'a dyn RefLookup,
+}
+
 /// What [`from_reads`] did.
 struct FromReads {
     typed: u32,
@@ -567,18 +583,23 @@ struct FromReads {
     held: Vec<u32>,
 }
 
-/// Types the values nothing names a type for (only `null` flows in) by what reads them;
+/// Types the values nothing names a type for (only `null` flows in) by what reads them
+/// (or with `apply` false, only counts what it would type);
 /// returns how many were typed, and how many of those had reads naming no one type that
 /// is all the others.
 fn from_reads(
-    cfg: &Cfg,
-    ssa: &Ssa,
-    kinds: &Kinds,
-    lk: &dyn RefLookup,
+    code: &Code,
     t: &mut Table,
     ty: &mut [u32],
     ret: Option<&str>,
+    apply: bool,
 ) -> FromReads {
+    let Code {
+        cfg,
+        ssa,
+        kinds,
+        lk,
+    } = *code;
     let untyped = |v: u32| {
         ty[v as usize] == NONE
             && !kinds.literal[v as usize]
@@ -722,6 +743,10 @@ fn from_reads(
         }
         // The one named type that is all the others; whether one is not known not to be
         // (an unknown class left it open).
+        r.typed += 1;
+        if !apply {
+            continue;
+        }
         let mut pick = None;
         let mut open = false;
         for &c in &names {
@@ -739,7 +764,6 @@ fn from_reads(
             }
             open |= !fails;
         }
-        r.typed += 1;
         ty[v as usize] = match pick {
             Some(c) => c,
             None => {
@@ -1124,6 +1148,18 @@ mod tests {
         // N: aget-object v2, v0, v1; return-object v2 from a method returning A: the phi
         // of nulls at M is read as a D and as the A[] it flows into, so Object; the phi
         // at N then is Object, its element no type, and its reads type it an A again.
+        // A phi given a type in the first flow loses it when it no longer has one: const/4
+        // v1, 0; if-eqz v1, L; new-instance v2, D; goto M; L: new-array v2, v1, A[];
+        // M: if-eqz v1, N; new-array v3, v1, A[]; goto O; N: move-object v3, v2;
+        // O: aget-object v4, v3, v1; if-eqz v1, P; const/4 v4, 0; P: return-object v4
+        // from a method returning B. The phi at M is Object (a D or an A[]); the phi at O
+        // is an A[] in the first round and Object once the move brings that in; so its
+        // element is an A, then no type, and so is the phi at P, which its read types B.
+        let lost = [
+            0x0112, 0x0138, 0x0005, 0x0222, 0x0002, 0x0328, 0x1223, 0x0003, 0x0138, 0x0005, 0x1323,
+            0x0003, 0x0228, 0x2307, 0x0446, 0x0103, 0x0138, 0x0003, 0x0412, 0x0411,
+        ];
+        assert_eq!(returned_as(&lost, 5, Some("LB;")).0.as_deref(), Some("LB;"));
         let again = [
             0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x1071, 0x0000, 0x0000, 0x0138, 0x0004,
             0x1023, 0x0003, 0x0246, 0x0100, 0x0211,
