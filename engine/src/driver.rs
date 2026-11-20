@@ -638,10 +638,17 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         // their size; the smallest, under 2 KB, under 3 KB). No budget is shared, so a
         // dex cannot take what another's classes need.
         use crate::input::TextBudget;
-        let dex_texts: Vec<TextBudget> = dexes
-            .iter()
-            .map(|d| TextBudget::new(16 << 10, d.byte_len() as u64))
-            .collect();
+        // Sub-dexes of one v41 container share one budget: each reads the whole container.
+        let mut dex_texts: Vec<std::sync::Arc<TextBudget>> = Vec::with_capacity(dexes.len());
+        for (i, d) in dexes.iter().enumerate() {
+            let shared = i
+                .checked_sub(1)
+                .filter(|&p| dexes[p].same_file(d))
+                .map(|p| dex_texts[p].clone());
+            dex_texts.push(shared.unwrap_or_else(|| {
+                std::sync::Arc::new(TextBudget::new(16 << 10, d.byte_len() as u64))
+            }));
+        }
         if opts.sources && !class_files.is_empty() {
             let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
             let texts = TextBudget::new(4 << 20, class_bytes);
@@ -1016,7 +1023,7 @@ struct Program<'a> {
     simple: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
     /// Text of the run's classes, and of each dex's.
-    dex_texts: &'a [crate::input::TextBudget],
+    dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
 }
 

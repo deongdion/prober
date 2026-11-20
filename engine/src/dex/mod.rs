@@ -441,6 +441,11 @@ impl DexFile {
         self.data.len()
     }
 
+    /// Whether `other` is read from the same file (sub-dexes of one v41 container).
+    pub fn same_file(&self, other: &DexFile) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
     /// Reads call site and method handle sections from the map list. A missing or broken
     /// map only leaves those sections empty: they are not needed to read anything else.
     fn read_map(&mut self) {
