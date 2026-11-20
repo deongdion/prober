@@ -19,18 +19,36 @@ use std::collections::HashMap;
 use super::flow::{Exit, Node};
 use crate::ir::cfg::{Cfg, EdgeKind};
 
-/// The text written for an instruction: its label line (the first `label` bytes), its
-/// comments, copies and statement.
+/// The text written for an instruction: its label line, comments, copies and statement.
+/// Written as blocks and loops, the byte ranges `drop` go (its label, try comments, the
+/// statement taking a caught exception, which the `catch` writes), and the statement
+/// (`stmt`) is put in a `try` where the instruction throws to a handler.
 struct Line {
     offset: u32,
     text: String,
-    label: usize,
+    drop: Vec<(usize, usize)>,
+    stmt: (usize, usize),
 }
 
-/// A branch, for writing as `break` or `continue`: the text of its instruction without
-/// the statement, and the statement's parts.
+/// `text` without the ranges `drop` (in order, not overlapping) that lie before `end`,
+/// up to `end`.
+fn cut(text: &str, drop: &[(usize, usize)], end: usize) -> Option<String> {
+    let mut out = String::with_capacity(end);
+    let mut at = 0;
+    for &(s, e) in drop {
+        if s >= end {
+            break;
+        }
+        out.push_str(text.get(at..s)?);
+        at = e.min(end);
+    }
+    out.push_str(text.get(at..end)?);
+    Some(out)
+}
+
+/// A branch, for writing as `break` or `continue`: the statement's parts (the line's
+/// text before the statement stays).
 struct Jump {
-    pre: String,
     kind: JumpKind,
 }
 
@@ -84,13 +102,23 @@ struct Render<'a> {
     block_at: HashMap<u32, u32>,
     lines: HashMap<u32, &'a Line>,
     jumps: &'a HashMap<u32, Jump>,
-    /// Offsets whose label stays: handlers, which no `break` names.
-    keep_label: &'a dyn Fn(u32) -> bool,
+    /// The handlers of the throwing instruction at an offset, in order: the type caught
+    /// and the handler's offset.
+    catches: &'a dyn Fn(u32) -> Option<Vec<(String, u32)>>,
+    /// Per handler offset, the variable its caught exception goes to.
+    caught: &'a HashMap<u32, String>,
+    /// The name of a `catch`'s exception.
+    exn: &'a str,
     out: String,
     limit: usize,
     /// Labeled blocks (false) and loops (true) open here, by the block they name: a
     /// `break` or `continue` names one of them or the body is not written so.
     open: Vec<(bool, u32)>,
+    /// The last `try`: where its catches start and end in `out`, its depth and their
+    /// text; and whether only lines of code were written since (no scope, branch or
+    /// exit), so the next `try` with the same catches can take them in.
+    last_try: Option<(usize, usize, usize, String)>,
+    plain: bool,
 }
 
 impl Render<'_> {
@@ -111,6 +139,7 @@ impl Render<'_> {
     }
 
     fn stmt(&mut self, depth: usize, s: &str) {
+        self.plain = false;
         self.put(depth, &format!("        {s}"));
     }
 
@@ -144,6 +173,7 @@ impl Render<'_> {
                             }
                             self.out.truncate(start);
                             self.out.push_str(&flat);
+                            self.plain = false;
                         }
                         _ => self.stmt(depth, "}"),
                     }
@@ -193,6 +223,63 @@ impl Render<'_> {
         Some(())
     }
 
+    /// The throwing statement `stmt` at `offset` in a `try`, each handler's `catch`
+    /// setting the variable its caught exception goes to and leaving for it.
+    fn catch(
+        &mut self,
+        offset: u32,
+        stmt: &str,
+        exits: &[(u32, Exit)],
+        depth: usize,
+    ) -> Option<()> {
+        let handlers = (self.catches)(offset)?;
+        // The catches, written aside.
+        let plain = self.plain;
+        let code = std::mem::take(&mut self.out);
+        let mut written = Some(());
+        for (ty, addr) in handlers {
+            let x = self
+                .block_at
+                .get(&addr)
+                .and_then(|h| Self::exit_to(exits, *h))
+                .filter(|x| !matches!(x, Exit::Inline(_)));
+            let Some(x) = x else {
+                written = None;
+                break;
+            };
+            let e = self.exn;
+            self.stmt(depth, &format!("}} catch ({ty} {e}) {{"));
+            if let Some(v) = self.caught.get(&addr) {
+                let v = v.clone();
+                self.stmt(depth + 1, &format!("{v} = {e};"));
+            }
+            if self.exit(x, depth + 1, None).is_none() {
+                written = None;
+                break;
+            }
+        }
+        self.stmt(depth, "}");
+        let catches = std::mem::replace(&mut self.out, code);
+        written?;
+        match self.last_try.take() {
+            // The same catches just before, only code since: one `try` takes it all.
+            Some((start, end, d, text))
+                if plain && d == depth && text == catches && end <= self.out.len() =>
+            {
+                let since = self.out.split_off(end);
+                self.out.truncate(start);
+                self.put(depth + 1, &since);
+            }
+            _ => self.stmt(depth, "try {"),
+        }
+        self.put(depth + 1, stmt);
+        let start = self.out.len();
+        self.out.push_str(&catches);
+        self.last_try = Some((start, self.out.len(), depth, catches));
+        self.plain = true;
+        Some(())
+    }
+
     fn block(&mut self, b: u32, exits: &[(u32, Exit)], depth: usize) -> Option<()> {
         let blk = self.cfg.blocks.get(b as usize)?;
         let insns = self
@@ -212,14 +299,29 @@ impl Render<'_> {
                 }
                 continue;
             };
-            let mut text = match jump {
-                Some(j) => j.pre.as_str(),
-                None => line.text.as_str(),
-            };
-            if !(self.keep_label)(i.offset) {
-                text = text.get(line.label..)?;
+            let (s, e) = line.stmt;
+            let head = cut(&line.text, &line.drop, s)?;
+            self.put(depth, &head);
+            if jump.is_some() {
+                continue;
             }
-            self.put(depth, text);
+            let stmt = line.text.get(s..e)?;
+            let thrown: Vec<(u32, &Exit)> = blk
+                .succs
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Exception)
+                .filter_map(|e| Some((e.to, Self::exit_to(exits, e.to)?)))
+                .collect();
+            if Some(i.offset) == last && !thrown.is_empty() && !stmt.is_empty() {
+                self.catch(i.offset, stmt, exits, depth)?;
+            } else if !line.drop.contains(&(s, e)) {
+                // Code that may throw with no `catch` here stays out of any `try`.
+                if crate::ir::sem::can_throw(i.opcode) {
+                    self.plain = false;
+                }
+                self.put(depth, stmt);
+            }
+            self.put(depth, line.text.get(e..)?);
         }
         // The successor reached by not jumping: the first normal one (the graph adds it
         // before any target).
@@ -420,6 +522,8 @@ pub fn write_body(
     let mut lines: Vec<Line> = Vec::new();
     let mut jumps: HashMap<u32, Jump> = HashMap::new();
     let mut copy_after_branch = false;
+    // Per handler offset, the variable taking its caught exception.
+    let mut caught: HashMap<u32, String> = HashMap::new();
     let mut head = String::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
@@ -517,7 +621,7 @@ pub fn write_body(
         };
         count += 1;
         let mut pre = String::new();
-        let mut label_len = 0;
+        let mut drop: Vec<(usize, usize)> = Vec::new();
         // Copies here may read an allocation: it stays where it is.
         if typed.as_ref().is_some_and(|t| t.copies_at(insn.offset)) {
             pending_new.clear();
@@ -526,7 +630,6 @@ pub fn write_body(
             // A label ends any `new` folding: control may join here.
             pending_new.clear();
             let _ = writeln!(pre, "    {}:", label(insn.offset));
-            label_len = pre.len();
             // Handler entry: each caught type once, although several ranges share it.
             for t in catches.get(&insn.offset).map(Vec::as_slice).unwrap_or(&[]) {
                 if text_len + pre.len() >= room {
@@ -534,6 +637,8 @@ pub fn write_body(
                 }
                 let _ = writeln!(pre, "        {}", Note::Catch(&super::comment_text(t)));
             }
+            // The label and caught types: a `catch` says them when written as blocks.
+            drop.push((0, pre.len()));
         }
         let (here_start, here_end) = (starts.get(&insn.offset), ends.get(&insn.offset));
         // A `new` is not folded into a constructor call across a try boundary.
@@ -554,6 +659,7 @@ pub fn write_body(
                 break;
             }
             let tr = &code.tries[ti];
+            let at = pre.len();
             if tr.start == insn.offset {
                 opened[ti] = true;
                 let _ = write!(pre, "        {}", Note::TryStart);
@@ -577,6 +683,9 @@ pub fn write_body(
                 closed[ti] = true;
                 let _ = writeln!(pre, "        {}", Note::TryEnd);
             }
+            if pre.len() > at {
+                drop.push((at, pre.len()));
+            }
         }
         while let Some((addr, ev)) = events.get(next_event) {
             if *addr > insn.offset || text_len + pre.len() >= room {
@@ -598,10 +707,12 @@ pub fn write_body(
             pre.push_str(&copies(before, insn.offset));
             pre.push_str(&copies(after, insn.offset));
             if !pre.is_empty() {
+                let end = pre.len();
                 lines.push(Line {
                     offset: insn.offset,
                     text: pre,
-                    label: label_len,
+                    drop,
+                    stmt: (end, end),
                 });
             }
             continue;
@@ -877,14 +988,22 @@ pub fn write_body(
                         if let Some((line, t)) = pending_new.remove(&rc) {
                             // Fold into the `new` of the same register when nothing joins
                             // between them.
-                            lines[line].text = lines[line].text.replace(
-                                &format!(
-                                    "        {} = new {t}(); {}\n",
-                                    var(insn.offset, rc, false),
-                                    Note::NotInitialized
-                                ),
-                                "",
+                            // Its statement goes, and the line's statement range with
+                            // it.
+                            let gone = format!(
+                                "        {} = new {t}(); {}\n",
+                                var(insn.offset, rc, false),
+                                Note::NotInitialized
                             );
+                            if let Some(l) = lines.get_mut(line)
+                                && let Some(at) = l.text.find(&gone)
+                            {
+                                l.text.replace_range(at..at + gone.len(), "");
+                                let (s0, s1) = l.stmt;
+                                if at >= s0 && at + gone.len() <= s1 {
+                                    l.stmt = (s0, s1 - gone.len());
+                                }
+                            }
                             let _ = write!(
                                 s,
                                 "{} = new {t}({call_args});",
@@ -977,28 +1096,47 @@ pub fn write_body(
             copy_after_branch = true;
         }
         if let Some(kind) = jump {
-            jumps.insert(
-                insn.offset,
-                Jump {
-                    pre: text.clone(),
-                    kind,
-                },
-            );
+            jumps.insert(insn.offset, Jump { kind });
         }
+        let stmt_start = text.len();
         if !s.is_empty() {
             let _ = writeln!(text, "        {s}");
         }
-        text.push_str(&copies(after, insn.offset));
+        let copied_after = copies(after, insn.offset);
+        let copies_after_len = copied_after.len();
+        text.push_str(&copied_after);
         if typed.as_ref().is_some_and(|t| t.copies_at(insn.offset)) {
             pending_new.clear();
+        }
+        let stmt = (stmt_start, text.len() - copies_after_len);
+        // The caught exception's statement: the `catch` writes it.
+        if insn.opcode == 0x0d
+            && let Some(v) = typed
+                .as_ref()
+                .and_then(|t| t.name(ctx, insn.offset, reg(0), true, None))
+        {
+            caught.insert(insn.offset, v);
+            drop.push(stmt);
         }
         lines.push(Line {
             offset: insn.offset,
             text,
-            label: label_len,
+            drop,
+            stmt,
         });
     }
     out.push_str(&head);
+    // A name for caught exceptions that no parameter has.
+    let exn = (0..)
+        .map(|k| {
+            if k == 0 {
+                "e".to_string()
+            } else {
+                format!("e{k}")
+            }
+        })
+        .find(|n| params.iter().all(|(_, p)| p != n))
+        .unwrap_or_default();
     let flow = typed
         .as_ref()
         .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
@@ -1016,10 +1154,28 @@ pub fn write_body(
                     .collect(),
                 lines: lines.iter().map(|l| (l.offset, l)).collect(),
                 jumps: &jumps,
-                keep_label: &|o| catches.contains_key(&o),
+                catches: &|o| {
+                    let tr = code
+                        .tries
+                        .iter()
+                        .find(|t| t.start <= o && o < t.start + t.count as u32)?;
+                    Some(
+                        tr.handlers
+                            .iter()
+                            .map(|h| {
+                                let ty = h.type_.map_or("java.lang.Throwable", |i| ctx.ty(i));
+                                (ty.to_string(), h.addr)
+                            })
+                            .collect(),
+                    )
+                },
+                caught: &caught,
+                exn: &exn,
                 out: String::new(),
                 limit: room.saturating_sub(head.len()),
                 open: Vec::new(),
+                last_try: None,
+                plain: false,
             };
             r.nodes(nodes, 0).map(|()| r.out)
         }

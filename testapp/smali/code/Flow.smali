@@ -38,3 +38,24 @@
     :next
     return p0
 .end method
+
+# Two ranges with one handler around a call that may throw outside them: one `try`
+# each, the call between them in none.
+.method public static gap(Ljava/lang/Object;)I
+    .registers 2
+    :a
+    invoke-virtual {p0}, Ljava/lang/Object;->hashCode()I
+    :b
+    invoke-virtual {p0}, Ljava/lang/Object;->toString()Ljava/lang/String;
+    :c
+    invoke-virtual {p0}, Ljava/lang/Object;->hashCode()I
+    move-result v0
+    :d
+    return v0
+    .catchall {:a .. :b} :h
+    .catchall {:c .. :d} :h
+    :h
+    move-exception v0
+    const/4 v0, 0
+    return v0
+.end method

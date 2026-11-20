@@ -13,8 +13,9 @@
 //! one after another do not nest. Code never runs off the end of a block or loop: every
 //! exit is written.
 //!
-//! Exception edges are not written: their handlers are placed like joins with no
-//! `break` to them. A retreating edge to a block that does not dominate its source (an
+//! An exception edge is taken by a `catch` around the throwing statement, which leaves
+//! like any branch: a handler is a join (or a loop head, for an edge back), never
+//! inline. A retreating edge to a block that does not dominate its source (an
 //! irreducible graph) has no form here: [`plan`] gives `None`.
 
 use std::collections::{HashMap, HashSet};
@@ -38,7 +39,8 @@ pub enum Exit {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Node {
-    /// A block's statements; how each normal successor is reached, by successor.
+    /// A block's statements; how each successor is reached (by a branch, falling
+    /// through, or a `catch`), by successor.
     Block { block: u32, exits: Vec<(u32, Exit)> },
     /// `L: { .. }`, left to reach the block named.
     Labeled(u32, Vec<Node>),
@@ -60,11 +62,11 @@ pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Vec<Node>> {
     for (k, &b) in dom.rpo.iter().enumerate() {
         *order.get_mut(b as usize)? = k as u32;
     }
-    // Normal edges into each block that are not back edges.
+    // Edges into each block that are not back edges.
     let mut forward = vec![0u32; n];
     let mut header = vec![false; n];
     for (b, blk) in cfg.blocks.iter().enumerate() {
-        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
+        for e in &blk.succs {
             let t = e.to as usize;
             if t >= n {
                 return None;
@@ -188,9 +190,7 @@ fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32
             .preds
             .iter()
             // Back edges: with a reducible graph, those to a block no later.
-            .filter(|&&(p, k)| {
-                k != EdgeKind::Exception && order.get(h as usize) <= order.get(p as usize)
-            })
+            .filter(|&&(p, _)| order.get(h as usize) <= order.get(p as usize))
             .map(|&(p, _)| p)
             .collect();
         while let Some(m) = work.pop() {
@@ -246,11 +246,17 @@ impl Planner<'_> {
         self.header.get(b as usize) == Some(&true) && !self.in_loop(c, b)
     }
 
-    /// Whether the edge from `b` to `t` is written as `t`'s code there: `t` has no other
-    /// way in (a switch case too, in braces after its `case`), and is not an exit of the
-    /// loop `b` heads.
+    /// Whether the edge from `b` to `t` is written as `t`'s code there: a normal edge,
+    /// `t` with no other way in (a switch case too, in braces after its `case`), and not
+    /// an exit of the loop `b` heads.
     fn inline(&self, b: u32, t: u32) -> bool {
-        !self.exit_of(b, t)
+        let normal = self.cfg.blocks.get(b as usize).is_some_and(|blk| {
+            blk.succs
+                .iter()
+                .all(|e| e.to != t || e.kind != EdgeKind::Exception)
+        });
+        normal
+            && !self.exit_of(b, t)
             && !self.shared.contains(&(b, t))
             && self.dom.idom.get(t as usize) == Some(&b)
             && self.forward.get(t as usize) == Some(&1)
@@ -260,9 +266,9 @@ impl Planner<'_> {
     /// Whether some edge reaches `t` by `break`.
     fn joined(&self, t: u32) -> bool {
         self.cfg.blocks.get(t as usize).is_some_and(|blk| {
-            blk.preds.iter().any(|&(p, k)| {
-                k != EdgeKind::Exception && !self.dom.dominates(t, p) && !self.inline(p, t)
-            })
+            blk.preds
+                .iter()
+                .any(|&(p, _)| !self.dom.dominates(t, p) && !self.inline(p, t))
         })
     }
 
@@ -297,7 +303,7 @@ impl Planner<'_> {
         let inside = depth + j + x + h;
         let mut exits: Vec<(u32, Exit)> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
-        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
+        for e in &blk.succs {
             if !seen.insert(e.to) {
                 continue;
             }
@@ -471,6 +477,23 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_dominating_its_thrower_heads_a_loop() {
+        // 0: div-int/lit8 v0, v0, 1 (in a try with catch-all 0, its own handler);
+        // 2: return v0. Throwing goes back to 0: `continue`.
+        let tries = vec![TryBlock {
+            start: 0,
+            count: 2,
+            handlers: vec![CatchHandler {
+                type_: None,
+                addr: 0,
+            }],
+        }];
+        let units = [0x00db, 0x0100, 0x000f];
+        let s = shape(&units, 1, 1, tries);
+        assert_eq!(s.as_deref(), Some("E (L2{W0{0 b2 c0;}}2;);"));
+    }
+
+    #[test]
     fn a_jump_into_a_loop_is_irreducible() {
         // 0: if-eqz v0, 4; 2: add-int/lit8 v0, v0, 1 (2-3); 4: add-int/lit8 v0, v0, 1;
         // 6: goto 2. Both 2 and 4 are entered from 0: the loop has two heads.
@@ -479,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn a_handler_follows_its_code_with_no_break() {
+    fn a_handler_is_a_join() {
         // try { 0: div-int/lit8 v0, v0, 1 } catch-all 3; 2: return v0; 3: return v0.
         let tries = vec![TryBlock {
             start: 0,
@@ -491,6 +514,7 @@ mod tests {
         }];
         let units = [0x00db, 0x0100, 0x000f, 0x000f];
         let s = shape(&units, 1, 1, tries);
-        assert_eq!(s.as_deref(), Some("E (0 (2;);3;);"));
+        // The handler is a join: its catch leaves the block before it.
+        assert_eq!(s.as_deref(), Some("E (L3{0 (2;) b3;}3;);"));
     }
 }
