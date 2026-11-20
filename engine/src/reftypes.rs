@@ -584,7 +584,8 @@ struct FromReads {
 }
 
 /// Types the values nothing names a type for (only `null` flows in) by what reads them
-/// (or with `apply` false, only counts what it would type);
+/// (or with `apply` false, only counts what it would type: no value's type changes, though
+/// names it meets are added to `t`);
 /// returns how many were typed, and how many of those had reads naming no one type that
 /// is all the others.
 fn from_reads(
