@@ -144,19 +144,26 @@ pub struct MemberNames {
 type Nullary = (Box<str>, Box<str>);
 
 /// What the encoding of an annotation value tells of its type.
-pub enum ValueType {
-    /// Nothing (null, method handles, ...).
+pub enum ValueType<'a> {
+    /// Nothing (method handles, method types, ...).
     Unknown,
+    /// `null`: any type but a primitive.
+    Null,
     /// This type, as the planner names types (`int`, `java.lang.String`, `a.B[]`).
-    Exact(String),
-    /// Some array type (an empty array).
+    Exact(std::borrow::Cow<'a, str>),
+    /// Some array type (an empty array, or one whose elements tell nothing).
     Array,
 }
 
-impl ValueType {
-    fn accepts(&self, ret: &str) -> bool {
+impl ValueType<'_> {
+    /// True if a method returning `ret` may hold this value.
+    pub fn accepts(&self, ret: &str) -> bool {
         match self {
             ValueType::Unknown => false,
+            ValueType::Null => !matches!(
+                ret,
+                "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
+            ),
             ValueType::Exact(t) => t == ret,
             ValueType::Array => ret.ends_with("[]"),
         }
@@ -717,17 +724,20 @@ impl MemberNames {
 
     /// Output name of element `name` of annotation class `class`: the name of its method
     /// `name()`, declared there or in a supertype. Of several such methods (they differ in
-    /// return type only), the nearest one whose return type `ret` accepts, else the
-    /// nearest one, first by return type.
-    pub fn annotation_element<'a>(
+    /// return type only), the nearest one whose return type accepts the value's type
+    /// (`ret`, computed only for names renamed somewhere), else the nearest one, first by
+    /// return type. Supertypes at the same depth are searched in the order they are
+    /// declared.
+    pub fn annotation_element<'a, 'v>(
         &'a self,
         class: &str,
         name: &'a str,
-        ret: &ValueType,
+        ret: impl FnOnce() -> ValueType<'v>,
     ) -> &'a str {
         if !self.renamed_method_names.contains(name) {
             return name;
         }
+        let ret = ret();
         let mut queue = std::collections::VecDeque::from([class.to_string()]);
         let mut seen = HashSet::new();
         let mut nearest: Option<&str> = None;

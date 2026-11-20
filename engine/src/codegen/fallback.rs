@@ -526,9 +526,10 @@ const ANNOTATION: &str = "java.lang.annotation.Annotation";
 impl Ctx<'_> {
     /// Type of an annotation value, where its encoding tells it (picks among annotation
     /// methods that differ in return type only).
-    fn value_type(&self, v: &EncodedValue) -> crate::members::ValueType {
+    fn value_type(&self, v: &EncodedValue) -> crate::members::ValueType<'_> {
         use crate::members::ValueType as T;
-        let exact = |s: &str| T::Exact(s.to_string());
+        use std::borrow::Cow;
+        let exact = |s: &'static str| T::Exact(Cow::Borrowed(s));
         match v {
             EncodedValue::Byte(_) => exact("byte"),
             EncodedValue::Short(_) => exact("short"),
@@ -541,14 +542,15 @@ impl Ctx<'_> {
             EncodedValue::String(_) => exact("java.lang.String"),
             EncodedValue::Type(_) => exact("java.lang.Class"),
             EncodedValue::Enum(i) => match self.dex.field(*i) {
-                Ok(f) => exact(self.raw_ty(f.type_)),
+                Ok(f) => T::Exact(Cow::Borrowed(self.raw_ty(f.type_))),
                 Err(_) => T::Unknown,
             },
-            EncodedValue::Annotation { type_, .. } => exact(self.raw_ty(*type_)),
+            EncodedValue::Annotation { type_, .. } => T::Exact(Cow::Borrowed(self.raw_ty(*type_))),
             EncodedValue::Array(items) => match items.first().map(|x| self.value_type(x)) {
-                Some(T::Exact(t)) => T::Exact(format!("{t}[]")),
+                Some(T::Exact(t)) => T::Exact(Cow::Owned(format!("{t}[]"))),
                 _ => T::Array,
             },
+            EncodedValue::Null => T::Null,
             _ => T::Unknown,
         }
     }
@@ -573,11 +575,12 @@ impl Ctx<'_> {
         let single_value = a.elements.len() == 1
             && self.dex.string(a.elements[0].0).is_ok_and(|n| {
                 n == "value"
-                    && self.members.annotation_element(
-                        self.raw_ty(type_),
-                        "value",
-                        &self.value_type(&a.elements[0].1),
-                    ) == "value"
+                    && self
+                        .members
+                        .annotation_element(self.raw_ty(type_), "value", || {
+                            self.value_type(&a.elements[0].1)
+                        })
+                        == "value"
             });
         for (k, (name, v)) in a.elements.iter().enumerate() {
             if out.len() > self.limit {
@@ -589,9 +592,9 @@ impl Ctx<'_> {
             }
             if !single_value {
                 let n = self.dex.string(*name).unwrap_or_default();
-                let n =
-                    self.members
-                        .annotation_element(self.raw_ty(type_), &n, &self.value_type(v));
+                let n = self
+                    .members
+                    .annotation_element(self.raw_ty(type_), &n, || self.value_type(v));
                 let _ = write!(out, "{} = ", crate::rename::code_ident(n));
             }
             self.value(out, v);
@@ -979,11 +982,34 @@ pub fn write_class(
         }
     }
 
+    // Each element default goes to one method `name()`: of several (differing in return
+    // type only), the first by return type that may hold the value, else the first.
+    let mut defaults: std::collections::HashMap<u32, &EncodedValue> = Default::default();
+    for (n, v) in &sys.defaults {
+        let Ok(n) = ctx.dex.string(*n) else { continue };
+        let mut cands: Vec<(&str, u32)> = data
+            .virtual_methods
+            .iter()
+            .chain(&data.direct_methods)
+            .filter_map(|m| {
+                let mid = ctx.dex.method(m.method).ok()?;
+                let proto = ctx.dex.proto(mid.proto).ok()?;
+                let nullary = ctx.dex.type_list(proto.parameters_off).ok()?.is_empty();
+                (nullary && ctx.dex.string(mid.name).ok()? == n)
+                    .then(|| (ctx.raw_ty(proto.return_type), m.method))
+            })
+            .collect();
+        cands.sort();
+        let vt = ctx.value_type(v);
+        if let Some(&(_, m)) = cands.iter().find(|(r, _)| vt.accepts(r)).or(cands.first()) {
+            defaults.insert(m, v);
+        }
+    }
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
         simple,
-        defaults: &sys.defaults,
+        defaults: &defaults,
         is_interface: acc & F::INTERFACE != 0,
         scope: &scope,
     };
@@ -1008,8 +1034,8 @@ struct ClassInfo<'a> {
     raw: &'a str,
     super_raw: Option<&'a str>,
     simple: &'a str,
-    /// Element defaults of an annotation type.
-    defaults: &'a [(u32, EncodedValue)],
+    /// Element defaults of an annotation type, by method.
+    defaults: &'a std::collections::HashMap<u32, &'a EncodedValue>,
     is_interface: bool,
     /// Type variables in scope in the class body.
     scope: &'a ScopeVec,
@@ -1276,10 +1302,7 @@ fn write_method(
     }
 
     let Some(code) = code else {
-        if let Some((_, v)) = defaults
-            .iter()
-            .find(|(n, _)| dex.string(*n).is_ok_and(|n| n == name))
-        {
+        if let Some(v) = defaults.get(&m.method) {
             out.push_str(" default ");
             ctx.value(out, v);
         }
