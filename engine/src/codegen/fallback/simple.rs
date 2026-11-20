@@ -31,38 +31,49 @@ struct Line {
 }
 
 /// `code` (a labeled block's, lines indented `ind`) with each line `{test} {brk}` right
-/// in it (a test in `guards`) made `{opposite} {` around the lines after it; `None`
-/// unless every `brk` is such a line (and one is).
-fn unguard(code: &str, guards: &[(String, String)], brk: &str, ind: &str) -> Option<String> {
+/// in it (a test in `guards`, by its opposite) made `{opposite} {` around the lines
+/// after it, or dropped with none (a test has no effect of its own); `None` unless
+/// every `brk` is such a line (and one is).
+fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -> Option<String> {
     let tail = format!(" {brk}");
     let mut out = String::with_capacity(code.len() + code.len() / 4);
     let mut level = 0usize;
+    let mut tests = 0usize;
+    // Where the innermost `if` opened, while nothing follows it.
+    let mut bare: Vec<usize> = Vec::new();
     for line in code.split_inclusive('\n') {
         let core = line.strip_suffix('\n').unwrap_or(line);
         let opposite = core
             .strip_prefix(ind)
             .and_then(|r| r.strip_suffix(&tail))
-            .and_then(|t| guards.iter().find(|(g, _)| g == t))
-            .map(|(_, o)| o);
+            .and_then(|t| guards.get(t));
         match opposite {
             Some(o) => {
+                bare.push(out.len());
                 out.push_str(ind);
                 out.push_str(&"    ".repeat(level));
                 out.push_str(o);
                 out.push_str(" {\n");
                 level += 1;
+                tests += 1;
             }
             None if core.is_empty() => out.push_str(line),
             None => {
+                bare.clear();
                 out.push_str(&"    ".repeat(level));
                 out.push_str(line);
             }
         }
     }
-    if level == 0 || code.matches(brk).count() != level {
+    if tests == 0 || code.matches(brk).count() != tests {
         return None;
     }
-    if !out.ends_with('\n') {
+    // Tests with nothing after them (blank lines at most) go.
+    if let Some(&at) = bare.first() {
+        out.truncate(at);
+        level -= bare.len();
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     for k in (0..level).rev() {
@@ -169,7 +180,7 @@ struct Render<'a> {
     /// Per labeled block, the tests written `if (test) break L;` to it, each with its
     /// opposite: when every `break` to it is one of them right in it, each becomes
     /// `if (opposite) {` around the rest instead, and the block goes.
-    guards: HashMap<u32, Vec<(String, String)>>,
+    guards: HashMap<u32, HashMap<String, String>>,
 }
 
 impl Render<'_> {
@@ -468,7 +479,7 @@ impl Render<'_> {
                     self.guards
                         .entry(*c)
                         .or_default()
-                        .push((test.clone(), other.clone()));
+                        .insert(test.clone(), other.clone());
                 }
                 self.exit(second, depth, None)?;
             }
@@ -1398,11 +1409,14 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 mod tests {
     use super::unguard;
 
-    fn guards() -> Vec<(String, String)> {
-        vec![
-            ("if (a == 0)".to_string(), "if (a != 0)".to_string()),
-            ("if (b == 0)".to_string(), "if (b != 0)".to_string()),
+    fn guards() -> std::collections::HashMap<String, String> {
+        [
+            ("if (a == 0)", "if (a != 0)"),
+            ("if (b == 0)", "if (b != 0)"),
         ]
+        .into_iter()
+        .map(|(t, o)| (t.to_string(), o.to_string()))
+        .collect()
     }
 
     #[test]
@@ -1413,6 +1427,22 @@ mod tests {
         assert_eq!(
             unguard(code, &guards(), "break L0004;", ind).as_deref(),
             Some(want)
+        );
+    }
+
+    #[test]
+    fn tests_with_nothing_after_them_go() {
+        let ind = "    ";
+        let brk = "break L0004;";
+        let code =
+            "    x();\n    if (a == 0) break L0004;\n    y();\n    if (b == 0) break L0004;\n\n";
+        let want = "    x();\n    if (a != 0) {\n        y();\n    }\n";
+        assert_eq!(unguard(code, &guards(), brk, ind).as_deref(), Some(want));
+        // Both last: nothing left of them.
+        let code = "    x();\n    if (a == 0) break L0004;\n    if (b == 0) break L0004;\n";
+        assert_eq!(
+            unguard(code, &guards(), brk, ind).as_deref(),
+            Some("    x();\n")
         );
     }
 
