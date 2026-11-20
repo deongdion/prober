@@ -139,11 +139,11 @@ impl Typed {
     }
 
     /// Whether register `reg` read at `offset` holds parameter register `param`'s value
-    /// on entry, through the moves copying it.
-    pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> bool {
-        self.value(offset, reg, false, None)
-            .and_then(|(_, _, v)| param_of(&self.cfg, &self.ssa, v))
-            == Some(param)
+    /// on entry, through the moves and phis copying it; `None` where the IR has no such
+    /// read (code it did not reach).
+    pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> Option<bool> {
+        let (_, _, v) = self.value(offset, reg, false, None)?;
+        Some(param_of(&self.cfg, &self.ssa, v) == Some(param))
     }
 
     /// Whether copies are written before or after the statement at `offset`.
@@ -477,22 +477,41 @@ pub fn build(
     Some(typed)
 }
 
-/// The parameter register whose value on entry value `v` is, through the moves copying
-/// it; `None` for any other value.
-fn param_of(cfg: &Cfg, ssa: &Ssa, mut v: u32) -> Option<u32> {
-    // Each step goes to a move's source: a chain of at most as many values as there are.
-    for _ in 0..ssa.values.len() {
+/// The parameter register whose value on entry value `v` is, through the moves and phis
+/// copying it (every phi argument the same parameter's); `None` for any other value.
+fn param_of(cfg: &Cfg, ssa: &Ssa, v: u32) -> Option<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![v];
+    let mut found = None;
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
         let val = ssa.values.get(v as usize)?;
         match val.def {
-            Def::Param => return Some(val.reg),
+            Def::Param => {
+                if found.is_some_and(|r| r != val.reg) {
+                    return None;
+                }
+                found = Some(val.reg);
+            }
             Def::Insn(i) if matches!(cfg.insns.get(i as usize)?.opcode, 0x01..=0x09) => {
                 let at = *ssa.use_at.get(i as usize)? as usize;
-                v = *ssa.uses.get(at)?;
+                work.push(*ssa.uses.get(at)?);
+            }
+            Def::Phi(b) => {
+                let r = ssa.block_phis.get(b as usize)?;
+                let phi = ssa
+                    .phis
+                    .get(r.start as usize..r.end as usize)?
+                    .iter()
+                    .find(|p| p.value == v)?;
+                work.extend(&phi.args);
             }
             _ => return None,
         }
     }
-    None
+    found
 }
 
 /// The next name of register `reg`'s variables (`r<reg>`, then `r<reg>_<n>`) that no
@@ -653,6 +672,41 @@ mod tests {
         assert_eq!(param_of(&cfg, &ssa, ret), Some(2));
         let moved = ssa.uses[ssa.use_at[1] as usize];
         assert_eq!(param_of(&cfg, &ssa, moved), Some(2));
+    }
+
+    #[test]
+    fn a_phi_of_copies_of_a_parameter_is_it() {
+        // if-eqz v2, L; move-object v0, v2; goto M; L: move-object v0, v2; M: return-object
+        // v0, v2 the parameter; then the same with v1 (undefined) on one path.
+        let units: [u16; 7] = [0x0238, 0x0004, 0x2007, 0x0228, 0x2007, 0x0011, 0x0000];
+        assert_eq!(phi_param(&units), Some(2));
+        let units: [u16; 7] = [0x0238, 0x0004, 0x2007, 0x0228, 0x1007, 0x0011, 0x0000];
+        assert_eq!(phi_param(&units), None);
+    }
+
+    /// `param_of` the value `return-object` reads, in a method of 3 registers, 1 in.
+    fn phi_param(units: &[u16]) -> Option<u32> {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 3,
+            ins: 1,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let ret = cfg
+            .insns
+            .iter()
+            .position(|i| i.opcode == 0x11)
+            .expect("return");
+        param_of(&cfg, &ssa, ssa.uses[ssa.use_at[ret] as usize])
     }
 
     #[test]

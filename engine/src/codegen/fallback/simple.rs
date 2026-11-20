@@ -365,9 +365,12 @@ pub fn write_body(
         let u = |i: usize| var(insn.offset, reg(i), false);
         let d = |i: usize| var(insn.offset, reg(i), true);
         // The receiver is `this`: by value from the IR (its register may have been
-        // overwritten, or `this` moved to another), else by register.
+        // overwritten, or `this` moved to another), else (no IR, or code it did not
+        // reach) by register.
         let is_this = |rc: u32| match (&typed, this_reg) {
-            (Some(x), Some(t)) => x.is_param(insn.offset, rc, t),
+            (Some(x), Some(t)) => x
+                .is_param(insn.offset, rc, t)
+                .unwrap_or(Some(rc) == this_reg),
             _ => Some(rc) == this_reg,
         };
         // Registers written by this instruction end `new` folding for them.
