@@ -110,9 +110,11 @@ pub struct Refs {
     /// Whether the types still changed when the rounds ran out.
     pub capped: bool,
     /// Values typed from what reads them, and of those, the ones whose reads name no one
-    /// type that is all the others (left `Object`).
+    /// type that is all the others (left `Object`): unrelated types, or where a class is
+    /// unknown (`read_unknown`, counted in neither).
     pub from_reads: u32,
     pub read_conflicts: u32,
+    pub read_unknown: u32,
 }
 
 impl Refs {
@@ -214,29 +216,37 @@ impl Table<'_> {
         }
     }
 
-    /// Whether a value of type `t` is also of type `s`; unknown classes are not.
-    fn is_a(&mut self, t: u32, s: u32) -> bool {
+    /// Whether a value of type `t` is also of type `s`; `None` where an unknown class
+    /// leaves it open.
+    fn is_a(&mut self, t: u32, s: u32) -> Option<bool> {
         if t == s {
-            return true;
+            return Some(true);
         }
         let (x, y) = (
             self.names[t as usize].clone(),
             self.names[s as usize].clone(),
         );
         if &*y == OBJECT {
-            return true;
+            return Some(true);
         }
         match (x.strip_prefix('['), y.strip_prefix('[')) {
             (Some(ex), Some(ey)) => {
-                ex.starts_with(['L', '[']) && ey.starts_with(['L', '[']) && {
+                if ex.starts_with(['L', '[']) && ey.starts_with(['L', '[']) {
                     let (a, b) = (self.intern(ex), self.intern(ey));
                     self.is_a(a, b)
+                } else {
+                    Some(false)
                 }
             }
-            (_, Some(_)) => false,
-            _ => supertypes(self.sup, &x)
-                .all
-                .contains(&*descriptor_to_java(&y)),
+            (_, Some(_)) => Some(false),
+            _ => {
+                let st = supertypes(self.sup, &x);
+                if st.all.contains(&*descriptor_to_java(&y)) {
+                    Some(true)
+                } else {
+                    st.known.then_some(false)
+                }
+            }
         }
     }
 
@@ -356,7 +366,6 @@ pub fn infer(
         r += if p.starts_with(['J', 'D']) { 2 } else { 1 };
     }
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
-    let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
     // Instructions whose result follows from another value's type.
     let mut flowing: Vec<usize> = Vec::new();
     for (v, val) in ssa.values.iter().enumerate() {
@@ -398,56 +407,14 @@ pub fn infer(
         };
         ty[d as usize] = t.reference(named);
     }
-    // Moves, array reads and phis until nothing changes. A phi's type rises as its
-    // arguments' do, but an element read falls back to no type once its array's rises
-    // to `Object`; the rounds are bounded, and running out is reported.
-    let mut args: Vec<u32> = Vec::new();
-    let mut capped = true;
-    for _ in 0..64 {
-        let mut changed = false;
-        for &i in &flowing {
-            let (Some(&d), Some(&u)) = (defs(i).first(), uses(i).first()) else {
-                continue;
-            };
-            let next = if cfg.insns[i].opcode == 0x46 {
-                match t.names.get(ty[u as usize] as usize) {
-                    Some(a) => match a.strip_prefix('[') {
-                        Some(e) => {
-                            let e = e.to_string();
-                            t.reference(Some(e))
-                        }
-                        None => NONE,
-                    },
-                    None => NONE,
-                }
-            } else {
-                ty[u as usize]
-            };
-            if next != ty[d as usize] {
-                ty[d as usize] = next;
-                changed = true;
-            }
-        }
-        for p in &ssa.phis {
-            args.clear();
-            args.extend(
-                p.args
-                    .iter()
-                    .filter(|&&a| !kinds.literal[a as usize])
-                    .map(|&a| ty[a as usize]),
-            );
-            let j = t.join(&args).0;
-            if j != ty[p.value as usize] {
-                ty[p.value as usize] = j;
-                changed = true;
-            }
-        }
-        if !changed {
-            capped = false;
-            break;
-        }
+    let mut capped = settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing);
+    let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
+    // A value typed from its reads flows on like any other: a phi or move it reaches is
+    // made at least its type again (one left Object makes those Object too).
+    if reads.typed > 0 {
+        capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing);
     }
-    let (from_reads, read_conflicts) = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
+    let mut args: Vec<u32> = Vec::new();
     let mut joins = 0;
     let mut unknown_joins = 0;
     for p in &ssa.phis {
@@ -480,9 +447,80 @@ pub fn infer(
         joins,
         unknown_joins,
         capped,
-        from_reads,
-        read_conflicts,
+        from_reads: reads.typed,
+        read_conflicts: reads.unrelated,
+        read_unknown: reads.unknown,
     }
+}
+
+/// Moves, array reads and phis until nothing changes; whether the rounds ran out. A phi's
+/// type rises as its arguments' do, but an element read falls back to no type once its
+/// array's rises to `Object`, so the rounds are bounded.
+fn settle(
+    cfg: &Cfg,
+    ssa: &Ssa,
+    kinds: &Kinds,
+    t: &mut Table,
+    ty: &mut [u32],
+    flowing: &[usize],
+) -> bool {
+    let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
+    let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+    let mut args: Vec<u32> = Vec::new();
+    for _ in 0..64 {
+        let mut changed = false;
+        for &i in flowing {
+            let (Some(&d), Some(&u)) = (defs(i).first(), uses(i).first()) else {
+                continue;
+            };
+            let next = if cfg.insns[i].opcode == 0x46 {
+                match t.names.get(ty[u as usize] as usize) {
+                    Some(a) => match a.strip_prefix('[') {
+                        Some(e) => {
+                            let e = e.to_string();
+                            t.reference(Some(e))
+                        }
+                        None => NONE,
+                    },
+                    None => NONE,
+                }
+            } else {
+                ty[u as usize]
+            };
+            if next != ty[d as usize] {
+                ty[d as usize] = next;
+                changed = true;
+            }
+        }
+        for p in &ssa.phis {
+            args.clear();
+            args.extend(
+                p.args
+                    .iter()
+                    .filter(|&&a| !kinds.literal[a as usize])
+                    .map(|&a| ty[a as usize]),
+            );
+            // A phi no typed value flows into (only nulls) keeps the type its reads gave.
+            let j = t.join(&args).0;
+            if j != NONE && j != ty[p.value as usize] {
+                ty[p.value as usize] = j;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    true
+}
+
+/// What [`from_reads`] did.
+struct FromReads {
+    typed: u32,
+    /// Values whose reads name types none of which is all the others.
+    unrelated: u32,
+    /// Of those, the ones where an unknown class may hide one that is.
+    unknown: u32,
 }
 
 /// Types the values nothing names a type for (only `null` flows in) by what reads them;
@@ -496,14 +534,18 @@ fn from_reads(
     t: &mut Table,
     ty: &mut [u32],
     ret: Option<&str>,
-) -> (u32, u32) {
+) -> FromReads {
     let untyped = |v: u32| {
         ty[v as usize] == NONE
             && !kinds.literal[v as usize]
             && kinds.kind.get(v as usize) == Some(&L)
     };
     if !(0..ty.len() as u32).any(untyped) {
-        return (0, 0);
+        return FromReads {
+            typed: 0,
+            unrelated: 0,
+            unknown: 0,
+        };
     }
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
     let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
@@ -598,12 +640,11 @@ fn from_reads(
             }
         }
     }
-    // What a copy's reads name, its source's reads name too: until nothing changes.
+    // What a copy's reads name, its source's reads name too: until nothing changes. Each
+    // change adds a type to a value's finite set, so this ends without a bound.
     let mut changed = true;
-    let mut rounds = 0;
-    while changed && rounds < 64 {
+    while changed {
         changed = false;
-        rounds += 1;
         for (&src, dsts) in &copies {
             let mut add: Vec<u32> = Vec::new();
             for d in dsts {
@@ -620,35 +661,54 @@ fn from_reads(
             }
         }
     }
-    let mut typed = 0;
-    let mut conflicts = 0;
+    let mut r = FromReads {
+        typed: 0,
+        unrelated: 0,
+        unknown: 0,
+    };
     let mut sorted: Vec<(u32, Vec<u32>)> = named.into_iter().collect();
     sorted.sort_unstable_by_key(|e| e.0);
     for (v, mut names) in sorted {
         names.sort_unstable();
         names.dedup();
-        let Some(&first) = names.first() else {
+        if names.is_empty() {
             continue;
-        };
-        // The one named type that is all the others.
+        }
+        // The one named type that is all the others; whether an unknown class left one
+        // open.
         let mut pick = None;
+        let mut open = false;
         for &c in &names {
-            if names.iter().all(|&o| t.is_a(c, o)) {
+            let mut all = true;
+            for &o in &names {
+                match t.is_a(c, o) {
+                    Some(true) => {}
+                    Some(false) => all = false,
+                    None => {
+                        all = false;
+                        open = true;
+                    }
+                }
+            }
+            if all {
                 pick = Some(c);
                 break;
             }
         }
-        typed += 1;
+        r.typed += 1;
         ty[v as usize] = match pick {
             Some(c) => c,
             None => {
-                conflicts += 1;
-                let _ = first;
+                if open {
+                    r.unknown += 1;
+                } else {
+                    r.unrelated += 1;
+                }
                 t.intern(OBJECT)
             }
         };
     }
-    (typed, conflicts)
+    r
 }
 
 #[cfg(test)]
@@ -798,6 +858,37 @@ mod tests {
         (r.get(p.value).map(str::to_string), r.read_conflicts)
     }
 
+    /// The types of all phis of a method returning `ret`.
+    fn phis_typed(units: &[u16], registers: u16, ret: Option<&str>) -> Vec<Option<String>> {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let w = World::new();
+        let k = types::infer(&cfg, &ssa, &w, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &k, &w, &w, &m);
+        ssa.phis
+            .iter()
+            .map(|p| r.get(p.value).map(str::to_string))
+            .collect()
+    }
+
     #[test]
     fn null_takes_the_type_its_reads_name() {
         // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
@@ -827,7 +918,18 @@ mod tests {
         let into = [
             0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x0138, 0x0004, 0x0022, 0x0000, 0x0011,
         ];
-        assert_eq!(phi_typed(&into, 2, None), (Some("LA;".into()), 0));
+        let a = Some("LA;".to_string());
+        assert_eq!(phis_typed(&into, 2, None), vec![a.clone(), a]);
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
+        // M: invoke-static {v0}, m (a D); if-eqz v1, N; const/4 v0, 0;
+        // N: return-object v0 (an A): the phi at M is read as a D and, through the phi at
+        // N, as an A: Object. The phi at N, read only as an A, is then no narrower.
+        let both = [
+            0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x1071, 0x0000, 0x0000, 0x0138, 0x0003,
+            0x0012, 0x0011,
+        ];
+        let o = Some("Ljava/lang/Object;".to_string());
+        assert_eq!(phis_typed(&both, 2, Some("LA;")), vec![o.clone(), o]);
     }
 
     /// const/4 v1, 0; if-eqz v1, L; `first` v0; goto M; L: `second` v0; M: return-object v0

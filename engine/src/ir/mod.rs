@@ -81,9 +81,11 @@ pub struct RefCheck {
     pub unknown_joins: u64,
     /// Methods whose types still changed when the rounds ran out.
     pub capped: u64,
-    /// Values typed from their reads, and of those, the ones read as unrelated types.
+    /// Values typed from their reads, and of those, the ones read as unrelated types and
+    /// the ones an unknown class leaves open.
     pub from_reads: u64,
     pub read_conflicts: u64,
+    pub read_unknown: u64,
     pub ms: f64,
 }
 
@@ -239,6 +241,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 rc.capped += rt.capped as u64;
                 rc.from_reads += rt.from_reads as u64;
                 rc.read_conflicts += rt.read_conflicts as u64;
+                rc.read_unknown += rt.read_unknown as u64;
                 for (v, &was_read) in read.iter().enumerate() {
                     // A call's result is counted where `move-result` takes it.
                     if !was_read
