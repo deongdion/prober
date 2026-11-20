@@ -1186,10 +1186,11 @@ const MATCH_DEPTH: usize = 64;
 /// The rest go to methods left over. Earlier values and methods earlier by return type
 /// are tried first. Values the encoding cannot tell apart (several int literals, say) are
 /// paired in that order, which need not be the original pairing; each still compiles.
-/// Arrays whose first element is null, of no known type, or an array of either, which
-/// Java takes nowhere, get no method of their own. Above `MATCH_LIMIT` pairs, the edges come from
-/// `targets`, and the matching stops looking for moves past `MATCH_BUDGET` steps or
-/// `MATCH_DEPTH` moves: then values only take free methods.
+/// Arrays whose first element has no known type (null, a scalar of unknown type, or an
+/// untyped array, `{}` included), which Java takes nowhere, get no method of their own.
+/// Above `MATCH_LIMIT` pairs, the edges come from `targets`, and the matching stops
+/// looking for moves past `MATCH_BUDGET` steps or `MATCH_DEPTH` moves: then values only
+/// take free methods.
 fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
     n: usize,
@@ -1243,9 +1244,10 @@ fn assign_defaults(
                 v
             };
             adj.push(match kind {
-                // Arrays whose first element is null, of no known type, or an array of
-                // either: Java takes them nowhere, so they go to methods left over rather than take
-                // one a value that compiles could have (review 24 N48).
+                // Arrays whose first element has no known type (null, a scalar of unknown
+                // type, or an untyped array, `{}` included): Java takes them nowhere, so they
+                // go to methods left over rather than take one a value that compiles could
+                // have (review 24 N48).
                 Targets::Arrays { all: false } => Adj::Own(Vec::new()),
                 // Below the limit every pair is tested.
                 _ if small => Adj::Own(test(&mut (0..m))),
@@ -2255,8 +2257,9 @@ mod default_tests {
                 .iter()
                 .all(|r| r.is_some_and(|r| r.starts_with("p.T")))
         );
-        // An array of a value of no known type takes no method either, at any size
-        // (review 26 N56).
+        // An array of a value of no known type takes no method either (review 26 N56).
+        // Only this small case pins the guard in `targets`; above the limit such a value
+        // gets no edges with or without it, and the case below checks the result only.
         let mt = || V::Array(vec![V::MethodType(0)]);
         assert_eq!(
             place(&["int[]"], &[mt(), V::Array(vec![V::Int(1)])]),
