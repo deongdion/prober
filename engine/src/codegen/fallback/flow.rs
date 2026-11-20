@@ -88,7 +88,8 @@ pub fn verify(plan: &Plan, cfg: &Cfg) -> Result<(), String> {
     // Every other block is placed by the edges into it; the entry by being first.
     match first_block(&plan.nodes) {
         Some(0) => {}
-        b => return Err(format!("starts with block {b:?}, not the entry")),
+        Some(b) => return Err(format!("starts with block {b}, not the entry")),
+        None => return Err("no block".to_string()),
     }
     let mut seen = vec![0u32; cfg.blocks.len()];
     let mut scopes: Vec<(bool, u32)> = Vec::new();
@@ -758,7 +759,7 @@ mod tests {
         }
         assert!(drop_last_exit(&mut p.nodes));
         assert!(verify(&p, &cfg).is_err());
-        // A block twice: a `return`, written again at the end.
+        // A block twice: one with no successor, written again at the end.
         let ret = cfg
             .blocks
             .iter()
@@ -779,7 +780,7 @@ mod tests {
         p.nodes.insert(0, again());
         assert_eq!(
             verify(&p, &cfg),
-            Err(format!("starts with block Some({ret}), not the entry"))
+            Err(format!("starts with block {ret}, not the entry"))
         );
     }
 
