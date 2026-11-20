@@ -246,13 +246,11 @@ impl Render<'_> {
                 ..
             }) => {
                 self.stmt(depth, &format!("{head} {{"));
+                // Exits by target: a switch may have many.
+                let by: HashMap<u32, &Exit> = exits.iter().map(|(t, x)| (*t, x)).collect();
                 for (key, target) in cases {
                     let t = *self.block_at.get(target)?;
-                    self.exit(
-                        Self::exit_to(exits, t)?,
-                        depth + 1,
-                        Some(&format!("case {key}:")),
-                    )?;
+                    self.exit(by.get(&t)?, depth + 1, Some(&format!("case {key}:")))?;
                 }
                 self.stmt(depth, "}");
                 self.exit(Self::exit_to(exits, fall?)?, depth, None)?;
@@ -397,6 +395,7 @@ pub fn write_body(
     };
     let mut lines: Vec<Line> = Vec::new();
     let mut jumps: HashMap<u32, Jump> = HashMap::new();
+    let mut copy_after_branch = false;
     let mut head = String::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
@@ -949,6 +948,10 @@ pub fn write_body(
         }
         let mut text = pre;
         text.push_str(&copies(before, insn.offset));
+        // A copy after a branch has no place in blocks and loops: the body keeps goto.
+        if jump.is_some() && after.contains_key(&insn.offset) {
+            copy_after_branch = true;
+        }
         if let Some(kind) = jump {
             jumps.insert(
                 insn.offset,
@@ -976,7 +979,7 @@ pub fn write_body(
         .as_ref()
         .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
     let written = match (flow, &failed) {
-        (Some((cfg, nodes)), None) => {
+        (Some((cfg, nodes)), None) if !copy_after_branch => {
             let mut r = Render {
                 cfg,
                 block_at: cfg

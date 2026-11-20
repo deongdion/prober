@@ -294,11 +294,18 @@ def check_case(case, failures):
             if not f.is_file():
                 failures.append(f"{name}: missing output file {rel}")
                 continue
-            text = {l.strip() for l in f.read_text(encoding="utf-8", errors="replace").split(chr(10))}
+            all_lines = [l.strip() for l in f.read_text(encoding="utf-8", errors="replace").split(chr(10))]
+            text = set(all_lines)
             # An XML attribute line may end its element: `a="b">` or `a="b"/>`.
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
             for want_line in lines:
-                if want_line.startswith("!"):
+                # "N*line": the line exactly N times.
+                counted = re.match(r"^(\d+)\*(.*)$", want_line)
+                if counted:
+                    n, l = int(counted.group(1)), counted.group(2)
+                    if all_lines.count(l) != n:
+                        failures.append(f"{name}: {rel}: {all_lines.count(l)} times, not {n}: {l}")
+                elif want_line.startswith("!"):
                     if want_line[1:] in text:
                         failures.append(f"{name}: {rel}: unexpected line: {want_line[1:]}")
                 elif want_line not in text:

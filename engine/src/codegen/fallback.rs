@@ -123,7 +123,8 @@ pub struct Stats {
     pub copies: u64,
     pub object_vars: u64,
     /// `simple` bodies with variables written as labeled blocks and loops, and those
-    /// keeping `goto` (an irreducible graph, or one nested too deep).
+    /// keeping `goto`: an irreducible graph, one nested too deep, copies after a branch,
+    /// or a body that indented passes the text limit (written as lines, it fits).
     pub structured_methods: u64,
     pub goto_methods: u64,
 }

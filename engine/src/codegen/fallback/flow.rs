@@ -17,6 +17,9 @@
 //! `break` to them. A retreating edge to a block that does not dominate its source (an
 //! irreducible graph) has no form here: [`plan`] gives `None`.
 
+use std::collections::{HashMap, HashSet};
+
+use crate::dex::{CodeItem, insn::Payload};
 use crate::ir::{
     cfg::{Cfg, EdgeKind},
     dom::Dom,
@@ -43,11 +46,12 @@ pub enum Node {
     Loop(u32, Vec<Node>),
 }
 
-/// Nesting past this many levels of the dominator tree is not planned (`None`).
+/// Nesting (blocks, loops, inline code) past this many levels is not planned (`None`).
 const MAX_DEPTH: usize = 400;
 
 /// The method's code as nodes; `None` for an irreducible graph or one nested too deep.
-pub fn plan(cfg: &Cfg, dom: &Dom) -> Option<Vec<Node>> {
+/// `code` gives the switches' cases: one edge of the graph may be several of them.
+pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Vec<Node>> {
     let n = cfg.blocks.len();
     if dom.idom.len() != n || dom.children.len() != n || dom.rpo.len() != n {
         return None;
@@ -75,7 +79,9 @@ pub fn plan(cfg: &Cfg, dom: &Dom) -> Option<Vec<Node>> {
         }
     }
     let (loop_of, parent) = loops(cfg, &order, &header)?;
+    let shared = shared(cfg, code)?;
     let p = Planner {
+        shared,
         cfg,
         dom,
         order,
@@ -88,6 +94,65 @@ pub fn plan(cfg: &Cfg, dom: &Dom) -> Option<Vec<Node>> {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// (block, successor) pairs that the block's branch reaches from more than one place
+/// (switch cases with one target, a case or an `if` going where it falls through): one
+/// edge in the graph, but its target cannot be written inline at each.
+fn shared(cfg: &Cfg, code: &CodeItem) -> Option<HashSet<(u32, u32)>> {
+    let mut block_at: HashMap<u32, u32> = HashMap::new();
+    for (b, blk) in cfg.blocks.iter().enumerate() {
+        if let Some(i) = cfg.insns.get(blk.insns.start as usize) {
+            block_at.insert(i.offset, b as u32);
+        }
+    }
+    let mut out = HashSet::new();
+    for (b, blk) in cfg.blocks.iter().enumerate() {
+        let Some(last) = blk.insns.end.checked_sub(1) else {
+            continue;
+        };
+        let Some(i) = cfg
+            .insns
+            .get(last as usize)
+            .filter(|_| !blk.insns.is_empty())
+        else {
+            continue;
+        };
+        // The fall-through successor: the graph adds it first.
+        let fall = blk
+            .succs
+            .iter()
+            .find(|e| e.kind != EdgeKind::Exception)
+            .map(|e| e.to);
+        let mut sites: HashMap<u32, u32> = HashMap::new();
+        match i.opcode {
+            0x32..=0x3d => {
+                *sites.entry(*block_at.get(&i.target_offset())?).or_default() += 1;
+            }
+            0x2b | 0x2c => {
+                let rel = match code.insns.payload(i.target_offset()).ok()? {
+                    Payload::PackedSwitch { targets, .. } => targets,
+                    Payload::SparseSwitch { targets, .. } => targets,
+                    Payload::FillArrayData { .. } => return None,
+                };
+                for r in rel {
+                    let off = (i.offset as i64 + r as i64) as u32;
+                    *sites.entry(*block_at.get(&off)?).or_default() += 1;
+                }
+            }
+            _ => continue,
+        }
+        if let Some(f) = fall {
+            *sites.entry(f).or_default() += 1;
+        }
+        out.extend(
+            sites
+                .into_iter()
+                .filter(|&(_, k)| k > 1)
+                .map(|(t, _)| (b as u32, t)),
+        );
+    }
+    Some(out)
+}
 
 /// Natural loops: per block the head of the innermost loop holding it (a head its own),
 /// and per head the head of the loop around it. A loop holds its head and the blocks
@@ -145,6 +210,7 @@ fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32
 }
 
 struct Planner<'a> {
+    shared: HashSet<(u32, u32)>,
     cfg: &'a Cfg,
     dom: &'a Dom,
     order: Vec<u32>,
@@ -181,6 +247,7 @@ impl Planner<'_> {
     /// loop `b` heads.
     fn inline(&self, b: u32, t: u32) -> bool {
         !self.exit_of(b, t)
+            && !self.shared.contains(&(b, t))
             && self.dom.idom.get(t as usize) == Some(&b)
             && self.forward.get(t as usize) == Some(&1)
             && !self.dom.dominates(t, b)
@@ -195,58 +262,64 @@ impl Planner<'_> {
         })
     }
 
-    /// `b`'s code and that of the blocks it dominates.
+    /// `b`'s code and that of the blocks it dominates; `depth` counts the levels of
+    /// nesting around it.
     fn tree(&self, b: u32, depth: usize) -> Option<Vec<Node>> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
         let blk = self.cfg.blocks.get(b as usize)?;
-        let mut exits: Vec<(u32, Exit)> = Vec::new();
-        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
-            if exits.iter().any(|(t, _)| *t == e.to) {
-                continue;
-            }
-            let x = if self.dom.dominates(e.to, b) {
-                Exit::Continue(e.to)
-            } else if self.inline(b, e.to) {
-                Exit::Inline(self.tree(e.to, depth + 1)?)
-            } else {
-                Exit::Break(e.to)
-            };
-            exits.push((e.to, x));
-        }
         let mut kids: Vec<u32> = self.dom.children.get(b as usize)?.clone();
         kids.sort_by_key(|&c| self.order.get(c as usize).copied().unwrap_or(0));
-        let mut inner = vec![Node::Block { block: b, exits }];
         // Blocks reached only through exceptions: after the code, inside every label
         // (and the loop, if in it).
-        let (mut joins, mut exits_out, mut thrown_out) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut joins, mut exits_out, mut thrown_in, mut thrown_out) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for c in kids {
             let out = self.exit_of(b, c);
             if self.joined(c) {
                 if out { &mut exits_out } else { &mut joins }.push(c);
             } else if !self.inline(b, c) {
-                if out {
-                    thrown_out.push(c);
-                } else {
-                    inner.extend(self.tree(c, depth + 1)?);
-                }
+                if out { &mut thrown_out } else { &mut thrown_in }.push(c);
             }
+        }
+        let head = self.header.get(b as usize) == Some(&true);
+        // Every block, loop and inline code here nests in the others: their count bounds
+        // the depth of the nodes (and of writing and dropping them).
+        let depth = depth + joins.len() + exits_out.len() + usize::from(head) + 1;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let mut exits: Vec<(u32, Exit)> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
+            if !seen.insert(e.to) {
+                continue;
+            }
+            let x = if self.dom.dominates(e.to, b) {
+                Exit::Continue(e.to)
+            } else if self.inline(b, e.to) {
+                Exit::Inline(self.tree(e.to, depth)?)
+            } else {
+                Exit::Break(e.to)
+            };
+            exits.push((e.to, x));
+        }
+        let mut inner = vec![Node::Block { block: b, exits }];
+        for c in thrown_in {
+            inner.extend(self.tree(c, depth)?);
         }
         for c in joins {
             let mut next = vec![Node::Labeled(c, inner)];
-            next.extend(self.tree(c, depth + 1)?);
+            next.extend(self.tree(c, depth)?);
             inner = next;
         }
-        if self.header.get(b as usize) == Some(&true) {
+        if head {
             inner = vec![Node::Loop(b, inner)];
         }
         for c in thrown_out {
-            inner.extend(self.tree(c, depth + 1)?);
+            inner.extend(self.tree(c, depth)?);
         }
         for c in exits_out {
             let mut next = vec![Node::Labeled(c, inner)];
-            next.extend(self.tree(c, depth + 1)?);
+            next.extend(self.tree(c, depth)?);
             inner = next;
         }
         Some(inner)
@@ -276,6 +349,7 @@ mod tests {
         };
         let cfg = Cfg::build(&code).expect("cfg");
         let dom = Dom::new(&cfg);
+        let p = plan(&cfg, &dom, &code)?;
         let name = |b: u32| {
             let blk = &cfg.blocks[b as usize];
             if blk.insns.is_empty() {
@@ -315,7 +389,6 @@ mod tests {
                 }
             }
         }
-        let p = plan(&cfg, &dom)?;
         let mut s = String::new();
         write(&p, &name, &mut s);
         Some(s)
@@ -336,6 +409,26 @@ mod tests {
         let units = [0x0038, 0x0004, 0x0039, 0x0003, 0x1012, 0x000f];
         let s = shape(&units, 1, 1, Vec::new());
         assert_eq!(s.as_deref(), Some("E (L5{L4{0 (2 b4 b5;) b4;}4 b5;}5;);"));
+    }
+
+    #[test]
+    fn an_if_to_where_it_falls_is_a_join() {
+        // 0: if-eqz v0, 2; 2: return v0. One edge to 2, from two places: written once,
+        // after a block both leave.
+        let s = shape(&[0x0038, 0x0002, 0x000f], 1, 1, Vec::new());
+        assert_eq!(s.as_deref(), Some("E (L2{0 b2;}2;);"));
+    }
+
+    #[test]
+    fn switch_cases_with_one_target_are_a_join() {
+        // 0: packed-switch v0, 6; 3: return v0; 4: const/4 v0, 1; 5: return v0;
+        // 6: payload: cases 1 and 2 both to 4. One case alone (to 3) stays inline.
+        let units = [
+            0x002b, 0x0006, 0x0000, 0x000f, 0x1012, 0x000f, 0x0100, 0x0002, 0x0001, 0x0000, 0x0004,
+            0x0000, 0x0004, 0x0000,
+        ];
+        let s = shape(&units, 1, 1, Vec::new());
+        assert_eq!(s.as_deref(), Some("E (L4{0 (3;) b4;}4;);"));
     }
 
     #[test]

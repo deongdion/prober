@@ -426,7 +426,7 @@ pub fn build(
         }
     }
 
-    let flow = super::flow::plan(&cfg, &dom);
+    let flow = super::flow::plan(&cfg, &dom, code);
     let mut typed = Typed {
         flow,
         at: cfg

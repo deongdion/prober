@@ -14,3 +14,19 @@
     if-nez p0, :a
     return p0
 .end method
+
+# Two cases to one target, written once.
+.method public static shared(I)I
+    .registers 1
+    packed-switch p0, :tbl
+    const/4 p0, 0x0
+    return p0
+    :one
+    const/4 p0, 0x1
+    return p0
+    :tbl
+    .packed-switch 0x1
+        :one
+        :one
+    .end packed-switch
+.end method
