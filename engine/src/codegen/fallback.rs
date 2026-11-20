@@ -1183,9 +1183,10 @@ const MATCH_DEPTH: usize = 64;
 /// The rest go to methods left over. Earlier values and methods earlier by return type
 /// are tried first. Values the encoding cannot tell apart (several int literals, say) are
 /// paired in that order, which need not be the original pairing; each still compiles.
-/// Above `MATCH_LIMIT` pairs, the edges come from `targets` (arrays of nulls or of arrays,
-/// which Java takes nowhere, get none), and the matching stops looking for moves past
-/// `MATCH_BUDGET` steps or `MATCH_DEPTH` moves: then values only take free methods.
+/// Arrays whose first element is null or an array of unknown type, which Java takes
+/// nowhere, get no method of their own. Above `MATCH_LIMIT` pairs, the edges come from
+/// `targets`, and the matching stops looking for moves past `MATCH_BUDGET` steps or
+/// `MATCH_DEPTH` moves: then values only take free methods.
 fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
     n: usize,
@@ -1196,11 +1197,7 @@ fn assign_defaults(
     cands.sort();
     let m = cands.len();
     let small = n.saturating_mul(m) <= MATCH_LIMIT;
-    let kinds: Vec<Targets> = if small {
-        Vec::new()
-    } else {
-        (0..n).map(&targets).collect()
-    };
+    let kinds: Vec<Targets> = (0..n).map(&targets).collect();
     let mut by_ret: std::collections::HashMap<&str, Vec<usize>> = Default::default();
     let (mut arrays, mut refs) = (Vec::new(), Vec::new());
     if !small {
@@ -1228,7 +1225,7 @@ fn assign_defaults(
     for edge in [&exact as Edge, &converts] {
         let mut budget = mt.budget;
         let mut adj = Vec::with_capacity(n);
-        for i in 0..n {
+        for (i, kind) in kinds.iter().enumerate() {
             let mut test = |ks: &mut dyn Iterator<Item = usize>| -> Vec<usize> {
                 let mut v = Vec::new();
                 for k in ks {
@@ -1242,10 +1239,14 @@ fn assign_defaults(
                 }
                 v
             };
-            // Below the limit there are no `kinds`: every pair is tested.
-            adj.push(match kinds.get(i) {
-                None => Adj::Own(test(&mut (0..m))),
-                Some(Targets::Types(ts)) => {
+            adj.push(match kind {
+                // Arrays whose first element is null or an array of unknown type: Java
+                // takes them nowhere, so they go to methods left over rather than take
+                // one a value that compiles could have (review 24 N48).
+                Targets::Arrays { all: false } => Adj::Own(Vec::new()),
+                // Below the limit every pair is tested.
+                _ if small => Adj::Own(test(&mut (0..m))),
+                Targets::Types(ts) => {
                     let mut v: Vec<usize> = ts
                         .iter()
                         .filter(|t| edge(i, t))
@@ -1260,11 +1261,8 @@ fn assign_defaults(
                 // Empty arrays and nulls fit every array or reference type, under `exact`
                 // (`ValueType::Array`, `ValueType::Null`) and `converts` alike: one list
                 // serves them all.
-                Some(Targets::Arrays { all: true }) => Adj::Shared(&arrays, 0),
-                Some(Targets::References) => Adj::Shared(&refs, 1),
-                // Arrays of nulls or of arrays: no element type takes them in Java, so
-                // they go to methods left over, as nothing places them better.
-                Some(Targets::Arrays { all: false }) => Adj::Own(Vec::new()),
+                Targets::Arrays { all: true } => Adj::Shared(&arrays, 0),
+                Targets::References => Adj::Shared(&refs, 1),
             });
         }
         mt.budget = budget;
@@ -2149,6 +2147,10 @@ mod default_tests {
             V::Float(_) => exact("float"),
             V::Double(_) => exact("double"),
             V::Array(x) if matches!(x.first(), Some(V::Int(_))) => exact("int[]"),
+            // As `Ctx::value_type`: other arrays here are untyped (`{}`, `{null}`).
+            V::Array(x) if !matches!(x.first(), Some(V::String(_) | V::Boolean(_))) => {
+                ValueType::Array
+            }
             v => vt(v),
         };
         assign_defaults(
@@ -2246,6 +2248,14 @@ mod default_tests {
             got[..70]
                 .iter()
                 .all(|r| r.is_some_and(|r| r.starts_with("p.T")))
+        );
+        // `{null}` takes no method from a value that compiles (review 24 N48).
+        assert_eq!(
+            place(
+                &["int", "java.lang.String[]"],
+                &[V::Array(vec![V::Null]), V::Array(vec![])]
+            ),
+            [Some("int"), Some("java.lang.String[]")]
         );
         // Past the limit, nulls never go to `void` (review 23 N43).
         let mut rets: Vec<&str> = many.iter().map(String::as_str).collect();
