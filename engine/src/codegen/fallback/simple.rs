@@ -30,6 +30,81 @@ struct Line {
     stmt: (usize, usize),
 }
 
+/// A loop's text `code` (`{ind}[{l}: ]while (true) {`, its body, `{ind}}`) with:
+/// with `exit` (`break L;` out of a block holding just the loop, and the tests written
+/// `if (test) break L;`), each such `break` made `break {l};`, and a first statement
+/// `if (test) break {l};` made the loop's own test (`while (!test)`, comments before it
+/// going before the loop); a last `continue {l};` gone (the end goes back anyway); the
+/// label only while a `break` or `continue` names it. `None` if `code` is not such text.
+fn rewhile(
+    code: &str,
+    l: &str,
+    ind: &str,
+    exit: Option<(&str, Option<&HashMap<String, String>>)>,
+) -> Option<String> {
+    let lines: Vec<&str> = code.split_inclusive('\n').collect();
+    let (opener, rest) = lines.split_first()?;
+    let (closer, body) = rest.split_last()?;
+    let head = opener.strip_prefix(ind)?;
+    let head = head.strip_prefix(&format!("{l}: ")).unwrap_or(head);
+    if head != "while (true) {\n" || *closer != format!("{ind}}}\n") {
+        return None;
+    }
+    let bind = format!("{ind}    ");
+    let own = format!("break {l};");
+    let mut body: Vec<String> = body
+        .iter()
+        .map(|line| match exit {
+            Some((brk, _)) => line.replace(brk, &own),
+            None => line.to_string(),
+        })
+        .collect();
+    let mut before = String::new();
+    let mut test = "true".to_string();
+    if let Some((_, Some(guards))) = exit {
+        // The first statement, past comments.
+        let first = body
+            .iter()
+            .position(|x| !x.trim_start().starts_with("//") && !x.trim().is_empty());
+        let opposite = first.and_then(|i| {
+            let t = body
+                .get(i)?
+                .strip_prefix(&bind)?
+                .strip_suffix(&format!(" {own}\n"))?;
+            let o = guards.get(t)?;
+            Some((i, o.strip_prefix("if (")?.strip_suffix(')')?.to_string()))
+        });
+        if let Some((i, o)) = opposite {
+            for c in body.drain(..i) {
+                before.push_str(c.strip_prefix("    ").unwrap_or(&c));
+            }
+            body.remove(0);
+            test = o;
+        }
+    }
+    if body
+        .last()
+        .is_some_and(|x| *x == format!("{bind}continue {l};\n"))
+    {
+        body.pop();
+    }
+    let named = body
+        .iter()
+        .any(|x| x.contains(&own) || x.contains(&format!("continue {l};")));
+    let mut out = before;
+    out.push_str(ind);
+    if named {
+        out.push_str(l);
+        out.push_str(": ");
+    }
+    out.push_str(&format!("while ({test}) {{\n"));
+    for x in &body {
+        out.push_str(x);
+    }
+    out.push_str(closer);
+    Some(out)
+}
+
 /// `code` (a labeled block's, lines indented `ind`) with each line `{test} {brk}` right
 /// in it (a test in `guards`, by its opposite) made `{opposite} {` around the lines
 /// after it, or dropped with none (a test has no effect of its own); `None` unless
@@ -233,6 +308,20 @@ impl Render<'_> {
                         self.out.truncate(self.out.len() - last.len() + 1);
                     }
                     let ind = " ".repeat(8 + 4 * (depth + 1));
+                    // A block holding just a loop: leaving it is leaving the loop.
+                    if let [Node::Loop(h, _)] = inner.as_slice()
+                        && let Some(code) = self.out.get(body..)
+                        && code.contains(&brk)
+                    {
+                        let c = loop_label(self.first(*h)?);
+                        if let Some(text) =
+                            rewhile(code, &c, &ind, Some((&brk, self.guards.get(b))))
+                        {
+                            self.out.truncate(body);
+                            self.out.push_str(&text);
+                            falls = true;
+                        }
+                    }
                     if let Some(code) = self.out.get(body..)
                         && let Some(nested) = self
                             .guards
@@ -267,10 +356,16 @@ impl Render<'_> {
                 Node::Loop(b, inner) => {
                     let l = loop_label(self.first(*b)?);
                     self.stmt(depth, &format!("{l}: while (true) {{"));
+                    let start = self.out.len();
                     self.open.push((true, *b));
                     self.nodes(inner, depth + 1)?;
                     self.open.pop();
                     self.stmt(depth, "}");
+                    let ind = " ".repeat(8 + 4 * depth);
+                    if let Some(text) = rewhile(self.out.get(start..)?, &l, &ind, None) {
+                        self.out.truncate(start);
+                        self.out.push_str(&text);
+                    }
                 }
                 Node::Block { block, exits } => self.block(*block, exits, depth)?,
             }
@@ -1407,7 +1502,78 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::unguard;
+    use super::{rewhile, unguard};
+
+    #[test]
+    fn a_loop_left_by_its_first_test_tests_it_itself() {
+        let g = guards();
+        let code = "C: while (true) {
+    // line 1
+    if (a == 0) break L;
+    x();
+    if (b == 0) break L;
+    continue C;
+}
+";
+        let want = "// line 1
+C: while (a != 0) {
+    x();
+    if (b == 0) break C;
+}
+";
+        assert_eq!(
+            rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
+            Some(want)
+        );
+        // Nothing names it any more: no label.
+        let code = "C: while (true) {
+    if (a == 0) break L;
+    x();
+    continue C;
+}
+";
+        assert_eq!(
+            rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
+            Some(
+                "while (a != 0) {
+    x();
+}
+"
+            )
+        );
+        // A statement before the test: it stays where it is.
+        let code = "C: while (true) {
+    x();
+    if (a == 0) break L;
+    continue C;
+}
+";
+        assert_eq!(
+            rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
+            Some(
+                "C: while (true) {
+    x();
+    if (a == 0) break C;
+}
+"
+            )
+        );
+        // A `continue` not last stays, with the label.
+        let code = "C: while (true) {
+    if (a == 0) continue C;
+    x();
+}
+";
+        assert_eq!(rewhile(code, "C", "", None).as_deref(), Some(code));
+        // Not a loop's text.
+        assert_eq!(
+            rewhile(
+                "x();
+", "C", "", None
+            ),
+            None
+        );
+    }
 
     fn guards() -> std::collections::HashMap<String, String> {
         [

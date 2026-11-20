@@ -499,8 +499,15 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r2 = r2 + 1;",
                   "if (r3_2 <= 1000 /* 0x3e8 */) {",
                   "C0003: while (true) {",
-                  "if (r2 >= r3) break L0019;",
-                  "continue C0003;",
+                  # Leaving a block holding just a loop is leaving the loop; a first
+                  # test out of it is the loop's own; a last `continue` goes.
+                  "if (r2 >= r3) break C0003;",
+                  "!continue C0003;",
+                  "!L0019: {",
+                  "while (r2_1 < 3) {",
+                  "C0025: while (r4 < 3) {",
+                  "=" + " " * 12 + "r4 = r4 + 1;",
+                  "C0020: while (true) {",
                   "L0024: {",
                   "!L001c:",
                   # `L: { if (c) break L; X }` as `if (!c) { X }`, nested by test.
