@@ -374,17 +374,23 @@ pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
     let mut run = 0usize;
     for c in s.chars() {
         if c == 'u' && run % 2 == 1 {
-            t.push('\\');
+            // `\u` here would start a unicode escape: its backslash is written as
+            // `\u005c`, which javac reads as a backslash that starts none.
+            t.pop();
+            t.push_str("\\u005c");
+        }
+        if c.is_control() {
+            if run % 2 == 1 {
+                t.push('\\');
+            }
+            let _ = write!(t, "\\\\u{:04x}", c as u32);
+        } else {
+            t.push(c);
         }
         if c == '\\' {
             run += 1;
         } else {
             run = 0;
-        }
-        if c.is_control() {
-            let _ = write!(t, "\\\\u{:04x}", c as u32);
-        } else {
-            t.push(c);
         }
     }
     std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
@@ -539,7 +545,8 @@ impl Ctx<'_> {
             }
             if !single_value {
                 let n = self.dex.string(*name).unwrap_or_default();
-                let _ = write!(out, "{} = ", crate::rename::code_ident(&n));
+                let n = self.members.annotation_element(self.raw_ty(type_), &n);
+                let _ = write!(out, "{} = ", crate::rename::code_ident(n));
             }
             self.value(out, v);
         }
@@ -1681,8 +1688,15 @@ mod comment_tests {
     fn comment_escaped_keeps_escaped_literals() {
         // A literal's escapes (backslashes doubled already) are kept as they are.
         assert_eq!(comment_escaped(r#""a\\u0041\nb""#), r#""a\\u0041\nb""#);
-        // A name's unicode escape is neutralised, a newline escaped, `*/` broken.
-        assert_eq!(comment_escaped(r"x.\u002a/"), r"x.\\u002a/");
+        // A unicode escape (odd run of backslashes) is written with its backslash as
+        // `\u005c`: javac reads that as a backslash starting no escape, so the comment
+        // shows the text, and a literal holding `\u` (escaped as `\\u`) stays different.
+        assert_eq!(comment_escaped(r"x.\u002a/"), r"x.\u005cu002a/");
+        assert_eq!(comment_escaped(r#""\u0001""#), r#""\u005cu0001""#);
+        assert_eq!(comment_escaped(r#""\\u0001""#), r#""\\u0001""#);
+        assert_eq!(comment_escaped(r"\\\u0001"), r"\\\u005cu0001");
+        // A control character after an odd run cannot join it into an escape.
+        assert_eq!(comment_escaped("a\\\n"), r"a\\\\u000a");
         assert_eq!(comment_escaped("x\ny"), r"x\\u000ay");
         assert_eq!(comment_escaped(r#""*/""#), r#""*\/""#);
     }

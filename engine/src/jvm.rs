@@ -294,6 +294,16 @@ impl<'a> ClassFile<'a> {
         None
     }
 
+    /// True if constant `i` is one a `ConstantValue` may name: a number or a string.
+    fn is_literal(&self, i: u16) -> bool {
+        matches!(
+            self.pool.get(i as usize),
+            Some(
+                Const::Int(_) | Const::Float(_) | Const::Long(_) | Const::Double(_) | Const::Str(_)
+            )
+        )
+    }
+
     fn const_text(&self, i: u16) -> String {
         match self.pool.get(i as usize) {
             Some(Const::Int(v)) => v.to_string(),
@@ -318,7 +328,10 @@ impl<'a> ClassFile<'a> {
                 format!("{t}.class")
             }
             Some(Const::MethodType(d)) => {
-                format!("MethodType({})", utf8(&self.pool, *d).unwrap_or_default())
+                format!(
+                    "MethodType{}",
+                    method_desc(&utf8(&self.pool, *d).unwrap_or_default())
+                )
             }
             Some(Const::Handle { kind, reference }) => {
                 format!(
@@ -329,7 +342,11 @@ impl<'a> ClassFile<'a> {
             }
             Some(Const::Dynamic { bootstrap, nat, .. }) => {
                 let (n, d) = self.nat(*nat);
-                format!("dynamic#{bootstrap}:{n}:{d}")
+                format!(
+                    "dynamic#{bootstrap}:{}:{}",
+                    crate::rename::code_ident(&n),
+                    desc_type(&d)
+                )
             }
             _ => format!("#{i}"),
         }
@@ -351,6 +368,7 @@ impl<'a> ClassFile<'a> {
             Some(Const::Ref { kind, class, nat }) => {
                 let owner = java_name(&self.class_name(*class).unwrap_or_default());
                 let (n, d) = self.nat(*nat);
+                let n = crate::rename::code_ident(&n);
                 if *kind == 9 {
                     format!("{owner}.{n}:{}", desc_type(&d))
                 } else {
@@ -401,7 +419,7 @@ pub fn desc_type(d: &str) -> String {
         Some(b'D') => "double".into(),
         Some(b'V') => "void".into(),
         Some(b'L') => java_name(base.trim_start_matches('L').trim_end_matches(';')),
-        _ => base.to_string(),
+        _ => crate::rename::code_ident(base).into_owned(),
     };
     format!("{t}{}", "[]".repeat(dims))
 }
@@ -963,7 +981,7 @@ pub fn render(
         cf.access
     };
     let simple = match cf.outer() {
-        Some((_, s)) if !s.is_empty() => s,
+        Some((_, s)) if !s.is_empty() => crate::rename::code_ident(&s).into_owned(),
         _ => java_name(&cf.name)
             .rsplit('.')
             .next()
@@ -1045,11 +1063,18 @@ pub fn render(
         if let Some(d) = ClassFile::attr(&f.attrs, "ConstantValue")
             && d.len() >= 2
         {
-            let _ = write!(
-                out,
-                " = {}",
-                cf.const_text(u16::from_be_bytes([d[0], d[1]]))
-            );
+            let i = u16::from_be_bytes([d[0], d[1]]);
+            let text = cf.const_text(i);
+            if cf.is_literal(i) {
+                let _ = write!(out, " = {text}");
+            } else {
+                // Not a constant a field may hold: shown, not used.
+                let _ = write!(
+                    out,
+                    " /* ConstantValue: {} */",
+                    crate::codegen::fallback::comment_text(&text)
+                );
+            }
         }
         out.push_str(";\n");
         if out.len() > limit {

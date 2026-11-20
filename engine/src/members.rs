@@ -666,6 +666,20 @@ impl MemberNames {
             .unwrap_or(name)
     }
 
+    /// Output name of element `name` of annotation class `class`: the name of its method
+    /// `name()`, whatever it returns.
+    pub fn annotation_element<'a>(&'a self, class: &str, name: &'a str) -> &'a str {
+        if !self.renamed_method_names.contains(name) {
+            return name;
+        }
+        let prefix = key(class, name, "()");
+        self.methods
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix) && self.declared.contains(*k))
+            .map(|(_, v)| &**v)
+            .unwrap_or(name)
+    }
+
     /// Like [`method`](Self::method); `sig` is computed only for names renamed somewhere.
     pub fn method_lazy<'a>(
         &'a self,
