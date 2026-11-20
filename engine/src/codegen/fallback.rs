@@ -363,9 +363,12 @@ pub(crate) fn comment_text(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Code text as the text of a comment. Its literals are escaped already (each backslash
-/// doubled), so it is not escaped again; but names in it are not: control characters are
-/// escaped, a backslash that would start a unicode escape (`\u` after an even run of
-/// backslashes) gets one more, and `*/` is broken.
+/// doubled), so they are kept as they are. What could still change the comment is
+/// written so that javac (which reads unicode escapes even in comments, counting the
+/// backslashes they make) reads the text back: a backslash ending an odd run before `u`,
+/// `/` or a control character is written as `\u005c`, which starts no escape; a control
+/// character is escaped (as `\u005cuXXXX` after such a backslash); `*/` is broken as
+/// `*\/`, which no other text becomes.
 pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains(|c: char| c.is_control() || c == '\\') && !s.contains("*/") {
         return std::borrow::Cow::Borrowed(s);
@@ -373,17 +376,19 @@ pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
     let mut t = String::with_capacity(s.len() + 8);
     let mut run = 0usize;
     for c in s.chars() {
-        if c == 'u' && run % 2 == 1 {
-            // `\u` here would start a unicode escape: its backslash is written as
-            // `\u005c`, which javac reads as a backslash that starts none.
+        let odd = run % 2 == 1;
+        if odd && (c == 'u' || c == '/' || c.is_control()) {
+            // `\u` here would start a unicode escape (and `\/`, `\` + escape would read
+            // as other text): the backslash is written as `\u005c`, which starts none.
             t.pop();
             t.push_str("\\u005c");
         }
         if c.is_control() {
-            if run % 2 == 1 {
-                t.push('\\');
+            if odd {
+                let _ = write!(t, "\\u005cu{:04x}", c as u32);
+            } else {
+                let _ = write!(t, "\\\\u{:04x}", c as u32);
             }
-            let _ = write!(t, "\\\\u{:04x}", c as u32);
         } else {
             t.push(c);
         }
@@ -516,6 +521,24 @@ const MEMBER_CLASSES: &str = "dalvik.annotation.MemberClasses";
 const ANNOTATION_DEFAULT: &str = "dalvik.annotation.AnnotationDefault";
 const ANNOTATION: &str = "java.lang.annotation.Annotation";
 
+/// Java type of an annotation value, where its encoding tells it (picks among annotation
+/// methods that differ in return type only).
+fn value_type(v: &EncodedValue) -> Option<&'static str> {
+    Some(match v {
+        EncodedValue::Byte(_) => "byte",
+        EncodedValue::Short(_) => "short",
+        EncodedValue::Char(_) => "char",
+        EncodedValue::Int(_) => "int",
+        EncodedValue::Long(_) => "long",
+        EncodedValue::Float(_) => "float",
+        EncodedValue::Double(_) => "double",
+        EncodedValue::Boolean(_) => "boolean",
+        EncodedValue::String(_) => "java.lang.String",
+        EncodedValue::Type(_) => "java.lang.Class",
+        _ => return None,
+    })
+}
+
 impl Ctx<'_> {
     fn annotation(&self, out: &mut String, a: &Annotation) {
         self.annotation_body(out, a.type_, &a.elements);
@@ -533,8 +556,16 @@ impl Ctx<'_> {
             elements: elements.to_vec(),
         };
         out.push('(');
-        let single_value =
-            a.elements.len() == 1 && self.dex.string(a.elements[0].0).is_ok_and(|n| n == "value");
+        // `@Ann(x)` only if the element is still named `value`.
+        let single_value = a.elements.len() == 1
+            && self.dex.string(a.elements[0].0).is_ok_and(|n| {
+                n == "value"
+                    && self.members.annotation_element(
+                        self.raw_ty(type_),
+                        "value",
+                        value_type(&a.elements[0].1),
+                    ) == "value"
+            });
         for (k, (name, v)) in a.elements.iter().enumerate() {
             if out.len() > self.limit {
                 out.push_str(" /* ... */");
@@ -545,7 +576,9 @@ impl Ctx<'_> {
             }
             if !single_value {
                 let n = self.dex.string(*name).unwrap_or_default();
-                let n = self.members.annotation_element(self.raw_ty(type_), &n);
+                let n = self
+                    .members
+                    .annotation_element(self.raw_ty(type_), &n, value_type(v));
                 let _ = write!(out, "{} = ", crate::rename::code_ident(n));
             }
             self.value(out, v);
@@ -1695,8 +1728,13 @@ mod comment_tests {
         assert_eq!(comment_escaped(r#""\u0001""#), r#""\u005cu0001""#);
         assert_eq!(comment_escaped(r#""\\u0001""#), r#""\\u0001""#);
         assert_eq!(comment_escaped(r"\\\u0001"), r"\\\u005cu0001");
-        // A control character after an odd run cannot join it into an escape.
-        assert_eq!(comment_escaped("a\\\n"), r"a\\\\u000a");
+        // A control character after an odd run cannot join it into an escape, and reads
+        // differently from one after an even run.
+        assert_eq!(comment_escaped("a\\\n"), r"a\u005c\u005cu000a");
+        assert_eq!(comment_escaped("a\\\\\n"), r"a\\\\u000a");
+        // `*/` is broken as `*\/`; a text `*\/` keeps its backslash apart.
+        assert_eq!(comment_escaped(r"*\/"), r"*\u005c/");
+        assert_ne!(comment_escaped("*/"), comment_escaped(r"*\/"));
         assert_eq!(comment_escaped("x\ny"), r"x\\u000ay");
         assert_eq!(comment_escaped(r#""*/""#), r#""*\/""#);
     }

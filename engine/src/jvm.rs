@@ -345,7 +345,12 @@ impl<'a> ClassFile<'a> {
                 format!(
                     "dynamic#{bootstrap}:{}:{}",
                     crate::rename::code_ident(&n),
-                    desc_type(&d)
+                    // invokedynamic names a method descriptor, a dynamic constant a field's.
+                    if d.starts_with('(') {
+                        method_desc(&d)
+                    } else {
+                        desc_type(&d)
+                    }
                 )
             }
             _ => format!("#{i}"),
