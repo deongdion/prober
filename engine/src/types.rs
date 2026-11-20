@@ -70,7 +70,8 @@ pub struct Sig {
 
 /// Kinds of the members and types instructions name.
 pub trait Lookup {
-    /// First character of the field's type descriptor (`I`, `B`, `L`, `[`...).
+    /// First character of the field's type descriptor (`I`, `B`, `L`, `[`...); `None`
+    /// if the field or its type cannot be read, or the descriptor is empty.
     fn field(&self, idx: u32) -> Option<u8>;
     fn method(&self, idx: u32) -> Option<Sig>;
     fn proto(&self, idx: u32) -> Option<Sig>;
@@ -115,6 +116,11 @@ pub struct Kinds {
     pub of: Vec<u8>,
     /// Whether the value is a literal.
     pub literal: Vec<bool>,
+    /// Per SSA value, one kind: of those it may have, the one its reads point to, else
+    /// the first of int, boolean, float, long, double, reference (`guessed`). A literal's
+    /// is decided per read.
+    pub kind: Vec<u8>,
+    pub guessed: Vec<bool>,
     pub conflicts: Vec<Conflict>,
     /// Instructions whose operands did not match their description (malformed code).
     pub unmodeled: u32,
@@ -412,6 +418,9 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     // Checks left for the end: a literal read as kinds, or of one type with a value.
     let mut lit_reads: Vec<(u32, u8, Option<u32>)> = Vec::new();
     let mut lit_pairs: Vec<(u32, u32, Option<u32>)> = Vec::new();
+    // Kinds reads name exactly (an `add-int` operand is an int), to settle values left
+    // with several kinds.
+    let mut hints: Vec<(u32, u8)> = Vec::new();
 
     let first_param = cfg.registers.saturating_sub(cfg.ins);
     let params_fit = params.len() == cfg.ins as usize;
@@ -521,6 +530,9 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
         for (&v, &k) in uses.iter().zip(&m.uses) {
             // A boolean may be read as an int (ART's verifier takes it so, and d8 writes
             // `z ? 1 : 0` as `z`); the Java text then converts it.
+            if k.count_ones() == 1 && !literal[v as usize] {
+                hints.push((v, k));
+            }
             let k = if k & I != 0 { k | Z } else { k };
             narrow(&mut cl, &mut conflicts, &mut lit_reads, v, k, at);
         }
@@ -625,6 +637,10 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     }
     for (lit, v, at) in lit_pairs {
         let r = cl.find(v) as usize;
+        // A constant joined in that is no `0` or `1` is no boolean (nor `null`).
+        if lit_kind[lit as usize] & Z == 0 {
+            hints.push((v, lit_kind[lit as usize]));
+        }
         if meet(lit_kind[lit as usize], cl.mask[r]) == 0 && cl.mask[r] != 0 {
             conflicts.push(Conflict {
                 value: lit,
@@ -641,13 +657,42 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
                 cl.mask[r]
             }
         })
-        .collect();
+        .collect::<Vec<u8>>();
+    let mut pointed = vec![0u8; n];
+    for (v, k) in hints {
+        let r = cl.find(v) as usize;
+        pointed[r] |= k;
+    }
+    let mut kind = vec![0u8; n];
+    let mut guessed = vec![false; n];
+    for v in 0..n {
+        let m = of[v];
+        if literal[v] || m.count_ones() <= 1 {
+            kind[v] = m;
+            continue;
+        }
+        let r = cl.find(v as u32) as usize;
+        let p = m & pointed[r];
+        kind[v] = if p.count_ones() == 1 {
+            p
+        } else {
+            guessed[v] = true;
+            first(if p != 0 { p } else { m })
+        };
+    }
     Kinds {
         of,
         literal,
+        kind,
+        guessed,
         conflicts,
         unmodeled,
     }
+}
+
+/// The first kind of `m` in the order int, boolean, float, long, double, reference.
+fn first(m: u8) -> u8 {
+    m & m.wrapping_neg()
 }
 
 /// Parameter kinds of a method: the receiver unless static, then each parameter (a wide
@@ -698,6 +743,11 @@ mod tests {
 
     /// Conflicts and unmodeled instructions, with `lk` naming what instructions name.
     fn with(units: &[u16], registers: u16, ret: u8, lk: &Nothing) -> (usize, u32) {
+        let k = kinds(units, registers, ret, lk);
+        (k.conflicts.len(), k.unmodeled)
+    }
+
+    fn kinds(units: &[u16], registers: u16, ret: u8, lk: &Nothing) -> super::Kinds {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let item = CodeItem {
             registers,
@@ -713,8 +763,7 @@ mod tests {
         let cfg = Cfg::build(&item).expect("cfg");
         let dom = Dom::new(&cfg);
         let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
-        let k = infer(&cfg, &ssa, lk, &[], ret);
-        (k.conflicts.len(), k.unmodeled)
+        infer(&cfg, &ssa, lk, &[], ret)
     }
 
     #[test]
@@ -763,6 +812,14 @@ mod tests {
         let get = [0x0112, 0x1056, 0x0000, 0x000e];
         assert_eq!(field(&get, 2, b'B'), (0, 0));
         assert_eq!(field(&get, 2, b'I').1, 1);
+        // const/4 v1, 0; iget-char v0, v1, f: of a char field, not a short one.
+        let char_ = [0x0112, 0x1057, 0x0000, 0x000e];
+        assert_eq!(field(&char_, 2, b'C'), (0, 0));
+        assert_eq!(field(&char_, 2, b'S').1, 1);
+        // const/4 v1, 0; iget v0, v1, f: of an int or a float field.
+        let plain = [0x0112, 0x1052, 0x0000, 0x000e];
+        assert_eq!(field(&plain, 2, b'F'), (0, 0));
+        assert_eq!(field(&plain, 2, b'Z').1, 1);
         // const/4 v0, 1; sput-boolean v0, f: of a boolean field only.
         let put = [0x1012, 0x006a, 0x0000, 0x000e];
         assert_eq!(field(&put, 1, b'Z'), (0, 0));
@@ -775,6 +832,32 @@ mod tests {
         let wide = [0x0016, 0x0001, 0x0212, 0x205a, 0x0000, 0x000e];
         assert_eq!(field(&wide, 3, b'J'), (0, 0));
         assert_eq!(field(&wide, 3, b'I').1, 1);
+    }
+
+    #[test]
+    fn reads_settle_values_of_several_kinds() {
+        // const/4 v1, 0; const/4 v0, 0; if-eqz v1, L; const/4 v0, 1;
+        // L: add-int/lit8 v2, v0, 1: the phi of 0 and 1 may be an int or a boolean, and
+        // `add-int` reads it as an int.
+        let read = [
+            0x0112, 0x0012, 0x0138, 0x0003, 0x1012, 0x02d8, 0x0100, 0x000e,
+        ];
+        let k = kinds(&read, 3, ALL, &Nothing(ALL, b'I'));
+        let v = (0..k.of.len())
+            .find(|&v| !k.literal[v] && k.of[v] == I | Z)
+            .expect("phi");
+        assert_eq!((k.kind[v], k.guessed[v]), (I, false));
+        // ... L: if-eqz v0, M; M: return-void: nothing tells; the first, int, is guessed.
+        let test = [
+            0x0112, 0x0012, 0x0138, 0x0003, 0x1012, 0x0038, 0x0002, 0x000e,
+        ];
+        let k = kinds(&test, 3, ALL, &Nothing(ALL, b'I'));
+        let v = (0..k.of.len())
+            .find(|&v| !k.literal[v] && k.of[v] == I | Z | L)
+            .expect("phi");
+        assert_eq!((k.kind[v], k.guessed[v]), (I, true));
+        assert_eq!(super::first(Z | L), Z);
+        assert_eq!(super::first(J | D), J);
     }
 
     #[test]

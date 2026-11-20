@@ -288,14 +288,16 @@ fn run() -> anyhow::Result<i32> {
         );
         let k = &c.kinds;
         let ambiguous: u64 = k.ambiguous.values().sum();
+        let guessed: u64 = k.guessed.values().sum();
         println!(
-            "kinds: {} values read ({} with more than one kind), {} literals, {} methods with a conflict, {} instructions unmodeled, {:.0} ms across threads",
-            k.values, ambiguous, k.literals, k.conflict_methods, k.unmodeled, k.ms
+            "kinds: {} values read ({} with more than one kind, {} not settled by their reads), {} literals, {} methods with a conflict, {} instructions unmodeled, {:.0} ms across threads",
+            k.values, ambiguous, guessed, k.literals, k.conflict_methods, k.unmodeled, k.ms
         );
         let mut top: Vec<_> = k.ambiguous.iter().collect();
         top.sort_by(|a, b| b.1.cmp(a.1));
         for (mask, n) in top.iter().take(8) {
-            println!("  ambiguous {mask:#09b}: {n}");
+            let g = k.guessed.get(mask).copied().unwrap_or(0);
+            println!("  ambiguous {mask:#09b}: {n} ({g} not settled by their reads)");
         }
         for (m, e) in k.conflict_samples.iter().take(20) {
             println!("  kind conflict: {m}: {e}");

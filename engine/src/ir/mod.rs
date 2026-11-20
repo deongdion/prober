@@ -51,6 +51,8 @@ pub struct KindCheck {
     pub values: u64,
     /// Of those, values left with more than one kind, by kind set.
     pub ambiguous: std::collections::BTreeMap<u8, u64>,
+    /// Of those, values whose reads do not settle their kind either, by kind set.
+    pub guessed: std::collections::BTreeMap<u8, u64>,
     /// Literals read.
     pub literals: u64,
     /// Methods with a kind conflict, and some of them with where.
@@ -157,6 +159,9 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                     kc.values += 1;
                     if mask.count_ones() > 1 {
                         *kc.ambiguous.entry(mask).or_default() += 1;
+                    }
+                    if k.guessed[v] {
+                        *kc.guessed.entry(mask).or_default() += 1;
                     }
                 }
                 if let Some(c) = k.conflicts.first() {
