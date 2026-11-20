@@ -205,11 +205,6 @@ impl Table<'_> {
         let mut set: Vec<u32> = types.iter().copied().filter(|&x| x != NONE).collect();
         set.sort_unstable();
         set.dedup();
-        match set.len() {
-            0 => return (NONE, true),
-            1 => return (set[0], true),
-            _ => {}
-        }
         if let Some(&r) = self.joined.get(&set) {
             return r;
         }
