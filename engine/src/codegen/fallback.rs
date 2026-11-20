@@ -9,6 +9,7 @@ use super::{escape_java_string, flags as F, notes::Note};
 use crate::signature as sig;
 
 mod simple;
+mod typed;
 use crate::{
     Result,
     dex::{
@@ -113,6 +114,13 @@ pub struct Stats {
     pub insns: u64,
     pub method_decode_errors: u64,
     pub overrides: u64,
+    /// `simple` mode bodies written with variables out of the IR, and those left with
+    /// register names; copies of phi arguments written; variables declared `Object`
+    /// though a value in them has a type.
+    pub typed_methods: u64,
+    pub register_methods: u64,
+    pub copies: u64,
+    pub object_vars: u64,
 }
 
 impl Stats {
@@ -124,6 +132,10 @@ impl Stats {
         self.insns += o.insns;
         self.method_decode_errors += o.method_decode_errors;
         self.overrides += o.overrides;
+        self.typed_methods += o.typed_methods;
+        self.register_methods += o.register_methods;
+        self.copies += o.copies;
+        self.object_vars += o.object_vars;
     }
 }
 
@@ -1721,14 +1733,32 @@ fn write_method(
     };
     if ctx.simple {
         let this_reg = (!is_static).then(|| code.registers.saturating_sub(code.ins) as u32);
+        // Parameter registers by the names the declaration gives them.
+        let mut names: Vec<(u32, String)> = Vec::new();
+        let mut r = code.registers.saturating_sub(code.ins) as u32;
+        if let Some(t) = this_reg {
+            names.push((t, "this".to_string()));
+            r += 1;
+        }
+        for (i, t) in params.iter().enumerate() {
+            let n = match param_names.get(i) {
+                Some(Some(n)) => n.clone(),
+                _ => format!("v{r}"),
+            };
+            names.push((r, n));
+            r += if is_wide(ctx.ty(*t)) { 2 } else { 1 };
+        }
         let (count, failed) = simple::write_body(
             ctx,
             &code,
+            m.method,
+            &names,
             this_reg,
             class.raw,
             class.super_raw,
             events,
             out,
+            stats,
         );
         if cut_by_class(&failed) {
             return Err(crate::Error::OutputLimit);

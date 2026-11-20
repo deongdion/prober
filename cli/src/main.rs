@@ -431,6 +431,12 @@ fn run() -> anyhow::Result<i32> {
             start.elapsed().as_secs_f64()
         );
     }
+    if !args.quiet && matches!(args.mode, Mode::Simple) {
+        eprintln!(
+            "  bodies with variables: {} ({} left with registers); {} phi copies; {} variables declared Object",
+            s.typed_methods, s.register_methods, s.copies, s.object_vars
+        );
+    }
     let shown = if args.verbose { usize::MAX } else { 10 };
     for f in report.failures.iter().take(shown) {
         eprintln!("  failed: {} ({})", f.class, error_chain(&f.error));
@@ -533,6 +539,10 @@ fn run() -> anyhow::Result<i32> {
             "failed_classes": report.failures.len(),
             "method_decode_errors": s.method_decode_errors,
             "overrides": s.overrides,
+            "typed_methods": s.typed_methods,
+            "register_methods": s.register_methods,
+            "phi_copies": s.copies,
+            "object_vars": s.object_vars,
             "load_ms": t.load_ms,
             "hierarchy_ms": t.hierarchy_ms,
             "names_ms": t.names_ms,

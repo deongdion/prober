@@ -125,6 +125,10 @@ pub struct Kinds {
     pub conflicts: Vec<Conflict>,
     /// Instructions whose operands did not match their description (malformed code).
     pub unmodeled: u32,
+    /// The kinds a literal may be where an instruction reads it, by (instruction,
+    /// value): what the instruction takes there, or the kind of the value it is one
+    /// type with (a compared operand). Absent where nothing says (a move).
+    pub lit_read: std::collections::HashMap<(u32, u32), u8>,
 }
 
 /// An operand of one instruction: a use or a def, by position in [`crate::ir::sem::effect`]
@@ -631,12 +635,18 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             }
         }
     }
+    let mut lit_read: std::collections::HashMap<(u32, u32), u8> = Default::default();
+    for &(v, k, at) in &lit_reads {
+        if let Some(i) = at {
+            *lit_read.entry((i, v)).or_insert(ALL) &= k;
+        }
+    }
     for (v, k, at) in lit_reads {
         if meet(lit_kind[v as usize], k) == 0 {
             conflicts.push(Conflict { value: v, insn: at });
         }
     }
-    for (lit, v, at) in lit_pairs {
+    for &(lit, v, at) in &lit_pairs {
         let r = cl.find(v) as usize;
         // A constant joined in that is no `0` or `1` is no boolean (nor `null`). The high
         // half of a wide one (H) points to nothing: it is no value of its own.
@@ -682,6 +692,11 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             first(if p != 0 { p } else { m })
         };
     }
+    for &(lit, v, at) in &lit_pairs {
+        if let Some(i) = at {
+            *lit_read.entry((i, lit)).or_insert(ALL) &= kind[v as usize];
+        }
+    }
     Kinds {
         of,
         literal,
@@ -689,6 +704,7 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
         guessed,
         conflicts,
         unmodeled,
+        lit_read,
     }
 }
 
