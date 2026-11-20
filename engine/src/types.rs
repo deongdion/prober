@@ -45,13 +45,18 @@ use kind::*;
 
 /// The kind of a type descriptor; `ALL` for `V` (no constraint) and anything unknown.
 pub fn of_descriptor(desc: &str) -> u8 {
-    match desc.as_bytes().first() {
-        Some(b'Z') => Z,
-        Some(b'B' | b'C' | b'S' | b'I') => I,
-        Some(b'F') => F,
-        Some(b'J') => J,
-        Some(b'D') => D,
-        Some(b'L' | b'[') => L,
+    desc.bytes().next().map_or(ALL, of_type_char)
+}
+
+/// The kind of a type descriptor starting with `c`.
+fn of_type_char(c: u8) -> u8 {
+    match c {
+        b'Z' => Z,
+        b'B' | b'C' | b'S' | b'I' => I,
+        b'F' => F,
+        b'J' => J,
+        b'D' => D,
+        b'L' | b'[' => L,
         _ => ALL,
     }
 }
@@ -65,6 +70,7 @@ pub struct Sig {
 
 /// Kinds of the members and types instructions name.
 pub trait Lookup {
+    /// First character of the field's type descriptor (`I`, `B`, `L`, `[`...).
     fn field(&self, idx: u32) -> Option<u8>;
     fn method(&self, idx: u32) -> Option<Sig>;
     fn proto(&self, idx: u32) -> Option<Sig>;
@@ -75,7 +81,7 @@ pub trait Lookup {
 impl Lookup for DexFile {
     fn field(&self, idx: u32) -> Option<u8> {
         let f = DexFile::field(self, idx).ok()?;
-        Some(of_descriptor(&self.type_descriptor(f.type_).ok()?))
+        self.type_descriptor(f.type_).ok()?.bytes().next()
     }
     fn method(&self, idx: u32) -> Option<Sig> {
         let m = DexFile::method(self, idx).ok()?;
@@ -255,27 +261,32 @@ fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
             if op <= 0x4a {
                 push(d, k);
             } else {
-                push(u, stored(k));
+                push(u, k);
             }
             u.extend([L, I]);
         }
         0x52..=0x6d => {
             // iget, iput, sget, sput; each in seven forms: plain, wide, object, boolean,
             // byte, char, short.
-            let form = match (op - 0x52) % 7 {
-                0 => I | F,
-                1 => WIDE,
-                2 => L,
-                3 => Z,
-                _ => I,
+            // The field's type must be the form's own (an int field is not read by
+            // `iget-byte`).
+            let form: &[u8] = match (op - 0x52) % 7 {
+                0 => b"IF",
+                1 => b"JD",
+                2 => b"L[",
+                3 => b"Z",
+                4 => b"B",
+                5 => b"C",
+                _ => b"S",
             };
-            let Some(k) = lk.field(insn.index).filter(|&k| k & form != 0) else {
+            let Some(t) = lk.field(insn.index).filter(|t| form.contains(t)) else {
                 return false;
             };
+            let k = of_type_char(t);
             if matches!(op, 0x52..=0x58 | 0x60..=0x66) {
                 push(d, k);
             } else {
-                push(u, stored(k));
+                push(u, k);
             }
             if op <= 0x5f {
                 u.push(L);
@@ -347,11 +358,6 @@ fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
         _ => return false,
     }
     true
-}
-
-/// Kinds a value stored as `k` may have: any int for a boolean or narrower int.
-fn stored(k: u8) -> u8 {
-    if k == Z || k == I { I | Z } else { k }
 }
 
 /// Kinds both `a` and `b` allow. Booleans are ints to the VM: a boolean and an int (a phi
@@ -665,7 +671,7 @@ mod tests {
         ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
     };
 
-    /// Method 0 takes one parameter of kind `.0`; field 0 is of kind `.1`.
+    /// Method 0 takes one parameter of kind `.0`; field 0's type starts with `.1`.
     struct Nothing(u8, u8);
     impl Lookup for Nothing {
         fn field(&self, _: u32) -> Option<u8> {
@@ -687,7 +693,7 @@ mod tests {
 
     /// Conflicts in a method of `registers` registers, no parameters, returning `ret`.
     fn conflicts(units: &[u16], registers: u16, ret: u8) -> usize {
-        with(units, registers, ret, &Nothing(ALL, ALL)).0
+        with(units, registers, ret, &Nothing(ALL, b'I')).0
     }
 
     /// Conflicts and unmodeled instructions, with `lk` naming what instructions name.
@@ -746,8 +752,29 @@ mod tests {
         // const/4 v1, 0; iget-boolean v0, v1, f: an int field read as a boolean does not
         // match its instruction.
         let get = [0x0112, 0x1055, 0x0000, 0x000e];
-        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, I)).1, 1);
-        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, Z)), (0, 0));
+        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, b'I')).1, 1);
+        assert_eq!(with(&get, 2, ALL, &Nothing(ALL, b'Z')), (0, 0));
+    }
+
+    #[test]
+    fn field_instructions_match_their_field() {
+        let field = |units: &[u16], regs, t| with(units, regs, ALL, &Nothing(ALL, t));
+        // const/4 v1, 0; iget-byte v0, v1, f: of a byte field only.
+        let get = [0x0112, 0x1056, 0x0000, 0x000e];
+        assert_eq!(field(&get, 2, b'B'), (0, 0));
+        assert_eq!(field(&get, 2, b'I').1, 1);
+        // const/4 v0, 1; sput-boolean v0, f: of a boolean field only.
+        let put = [0x1012, 0x006a, 0x0000, 0x000e];
+        assert_eq!(field(&put, 1, b'Z'), (0, 0));
+        assert_eq!(field(&put, 1, b'I').1, 1);
+        // sget-object v0, f: of an object or array field.
+        let obj = [0x0062, 0x0000, 0x000e];
+        assert_eq!(field(&obj, 1, b'['), (0, 0));
+        assert_eq!(field(&obj, 1, b'J').1, 1);
+        // const-wide/16 v0, 1; const/4 v2, 0; iput-wide v0, v2, f: of a long or double.
+        let wide = [0x0016, 0x0001, 0x0212, 0x205a, 0x0000, 0x000e];
+        assert_eq!(field(&wide, 3, b'J'), (0, 0));
+        assert_eq!(field(&wide, 3, b'I').1, 1);
     }
 
     #[test]

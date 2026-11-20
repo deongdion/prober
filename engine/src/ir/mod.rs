@@ -131,7 +131,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 counts[6].fetch_add(1, Relaxed);
             }
             let tk = Instant::now();
-            // A method that cannot be read returns anything.
+            // A method that cannot be read takes and returns anything.
             let sig = crate::types::Lookup::method(dex, m.method).unwrap_or(crate::types::Sig {
                 params: Vec::new(),
                 ret: crate::types::kind::ALL,
