@@ -300,14 +300,20 @@ impl Render<'_> {
             .insns
             .get(blk.insns.start as usize..blk.insns.end as usize)?;
         let last = insns.last().map(|i| i.offset);
+        let to_handler = blk.succs.iter().any(|e| e.kind == EdgeKind::Exception);
         for i in insns {
+            // A throw to a handler is written by a `catch` around its statement. None:
+            // only a `new` folded into its constructor call, which a `catch` with the same
+            // handlers takes (folding stops at the range's ends).
+            let throws = Some(i.offset) == last && to_handler;
+            let unwritten = throws && i.opcode != 0x22;
             let jump = if Some(i.offset) == last {
                 self.jumps.get(&i.offset)
             } else {
                 None
             };
             let Some(line) = self.lines.get(&i.offset).copied() else {
-                if jump.is_some() {
+                if jump.is_some() || unwritten {
                     return None;
                 }
                 continue;
@@ -316,17 +322,16 @@ impl Render<'_> {
             let head = cut(&line.text, &line.drop, s)?;
             self.put(depth, &head);
             if jump.is_some() {
+                if throws {
+                    return None;
+                }
                 continue;
             }
             let stmt = line.text.get(s..e)?;
-            let thrown: Vec<(u32, &Exit)> = blk
-                .succs
-                .iter()
-                .filter(|e| e.kind == EdgeKind::Exception)
-                .filter_map(|e| Some((e.to, Self::exit_to(exits, e.to)?)))
-                .collect();
-            if Some(i.offset) == last && !thrown.is_empty() && !stmt.is_empty() {
+            if throws && !stmt.is_empty() {
                 self.catch(i.offset, stmt, exits, depth)?;
+            } else if unwritten {
+                return None;
             } else if !line.drop.contains(&(s, e)) {
                 // Code that may throw with no `catch` here stays out of any `try`.
                 if crate::ir::sem::can_throw(i.opcode) {
