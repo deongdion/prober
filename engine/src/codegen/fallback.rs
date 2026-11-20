@@ -1183,8 +1183,9 @@ const MATCH_DEPTH: usize = 64;
 /// The rest go to methods left over. Earlier values and methods earlier by return type
 /// are tried first. Values the encoding cannot tell apart (several int literals, say) are
 /// paired in that order, which need not be the original pairing; each still compiles.
-/// Above `MATCH_LIMIT` pairs, the edges come from `targets`, and the matching stops
-/// looking for moves past `MATCH_BUDGET` steps or `MATCH_DEPTH` moves.
+/// Above `MATCH_LIMIT` pairs, the edges come from `targets` (arrays of nulls or of arrays,
+/// which Java takes nowhere, get none), and the matching stops looking for moves past
+/// `MATCH_BUDGET` steps or `MATCH_DEPTH` moves: then values only take free methods.
 fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
     n: usize,
@@ -1208,10 +1209,8 @@ fn assign_defaults(
             if r.ends_with("[]") {
                 arrays.push(k);
             }
-            if !matches!(
-                *r,
-                "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
-            ) {
+            // What `null` fits (`ValueType::Null`): no primitive and no `void`.
+            if crate::members::ValueType::Null.accepts(r) {
                 refs.push(k);
             }
         }
@@ -1221,11 +1220,12 @@ fn assign_defaults(
         owner: vec![None; m],
         out: vec![None; n],
         cursor: [0, 0],
+        own_at: vec![0; n],
         seen: vec![0; m],
         stamp: 0,
         budget: MATCH_BUDGET,
     };
-    for (pass, edge) in [&exact as Edge, &converts].into_iter().enumerate() {
+    for edge in [&exact as Edge, &converts] {
         let mut budget = mt.budget;
         let mut adj = Vec::with_capacity(n);
         for i in 0..n {
@@ -1257,16 +1257,19 @@ fn assign_defaults(
                     v.dedup();
                     Adj::Own(v)
                 }
-                // Empty arrays and nulls fit every array or reference type: one list serves
-                // them all (in the second pass; both tests agree on it).
-                Some(_) if pass == 0 => Adj::Own(Vec::new()),
+                // Empty arrays and nulls fit every array or reference type, under `exact`
+                // (`ValueType::Array`, `ValueType::Null`) and `converts` alike: one list
+                // serves them all.
                 Some(Targets::Arrays { all: true }) => Adj::Shared(&arrays, 0),
                 Some(Targets::References) => Adj::Shared(&refs, 1),
-                Some(Targets::Arrays { all: false }) => Adj::Own(test(&mut arrays.iter().copied())),
+                // Arrays of nulls or of arrays: no element type takes them in Java, so
+                // they go to methods left over, as nothing places them better.
+                Some(Targets::Arrays { all: false }) => Adj::Own(Vec::new()),
             });
         }
         mt.budget = budget;
         mt.adj = adj;
+        mt.own_at.fill(0);
         for i in 0..n {
             if mt.out[i].is_none() {
                 mt.place(i);
@@ -1307,12 +1310,14 @@ impl Adj<'_> {
 }
 
 /// A matching of values to methods. A method once taken stays taken (moves only change
-/// which value holds it), so shared cursors only advance.
+/// which value holds it), so cursors over lists of methods only advance.
 struct Matcher<'a> {
     adj: Vec<Adj<'a>>,
     owner: Vec<Option<usize>>,
     out: Vec<Option<usize>>,
     cursor: [usize; 2],
+    /// Per value, how far its own list is known to be taken.
+    own_at: Vec<usize>,
     /// Methods visited in the current search, by `stamp`.
     seen: Vec<u32>,
     stamp: u32,
@@ -1328,7 +1333,13 @@ impl Matcher<'_> {
     /// The first free method value `i` may go to.
     fn first_free(&mut self, i: usize) -> Option<usize> {
         match &self.adj[i] {
-            Adj::Own(v) => v.iter().copied().find(|&k| self.owner[k].is_none()),
+            Adj::Own(list) => {
+                let at = &mut self.own_at[i];
+                while *at < list.len() && self.owner[list[*at]].is_some() {
+                    *at += 1;
+                }
+                list.get(*at).copied()
+            }
             Adj::Shared(list, c) => {
                 let at = &mut self.cursor[*c];
                 while *at < list.len() && self.owner[list[*at]].is_some() {
@@ -2236,6 +2247,12 @@ mod default_tests {
                 .iter()
                 .all(|r| r.is_some_and(|r| r.starts_with("p.T")))
         );
+        // Past the limit, nulls never go to `void` (review 23 N43).
+        let mut rets: Vec<&str> = many.iter().map(String::as_str).collect();
+        rets.truncate(69);
+        rets.extend(["void", "z.Z"]);
+        let got = place(&rets, &vec![V::Null; 70]);
+        assert!(got.iter().all(|r| r.is_some_and(|r| r != "void")));
         // `targets` covers every type `converts` takes, arrays of arrays too (N40).
         let one = V::Array(vec![V::Int(1)]);
         assert!(converts(&one, "int[][]", &vt));
