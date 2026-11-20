@@ -347,9 +347,10 @@ impl Resources {
                 if axml::is_binary_xml(&buf) {
                     // Decoded text can be much larger than the entry. Each document may
                     // write 4 KiB plus 64 times its compressed size or 8 times its size,
-                    // whichever is less (real ones: at most 9.5 and 1.9 times), whatever
-                    // the others write: which documents are written does not depend on
-                    // their order. The input's budget bounds them all besides.
+                    // whichever is less (real ones: at most 13.8 and 2.3 times), whatever
+                    // the others write: a document past its own is refused in any order.
+                    // The input's budget bounds them all besides; once it is spent, which
+                    // documents are left out depends on the order they are written.
                     let own = (4u64 << 10).saturating_add(
                         compressed
                             .saturating_mul(64)

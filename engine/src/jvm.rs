@@ -376,8 +376,14 @@ const HANDLE_KINDS: [&str; 10] = [
 ];
 
 /// `a/b/C$D` -> `a.b.C$D`.
+/// Internal class name to a Java one; characters that are no part of a name (class files
+/// allow spaces, braces and line breaks in names) are written as `_`.
 pub fn java_name(internal: &str) -> String {
-    internal.replace('/', ".")
+    internal
+        .split('/')
+        .map(crate::rename::code_ident)
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Field descriptor to a Java type.
@@ -1034,7 +1040,7 @@ pub fn render(
             "{pad}    {}{} {}",
             modifiers(f.access, 1),
             desc_type(&f.desc),
-            f.name
+            crate::rename::code_ident(&f.name)
         );
         if let Some(d) = ClassFile::attr(&f.attrs, "ConstantValue")
             && d.len() >= 2
@@ -1089,7 +1095,7 @@ pub fn render(
                 format!("{} {n}", desc_type(p))
             })
             .collect();
-        let head = match m.name.as_str() {
+        let head = match &*crate::rename::code_ident(&m.name) {
             "<clinit>" => "static".to_string(),
             "<init>" => format!("{}{simple}({})", modifiers(m.access, 2), args.join(", ")),
             n => format!(

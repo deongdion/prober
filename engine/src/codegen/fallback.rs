@@ -222,7 +222,7 @@ impl Ctx<'_> {
                     .field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
                 out.push_str(self.ty(f.class));
                 out.push('.');
-                out.push_str(name);
+                out.push_str(&crate::rename::code_ident(name));
                 out.push(':');
                 out.push_str(self.ty(f.type_));
             }
@@ -265,7 +265,7 @@ impl Ctx<'_> {
                 });
                 out.push_str(self.ty(m.class));
                 out.push('.');
-                out.push_str(name);
+                out.push_str(&crate::rename::code_ident(name));
                 self.proto_sig(out, m.proto);
             }
             Err(_) => {
@@ -303,7 +303,12 @@ impl Ctx<'_> {
                     let name =
                         self.members
                             .field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
-                    let _ = write!(out, "{}.{}", self.ty(f.class), name);
+                    let _ = write!(
+                        out,
+                        "{}.{}",
+                        self.ty(f.class),
+                        crate::rename::code_ident(name)
+                    );
                 }
                 Err(_) => {
                     let _ = write!(out, "field@{i}");
@@ -357,14 +362,32 @@ pub(crate) fn comment_text(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
 }
 
-/// Text already escaped as Java source (literals with their backslashes doubled) as the
-/// text of a comment: only `*/` is broken.
+/// Code text as the text of a comment. Its literals are escaped already (each backslash
+/// doubled), so it is not escaped again; but names in it are not: control characters are
+/// escaped, a backslash that would start a unicode escape (`\u` after an even run of
+/// backslashes) gets one more, and `*/` is broken.
 pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains("*/") {
-        std::borrow::Cow::Owned(s.replace("*/", "*\\/"))
-    } else {
-        std::borrow::Cow::Borrowed(s)
+    if !s.contains(|c: char| c.is_control() || c == '\\') && !s.contains("*/") {
+        return std::borrow::Cow::Borrowed(s);
     }
+    let mut t = String::with_capacity(s.len() + 8);
+    let mut run = 0usize;
+    for c in s.chars() {
+        if c == 'u' && run % 2 == 1 {
+            t.push('\\');
+        }
+        if c == '\\' {
+            run += 1;
+        } else {
+            run = 0;
+        }
+        if c.is_control() {
+            let _ = write!(t, "\\\\u{:04x}", c as u32);
+        } else {
+            t.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
 }
 
 fn escape_char(out: &mut String, c: u16) {
@@ -515,7 +538,8 @@ impl Ctx<'_> {
                 out.push_str(", ");
             }
             if !single_value {
-                let _ = write!(out, "{} = ", self.dex.string(*name).unwrap_or_default());
+                let n = self.dex.string(*name).unwrap_or_default();
+                let _ = write!(out, "{} = ", crate::rename::code_ident(&n));
             }
             self.value(out, v);
         }
@@ -1190,7 +1214,11 @@ fn write_method(
             let _ = write!(out, " throws {}", ok.join(", "));
         }
         if !bad.is_empty() {
-            let _ = write!(out, " /* throws (not throwable): {} */", bad.join(", "));
+            let _ = write!(
+                out,
+                " /* throws (not throwable): {} */",
+                comment_text(&bad.join(", "))
+            );
         }
     }
 
@@ -1633,6 +1661,31 @@ fn push_dec(out: &mut String, mut v: u64) {
     }
     // SAFETY: only ASCII digits were written.
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::{comment_escaped, comment_text};
+
+    #[test]
+    fn comment_text_cannot_end_comment_or_line() {
+        assert_eq!(comment_text("A.java"), "A.java");
+        assert_eq!(comment_text("*/ class X {} /*"), r"*\/ class X {} /*");
+        assert_eq!(comment_text("a\r\nb"), r"a\\u000d\\u000ab");
+        // javac reads a unicode escape as its character even in a comment: the
+        // backslash is doubled.
+        assert_eq!(comment_text(r"\u002a/"), r"\\u002a/");
+    }
+
+    #[test]
+    fn comment_escaped_keeps_escaped_literals() {
+        // A literal's escapes (backslashes doubled already) are kept as they are.
+        assert_eq!(comment_escaped(r#""a\\u0041\nb""#), r#""a\\u0041\nb""#);
+        // A name's unicode escape is neutralised, a newline escaped, `*/` broken.
+        assert_eq!(comment_escaped(r"x.\u002a/"), r"x.\\u002a/");
+        assert_eq!(comment_escaped("x\ny"), r"x\\u000ay");
+        assert_eq!(comment_escaped(r#""*/""#), r#""*\/""#);
+    }
 }
 
 #[cfg(test)]

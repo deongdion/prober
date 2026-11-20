@@ -85,6 +85,21 @@ pub fn is_valid_identifier(s: &str) -> bool {
     chars.all(is_part) && !RESERVED.contains(&s)
 }
 
+/// A name from the input as written in code: identifier characters, `-` (Kotlin mangles
+/// names with it) and any other non-ASCII character that is no space or control
+/// (obfuscators use unassigned ones; they cannot end a token) kept, `<init>`/`<clinit>`
+/// kept; ASCII punctuation, backslashes, spaces and control characters are written as
+/// `_`, so a name cannot add code. Such names are returned as they are.
+pub fn code_ident(s: &str) -> Cow<'_, str> {
+    let ok = |c: char| {
+        !c.is_control() && !c.is_whitespace() && (is_part(c) || c == '-' || !c.is_ascii())
+    };
+    if s == "<init>" || s == "<clinit>" || s.chars().all(ok) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().map(|c| if ok(c) { c } else { '_' }).collect())
+}
+
 /// Keeps identifier characters only.
 pub fn clean(s: &str) -> String {
     s.chars()
@@ -455,13 +470,21 @@ impl ClassNames {
         if self.app.contains(base) {
             return Cow::Borrowed(raw);
         }
-        // Non-app class: nest at every `$` split, as jadx does.
+        // Non-app class: nest at every `$` split, as jadx does. Its names are not renamed;
+        // characters that are no part of a name are written as `_`.
         match split_inner(base) {
             Some((outer, inner)) => {
                 let o = self.display(&outer).into_owned();
-                Cow::Owned(format!("{o}.{inner}{dims}"))
+                Cow::Owned(format!("{o}.{}{dims}", code_ident(inner)))
             }
-            None => Cow::Borrowed(raw),
+            None => {
+                let parts: Vec<Cow<str>> = base.split('.').map(code_ident).collect();
+                if parts.iter().all(|p| matches!(p, Cow::Borrowed(_))) {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(format!("{}{dims}", parts.join(".")))
+                }
+            }
         }
     }
 }
@@ -469,6 +492,15 @@ impl ClassNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_names() {
+        assert_eq!(code_ident("getFoo-abc12"), "getFoo-abc12");
+        assert_eq!(code_ident("<init>"), "<init>");
+        assert_eq!(code_ident("a{} class X {"), "a___class_X__");
+        assert_eq!(code_ident(r"x\u002a"), "x_u002a");
+        assert_eq!(code_ident("a\nb"), "a_b");
+    }
 
     #[test]
     fn class_names() {

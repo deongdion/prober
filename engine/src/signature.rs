@@ -94,9 +94,13 @@ impl<'a> P<'a> {
         if self.i == start {
             return self.err();
         }
-        std::str::from_utf8(&self.s[start..self.i])
-            .map(str::to_string)
-            .map_err(|_| SigError(start))
+        let s = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| SigError(start))?;
+        // A name the code may show: no spaces, braces, backslashes or control characters
+        // (ART does not check signatures; one that names more is not used).
+        if crate::rename::code_ident(s) != s {
+            return Err(SigError(start));
+        }
+        Ok(s.to_string())
     }
 
     fn type_params(&mut self) -> R<Vec<TypeParam>> {

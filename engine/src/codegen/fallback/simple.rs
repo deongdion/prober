@@ -621,9 +621,12 @@ fn field_name(ctx: &Ctx, idx: u32) -> String {
     match ctx.dex.field(idx) {
         Ok(f) => {
             let name = ctx.dex.string(f.name).unwrap_or_default();
-            ctx.members
-                .field(ctx.raw_ty(f.class), &name, ctx.raw_ty(f.type_))
-                .to_string()
+            crate::rename::code_ident(ctx.members.field(
+                ctx.raw_ty(f.class),
+                &name,
+                ctx.raw_ty(f.type_),
+            ))
+            .into_owned()
         }
         Err(_) => format!("field@{idx}"),
     }
@@ -647,12 +650,11 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
         );
     };
     let name = ctx.dex.string(m.name).unwrap_or_default();
-    let name = ctx
-        .members
-        .method_lazy(ctx.raw_ty(m.class), &name, || {
+    let name =
+        crate::rename::code_ident(ctx.members.method_lazy(ctx.raw_ty(m.class), &name, || {
             crate::members::method_descriptor(ctx.dex, ctx.orig_types, idx).unwrap_or_default()
-        })
-        .to_string();
+        }))
+        .into_owned();
     let params = ctx
         .dex
         .proto(m.proto)

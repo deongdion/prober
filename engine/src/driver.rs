@@ -1063,8 +1063,9 @@ impl Program<'_> {
         let mut child_stats = Stats::default();
         for &(cdi, cdef) in self.inner.get(raw).map(Vec::as_slice).unwrap_or(&[]) {
             let mut s = String::new();
+            let mut cs = Stats::default();
             let written = self
-                .render(cdi, cdef, true, &mut s, &mut child_stats, failures)
+                .render(cdi, cdef, true, &mut s, &mut cs, failures)
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
                     let len = fallback::nested_len(&s);
@@ -1072,6 +1073,7 @@ impl Program<'_> {
                         return Err(Error::TextBudget);
                     }
                     children_len += len;
+                    child_stats.add(&cs);
                     Ok(())
                 });
             match written.map(|()| s) {
