@@ -17,6 +17,7 @@ pub mod progress;
 pub mod rename;
 pub mod res;
 pub mod signature;
+pub mod types;
 pub mod zipout;
 
 pub use error::{DexErrorKind, Error, Result, Section};

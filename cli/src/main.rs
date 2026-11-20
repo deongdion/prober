@@ -286,6 +286,20 @@ fn run() -> anyhow::Result<i32> {
             c.unchecked,
             c.too_large
         );
+        let k = &c.kinds;
+        let ambiguous: u64 = k.ambiguous.values().sum();
+        println!(
+            "kinds: {} values read ({} with more than one kind), {} literals, {} methods with a conflict, {} instructions unmodeled, {:.0} ms across threads",
+            k.values, ambiguous, k.literals, k.conflict_methods, k.unmodeled, k.ms
+        );
+        let mut top: Vec<_> = k.ambiguous.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        for (mask, n) in top.iter().take(8) {
+            println!("  ambiguous {mask:#09b}: {n}");
+        }
+        for (m, e) in k.conflict_samples.iter().take(20) {
+            println!("  kind conflict: {m}: {e}");
+        }
         for (m, e) in c.cfg_error_samples.iter().take(10) {
             println!("  graph: {m}: {e}");
         }

@@ -1,0 +1,708 @@
+//! Primitive kinds of SSA values, the first stage of type inference (GUIDE 3.5): each
+//! value is an int (or a narrower integer), a boolean, a float, a long, a double, a
+//! reference, or the high half of a wide value.
+//!
+//! Every value starts with all kinds possible. What defines a value and what reads it
+//! narrow its set; a move, a phi, or an operator whose operands share a type (`and-int`,
+//! `if-eq`) make two values one class. Constants are literals: `const/4 v0, 0` may be read
+//! as `0`, `false`, `0.0f` and `null` in one method, so each read checks the constant's
+//! kinds instead of narrowing them. A class left with no kind is a conflict.
+
+use crate::{
+    dex::{DexFile, insn::Insn},
+    ir::{
+        cfg::Cfg,
+        ssa::{Def, Ssa},
+    },
+};
+
+/// Kinds, as bit sets.
+pub mod kind {
+    /// int, short, byte or char.
+    pub const I: u8 = 1;
+    pub const Z: u8 = 2;
+    pub const F: u8 = 4;
+    pub const J: u8 = 8;
+    pub const D: u8 = 16;
+    pub const L: u8 = 32;
+    /// The high half of a long or double.
+    pub const H: u8 = 64;
+    pub const ALL: u8 = 127;
+    /// What a one-register value without a reference may be.
+    pub const NARROW: u8 = I | Z | F;
+    pub const WIDE: u8 = J | D;
+}
+
+use kind::*;
+
+/// The kind of a type descriptor; `ALL` for `V` (no constraint) and anything unknown.
+pub fn of_descriptor(desc: &str) -> u8 {
+    match desc.as_bytes().first() {
+        Some(b'Z') => Z,
+        Some(b'B' | b'C' | b'S' | b'I') => I,
+        Some(b'F') => F,
+        Some(b'J') => J,
+        Some(b'D') => D,
+        Some(b'L' | b'[') => L,
+        _ => ALL,
+    }
+}
+
+/// Parameter and return kinds of a method or prototype (no receiver).
+#[derive(Debug, Clone, Default)]
+pub struct Sig {
+    pub params: Vec<u8>,
+    pub ret: u8,
+}
+
+/// Kinds of the members and types instructions name.
+pub trait Lookup {
+    fn field(&self, idx: u32) -> Option<u8>;
+    fn method(&self, idx: u32) -> Option<Sig>;
+    fn proto(&self, idx: u32) -> Option<Sig>;
+    /// Kind of the elements of array type `idx`.
+    fn element(&self, idx: u32) -> Option<u8>;
+}
+
+impl Lookup for DexFile {
+    fn field(&self, idx: u32) -> Option<u8> {
+        let f = DexFile::field(self, idx).ok()?;
+        Some(of_descriptor(&self.type_descriptor(f.type_).ok()?))
+    }
+    fn method(&self, idx: u32) -> Option<Sig> {
+        let m = DexFile::method(self, idx).ok()?;
+        Lookup::proto(self, m.proto)
+    }
+    fn proto(&self, idx: u32) -> Option<Sig> {
+        let p = DexFile::proto(self, idx).ok()?;
+        let ret = of_descriptor(&self.type_descriptor(p.return_type).ok()?);
+        let mut params = Vec::new();
+        for t in self.type_list(p.parameters_off).ok()? {
+            params.push(of_descriptor(&self.type_descriptor(t).ok()?));
+        }
+        Some(Sig { params, ret })
+    }
+    fn element(&self, idx: u32) -> Option<u8> {
+        let d = self.type_descriptor(idx).ok()?;
+        Some(of_descriptor(d.strip_prefix('[')?))
+    }
+}
+
+/// Where a kind conflict shows: the instruction reading or writing the value, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict {
+    pub value: u32,
+    pub insn: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Kinds {
+    /// Per SSA value, the kinds it may have (a literal: the kinds of the constant).
+    pub of: Vec<u8>,
+    /// Whether the value is a literal.
+    pub literal: Vec<bool>,
+    pub conflicts: Vec<Conflict>,
+    /// Instructions whose operands did not match their description (malformed code).
+    pub unmodeled: u32,
+}
+
+/// An operand of one instruction: a use or a def, by position in [`crate::ir::sem::effect`]
+/// order.
+#[derive(Debug, Clone, Copy)]
+enum Slot {
+    U(usize),
+    D(usize),
+}
+
+/// Kinds an instruction requires of its operands, in effect order, and which operands
+/// are of one type.
+#[derive(Default)]
+struct Model {
+    uses: Vec<u8>,
+    defs: Vec<u8>,
+    same: Vec<(Slot, Slot)>,
+}
+
+impl Model {
+    fn clear(&mut self) {
+        self.uses.clear();
+        self.defs.clear();
+        self.same.clear();
+    }
+}
+
+fn push(v: &mut Vec<u8>, k: u8) {
+    v.push(k);
+    if k == J || k == D || k == WIDE {
+        v.push(H);
+    }
+}
+
+/// Kinds of the constant `insn` loads.
+fn literal_kind(insn: &Insn) -> u8 {
+    match insn.opcode {
+        0x16..=0x19 => WIDE,
+        // `const/high16` sets the top bits only: a float, or an int.
+        0x15 => I | F,
+        _ => match insn.literal {
+            0 => I | Z | F | L,
+            1 => I | Z | F,
+            _ => I | F,
+        },
+    }
+}
+
+/// Describes `insn`; `false` if it names what cannot be read.
+fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
+    use Slot::{D as Def_, U};
+    m.clear();
+    let (u, d) = (&mut m.uses, &mut m.defs);
+    let op = insn.opcode;
+    match op {
+        0x00 | 0x0e | 0x28..=0x2a => {}
+        0x01..=0x03 => {
+            d.push(NARROW);
+            u.push(NARROW);
+            m.same.push((Def_(0), U(0)));
+        }
+        0x04..=0x06 => {
+            push(d, WIDE);
+            push(u, WIDE);
+            m.same.push((Def_(0), U(0)));
+        }
+        0x07..=0x09 => {
+            d.push(L);
+            u.push(L);
+            m.same.push((Def_(0), U(0)));
+        }
+        0x0a | 0x0c => {
+            let k = if op == 0x0a { NARROW } else { L };
+            d.push(k);
+            u.push(k);
+            m.same.push((Def_(0), U(0)));
+        }
+        0x0b => {
+            push(d, WIDE);
+            u.push(WIDE);
+            m.same.push((Def_(0), U(0)));
+        }
+        0x0d => d.push(L),
+        0x0f => u.push(ret & NARROW),
+        0x10 => push(u, ret & WIDE),
+        0x11 => u.push(L),
+        0x12..=0x15 => d.push(literal_kind(insn)),
+        0x16..=0x19 => push(d, WIDE),
+        0x1a..=0x1c | 0x22 | 0xfe | 0xff => d.push(L),
+        0x1d | 0x1e | 0x26 | 0x27 => u.push(L),
+        0x1f => {
+            u.push(L);
+            d.push(L);
+        }
+        0x20 => {
+            d.push(Z);
+            u.push(L);
+        }
+        0x21 => {
+            d.push(I);
+            u.push(L);
+        }
+        0x23 => {
+            d.push(L);
+            u.push(I);
+        }
+        0x24 | 0x25 => {
+            let Some(e) = lk.element(insn.index) else {
+                return false;
+            };
+            let n = insn.range.map_or(insn.reg_count as usize, |r| r.1 as usize);
+            u.extend(std::iter::repeat_n(e, n));
+            d.push(L);
+        }
+        0x2b | 0x2c => u.push(I),
+        0x2d | 0x2e => {
+            d.push(I);
+            u.extend([F, F]);
+        }
+        0x2f..=0x31 => {
+            d.push(I);
+            let k = if op == 0x31 { J } else { D };
+            push(u, k);
+            push(u, k);
+        }
+        0x32 | 0x33 => {
+            u.extend([I | Z | L, I | Z | L]);
+            m.same.push((U(0), U(1)));
+        }
+        0x34..=0x37 => u.extend([I, I]),
+        0x38 | 0x39 => u.push(I | Z | L),
+        0x3a..=0x3d => u.push(I),
+        0x44..=0x51 => {
+            let k = match op {
+                0x44 | 0x4b => NARROW & !Z,
+                0x45 | 0x4c => WIDE,
+                0x46 | 0x4d => L,
+                0x47 | 0x4e => Z,
+                _ => I,
+            };
+            if op <= 0x4a {
+                push(d, k);
+            } else {
+                push(u, k);
+            }
+            u.extend([L, I]);
+        }
+        0x52..=0x5f => {
+            let Some(k) = lk.field(insn.index) else {
+                return false;
+            };
+            if op <= 0x58 {
+                push(d, k);
+            } else {
+                push(u, k);
+            }
+            u.push(L);
+        }
+        0x60..=0x6d => {
+            let Some(k) = lk.field(insn.index) else {
+                return false;
+            };
+            if op <= 0x66 {
+                push(d, k);
+            } else {
+                push(u, k);
+            }
+        }
+        0x6e..=0x72 | 0x74..=0x78 | 0xfa | 0xfb => {
+            let sig = if op >= 0xfa {
+                lk.proto(insn.index2)
+            } else {
+                lk.method(insn.index)
+            };
+            let Some(sig) = sig else { return false };
+            if !matches!(op, 0x71 | 0x77) {
+                u.push(L);
+            }
+            for &k in &sig.params {
+                push(u, k);
+            }
+            d.push(sig.ret);
+        }
+        // invoke-custom: the call site's type is not read here.
+        0xfc | 0xfd => {
+            let n = insn.range.map_or(insn.reg_count as usize, |r| r.1 as usize);
+            u.extend(std::iter::repeat_n(ALL, n));
+            d.push(ALL);
+        }
+        0x7b..=0x8f => {
+            let (dk, sk) = match op {
+                0x7b | 0x7c | 0x8d..=0x8f => (I, I),
+                0x7d | 0x7e => (J, J),
+                0x7f => (F, F),
+                0x80 => (D, D),
+                0x81 => (J, I),
+                0x82 => (F, I),
+                0x83 => (D, I),
+                0x84 => (I, J),
+                0x85 => (F, J),
+                0x86 => (D, J),
+                0x87 => (I, F),
+                0x88 => (J, F),
+                0x89 => (D, F),
+                0x8a => (I, D),
+                0x8b => (J, D),
+                _ => (F, D),
+            };
+            push(d, dk);
+            push(u, sk);
+        }
+        0x90..=0xcf => {
+            let k = if op >= 0xb0 { op - 0x20 } else { op };
+            let (dk, ak, bk) = match k {
+                // and, or, xor: of ints or of booleans.
+                0x95..=0x97 => (I | Z, I | Z, I | Z),
+                0x90..=0x9a => (I, I, I),
+                0xa3..=0xa5 => (J, J, I),
+                0x9b..=0xa2 => (J, J, J),
+                0xa6..=0xaa => (F, F, F),
+                _ => (D, D, D),
+            };
+            push(u, ak);
+            push(u, bk);
+            push(d, dk);
+        }
+        0xd0..=0xe2 => {
+            let k = if bit_op(insn).is_some() { I | Z } else { I };
+            d.push(k);
+            u.push(k);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Kinds both `a` and `b` allow. Booleans are ints to the VM: a boolean where an int is
+/// (a phi of `isEnabled()` and `n + 1`, as R8 writes `(b ? 1 : 0) + 1`) makes an int,
+/// which the Java text gets by converting the boolean.
+fn meet(a: u8, b: u8) -> u8 {
+    match a & b {
+        0 if a & (I | Z) != 0 && b & (I | Z) != 0 => I,
+        k => k,
+    }
+}
+
+/// For `and`, `or` and `xor` of ints: whether the instruction takes a literal operand
+/// that may be a boolean (`Some(true)`: `0` or `1`), or none (`Some(false)`).
+fn bit_op(insn: &Insn) -> Option<bool> {
+    match insn.opcode {
+        0x95..=0x97 | 0xb5..=0xb7 => Some(false),
+        0xd5..=0xd7 | 0xdd..=0xdf => Some(matches!(insn.literal, 0 | 1)),
+        _ => None,
+    }
+}
+
+/// Union-find over values with a kind set per class.
+struct Classes {
+    parent: Vec<u32>,
+    mask: Vec<u8>,
+}
+
+impl Classes {
+    fn find(&mut self, mut v: u32) -> u32 {
+        while self.parent[v as usize] != v {
+            let p = self.parent[v as usize];
+            self.parent[v as usize] = self.parent[p as usize];
+            v = p;
+        }
+        v
+    }
+}
+
+/// Kinds of the values of `ssa`. `params` are the kinds of the parameter registers in
+/// order (the receiver first, a wide parameter as its kind and `H`); `ret` is the
+/// method's return kind.
+pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> Kinds {
+    let n = ssa.values.len();
+    let mut literal = vec![false; n];
+    let mut lit_kind = vec![ALL; n];
+    let mut cl = Classes {
+        parent: (0..n as u32).collect(),
+        mask: vec![ALL; n],
+    };
+    let mut conflicts = Vec::new();
+    // Checks left for the end: a literal read as kinds, or of one type with a value.
+    let mut lit_reads: Vec<(u32, u8, Option<u32>)> = Vec::new();
+    let mut lit_pairs: Vec<(u32, u32, Option<u32>)> = Vec::new();
+
+    let first_param = cfg.registers.saturating_sub(cfg.ins);
+    let params_fit = params.len() == cfg.ins as usize;
+    for (v, val) in ssa.values.iter().enumerate() {
+        match val.def {
+            Def::Param if params_fit => {
+                if let Some(&k) = val
+                    .reg
+                    .checked_sub(first_param)
+                    .and_then(|p| params.get(p as usize))
+                {
+                    cl.mask[v] = k;
+                }
+            }
+            Def::Insn(i) => {
+                if let Some(insn) = cfg.insns.get(i as usize)
+                    && matches!(insn.opcode, 0x12..=0x19)
+                {
+                    literal[v] = true;
+                    let low = ssa.defs.get(ssa.def_at[i as usize] as usize) == Some(&(v as u32));
+                    lit_kind[v] = if low { literal_kind(insn) } else { H };
+                }
+            }
+            _ => {}
+        }
+    }
+    // A move of a literal is the literal again (`v1 = 0; v3 = v1;` sets both to `0`).
+    // Moves may come in any code order, so repeat until nothing changes.
+    let moves: Vec<usize> = (0..cfg.insns.len())
+        .filter(|&i| matches!(cfg.insns[i].opcode, 0x01..=0x09))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &i in &moves {
+            let uses = &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+            let defs = &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
+            for (&d, &u) in defs.iter().zip(uses) {
+                if literal[u as usize] && !literal[d as usize] {
+                    literal[d as usize] = true;
+                    lit_kind[d as usize] = lit_kind[u as usize];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let narrow = |cl: &mut Classes,
+                  conflicts: &mut Vec<Conflict>,
+                  lit_reads: &mut Vec<(u32, u8, Option<u32>)>,
+                  v: u32,
+                  k: u8,
+                  at: Option<u32>| {
+        if literal[v as usize] {
+            lit_reads.push((v, k, at));
+            return;
+        }
+        let r = cl.find(v) as usize;
+        let before = cl.mask[r];
+        cl.mask[r] = meet(cl.mask[r], k);
+        if before != 0 && cl.mask[r] == 0 {
+            conflicts.push(Conflict { value: v, insn: at });
+        }
+    };
+    let same = |cl: &mut Classes,
+                conflicts: &mut Vec<Conflict>,
+                lit_pairs: &mut Vec<(u32, u32, Option<u32>)>,
+                a: u32,
+                b: u32,
+                at: Option<u32>| {
+        match (literal[a as usize], literal[b as usize]) {
+            (true, true) => {
+                if meet(lit_kind[a as usize], lit_kind[b as usize]) == 0 {
+                    conflicts.push(Conflict { value: a, insn: at });
+                }
+            }
+            (true, false) => lit_pairs.push((a, b, at)),
+            (false, true) => lit_pairs.push((b, a, at)),
+            (false, false) => {
+                let (ra, rb) = (cl.find(a), cl.find(b));
+                if ra == rb {
+                    return;
+                }
+                let k = meet(cl.mask[ra as usize], cl.mask[rb as usize]);
+                if k == 0 && cl.mask[ra as usize] != 0 && cl.mask[rb as usize] != 0 {
+                    conflicts.push(Conflict { value: a, insn: at });
+                }
+                cl.parent[rb as usize] = ra;
+                cl.mask[ra as usize] = k;
+            }
+        }
+    };
+
+    let mut m = Model::default();
+    let mut unmodeled = 0;
+    for (i, insn) in cfg.insns.iter().enumerate() {
+        let uses = &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+        let defs = &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
+        if !model(insn, ret, lk, &mut m) || m.uses.len() != uses.len() || m.defs.len() != defs.len()
+        {
+            unmodeled += 1;
+            continue;
+        }
+        let at = Some(i as u32);
+        for (&v, &k) in uses.iter().zip(&m.uses) {
+            // A boolean may be read as an int (ART's verifier takes it so, and d8 writes
+            // `z ? 1 : 0` as `z`); the Java text then converts it.
+            let k = if k & I != 0 { k | Z } else { k };
+            narrow(&mut cl, &mut conflicts, &mut lit_reads, v, k, at);
+        }
+        for (&v, &k) in defs.iter().zip(&m.defs) {
+            if !literal[v as usize] {
+                narrow(&mut cl, &mut conflicts, &mut lit_reads, v, k, at);
+            }
+        }
+        for &(a, b) in &m.same {
+            let pick = |s: Slot| match s {
+                Slot::U(k) => uses[k],
+                Slot::D(k) => defs[k],
+            };
+            same(
+                &mut cl,
+                &mut conflicts,
+                &mut lit_pairs,
+                pick(a),
+                pick(b),
+                at,
+            );
+        }
+    }
+    for phi in &ssa.phis {
+        for &a in &phi.args {
+            if matches!(ssa.values[a as usize].def, Def::Undef) {
+                continue;
+            }
+            same(&mut cl, &mut conflicts, &mut lit_pairs, phi.value, a, None);
+        }
+    }
+    // `and`, `or` and `xor` give a boolean of booleans and an int otherwise (as ART's
+    // verifier has it): settle each once its operands are settled, until none changes.
+    let bit_ops: Vec<usize> = (0..cfg.insns.len())
+        .filter(|&i| bit_op(&cfg.insns[i]).is_some())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &i in &bit_ops {
+            let Some(&d) = ssa.defs.get(ssa.def_at[i] as usize) else {
+                continue;
+            };
+            let r = cl.find(d) as usize;
+            if cl.mask[r] & (I | Z) != I | Z {
+                continue;
+            }
+            let uses = &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+            // Per operand: may it be a boolean, and is it one for sure?
+            let mut operands: Vec<(bool, bool)> = uses
+                .iter()
+                .map(|&u| {
+                    let k = if literal[u as usize] {
+                        lit_kind[u as usize]
+                    } else {
+                        let r = cl.find(u) as usize;
+                        cl.mask[r]
+                    };
+                    (
+                        k & Z != 0,
+                        k & Z != 0 && (literal[u as usize] || k & !Z == 0),
+                    )
+                })
+                .collect();
+            if let Some(lit) = bit_op(&cfg.insns[i]).filter(|_| uses.len() == 1) {
+                operands.push((lit, lit));
+            }
+            let k = if operands.iter().any(|o| !o.0) {
+                I
+            } else if operands.iter().all(|o| o.1) {
+                Z
+            } else {
+                continue;
+            };
+            narrow(
+                &mut cl,
+                &mut conflicts,
+                &mut lit_reads,
+                d,
+                k,
+                Some(i as u32),
+            );
+            changed = true;
+        }
+    }
+    for (v, k, at) in lit_reads {
+        if meet(lit_kind[v as usize], k) == 0 {
+            conflicts.push(Conflict { value: v, insn: at });
+        }
+    }
+    for (lit, v, at) in lit_pairs {
+        let r = cl.find(v) as usize;
+        if meet(lit_kind[lit as usize], cl.mask[r]) == 0 && cl.mask[r] != 0 {
+            conflicts.push(Conflict {
+                value: lit,
+                insn: at,
+            });
+        }
+    }
+    let of = (0..n)
+        .map(|v| {
+            if literal[v] {
+                lit_kind[v]
+            } else {
+                let r = cl.find(v as u32) as usize;
+                cl.mask[r]
+            }
+        })
+        .collect();
+    Kinds {
+        of,
+        literal,
+        conflicts,
+        unmodeled,
+    }
+}
+
+/// Parameter kinds of a method: the receiver unless static, then each parameter (a wide
+/// one as its kind and `H`).
+pub fn param_kinds(is_static: bool, sig: &Sig) -> Vec<u8> {
+    let mut v = Vec::with_capacity(sig.params.len() + 1);
+    if !is_static {
+        v.push(L);
+    }
+    for &k in &sig.params {
+        push(&mut v, k);
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lookup, Sig, infer, kind::*, meet};
+    use crate::{
+        dex::{CodeItem, insn::Insns},
+        ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
+    };
+
+    struct Nothing;
+    impl Lookup for Nothing {
+        fn field(&self, _: u32) -> Option<u8> {
+            None
+        }
+        fn method(&self, _: u32) -> Option<Sig> {
+            None
+        }
+        fn proto(&self, _: u32) -> Option<Sig> {
+            None
+        }
+        fn element(&self, _: u32) -> Option<u8> {
+            None
+        }
+    }
+
+    /// Conflicts in a method of `registers` registers, no parameters, returning `ret`.
+    fn conflicts(units: &[u16], registers: u16, ret: u8) -> usize {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let item = CodeItem {
+            registers,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&item).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let k = infer(&cfg, &ssa, &Nothing, &[], ret);
+        assert_eq!(k.unmodeled, 0);
+        k.conflicts.len()
+    }
+
+    #[test]
+    fn literals_take_each_reader_kind() {
+        // const/4 v0, 0; return-object v0
+        assert_eq!(conflicts(&[0x0012, 0x0011], 1, L), 0);
+        // const/4 v0, 0; move v1, v0; add-int/lit8 v2, v1, 1; return-object v1:
+        // a copy of a literal is the literal, read as an int and as null.
+        assert_eq!(
+            conflicts(&[0x0012, 0x0101, 0x02d8, 0x0101, 0x0111], 3, L),
+            0
+        );
+    }
+
+    #[test]
+    fn mismatches_are_conflicts() {
+        // const/4 v0, 1; add-int/lit8 v0, v0, 1; return-object v0: an int as a reference.
+        assert_eq!(conflicts(&[0x1012, 0x00d8, 0x0100, 0x0011], 1, L), 1);
+        // const/4 v0, 1; int-to-float v1, v0; add-int/2addr v1, v1; return-void.
+        assert_eq!(conflicts(&[0x1012, 0x0182, 0x11b0, 0x000e], 2, ALL), 1);
+        // const/4 v2, 1; int-to-long v0, v2; return v0: a long as an int.
+        assert_eq!(conflicts(&[0x1212, 0x2081, 0x000f], 3, I), 1);
+    }
+
+    #[test]
+    fn booleans_join_ints() {
+        assert_eq!(meet(Z, I), I);
+        assert_eq!(meet(Z, I | F), I);
+        assert_eq!(meet(Z, L), 0);
+        assert_eq!(meet(F, I | Z), 0);
+        assert_eq!(meet(I | Z | L, L), L);
+    }
+}

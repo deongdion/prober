@@ -40,6 +40,25 @@ pub struct IrCheck {
     pub largest_method: String,
     /// Some CFG errors, for inspection.
     pub cfg_error_samples: Vec<(String, String)>,
+    /// Primitive kinds (`types::infer`) of the values something reads.
+    pub kinds: KindCheck,
+}
+
+/// What the first stage of type inference made of the values something reads.
+#[derive(Debug, Default)]
+pub struct KindCheck {
+    /// Values read, literals aside.
+    pub values: u64,
+    /// Of those, values left with more than one kind, by kind set.
+    pub ambiguous: std::collections::BTreeMap<u8, u64>,
+    /// Literals read.
+    pub literals: u64,
+    /// Methods with a kind conflict, and some of them with where.
+    pub conflict_methods: u64,
+    pub conflict_samples: Vec<(String, String)>,
+    /// Instructions whose operands did not match what they name.
+    pub unmodeled: u64,
+    pub ms: f64,
 }
 
 /// Builds and verifies the CFG, dominators and SSA form of every method in `input`.
@@ -47,6 +66,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
     let loaded = crate::input::load_all(input)?;
     let t = Instant::now();
     let counts: [AtomicU64; 8] = Default::default();
+    let kinds = std::sync::Mutex::new(KindCheck::default());
     let failures =
         std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new(), (0f64, String::new())));
     let jobs: Vec<(&DexFile, u32)> = loaded
@@ -110,6 +130,45 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             if !ssa::Ssa::fully_checked(&cfg) {
                 counts[6].fetch_add(1, Relaxed);
             }
+            let tk = Instant::now();
+            let sig = crate::types::Lookup::method(dex, m.method).unwrap_or_default();
+            let params = crate::types::param_kinds(m.access_flags & 0x8 != 0, &sig);
+            let k = crate::types::infer(&cfg, &ssa, dex, &params, sig.ret);
+            let mut read = vec![false; ssa.values.len()];
+            for &v in ssa.uses.iter().chain(ssa.phis.iter().flat_map(|p| &p.args)) {
+                read[v as usize] = true;
+            }
+            {
+                let mut kc = kinds.lock().unwrap_or_else(|e| e.into_inner());
+                kc.ms += tk.elapsed().as_secs_f64() * 1000.0;
+                kc.unmodeled += k.unmodeled as u64;
+                for (v, &mask) in k.of.iter().enumerate() {
+                    if !read[v] || matches!(ssa.values[v].def, ssa::Def::Undef) {
+                        continue;
+                    }
+                    if k.literal[v] {
+                        kc.literals += 1;
+                        continue;
+                    }
+                    kc.values += 1;
+                    if mask.count_ones() > 1 {
+                        *kc.ambiguous.entry(mask).or_default() += 1;
+                    }
+                }
+                if let Some(c) = k.conflicts.first() {
+                    kc.conflict_methods += 1;
+                    if kc.conflict_samples.len() < 20 {
+                        let at = c.insn.map_or(String::from("a phi"), |i| {
+                            let x = &cfg.insns[i as usize];
+                            format!("{:#x} op {:#04x}", x.offset, x.opcode)
+                        });
+                        kc.conflict_samples.push((
+                            name(),
+                            format!("v{} ({at})", ssa.values[c.value as usize].reg),
+                        ));
+                    }
+                }
+            }
             let undef = ssa.undefined_uses() > 0;
             if r.is_err() || undef || ms > 50.0 {
                 let mut f = failures.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,6 +207,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
         largest_method_ms,
         largest_method,
         cfg_error_samples,
+        kinds: kinds.into_inner().unwrap_or_else(|e| e.into_inner()),
     })
 }
 
