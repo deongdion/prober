@@ -491,6 +491,15 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r3_1 = c / 3.0f;",
                   "r6_3 = cmpl(r4_4, 0.0d);",
               ]}})
+# `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
+cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple"], "skip_bodies": True,
+              "files": {"sources/t/smali/ThisMoved.java": [
+                  "super();",
+                  "!.<init>(",
+                  "r0 = r1.toString();",
+                  "!super.toString()",
+              ]}})
 cases.append({"name": "--no-debug-info", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["--no-debug-info"],
               "files": {"sources/t/code/Control.java": [

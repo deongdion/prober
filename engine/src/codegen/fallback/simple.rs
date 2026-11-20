@@ -364,14 +364,11 @@ pub fn write_body(
         let reg = |i: usize| r.get(i).copied().unwrap_or(0);
         let u = |i: usize| var(insn.offset, reg(i), false);
         let d = |i: usize| var(insn.offset, reg(i), true);
-        // The receiver is `this`: its register, or (from the IR) a copy of it there.
-        let is_this = |rc: u32| {
-            Some(rc) == this_reg
-                || this_reg.is_some_and(|t| {
-                    typed
-                        .as_ref()
-                        .is_some_and(|x| x.is_param(insn.offset, rc, t))
-                })
+        // The receiver is `this`: by value from the IR (its register may have been
+        // overwritten, or `this` moved to another), else by register.
+        let is_this = |rc: u32| match (&typed, this_reg) {
+            (Some(x), Some(t)) => x.is_param(insn.offset, rc, t),
+            _ => Some(rc) == this_reg,
         };
         // Registers written by this instruction end `new` folding for them.
         let mut fold_line: Option<usize> = None;
