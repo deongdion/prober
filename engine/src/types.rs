@@ -878,8 +878,10 @@ mod tests {
             .expect("phi");
         assert_eq!((k.kind[v], k.guessed[v]), (I, true));
         // const/4 v2, 0; const-wide/16 v0, 1; if-eqz v2, L; const/4 v1, 0;
-        // L: invoke-custom {v1}, c: the call site reads the phi of a high half and 0 as
-        // anything, and the high half points to no kind.
+        // L: invoke-custom {v1}, c: call site types are not read yet, so its arguments
+        // are read as anything and the phi of a high half and 0 keeps every kind; the
+        // high half points to none. (Once call sites are typed, this needs another reader
+        // of anything.)
         let high = [
             0x0212, 0x0016, 0x0001, 0x0238, 0x0003, 0x0112, 0x10fc, 0x0000, 0x0001, 0x000e,
         ];
