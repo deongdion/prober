@@ -407,12 +407,12 @@ pub fn infer(
         };
         ty[d as usize] = t.reference(named);
     }
-    let mut capped = settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing);
+    let mut capped = settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &[]);
     let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
     // A value typed from its reads flows on like any other: a phi or move it reaches is
     // made at least its type again (one left Object makes those Object too).
     if reads.typed > 0 {
-        capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing);
+        capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &reads.held);
     }
     let mut args: Vec<u32> = Vec::new();
     let mut joins = 0;
@@ -455,7 +455,8 @@ pub fn infer(
 
 /// Moves, array reads and phis until nothing changes; whether the rounds ran out. A phi's
 /// type rises as its arguments' do, but an element read falls back to no type once its
-/// array's rises to `Object`, so the rounds are bounded.
+/// array's rises to `Object`, so the rounds are bounded. A value `held` (typed from its
+/// reads) is not set back to no type.
 fn settle(
     cfg: &Cfg,
     ssa: &Ssa,
@@ -463,7 +464,9 @@ fn settle(
     t: &mut Table,
     ty: &mut [u32],
     flowing: &[usize],
+    held: &[bool],
 ) -> bool {
+    let held = |v: u32| held.get(v as usize).copied().unwrap_or(false);
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
     let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
     let mut args: Vec<u32> = Vec::new();
@@ -487,7 +490,7 @@ fn settle(
             } else {
                 ty[u as usize]
             };
-            if next != ty[d as usize] {
+            if next != ty[d as usize] && !(next == NONE && held(d)) {
                 ty[d as usize] = next;
                 changed = true;
             }
@@ -502,7 +505,7 @@ fn settle(
             );
             // A phi no typed value flows into (only nulls) keeps the type its reads gave.
             let j = t.join(&args).0;
-            if j != NONE && j != ty[p.value as usize] {
+            if j != ty[p.value as usize] && !(j == NONE && held(p.value)) {
                 ty[p.value as usize] = j;
                 changed = true;
             }
@@ -519,8 +522,11 @@ struct FromReads {
     typed: u32,
     /// Values whose reads name types none of which is all the others.
     unrelated: u32,
-    /// Of those, the ones where an unknown class may hide one that is.
+    /// Values whose reads name no type known to be all the others, where an unknown class
+    /// may hide one that is (apart from `unrelated`).
     unknown: u32,
+    /// Per value, whether it was typed here.
+    held: Vec<bool>,
 }
 
 /// Types the values nothing names a type for (only `null` flows in) by what reads them;
@@ -545,6 +551,7 @@ fn from_reads(
             typed: 0,
             unrelated: 0,
             unknown: 0,
+            held: Vec::new(),
         };
     }
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
@@ -665,6 +672,7 @@ fn from_reads(
         typed: 0,
         unrelated: 0,
         unknown: 0,
+        held: vec![false; ty.len()],
     };
     let mut sorted: Vec<(u32, Vec<u32>)> = named.into_iter().collect();
     sorted.sort_unstable_by_key(|e| e.0);
@@ -674,28 +682,27 @@ fn from_reads(
         if names.is_empty() {
             continue;
         }
-        // The one named type that is all the others; whether an unknown class left one
-        // open.
+        // The one named type that is all the others; whether one is not known not to be
+        // (an unknown class left it open).
         let mut pick = None;
         let mut open = false;
         for &c in &names {
-            let mut all = true;
+            let (mut fails, mut unsure) = (false, false);
             for &o in &names {
                 match t.is_a(c, o) {
                     Some(true) => {}
-                    Some(false) => all = false,
-                    None => {
-                        all = false;
-                        open = true;
-                    }
+                    Some(false) => fails = true,
+                    None => unsure = true,
                 }
             }
-            if all {
+            if !fails && !unsure {
                 pick = Some(c);
                 break;
             }
+            open |= !fails;
         }
         r.typed += 1;
+        r.held[v as usize] = true;
         ty[v as usize] = match pick {
             Some(c) => c,
             None => {
@@ -798,6 +805,11 @@ mod tests {
 
     /// The type of what the method returns (`return-object` last), and the joins.
     fn returned(units: &[u16], registers: u16) -> (Option<String>, u32, u32) {
+        returned_as(units, registers, None)
+    }
+
+    /// [`returned`], of a method returning `ret`.
+    fn returned_as(units: &[u16], registers: u16, ret: Option<&str>) -> (Option<String>, u32, u32) {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let code = CodeItem {
             registers,
@@ -818,7 +830,7 @@ mod tests {
         assert!(k.conflicts.is_empty() && k.unmodeled == 0);
         let m = super::Method {
             params: &[],
-            ret: None,
+            ret,
             tries: &[],
         };
         let r = infer(&cfg, &ssa, &k, &w, &w, &m);
@@ -1051,5 +1063,10 @@ mod tests {
         // const/4 v0, 0; check-cast v0, D; return-object v0
         let cast = [0x0012, 0x001f, 0x0002, 0x0011];
         assert_eq!(returned(&cast, 1).0.as_deref(), Some("LD;"));
+        // const/4 v0, 0; const/4 v1, 0; aget-object v2, v0, v1; return-object v2 from a
+        // method returning A: an element of null names nothing, its return an A, which
+        // the flow after typing from reads keeps.
+        let elem = [0x0012, 0x0112, 0x0246, 0x0100, 0x0211];
+        assert_eq!(returned_as(&elem, 3, Some("LA;")).0.as_deref(), Some("LA;"));
     }
 }
