@@ -134,6 +134,9 @@ struct Supertypes {
     known: bool,
 }
 
+/// At most this many rounds of typing from reads and flowing on.
+const MAX_READ_ROUNDS: u32 = 8;
+
 /// At most this many supertypes of one type are followed.
 const MAX_SUPERS: usize = 256;
 
@@ -408,11 +411,33 @@ pub fn infer(
         ty[d as usize] = t.reference(named);
     }
     let mut capped = settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &[]);
-    let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
     // A value typed from its reads flows on like any other: a phi or move it reaches is
-    // made at least its type again (one left Object makes those Object too).
-    if reads.typed > 0 {
-        capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &reads.held);
+    // made at least its type again (one left Object makes those Object too). Where that
+    // leaves another value with no type (an element of an array now Object), its reads
+    // type it in turn.
+    let mut held = vec![NONE; n];
+    let (mut from_reads_typed, mut read_conflicts, mut read_unknown) = (0, 0, 0);
+    let mut rounds = 0;
+    loop {
+        // from_reads types in place, so the bound is checked before it runs.
+        if rounds == MAX_READ_ROUNDS {
+            capped = true;
+            break;
+        }
+        rounds += 1;
+        let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
+        if reads.typed == 0 {
+            break;
+        }
+        from_reads_typed += reads.typed;
+        read_conflicts += reads.unrelated;
+        read_unknown += reads.unknown;
+        for (h, r) in held.iter_mut().zip(&reads.held) {
+            if *r != NONE {
+                *h = *r;
+            }
+        }
+        capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &held);
     }
     let mut args: Vec<u32> = Vec::new();
     let mut joins = 0;
@@ -447,16 +472,16 @@ pub fn infer(
         joins,
         unknown_joins,
         capped,
-        from_reads: reads.typed,
-        read_conflicts: reads.unrelated,
-        read_unknown: reads.unknown,
+        from_reads: from_reads_typed,
+        read_conflicts,
+        read_unknown,
     }
 }
 
 /// Moves, array reads and phis until nothing changes; whether the rounds ran out. A phi's
 /// type rises as its arguments' do, but an element read falls back to no type once its
-/// array's rises to `Object`, so the rounds are bounded. A value `held` (typed from its
-/// reads) is not set back to no type.
+/// array's rises to `Object`, so the rounds are bounded. A value its reads typed (`held`)
+/// falls back to that type, not to none.
 fn settle(
     cfg: &Cfg,
     ssa: &Ssa,
@@ -464,9 +489,12 @@ fn settle(
     t: &mut Table,
     ty: &mut [u32],
     flowing: &[usize],
-    held: &[bool],
+    held: &[u32],
 ) -> bool {
-    let held = |v: u32| held.get(v as usize).copied().unwrap_or(false);
+    let fallback = |v: u32, x: u32| match x {
+        NONE => held.get(v as usize).copied().unwrap_or(NONE),
+        x => x,
+    };
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
     let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
     let mut args: Vec<u32> = Vec::new();
@@ -490,7 +518,8 @@ fn settle(
             } else {
                 ty[u as usize]
             };
-            if next != ty[d as usize] && !(next == NONE && held(d)) {
+            let next = fallback(d, next);
+            if next != ty[d as usize] {
                 ty[d as usize] = next;
                 changed = true;
             }
@@ -504,8 +533,8 @@ fn settle(
                     .map(|&a| ty[a as usize]),
             );
             // A phi no typed value flows into (only nulls) keeps the type its reads gave.
-            let j = t.join(&args).0;
-            if j != ty[p.value as usize] && !(j == NONE && held(p.value)) {
+            let j = fallback(p.value, t.join(&args).0);
+            if j != ty[p.value as usize] {
                 ty[p.value as usize] = j;
                 changed = true;
             }
@@ -525,8 +554,8 @@ struct FromReads {
     /// Values whose reads name no type known to be all the others, where an unknown class
     /// may hide one that is (apart from `unrelated`).
     unknown: u32,
-    /// Per value, whether it was typed here.
-    held: Vec<bool>,
+    /// Per value, the type given here; `NONE` for the others.
+    held: Vec<u32>,
 }
 
 /// Types the values nothing names a type for (only `null` flows in) by what reads them;
@@ -672,7 +701,7 @@ fn from_reads(
         typed: 0,
         unrelated: 0,
         unknown: 0,
-        held: vec![false; ty.len()],
+        held: vec![NONE; ty.len()],
     };
     let mut sorted: Vec<(u32, Vec<u32>)> = named.into_iter().collect();
     sorted.sort_unstable_by_key(|e| e.0);
@@ -702,7 +731,6 @@ fn from_reads(
             open |= !fails;
         }
         r.typed += 1;
-        r.held[v as usize] = true;
         ty[v as usize] = match pick {
             Some(c) => c,
             None => {
@@ -714,6 +742,7 @@ fn from_reads(
                 t.intern(OBJECT)
             }
         };
+        r.held[v as usize] = ty[v as usize];
     }
     r
 }
@@ -1068,5 +1097,18 @@ mod tests {
         // the flow after typing from reads keeps.
         let elem = [0x0012, 0x0112, 0x0246, 0x0100, 0x0211];
         assert_eq!(returned_as(&elem, 3, Some("LA;")).0.as_deref(), Some("LA;"));
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
+        // M: invoke-static {v0}, m (a D); if-eqz v1, N; new-array v0, v1, A[];
+        // N: aget-object v2, v0, v1; return-object v2 from a method returning A: the phi
+        // of nulls at M is read as a D and as the A[] it flows into, so Object; the phi
+        // at N then is Object, its element no type, and its reads type it an A again.
+        let again = [
+            0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x1071, 0x0000, 0x0000, 0x0138, 0x0004,
+            0x1023, 0x0003, 0x0246, 0x0100, 0x0211,
+        ];
+        assert_eq!(
+            returned_as(&again, 3, Some("LA;")).0.as_deref(),
+            Some("LA;")
+        );
     }
 }
