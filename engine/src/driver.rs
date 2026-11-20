@@ -666,6 +666,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
                 .collect();
             let mut used: HashSet<String> = HashSet::new();
+            let mut suffixes = crate::rename::Suffixes::default();
             // `--class` patterns that match a class file: its top-level class or a class
             // nested in it, by name or package (as for dex classes).
             let jvm_match = |pat: &str, f: &crate::jvm::RenderedFile| {
@@ -697,20 +698,23 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     if k + 1 < parts.len() {
                         rel.push(seg);
                     } else {
-                        let mut n = 0;
-                        loop {
+                        let java = |n: u64| {
                             let file = if n == 0 {
                                 format!("{seg}.java")
                             } else {
                                 format!("{seg}_{n}.java")
                             };
                             let key = rel.join(&file).to_string_lossy().to_lowercase();
-                            if !taken.contains(&key) && used.insert(key) {
-                                rel.push(file);
-                                break;
-                            }
-                            n += 1;
+                            (file, key)
+                        };
+                        let free = |key: &String| !taken.contains(key) && !used.contains(key);
+                        let (mut file, mut key) = java(0);
+                        if !free(&key) {
+                            let n = suffixes.first_free(&key, |n| !free(&java(n).1));
+                            (file, key) = java(n);
                         }
+                        used.insert(key);
+                        rel.push(file);
                     }
                 }
                 if opts.index {

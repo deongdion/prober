@@ -488,6 +488,7 @@ impl MemberNames {
 
         // Fields: valid unique names without a hint stay; others avoid every kept name.
         let mut seen: HashSet<String> = HashSet::new();
+        let mut suffixes = crate::rename::Suffixes::default();
         let mut keep = vec![false; c.fields.len()];
         let field_hint: Vec<Option<String>> = c
             .fields
@@ -524,10 +525,9 @@ impl MemberNames {
                 fix_member(&f.name, 'f')
             };
             let mut cand = base.clone();
-            let mut n = 1;
-            while seen.contains(&cand) {
+            if seen.contains(&cand) {
+                let n = suffixes.first_free(&base, |n| seen.contains(&format!("{base}_{n}")));
                 cand = format!("{base}_{n}");
-                n += 1;
             }
             seen.insert(cand.clone());
             self.fields
@@ -539,6 +539,7 @@ impl MemberNames {
         // Methods: Java distinguishes name + parameter types only.
         let is_special = |m: &Member| &*m.name == "<init>" || &*m.name == "<clinit>";
         let mut seen: HashSet<String> = HashSet::new();
+        let mut suffixes = crate::rename::Suffixes::default();
         let mut alias: Vec<Option<String>> = vec![None; c.methods.len()];
         let mut keep = vec![false; c.methods.len()];
         let group: Vec<Option<usize>> = c
@@ -699,13 +700,15 @@ impl MemberNames {
                     } else {
                         fix_member(&m.name, 'm')
                     };
+                    let params = &m.sig[..m.params_len];
                     let mut cand = base.clone();
-                    let mut n = 1;
-                    while seen.contains(&format!("{cand}{}", &m.sig[..m.params_len])) {
+                    if seen.contains(&format!("{cand}{params}")) {
+                        let key = format!("{base}{params}");
+                        let n = suffixes
+                            .first_free(&key, |n| seen.contains(&format!("{base}_{n}{params}")));
                         cand = format!("{base}_{n}");
-                        n += 1;
                     }
-                    seen.insert(format!("{cand}{}", &m.sig[..m.params_len]));
+                    seen.insert(format!("{cand}{params}"));
                     cand
                 }
             };

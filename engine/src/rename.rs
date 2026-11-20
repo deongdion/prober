@@ -171,9 +171,31 @@ pub struct ClassNames {
     app: HashSet<Box<str>>,
 }
 
+/// The next `_n` suffix to try for each base name, so taking many names of one base is
+/// linear, not quadratic. Valid while the names taken only grow: every suffix below the
+/// one remembered was taken when it was passed and still is, so the first free one is the
+/// same as a search from 1.
+#[derive(Default)]
+pub(crate) struct Suffixes(HashMap<String, u64>);
+
+impl Suffixes {
+    /// The first `n >= 1` (from where `key` left off) for which `taken(n)` is false.
+    pub(crate) fn first_free(&mut self, key: &str, taken: impl Fn(u64) -> bool) -> u64 {
+        let n = self.0.entry(key.to_string()).or_insert(1);
+        while taken(*n) {
+            *n += 1;
+        }
+        let free = *n;
+        *n += 1;
+        free
+    }
+}
+
 #[derive(Default)]
 struct Planner {
     memo: HashMap<String, String>,
+    /// Suffixes handed out per base, for `packages_folded`, `taken_top` and `siblings`.
+    suffixes: Suffixes,
     taken_top: HashSet<String>,
     siblings: HashMap<String, HashSet<String>>,
     /// Original package prefix -> alias prefix.
@@ -248,10 +270,13 @@ impl Planner {
                 }
             };
             let mut cand = join(&base);
-            let mut n = 1;
-            while self.packages_folded.contains(&cand.to_lowercase()) {
+            if self.packages_folded.contains(&cand.to_lowercase()) {
+                let folded = &self.packages_folded;
+                let key = format!("p\0{}", cand.to_lowercase());
+                let n = self.suffixes.first_free(&key, |n| {
+                    folded.contains(&join(&format!("{base}_{n}")).to_lowercase())
+                });
                 cand = join(&format!("{base}_{n}"));
-                n += 1;
             }
             self.packages_folded.insert(cand.to_lowercase());
             self.packages.insert(orig.clone(), cand.clone());
@@ -397,10 +422,13 @@ impl ClassNames {
                 let enclosing = |c: &str| outer_disp.split('.').any(|s| s == c);
                 let taken = p.siblings.entry(outer_disp.clone()).or_default();
                 let mut cand = base.clone();
-                let mut n = 1;
-                while taken.contains(&cand) || enclosing(&cand) {
+                if taken.contains(&cand) || enclosing(&cand) {
+                    let key = format!("s\0{outer_disp}\0{base}");
+                    let n = p.suffixes.first_free(&key, |n| {
+                        let c = format!("{base}_{n}");
+                        taken.contains(&c) || enclosing(&c)
+                    });
                     cand = format!("{base}_{n}");
-                    n += 1;
                 }
                 taken.insert(cand.clone());
                 if fixed.is_some() || cand != base {
@@ -432,12 +460,16 @@ impl ClassNames {
                 };
                 let mut full = join(&short_alias);
                 let mut folded = full.to_lowercase();
-                let mut n = 1;
                 // Unique on case-insensitive file systems and never equal to a package name.
-                while p.taken_top.contains(&folded) || p.packages_folded.contains(&folded) {
+                if p.taken_top.contains(&folded) || p.packages_folded.contains(&folded) {
+                    let (top, pkgs) = (&p.taken_top, &p.packages_folded);
+                    let key = format!("t\0{folded}");
+                    let n = p.suffixes.first_free(&key, |n| {
+                        let f = join(&format!("{short_alias}_{n}")).to_lowercase();
+                        top.contains(&f) || pkgs.contains(&f)
+                    });
                     full = join(&format!("{short_alias}_{n}"));
                     folded = full.to_lowercase();
-                    n += 1;
                 }
                 p.taken_top.insert(folded);
                 if full != raw {

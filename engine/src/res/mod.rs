@@ -100,6 +100,7 @@ fn safe_path(name: &str, sanitize: &dyn Fn(&str) -> String) -> Option<String> {
 struct Claimed {
     files: HashSet<String>,
     dirs: HashSet<String>,
+    suffixes: crate::rename::Suffixes,
 }
 
 impl Claimed {
@@ -134,7 +135,7 @@ impl Claimed {
 
     /// `name` with the first `_n` suffix (before the extension for a file) that is free
     /// in directory `parent`.
-    fn free(&self, parent: &[String], name: &str, file: bool) -> String {
+    fn free(&mut self, parent: &[String], name: &str, file: bool) -> String {
         let prefix = if parent.is_empty() {
             String::new()
         } else {
@@ -144,15 +145,18 @@ impl Claimed {
             Some((s, e)) if file && !s.is_empty() => (s, format!(".{e}")),
             _ => (name, String::new()),
         };
-        let mut n = 1u64;
-        loop {
-            let c = format!("{stem}_{n}{ext}");
-            let k = format!("{prefix}{c}").to_lowercase();
-            if !self.files.contains(&k) && !self.dirs.contains(&k) {
-                return c;
-            }
-            n += 1;
-        }
+        let Claimed {
+            files,
+            dirs,
+            suffixes,
+        } = self;
+        // Files (`a_1.b`) and directories (`a.b_1`) of one name try different names.
+        let key = format!("{}\0{prefix}{stem}{ext}", u8::from(file)).to_lowercase();
+        let n = suffixes.first_free(&key, |n| {
+            let k = format!("{prefix}{stem}_{n}{ext}").to_lowercase();
+            files.contains(&k) || dirs.contains(&k)
+        });
+        format!("{stem}_{n}{ext}")
     }
 }
 

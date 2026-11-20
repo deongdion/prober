@@ -1044,6 +1044,7 @@ pub fn write_class(
                 values.len(),
                 |i, r| ctx.value_type(values[i]).accepts(r),
                 |i, r| converts(values[i], r, &vt),
+                |i| targets(values[i], &vt),
             );
             for (v, m) in values.iter().zip(placed) {
                 if let Some(m) = m {
@@ -1112,34 +1113,85 @@ fn converts<'v>(
             .is_some_and(|e| !e.ends_with("[]") && converts(v, e, value_type))
 }
 
+/// The return types a value may go to (a superset; `converts` decides), so large inputs
+/// need not test every value against every method.
+enum Targets {
+    Types(Vec<String>),
+    /// Any array type (an empty array).
+    Arrays,
+    /// Any reference type (`null`).
+    References,
+}
+
+fn targets<'v>(
+    v: &EncodedValue,
+    value_type: &dyn Fn(&EncodedValue) -> crate::members::ValueType<'v>,
+) -> Targets {
+    const NUMERIC: [&str; 7] = ["byte", "short", "char", "int", "long", "float", "double"];
+    let base: Vec<String> = match v {
+        EncodedValue::Byte(_)
+        | EncodedValue::Short(_)
+        | EncodedValue::Char(_)
+        | EncodedValue::Int(_)
+        | EncodedValue::Long(_)
+        | EncodedValue::Float(_)
+        | EncodedValue::Double(_) => NUMERIC.iter().map(|t| t.to_string()).collect(),
+        EncodedValue::Array(items) => {
+            return match items.first().map(|x| targets(x, value_type)) {
+                Some(Targets::Types(ts)) => Targets::Types(
+                    ts.into_iter()
+                        .filter(|t| !t.ends_with("[]"))
+                        .map(|t| t + "[]")
+                        .collect(),
+                ),
+                _ => Targets::Arrays,
+            };
+        }
+        EncodedValue::Null => return Targets::References,
+        _ => match value_type(v) {
+            crate::members::ValueType::Exact(t) => vec![t.into_owned()],
+            _ => Vec::new(),
+        },
+    };
+    let arrays: Vec<String> = base.iter().map(|t| format!("{t}[]")).collect();
+    Targets::Types(base.into_iter().chain(arrays).collect())
+}
+
 /// Edges of one kind between the defaults of one name and the methods.
 type Edge<'e> = &'e dyn Fn(usize, &str) -> bool;
 
-/// Above this many value-method pairs, the defaults of one name are placed in order only.
+/// Up to this many value-method pairs, the defaults of one name are matched by testing
+/// every pair; above it, through the return types each value may go to.
 const MATCH_LIMIT: usize = 4096;
 
 /// The methods `(return type, id)` the `n` defaults of one element name (in dex order) go
 /// to, one each. As many values as may be go to methods returning their type (`exact`),
-/// then as many as may be to methods Java takes them for (`converts`), moving placed ones
-/// where that frees a method (a maximum matching); the rest go to methods left over.
-/// Earlier values and methods earlier by return type are tried first. Values the encoding
-/// cannot tell apart (several int literals, say) are paired in that order, which need not
-/// be the original pairing; each still compiles.
+/// then as many more as may be to methods Java takes them for (`converts`): a maximum
+/// matching, so as many defaults as may be compile. To make room, a value placed on a
+/// method of its type may move to another method it fits (review 21 K1: `5` leaves `int`
+/// for `byte` so that `300` takes `int`). The rest go to methods left over. Earlier values and methods earlier by
+/// return type are tried first. Values the encoding cannot tell apart (several int
+/// literals, say) are paired in that order, which need not be the original pairing; each
+/// still compiles. Above `MATCH_LIMIT` pairs, values are placed on the first free method
+/// of a type they may go to (`targets`), without moving placed ones.
 fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
     n: usize,
     exact: impl Fn(usize, &str) -> bool,
     converts: impl Fn(usize, &str) -> bool,
+    targets: impl Fn(usize) -> Targets,
 ) -> Vec<Option<u32>> {
     cands.sort();
     let mut owner: Vec<Option<usize>> = vec![None; cands.len()];
     let mut out: Vec<Option<usize>> = vec![None; n];
     if n.saturating_mul(cands.len()) <= MATCH_LIMIT {
-        let kinds: [Edge; 2] = [&exact, &converts];
-        for edge in kinds {
-            let adj: Vec<Vec<usize>> = (0..n)
+        let adj_of = |edge: Edge| -> Vec<Vec<usize>> {
+            (0..n)
                 .map(|i| (0..cands.len()).filter(|&k| edge(i, cands[k].0)).collect())
-                .collect();
+                .collect()
+        };
+        for edge in [&exact as Edge, &converts] {
+            let adj = adj_of(edge);
             for i in 0..n {
                 if out[i].is_some() {
                     continue;
@@ -1153,12 +1205,72 @@ fn assign_defaults(
                 }
             }
         }
-    }
-    for slot in out.iter_mut().filter(|o| o.is_none()) {
-        if let Some(k) = owner.iter().position(Option::is_none) {
-            owner[k] = Some(usize::MAX);
-            *slot = Some(k);
+    } else {
+        let mut by_ret: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        for (k, (r, _)) in cands.iter().enumerate() {
+            by_ret.entry(r).or_default().push(k);
         }
+        let primitive = |r: &str| {
+            matches!(
+                r,
+                "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
+            )
+        };
+        let arrays: Vec<usize> = (0..cands.len())
+            .filter(|&k| cands[k].0.ends_with("[]"))
+            .collect();
+        let refs: Vec<usize> = (0..cands.len())
+            .filter(|&k| !primitive(cands[k].0))
+            .collect();
+        let (mut at_array, mut at_ref) = (0, 0);
+        for pass in 0..2 {
+            let edge: Edge = if pass == 0 { &exact } else { &converts };
+            for (i, slot) in out.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                let free = |owner: &[Option<usize>], k: usize| owner[k].is_none();
+                let found = match targets(i) {
+                    Targets::Types(ts) => ts
+                        .iter()
+                        .filter(|t| edge(i, t))
+                        .flat_map(|t| by_ret.get(t.as_str()).into_iter().flatten())
+                        .copied()
+                        .filter(|&k| free(&owner, k))
+                        .min(),
+                    Targets::Arrays | Targets::References if pass == 1 => {
+                        let (list, at) = match targets(i) {
+                            Targets::Arrays => (&arrays, &mut at_array),
+                            _ => (&refs, &mut at_ref),
+                        };
+                        // Taken methods stay taken: skip them for good.
+                        while *at < list.len() && !free(&owner, list[*at]) {
+                            *at += 1;
+                        }
+                        list[*at..]
+                            .iter()
+                            .copied()
+                            .find(|&k| free(&owner, k) && edge(i, cands[k].0))
+                    }
+                    _ => None,
+                };
+                if let Some(k) = found {
+                    owner[k] = Some(i);
+                    *slot = Some(k);
+                }
+            }
+        }
+    }
+    let mut next = 0;
+    for slot in out.iter_mut().filter(|o| o.is_none()) {
+        while next < owner.len() && owner[next].is_some() {
+            next += 1;
+        }
+        if next == owner.len() {
+            break;
+        }
+        owner[next] = Some(usize::MAX);
+        *slot = Some(next);
     }
     out.into_iter().map(|k| k.map(|k| cands[k].1)).collect()
 }
@@ -1916,7 +2028,7 @@ fn push_dec(out: &mut String, mut v: u64) {
 
 #[cfg(test)]
 mod default_tests {
-    use super::{assign_defaults, converts};
+    use super::{assign_defaults, converts, targets};
     use crate::dex::value::EncodedValue as V;
     use crate::members::ValueType;
 
@@ -1952,6 +2064,7 @@ mod default_tests {
             values.len(),
             |i, r| tag(&values[i]).accepts(r),
             |i, r| converts(&values[i], r, &vt),
+            |i| targets(&values[i], &vt),
         )
         .into_iter()
         .map(|m| m.map(|m| rets[m as usize]))
@@ -2008,6 +2121,24 @@ mod default_tests {
         assert_eq!(
             place(&["int"], &[V::Int(1), V::Int(2)]),
             [Some("int"), None]
+        );
+        // Values of their own types stay on them when nothing needs the room.
+        assert_eq!(
+            place(&["int", "long"], &[V::Int(5), V::Long(7)]),
+            [Some("int"), Some("long")]
+        );
+        // Above MATCH_LIMIT the values still go by type (review 21 N35).
+        let many: Vec<String> = (0..70).map(|k| format!("p.T{k:02}")).collect();
+        let mut rets: Vec<&str> = many.iter().map(String::as_str).collect();
+        rets.extend(["long", "int[]", "short"]);
+        let mut values = vec![V::Null; 70];
+        values.extend([V::Int(300), V::Array(vec![V::Int(1)]), V::Long(2)]);
+        let got = place(&rets, &values);
+        assert_eq!(&got[70..], [Some("short"), Some("int[]"), Some("long")]);
+        assert!(
+            got[..70]
+                .iter()
+                .all(|r| r.is_some_and(|r| r.starts_with("p.T")))
         );
         assert!(!converts(&V::Long(1), "int", &vt));
         assert!(!converts(&V::Int(1), "int[][]", &vt));
