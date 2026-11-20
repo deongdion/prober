@@ -79,12 +79,17 @@ pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Plan> {
     Some(Plan { nodes, uncaught })
 }
 
-/// Whether `plan` writes `cfg` whole: each block once; at each, every edge (but those
+/// Whether `plan` writes `cfg` whole: starting with the entry block (0); each block once; at each, every edge (but those
 /// left uncaught) once, as a `break` out of a labeled block around it named for the
 /// target, a `continue` of a loop around it headed by the target, or the target's code
 /// inline; a labeled block followed by its block's code, a loop starting with its
 /// head's. The error says what is not so.
 pub fn verify(plan: &Plan, cfg: &Cfg) -> Result<(), String> {
+    // Every other block is placed by the edges into it; the entry by being first.
+    match first_block(&plan.nodes) {
+        Some(0) => {}
+        b => return Err(format!("starts with block {b:?}, not the entry")),
+    }
     let mut seen = vec![0u32; cfg.blocks.len()];
     let mut scopes: Vec<(bool, u32)> = Vec::new();
     walk(&plan.nodes, cfg, &plan.uncaught, &mut seen, &mut scopes, 0)?;
@@ -753,14 +758,29 @@ mod tests {
         }
         assert!(drop_last_exit(&mut p.nodes));
         assert!(verify(&p, &cfg).is_err());
-        // A block twice.
-        let mut p = plan(&cfg, &dom, &code).expect("plan");
-        let again = Node::Block {
-            block: 0,
+        // A block twice: a `return`, written again at the end.
+        let ret = cfg
+            .blocks
+            .iter()
+            .position(|b| b.succs.is_empty())
+            .expect("return") as u32;
+        let again = || Node::Block {
+            block: ret,
             exits: vec![],
         };
-        p.nodes.push(again);
-        assert!(verify(&p, &cfg).is_err());
+        let mut p = plan(&cfg, &dom, &code).expect("plan");
+        p.nodes.push(again());
+        assert_eq!(
+            verify(&p, &cfg),
+            Err(format!("block {ret} written 2 times"))
+        );
+        // Not starting with the entry: that block first instead.
+        let mut p = plan(&cfg, &dom, &code).expect("plan");
+        p.nodes.insert(0, again());
+        assert_eq!(
+            verify(&p, &cfg),
+            Err(format!("starts with block Some({ret}), not the entry"))
+        );
     }
 
     #[test]
