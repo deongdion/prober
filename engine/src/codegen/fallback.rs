@@ -1113,8 +1113,10 @@ fn converts<'v>(
             .is_some_and(|e| !e.ends_with("[]") && converts(v, e, value_type))
 }
 
-/// The return types a value may go to: a superset of those `converts` takes it for, so
-/// large inputs need not test every value against every method.
+/// The return types a value may go to: a superset of those `converts` takes it for, but
+/// for untyped non-empty arrays (`{null}`, `{{}}`), which `converts` may take for some
+/// array types and Java for none, so they go nowhere. Large inputs then need not test
+/// every value against every method.
 enum Targets {
     Types(Vec<String>),
     /// Array types: every one (`all`: an empty array), or none (an untyped non-empty
