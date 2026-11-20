@@ -1113,11 +1113,12 @@ fn converts<'v>(
             .is_some_and(|e| !e.ends_with("[]") && converts(v, e, value_type))
 }
 
-/// The return types a value may go to (a superset; `converts` decides), so large inputs
-/// need not test every value against every method.
+/// The return types a value may go to: a superset of those `converts` takes it for, so
+/// large inputs need not test every value against every method.
 enum Targets {
     Types(Vec<String>),
-    /// Array types: every one (`all`, an empty array), or some (`converts` decides).
+    /// Array types: every one (`all`: an empty array), or none (an untyped non-empty
+    /// array, which Java takes nowhere).
     Arrays {
         all: bool,
     },
@@ -1164,8 +1165,8 @@ fn targets<'v>(
 type Edge<'e> = &'e dyn Fn(usize, &str) -> bool;
 
 /// Up to this many value-method pairs, the defaults of one name are matched by testing
-/// every pair (but for non-empty untyped arrays, which get none); above it, through the return
-/// types each value may go to (`targets`).
+/// every pair (but for untyped non-empty arrays, which get none); above it, through the
+/// return types each value may go to (`targets`).
 const MATCH_LIMIT: usize = 4096;
 
 /// Work allowed for the defaults of one name (pairs tested, moves tried); past it, values
@@ -1186,8 +1187,9 @@ const MATCH_DEPTH: usize = 64;
 /// The rest go to methods left over. Earlier values and methods earlier by return type
 /// are tried first. Values the encoding cannot tell apart (several int literals, say) are
 /// paired in that order, which need not be the original pairing; each still compiles.
-/// Arrays whose first element has no known type (null, a scalar of unknown type, or an
-/// untyped array, `{}` included), which Java takes nowhere, get no method of their own.
+/// Arrays whose first element has no known type (null, a non-array value of unknown
+/// type, or an untyped array, `{}` included), which Java takes nowhere, get no method of
+/// their own.
 /// Above `MATCH_LIMIT` pairs, the edges come from `targets`, and the matching stops
 /// looking for moves past `MATCH_BUDGET` steps or `MATCH_DEPTH` moves: then values only
 /// take free methods.
@@ -1244,10 +1246,10 @@ fn assign_defaults(
                 v
             };
             adj.push(match kind {
-                // Arrays whose first element has no known type (null, a scalar of unknown
-                // type, or an untyped array, `{}` included): Java takes them nowhere, so they
-                // go to methods left over rather than take one a value that compiles could
-                // have (review 24 N48).
+                // Arrays whose first element has no known type (null, a non-array value of
+                // unknown type, or an untyped array, `{}` included): Java takes them
+                // nowhere, so they go to methods left over rather than take one a value
+                // that compiles could have (review 24 N48).
                 Targets::Arrays { all: false } => Adj::Own(Vec::new()),
                 // Below the limit every pair is tested.
                 _ if small => Adj::Own(test(&mut (0..m))),
