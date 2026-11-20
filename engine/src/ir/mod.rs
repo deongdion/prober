@@ -79,6 +79,8 @@ pub struct RefCheck {
     /// Phis joining different types, and those left `Object` by an unknown class.
     pub joins: u64,
     pub unknown_joins: u64,
+    /// Methods whose types still changed when the rounds ran out.
+    pub capped: u64,
     pub ms: f64,
 }
 
@@ -225,6 +227,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 rc.ms += tr.elapsed().as_secs_f64() * 1000.0;
                 rc.joins += rt.joins as u64;
                 rc.unknown_joins += rt.unknown_joins as u64;
+                rc.capped += rt.capped as u64;
                 for (v, &was_read) in read.iter().enumerate() {
                     // A call's result is counted where `move-result` takes it.
                     if !was_read

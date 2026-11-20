@@ -4,9 +4,10 @@
 //! What defines a reference names its type: `new-instance`, `new-array`, a string or class
 //! constant, `check-cast`, a field, a call's return, a parameter, a caught exception. A
 //! move passes it on, and `aget-object` gives the element type of its array. Where several
-//! meet in a phi, the value is of the closest type all of them are: the nearest common
-//! superclass, or failing that (only `Object` in common) the first interface both
-//! implement. `null` names no type and joins as nothing.
+//! meet in a phi, the value is of the closest type all of them are, whatever their order:
+//! the nearest common superclass; if that is `Object`, the one common interface no other
+//! common one extends; else `Object`. An array is also a `Cloneable` and a `Serializable`.
+//! `null` names no type and joins as nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -89,6 +90,8 @@ pub struct Refs {
     pub joins: u32,
     /// Of those, the ones that became `Object` because a class on the way is unknown.
     pub unknown_joins: u32,
+    /// Whether the types still changed when the rounds ran out.
+    pub capped: bool,
 }
 
 impl Refs {
@@ -100,12 +103,75 @@ impl Refs {
     }
 }
 
+/// What one type is: its superclass chain (itself first) and all its supertypes, as Java
+/// names; and whether every class on the way is known.
+struct Supertypes {
+    chain: Vec<Box<str>>,
+    all: HashSet<Box<str>>,
+    known: bool,
+}
+
+/// At most this many supertypes of one type are followed.
+const MAX_SUPERS: usize = 256;
+
+fn supertypes(sup: &dyn Supers, desc: &str) -> Supertypes {
+    if desc.starts_with('[') {
+        // Every array is an Object, a Cloneable and a Serializable.
+        let all = [
+            "java.lang.Object",
+            "java.lang.Cloneable",
+            "java.io.Serializable",
+        ];
+        return Supertypes {
+            chain: vec!["java.lang.Object".into()],
+            all: all.iter().map(|&c| c.into()).collect(),
+            known: true,
+        };
+    }
+    let class = descriptor_to_java(desc);
+    let (all, mut known) = ancestors(sup, &class);
+    let mut chain: Vec<Box<str>> = Vec::new();
+    let mut cur: Option<Box<str>> = Some(class.into());
+    while let Some(c) = cur {
+        if chain.len() >= MAX_SUPERS {
+            known = false;
+            break;
+        }
+        cur = sup.parents(&c).and_then(|p| p.first()).cloned();
+        chain.push(c);
+    }
+    Supertypes { chain, all, known }
+}
+
+/// Supertypes of `class` (Java name), itself included; and whether all were known.
+fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
+    let mut seen: HashSet<Box<str>> = HashSet::new();
+    let mut known = true;
+    let mut queue: VecDeque<Box<str>> = VecDeque::from([class.into()]);
+    while let Some(c) = queue.pop_front() {
+        if seen.contains(&c) {
+            continue;
+        }
+        if seen.len() >= MAX_SUPERS {
+            known = false;
+            break;
+        }
+        match sup.parents(&c) {
+            Some(ps) => queue.extend(ps.iter().cloned()),
+            None if &*c != "java.lang.Object" => known = false,
+            None => {}
+        }
+        seen.insert(c);
+    }
+    (seen, known)
+}
+
 struct Table<'a> {
     names: Vec<Box<str>>,
     index: HashMap<Box<str>, u32>,
     sup: &'a dyn Supers,
-    /// Joins already made, with whether the classes on the way were all known.
-    joined: HashMap<(u32, u32), (u32, bool)>,
+    /// Joins already made, by the sorted types joined.
+    joined: HashMap<Vec<u32>, (u32, bool)>,
 }
 
 impl Table<'_> {
@@ -127,92 +193,80 @@ impl Table<'_> {
         }
     }
 
-    /// The closest type both `a` and `b` are, and whether every class on the way is known.
-    fn join(&mut self, a: u32, b: u32) -> (u32, bool) {
-        if a == b || b == NONE {
-            return (a, true);
+    /// The closest type all of `types` are (`NONE` ignored), and whether every class on
+    /// the way is known. The order of `types` does not matter.
+    fn join(&mut self, types: &[u32]) -> (u32, bool) {
+        let mut set: Vec<u32> = types.iter().copied().filter(|&x| x != NONE).collect();
+        set.sort_unstable();
+        set.dedup();
+        match set.len() {
+            0 => return (NONE, true),
+            1 => return (set[0], true),
+            _ => {}
         }
-        if a == NONE {
-            return (b, true);
-        }
-        let key = (a.min(b), a.max(b));
-        if let Some(&r) = self.joined.get(&key) {
+        if let Some(&r) = self.joined.get(&set) {
             return r;
         }
-        let (x, y) = (
-            self.names[a as usize].clone(),
-            self.names[b as usize].clone(),
-        );
-        let r = match (x.strip_prefix('['), y.strip_prefix('[')) {
-            (Some(ex), Some(ey)) => {
-                if ex.starts_with(['L', '[']) && ey.starts_with(['L', '[']) {
-                    let (ea, eb) = (self.intern(ex), self.intern(ey));
-                    let (e, known) = self.join(ea, eb);
-                    let d = format!("[{}", self.names[e as usize]);
-                    (self.intern(&d), known)
-                } else {
-                    (self.intern(OBJECT), true)
-                }
-            }
-            (None, None) => {
-                let (c, known) =
-                    class_join(self.sup, &descriptor_to_java(&x), &descriptor_to_java(&y));
-                let d = format!("L{};", c.replace('.', "/"));
-                (self.intern(&d), known)
-            }
-            _ => (self.intern(OBJECT), true),
+        let names: Vec<Box<str>> = set
+            .iter()
+            .map(|&i| self.names[i as usize].clone())
+            .collect();
+        let r = if names.iter().any(|d| &**d == OBJECT) {
+            (self.intern(OBJECT), true)
+        } else if names
+            .iter()
+            .all(|d| d.starts_with("[L") || d.starts_with("[["))
+        {
+            // Arrays of references: arrays of what their elements join to.
+            let elems: Vec<u32> = names.iter().map(|d| self.intern(&d[1..])).collect();
+            let (e, known) = self.join(&elems);
+            let d = format!("[{}", self.names[e as usize]);
+            (self.intern(&d), known)
+        } else {
+            let (c, known) = common(self.sup, &names);
+            let d = format!("L{};", c.replace('.', "/"));
+            (self.intern(&d), known)
         };
-        self.joined.insert(key, r);
+        self.joined.insert(set, r);
         r
     }
 }
 
-/// Supertypes of `class`, itself first, nearest first; and whether all were known.
-fn ancestors(sup: &dyn Supers, class: &str) -> (Vec<Box<str>>, bool) {
-    let mut seen: HashSet<Box<str>> = HashSet::new();
-    let mut order = Vec::new();
-    let mut known = true;
-    let mut queue: VecDeque<Box<str>> = VecDeque::from([class.into()]);
-    while let Some(c) = queue.pop_front() {
-        if order.len() >= 256 || !seen.insert(c.clone()) {
-            continue;
-        }
-        match sup.parents(&c) {
-            Some(ps) => queue.extend(ps.iter().cloned()),
-            None if &*c != "java.lang.Object" => known = false,
-            None => {}
-        }
-        order.push(c);
+/// The closest class or interface all of `types` (descriptors) are, as a Java name: their
+/// nearest common superclass; if that is `Object`, the one common interface no other
+/// common one extends; else `Object`.
+fn common(sup: &dyn Supers, types: &[Box<str>]) -> (String, bool) {
+    let st: Vec<Supertypes> = types.iter().map(|d| supertypes(sup, d)).collect();
+    let known = st.iter().all(|s| s.known);
+    let Some((first, rest)) = st.split_first() else {
+        return ("java.lang.Object".to_string(), known);
+    };
+    let in_all = |c: &str| rest.iter().all(|s| s.all.contains(c));
+    // A common class is on every chain, so the first one's nearest common is the nearest.
+    if let Some(c) = first.chain.iter().find(|c| in_all(c))
+        && &**c != "java.lang.Object"
+    {
+        return (c.to_string(), true);
     }
-    (order, known)
-}
-
-/// The closest class or interface both `x` and `y` are (Java names).
-fn class_join(sup: &dyn Supers, x: &str, y: &str) -> (String, bool) {
-    let (ax, kx) = ancestors(sup, x);
-    let (ay, ky) = ancestors(sup, y);
-    let in_y: HashSet<&str> = ay.iter().map(|s| &**s).collect();
-    if in_y.contains(x) {
-        return (x.to_string(), true);
+    let shared: Vec<&str> = first
+        .all
+        .iter()
+        .map(|c| &**c)
+        .filter(|&c| c != "java.lang.Object" && in_all(c))
+        .collect();
+    let nearest: Vec<&str> = shared
+        .iter()
+        .copied()
+        .filter(|&c| {
+            !shared
+                .iter()
+                .any(|&d| d != c && ancestors(sup, d).0.contains(c))
+        })
+        .collect();
+    match nearest[..] {
+        [one] => (one.to_string(), true),
+        _ => ("java.lang.Object".to_string(), known),
     }
-    if ax.iter().any(|c| **c == *y) {
-        return (y.to_string(), true);
-    }
-    // The superclass chain first, then interfaces, nearest first.
-    let mut cur: Option<&str> = Some(x);
-    for _ in 0..256 {
-        let Some(c) = cur else { break };
-        if c != "java.lang.Object" && in_y.contains(c) {
-            return (c.to_string(), true);
-        }
-        cur = sup.parents(c).and_then(|p| p.first()).map(|s| &**s);
-    }
-    for c in &ax {
-        if &**c != "java.lang.Object" && in_y.contains(&**c) {
-            return (c.to_string(), true);
-        }
-    }
-    ("java.lang.Object".to_string(), kx && ky)
 }
 
 /// Infers the reference type of each value `kinds` found to be a reference. `params` are
@@ -256,24 +310,25 @@ pub fn infer(
         let named = match insn.opcode {
             0x1a | 0x1b => Some("Ljava/lang/String;".to_string()),
             0x1c => Some("Ljava/lang/Class;".to_string()),
+            0xfe => Some("Ljava/lang/invoke/MethodHandle;".to_string()),
+            0xff => Some("Ljava/lang/invoke/MethodType;".to_string()),
             0x1f | 0x22 | 0x23 | 0x24 | 0x25 => lk.type_desc(insn.index),
             0x54 | 0x62 => lk.field_type(insn.index),
             0x6e..=0x72 | 0x74..=0x78 => lk.method_ret(insn.index),
             0xfa | 0xfb => lk.proto_ret(insn.index2),
             0x0d => {
                 // The types the handlers at this address catch; catch-all is Throwable.
-                let mut c = NONE;
+                let mut caught = Vec::new();
                 for h in tries.iter().flat_map(|tr| &tr.handlers) {
                     if h.addr == insn.offset {
                         let d = match h.type_ {
                             Some(x) => lk.type_desc(x),
                             None => Some("Ljava/lang/Throwable;".to_string()),
                         };
-                        let x = t.reference(d);
-                        c = t.join(c, x).0;
+                        caught.push(t.reference(d));
                     }
                 }
-                ty[d as usize] = c;
+                ty[d as usize] = t.join(&caught).0;
                 continue;
             }
             0x07..=0x09 | 0x0c | 0x46 => {
@@ -284,8 +339,11 @@ pub fn infer(
         };
         ty[d as usize] = t.reference(named);
     }
-    // Moves, array reads and phis until nothing changes. Types only rise toward
-    // `Object`, so this ends; the bound guards against a hierarchy with a cycle.
+    // Moves, array reads and phis until nothing changes. A phi's type rises as its
+    // arguments' do, but an element read falls back to no type once its array's rises
+    // to `Object`; the rounds are bounded, and running out is reported.
+    let mut args: Vec<u32> = Vec::new();
+    let mut capped = true;
     for _ in 0..64 {
         let mut changed = false;
         for &i in &flowing {
@@ -312,42 +370,40 @@ pub fn infer(
             }
         }
         for p in &ssa.phis {
-            let mut j = NONE;
-            for &a in &p.args {
-                if !kinds.literal[a as usize] {
-                    j = t.join(j, ty[a as usize]).0;
-                }
-            }
+            args.clear();
+            args.extend(
+                p.args
+                    .iter()
+                    .filter(|&&a| !kinds.literal[a as usize])
+                    .map(|&a| ty[a as usize]),
+            );
+            let j = t.join(&args).0;
             if j != ty[p.value as usize] {
                 ty[p.value as usize] = j;
                 changed = true;
             }
         }
         if !changed {
+            capped = false;
             break;
         }
     }
     let mut joins = 0;
     let mut unknown_joins = 0;
     for p in &ssa.phis {
-        let mut args: Vec<u32> = p
-            .args
-            .iter()
-            .filter(|&&a| !kinds.literal[a as usize])
-            .map(|&a| ty[a as usize])
-            .filter(|&x| x != NONE)
-            .collect();
+        args.clear();
+        args.extend(
+            p.args
+                .iter()
+                .filter(|&&a| !kinds.literal[a as usize])
+                .map(|&a| ty[a as usize])
+                .filter(|&x| x != NONE),
+        );
         args.sort_unstable();
         args.dedup();
         if args.len() > 1 {
             joins += 1;
-            let mut j = args[0];
-            let mut known = true;
-            for &a in &args[1..] {
-                let (r, k) = t.join(j, a);
-                j = r;
-                known &= k;
-            }
+            let (j, known) = t.join(&args);
             if !known && &*t.names[j as usize] == OBJECT {
                 unknown_joins += 1;
             }
@@ -363,6 +419,7 @@ pub fn infer(
         names: t.names,
         joins,
         unknown_joins,
+        capped,
     }
 }
 
@@ -390,6 +447,10 @@ mod tests {
                 ("C".into(), p(&["java.lang.Object"])),
                 ("D".into(), p(&["java.lang.Object", "I"])),
                 ("I".into(), p(&["java.lang.Object"])),
+                ("J".into(), p(&["java.lang.Object"])),
+                ("E".into(), p(&["java.lang.Object", "I", "J"])),
+                ("F".into(), p(&["java.lang.Object", "I", "J"])),
+                ("java.lang.Cloneable".into(), p(&["java.lang.Object"])),
                 ("java.lang.Object".into(), p(&[])),
             ])
         }
@@ -485,6 +546,72 @@ mod tests {
         assert_eq!(
             phi(new(0), new(5)),
             (Some("Ljava/lang/Object;".into()), 1, 1)
+        );
+    }
+
+    /// Joins `types` in every order; all must give the same type.
+    fn join(types: &[&str]) -> (String, bool) {
+        let w = World::new();
+        let mut seen = None;
+        let mut order: Vec<usize> = (0..types.len()).collect();
+        // Every permutation, by Heap's algorithm.
+        let mut c = vec![0; types.len()];
+        let mut i = 0;
+        let mut each = |order: &[usize]| {
+            let mut t = super::Table {
+                names: Vec::new(),
+                index: Default::default(),
+                sup: &w,
+                joined: Default::default(),
+            };
+            let ids: Vec<u32> = order.iter().map(|&k| t.intern(types[k])).collect();
+            let (j, known) = t.join(&ids);
+            let r = (t.names[j as usize].to_string(), known);
+            assert!(seen.as_ref().is_none_or(|s| *s == r), "{order:?}: {r:?}");
+            seen = Some(r);
+        };
+        each(&order);
+        while i < types.len() {
+            if c[i] < i {
+                order.swap(if i % 2 == 0 { 0 } else { c[i] }, i);
+                each(&order);
+                c[i] += 1;
+                i = 0;
+            } else {
+                c[i] = 0;
+                i += 1;
+            }
+        }
+        seen.expect("a join")
+    }
+
+    #[test]
+    fn joins_do_not_depend_on_order() {
+        let ok = |s: &str| (s.to_string(), true);
+        // A, B and D: no common class but Object; I is common.
+        assert_eq!(join(&["LA;", "LB;", "LD;"]), ok("LI;"));
+        // E and F both implement I and J, neither extending the other: Object.
+        assert_eq!(join(&["LE;", "LF;"]), ok("Ljava/lang/Object;"));
+        // E, F and A: only I in common.
+        assert_eq!(join(&["LE;", "LF;", "LA;"]), ok("LI;"));
+        // I and A: A is an I.
+        assert_eq!(join(&["LI;", "LA;", "LB;"]), ok("LI;"));
+        // An unknown class with Object is Object, known; with A, Object, unknown.
+        assert_eq!(
+            join(&["LU;", "Ljava/lang/Object;"]),
+            ok("Ljava/lang/Object;")
+        );
+        assert_eq!(
+            join(&["LU;", "LA;"]),
+            ("Ljava/lang/Object;".to_string(), false)
+        );
+        // Arrays: of references by element; of primitives with each other, Object; with
+        // Cloneable, Cloneable.
+        assert_eq!(join(&["[LA;", "[LB;", "[LD;"]), ok("[LI;"));
+        assert_eq!(join(&["[I", "[J"]), ok("Ljava/lang/Object;"));
+        assert_eq!(
+            join(&["[I", "Ljava/lang/Cloneable;"]),
+            ok("Ljava/lang/Cloneable;")
         );
     }
 

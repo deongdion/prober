@@ -301,8 +301,8 @@ fn run() -> anyhow::Result<i32> {
         }
         let r = &c.refs;
         println!(
-            "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {:.0} ms across threads",
-            r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.ms
+            "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {} methods out of rounds; {:.0} ms across threads",
+            r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.capped, r.ms
         );
         let mut top: Vec<_> = r.untyped_by.iter().collect();
         top.sort_by(|a, b| b.1.cmp(a.1));
