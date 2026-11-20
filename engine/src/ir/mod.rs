@@ -81,6 +81,9 @@ pub struct RefCheck {
     pub unknown_joins: u64,
     /// Methods whose types still changed when the rounds ran out.
     pub capped: u64,
+    /// Values typed from their reads, and of those, the ones read as unrelated types.
+    pub from_reads: u64,
+    pub read_conflicts: u64,
     pub ms: f64,
 }
 
@@ -221,13 +224,21 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             let tr = Instant::now();
             let ptypes = crate::reftypes::param_types(dex, m.method, m.access_flags & 0x8 != 0)
                 .unwrap_or_default();
-            let rt = crate::reftypes::infer(&cfg, &ssa, &k, dex, &hierarchy, &ptypes, &code.tries);
+            let rret = crate::reftypes::RefLookup::method_ret(dex, m.method);
+            let rm = crate::reftypes::Method {
+                params: &ptypes,
+                ret: rret.as_deref(),
+                tries: &code.tries,
+            };
+            let rt = crate::reftypes::infer(&cfg, &ssa, &k, dex, &hierarchy, &rm);
             {
                 let mut rc = refs.lock().unwrap_or_else(|e| e.into_inner());
                 rc.ms += tr.elapsed().as_secs_f64() * 1000.0;
                 rc.joins += rt.joins as u64;
                 rc.unknown_joins += rt.unknown_joins as u64;
                 rc.capped += rt.capped as u64;
+                rc.from_reads += rt.from_reads as u64;
+                rc.read_conflicts += rt.read_conflicts as u64;
                 for (v, &was_read) in read.iter().enumerate() {
                     // A call's result is counted where `move-result` takes it.
                     if !was_read

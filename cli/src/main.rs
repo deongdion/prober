@@ -304,6 +304,10 @@ fn run() -> anyhow::Result<i32> {
             "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {} methods out of rounds; {:.0} ms across threads",
             r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.capped, r.ms
         );
+        println!(
+            "  typed from their reads: {} ({} read as unrelated types, as d8 passes one null as several arguments; left Object)",
+            r.from_reads, r.read_conflicts
+        );
         let mut top: Vec<_> = r.untyped_by.iter().collect();
         top.sort_by(|a, b| b.1.cmp(a.1));
         for (by, n) in top.iter().take(4) {

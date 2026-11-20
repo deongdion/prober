@@ -8,6 +8,12 @@
 //! the nearest common superclass; if that is `Object`, the one common interface no other
 //! common one extends; else `Object`. An array is also a `Cloneable` and a `Serializable`.
 //! `null` names no type and joins as nothing.
+//!
+//! A value only `null` flows into (a phi of `null`s, a move of one) takes its type from
+//! what reads it instead: an argument's parameter, a field or array element it is stored
+//! into, the method's return, `throw`, a typed phi or move it flows into. Of the types its
+//! reads name, it takes the one that is all of them; where none is (d8 passes one `null`
+//! register as several unrelated arguments), `Object`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -33,6 +39,8 @@ pub trait RefLookup {
     fn method_ret(&self, idx: u32) -> Option<String>;
     /// Descriptor of the return type of proto `idx`.
     fn proto_ret(&self, idx: u32) -> Option<String>;
+    /// Descriptors of the class of method `idx` and of each of its parameters.
+    fn method_args(&self, idx: u32) -> Option<Vec<String>>;
 }
 
 impl RefLookup for DexFile {
@@ -50,6 +58,15 @@ impl RefLookup for DexFile {
     fn proto_ret(&self, idx: u32) -> Option<String> {
         let p = self.proto(idx).ok()?;
         self.type_desc(p.return_type)
+    }
+    fn method_args(&self, idx: u32) -> Option<Vec<String>> {
+        let m = self.method(idx).ok()?;
+        let p = self.proto(m.proto).ok()?;
+        let mut v = vec![self.type_desc(m.class)?];
+        for t in self.type_list(p.parameters_off).ok()? {
+            v.push(self.type_desc(t)?);
+        }
+        Some(v)
     }
 }
 
@@ -92,6 +109,10 @@ pub struct Refs {
     pub unknown_joins: u32,
     /// Whether the types still changed when the rounds ran out.
     pub capped: bool,
+    /// Values typed from what reads them, and of those, the ones whose reads name no one
+    /// type that is all the others (left `Object`).
+    pub from_reads: u32,
+    pub read_conflicts: u32,
 }
 
 impl Refs {
@@ -193,6 +214,32 @@ impl Table<'_> {
         }
     }
 
+    /// Whether a value of type `t` is also of type `s`; unknown classes are not.
+    fn is_a(&mut self, t: u32, s: u32) -> bool {
+        if t == s {
+            return true;
+        }
+        let (x, y) = (
+            self.names[t as usize].clone(),
+            self.names[s as usize].clone(),
+        );
+        if &*y == OBJECT {
+            return true;
+        }
+        match (x.strip_prefix('['), y.strip_prefix('[')) {
+            (Some(ex), Some(ey)) => {
+                ex.starts_with(['L', '[']) && ey.starts_with(['L', '[']) && {
+                    let (a, b) = (self.intern(ex), self.intern(ey));
+                    self.is_a(a, b)
+                }
+            }
+            (_, Some(_)) => false,
+            _ => supertypes(self.sup, &x)
+                .all
+                .contains(&*descriptor_to_java(&y)),
+        }
+    }
+
     /// The closest type all of `types` are (`NONE` ignored), and whether every class on
     /// the way is known. The order of `types` does not matter.
     fn join(&mut self, types: &[u32]) -> (u32, bool) {
@@ -273,17 +320,25 @@ fn common(sup: &dyn Supers, types: &[Box<str>]) -> (String, bool) {
     }
 }
 
-/// Infers the reference type of each value `kinds` found to be a reference. `params` are
-/// the descriptors of the parameters as [`param_types`] gives them.
+/// What the method itself says about its values.
+pub struct Method<'a> {
+    /// Descriptors of the parameters as [`param_types`] gives them.
+    pub params: &'a [String],
+    /// Descriptor of the return type.
+    pub ret: Option<&'a str>,
+    pub tries: &'a [TryBlock],
+}
+
+/// Infers the reference type of each value `kinds` found to be a reference.
 pub fn infer(
     cfg: &Cfg,
     ssa: &Ssa,
     kinds: &Kinds,
     lk: &dyn RefLookup,
     sup: &dyn Supers,
-    params: &[String],
-    tries: &[TryBlock],
+    m: &Method,
 ) -> Refs {
+    let Method { params, ret, tries } = *m;
     let n = ssa.values.len();
     let mut t = Table {
         names: Vec::new(),
@@ -392,6 +447,7 @@ pub fn infer(
             break;
         }
     }
+    let (from_reads, read_conflicts) = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
     let mut joins = 0;
     let mut unknown_joins = 0;
     for p in &ssa.phis {
@@ -424,7 +480,175 @@ pub fn infer(
         joins,
         unknown_joins,
         capped,
+        from_reads,
+        read_conflicts,
     }
+}
+
+/// Types the values nothing names a type for (only `null` flows in) by what reads them;
+/// returns how many were typed, and how many of those had reads naming no one type that
+/// is all the others.
+fn from_reads(
+    cfg: &Cfg,
+    ssa: &Ssa,
+    kinds: &Kinds,
+    lk: &dyn RefLookup,
+    t: &mut Table,
+    ty: &mut [u32],
+    ret: Option<&str>,
+) -> (u32, u32) {
+    let untyped = |v: u32| {
+        ty[v as usize] == NONE
+            && !kinds.literal[v as usize]
+            && kinds.kind.get(v as usize) == Some(&L)
+    };
+    if !(0..ty.len() as u32).any(untyped) {
+        return (0, 0);
+    }
+    let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
+    let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+    // The types each untyped value's reads name, and the untyped values copying it.
+    let mut named: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut copies: HashMap<u32, Vec<u32>> = HashMap::new();
+    let ret = t.reference(ret.map(str::to_string));
+    for (i, insn) in cfg.insns.iter().enumerate() {
+        let us = uses(i);
+        let mut name = |t: &mut Table, v: u32, d: Option<String>| {
+            if untyped(v) {
+                let x = t.reference(d);
+                if x != NONE {
+                    named.entry(v).or_default().push(x);
+                }
+            }
+        };
+        match insn.opcode {
+            0x11 if ret != NONE => {
+                if let Some(&v) = us.first()
+                    && untyped(v)
+                {
+                    named.entry(v).or_default().push(ret);
+                }
+            }
+            0x27 => {
+                if let Some(&v) = us.first() {
+                    name(t, v, Some("Ljava/lang/Throwable;".to_string()));
+                }
+            }
+            0x4d => {
+                if let (Some(&v), Some(&a)) = (us.first(), us.get(1)) {
+                    let elem = t
+                        .names
+                        .get(ty[a as usize] as usize)
+                        .and_then(|d| d.strip_prefix('['))
+                        .map(str::to_string);
+                    name(t, v, elem);
+                }
+            }
+            0x5b | 0x69 => {
+                if let Some(&v) = us.first() {
+                    name(t, v, lk.field_type(insn.index));
+                }
+            }
+            0x6e..=0x72 | 0x74..=0x78 => {
+                let Some(mut args) = lk.method_args(insn.index) else {
+                    continue;
+                };
+                if matches!(insn.opcode, 0x71 | 0x77) {
+                    args.remove(0);
+                }
+                // One slot per register, a wide parameter taking two.
+                let mut slots: Vec<Option<String>> = Vec::new();
+                for a in args {
+                    let wide = a.starts_with(['J', 'D']);
+                    slots.push(Some(a));
+                    if wide {
+                        slots.push(None);
+                    }
+                }
+                for (&v, d) in us.iter().zip(slots) {
+                    name(t, v, d);
+                }
+            }
+            // A copy reads its source as what the copy is: a typed copy names its type,
+            // an untyped one passes on what its own reads name.
+            0x07..=0x09 => {
+                if let (Some(&d), Some(&u)) = (defs(i).first(), us.first())
+                    && untyped(u)
+                {
+                    if untyped(d) {
+                        copies.entry(u).or_default().push(d);
+                    } else if ty[d as usize] != NONE {
+                        named.entry(u).or_default().push(ty[d as usize]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for p in &ssa.phis {
+        let phi = ty[p.value as usize];
+        for &a in &p.args {
+            if !untyped(a) {
+                continue;
+            }
+            if untyped(p.value) {
+                copies.entry(a).or_default().push(p.value);
+            } else if phi != NONE {
+                named.entry(a).or_default().push(phi);
+            }
+        }
+    }
+    // What a copy's reads name, its source's reads name too: until nothing changes.
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds < 64 {
+        changed = false;
+        rounds += 1;
+        for (&src, dsts) in &copies {
+            let mut add: Vec<u32> = Vec::new();
+            for d in dsts {
+                if let Some(n) = named.get(d) {
+                    add.extend(n);
+                }
+            }
+            let mine = named.entry(src).or_default();
+            for x in add {
+                if !mine.contains(&x) {
+                    mine.push(x);
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut typed = 0;
+    let mut conflicts = 0;
+    let mut sorted: Vec<(u32, Vec<u32>)> = named.into_iter().collect();
+    sorted.sort_unstable_by_key(|e| e.0);
+    for (v, mut names) in sorted {
+        names.sort_unstable();
+        names.dedup();
+        let Some(&first) = names.first() else {
+            continue;
+        };
+        // The one named type that is all the others.
+        let mut pick = None;
+        for &c in &names {
+            if names.iter().all(|&o| t.is_a(c, o)) {
+                pick = Some(c);
+                break;
+            }
+        }
+        typed += 1;
+        ty[v as usize] = match pick {
+            Some(c) => c,
+            None => {
+                conflicts += 1;
+                let _ = first;
+                t.intern(OBJECT)
+            }
+        };
+    }
+    (typed, conflicts)
 }
 
 #[cfg(test)]
@@ -486,13 +710,21 @@ mod tests {
         fn proto_ret(&self, _: u32) -> Option<String> {
             None
         }
+        /// Static method 0 takes a D, method 1 an I (class Z).
+        fn method_args(&self, idx: u32) -> Option<Vec<String>> {
+            let p = ["LD;", "LI;"].get(idx as usize)?;
+            Some(vec!["LZ;".to_string(), p.to_string()])
+        }
     }
     impl types::Lookup for World {
         fn field(&self, _: u32) -> Option<u8> {
             None
         }
         fn method(&self, _: u32) -> Option<Sig> {
-            None
+            Some(Sig {
+                params: vec![L],
+                ret: ALL,
+            })
         }
         fn proto(&self, _: u32) -> Option<Sig> {
             None
@@ -524,10 +756,78 @@ mod tests {
         let w = World::new();
         let k = types::infer(&cfg, &ssa, &w, &[], L);
         assert!(k.conflicts.is_empty() && k.unmodeled == 0);
-        let r = infer(&cfg, &ssa, &k, &w, &w, &[], &[]);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &k, &w, &w, &m);
         let last = cfg.insns.len() - 1;
         let v = ssa.uses[ssa.use_at[last] as usize];
         (r.get(v).map(str::to_string), r.joins, r.unknown_joins)
+    }
+
+    /// The type of the one phi of a method returning `ret`, and the count of values whose
+    /// reads named no one type.
+    fn phi_typed(units: &[u16], registers: u16, ret: Option<&str>) -> (Option<String>, u32) {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let w = World::new();
+        let k = types::infer(&cfg, &ssa, &w, &[], if ret.is_some() { L } else { ALL });
+        assert!(k.conflicts.is_empty() && k.unmodeled == 0);
+        let m = super::Method {
+            params: &[],
+            ret,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &k, &w, &w, &m);
+        let p = ssa.phis.first().expect("a phi");
+        (r.get(p.value).map(str::to_string), r.read_conflicts)
+    }
+
+    #[test]
+    fn null_takes_the_type_its_reads_name() {
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
+        // M: invoke-static {v0}, m; return-void: m takes a D.
+        let call = |m: u16, last: u16| {
+            [
+                0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x1071, m, 0x0000, last,
+            ]
+        };
+        assert_eq!(
+            phi_typed(&call(0, 0x000e), 2, None),
+            (Some("LD;".into()), 0)
+        );
+        // ... and return-object v0 from a method returning A: D is no A; Object.
+        assert_eq!(
+            phi_typed(&call(0, 0x0011), 2, Some("LA;")),
+            (Some("Ljava/lang/Object;".into()), 1)
+        );
+        // ... passed as an I and returned as an A: A is an I.
+        assert_eq!(
+            phi_typed(&call(1, 0x0011), 2, Some("LA;")),
+            (Some("LA;".into()), 0)
+        );
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
+        // M: if-eqz v1, N; new-instance v0, A; N: return-object v0: the phi of nulls at M
+        // flows into the phi at N, which new-instance makes an A.
+        let into = [
+            0x0112, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x0138, 0x0004, 0x0022, 0x0000, 0x0011,
+        ];
+        assert_eq!(phi_typed(&into, 2, None), (Some("LA;".into()), 0));
     }
 
     /// const/4 v1, 0; if-eqz v1, L; `first` v0; goto M; L: `second` v0; M: return-object v0
