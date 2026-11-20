@@ -1140,7 +1140,9 @@ fn targets<'v>(
         | EncodedValue::Double(_) => NUMERIC.iter().map(|t| t.to_string()).collect(),
         EncodedValue::Array(items) => {
             return match items.first().map(|x| targets(x, value_type)) {
-                Some(Targets::Types(ts)) => {
+                // An element of no known type (an enum whose field cannot be read, say)
+                // types the array no better than `{null}` (review 25 N52).
+                Some(Targets::Types(ts)) if !ts.is_empty() => {
                     Targets::Types(ts.into_iter().map(|t| t + "[]").collect())
                 }
                 _ => Targets::Arrays {
@@ -1162,7 +1164,8 @@ fn targets<'v>(
 type Edge<'e> = &'e dyn Fn(usize, &str) -> bool;
 
 /// Up to this many value-method pairs, the defaults of one name are matched by testing
-/// every pair; above it, through the return types each value may go to (`targets`).
+/// every pair (but for untyped arrays, which get none); above it, through the return
+/// types each value may go to (`targets`).
 const MATCH_LIMIT: usize = 4096;
 
 /// Work allowed for the defaults of one name (pairs tested, moves tried); past it, values
@@ -2138,21 +2141,23 @@ mod default_tests {
     /// Where the values go among methods of these return types, by return type.
     fn place<'a>(rets: &[&'a str], values: &[V]) -> Vec<Option<&'a str>> {
         let cands: Vec<(&str, u32)> = rets.iter().zip(0..).map(|(&r, i)| (r, i)).collect();
-        let tag = |v: &V| match v {
-            V::Byte(_) => exact("byte"),
-            V::Short(_) => exact("short"),
-            V::Char(_) => exact("char"),
-            V::Int(_) => exact("int"),
-            V::Long(_) => exact("long"),
-            V::Float(_) => exact("float"),
-            V::Double(_) => exact("double"),
-            V::Array(x) if matches!(x.first(), Some(V::Int(_))) => exact("int[]"),
-            // As `Ctx::value_type`: other arrays here are untyped (`{}`, `{null}`).
-            V::Array(x) if !matches!(x.first(), Some(V::String(_) | V::Boolean(_))) => {
-                ValueType::Array
+        // As `Ctx::value_type`: an array has its first element's type, if that has one.
+        fn tag(v: &V) -> ValueType<'static> {
+            match v {
+                V::Byte(_) => exact("byte"),
+                V::Short(_) => exact("short"),
+                V::Char(_) => exact("char"),
+                V::Int(_) => exact("int"),
+                V::Long(_) => exact("long"),
+                V::Float(_) => exact("float"),
+                V::Double(_) => exact("double"),
+                V::Array(x) => match x.first().map(tag) {
+                    Some(ValueType::Exact(t)) => ValueType::Exact(format!("{t}[]").into()),
+                    _ => ValueType::Array,
+                },
+                v => vt(v),
             }
-            v => vt(v),
-        };
+        }
         assign_defaults(
             cands,
             values.len(),
