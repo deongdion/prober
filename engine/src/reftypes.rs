@@ -196,6 +196,12 @@ impl Table<'_> {
     /// The closest type all of `types` are (`NONE` ignored), and whether every class on
     /// the way is known. The order of `types` does not matter.
     fn join(&mut self, types: &[u32]) -> (u32, bool) {
+        // Most phis join one type (or it and nothing): no set to build.
+        let mut it = types.iter().copied().filter(|&x| x != NONE);
+        let one = it.next().unwrap_or(NONE);
+        if it.all(|x| x == one) {
+            return (one, true);
+        }
         let mut set: Vec<u32> = types.iter().copied().filter(|&x| x != NONE).collect();
         set.sort_unstable();
         set.dedup();
@@ -254,17 +260,20 @@ fn common(sup: &dyn Supers, types: &[Box<str>]) -> (String, bool) {
         .map(|c| &**c)
         .filter(|&c| c != "java.lang.Object" && in_all(c))
         .collect();
+    let above: Vec<HashSet<Box<str>>> = shared.iter().map(|&d| ancestors(sup, d).0).collect();
     let nearest: Vec<&str> = shared
         .iter()
         .copied()
         .filter(|&c| {
             !shared
                 .iter()
-                .any(|&d| d != c && ancestors(sup, d).0.contains(c))
+                .zip(&above)
+                .any(|(&d, a)| d != c && a.contains(c))
         })
         .collect();
     match nearest[..] {
-        [one] => (one.to_string(), true),
+        // A supertype not known may hide a nearer common one.
+        [one] => (one.to_string(), known),
         _ => ("java.lang.Object".to_string(), known),
     }
 }
@@ -434,8 +443,9 @@ mod tests {
 
     const TYPES: [&str; 6] = ["LA;", "LB;", "LD;", "[LA;", "[LB;", "LU;"];
 
-    /// Classes A and B extend C and implement I; D extends Object and implements I; U is
-    /// unknown.
+    /// Classes A and B extend C and implement I; D extends Object and implements I; G
+    /// extends D. E and F implement I and J; interface K extends both, and P and Q
+    /// implement K. V extends X, which is unknown, and implements I; U is unknown.
     type Parents = Box<[Box<str>]>;
     struct World(Vec<(Box<str>, Parents)>);
     impl World {
@@ -451,6 +461,11 @@ mod tests {
                 ("E".into(), p(&["java.lang.Object", "I", "J"])),
                 ("F".into(), p(&["java.lang.Object", "I", "J"])),
                 ("java.lang.Cloneable".into(), p(&["java.lang.Object"])),
+                ("G".into(), p(&["D"])),
+                ("V".into(), p(&["X", "I"])),
+                ("K".into(), p(&["java.lang.Object", "I", "J"])),
+                ("P".into(), p(&["java.lang.Object", "K"])),
+                ("Q".into(), p(&["java.lang.Object", "K"])),
                 ("java.lang.Object".into(), p(&[])),
             ])
         }
@@ -613,6 +628,16 @@ mod tests {
             join(&["[I", "Ljava/lang/Cloneable;"]),
             ok("Ljava/lang/Cloneable;")
         );
+        assert_eq!(join(&["[I", "[[I"]), ok("Ljava/lang/Object;"));
+        assert_eq!(join(&["[LA;", "LA;"]), ok("Ljava/lang/Object;"));
+        assert_eq!(join(&["[[I", "[LA;"]), ok("[Ljava/lang/Object;"));
+        // G extends D, so is an I through its superclass.
+        assert_eq!(join(&["LG;", "LA;"]), ok("LI;"));
+        // P and Q implement K, which extends I and J: K is nearest.
+        assert_eq!(join(&["LP;", "LQ;"]), ok("LK;"));
+        // V extends X, unknown, and implements I: with A, I is the one interface found,
+        // but X may hide a nearer common type.
+        assert_eq!(join(&["LV;", "LA;"]), ("LI;".to_string(), false));
     }
 
     #[test]
