@@ -187,7 +187,10 @@ fn merge_by<'a>(cfg: &Cfg, ssa: &Ssa, key: &dyn Fn(u32) -> Option<Key<'a>>) -> V
     let mut keys: Vec<Key> = Vec::new();
     for p in &ssa.phis {
         for v in std::iter::once(p.value).chain(p.args.iter().copied()) {
-            if let (true, Some(k), NONE) = (defined(v), key(v), cand[v as usize]) {
+            if defined(v)
+                && cand[v as usize] == NONE
+                && let Some(k) = key(v)
+            {
                 cand[v as usize] = members.len() as u32;
                 members.push(v);
                 keys.push(k);
