@@ -106,6 +106,7 @@ fn shared(cfg: &Cfg, code: &CodeItem) -> Option<HashSet<(u32, u32)>> {
         }
     }
     let mut out = HashSet::new();
+    let mut sites: HashMap<u32, u32> = HashMap::new();
     for (b, blk) in cfg.blocks.iter().enumerate() {
         let Some(last) = blk.insns.end.checked_sub(1) else {
             continue;
@@ -123,10 +124,13 @@ fn shared(cfg: &Cfg, code: &CodeItem) -> Option<HashSet<(u32, u32)>> {
             .iter()
             .find(|e| e.kind != EdgeKind::Exception)
             .map(|e| e.to);
-        let mut sites: HashMap<u32, u32> = HashMap::new();
         match i.opcode {
             0x32..=0x3d => {
-                *sites.entry(*block_at.get(&i.target_offset())?).or_default() += 1;
+                let t = *block_at.get(&i.target_offset())?;
+                if Some(t) == fall {
+                    out.insert((b as u32, t));
+                }
+                continue;
             }
             0x2b | 0x2c => {
                 let rel = match code.insns.payload(i.target_offset()).ok()? {
@@ -146,7 +150,7 @@ fn shared(cfg: &Cfg, code: &CodeItem) -> Option<HashSet<(u32, u32)>> {
         }
         out.extend(
             sites
-                .into_iter()
+                .drain()
                 .filter(|&(_, k)| k > 1)
                 .map(|(t, _)| (b as u32, t)),
         );
@@ -281,12 +285,16 @@ impl Planner<'_> {
             }
         }
         let head = self.header.get(b as usize) == Some(&true);
-        // Every block, loop and inline code here nests in the others: their count bounds
-        // the depth of the nodes (and of writing and dropping them).
-        let depth = depth + joins.len() + exits_out.len() + usize::from(head) + 1;
-        if depth > MAX_DEPTH {
+        // The levels each node is nested in (bounding the depth of writing and dropping
+        // them): `b`'s code in all the labeled blocks and the loop; a join's code in the
+        // labeled blocks after its own (and the loop and exits' blocks, for one in the
+        // loop); an exit's in the exits' blocks after its own.
+        let (j, x, h) = (joins.len(), exits_out.len(), usize::from(head));
+        let depth = depth + 1;
+        if depth + j + x + h > MAX_DEPTH {
             return None;
         }
+        let inside = depth + j + x + h;
         let mut exits: Vec<(u32, Exit)> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         for e in blk.succs.iter().filter(|e| e.kind != EdgeKind::Exception) {
@@ -296,7 +304,7 @@ impl Planner<'_> {
             let x = if self.dom.dominates(e.to, b) {
                 Exit::Continue(e.to)
             } else if self.inline(b, e.to) {
-                Exit::Inline(self.tree(e.to, depth)?)
+                Exit::Inline(self.tree(e.to, inside)?)
             } else {
                 Exit::Break(e.to)
             };
@@ -304,22 +312,22 @@ impl Planner<'_> {
         }
         let mut inner = vec![Node::Block { block: b, exits }];
         for c in thrown_in {
-            inner.extend(self.tree(c, depth)?);
+            inner.extend(self.tree(c, inside)?);
         }
-        for c in joins {
+        for (k, c) in joins.into_iter().enumerate() {
             let mut next = vec![Node::Labeled(c, inner)];
-            next.extend(self.tree(c, depth)?);
+            next.extend(self.tree(c, depth + (j - k - 1) + h + x)?);
             inner = next;
         }
         if head {
             inner = vec![Node::Loop(b, inner)];
         }
         for c in thrown_out {
-            inner.extend(self.tree(c, depth)?);
+            inner.extend(self.tree(c, depth + x)?);
         }
-        for c in exits_out {
+        for (k, c) in exits_out.into_iter().enumerate() {
             let mut next = vec![Node::Labeled(c, inner)];
-            next.extend(self.tree(c, depth)?);
+            next.extend(self.tree(c, depth + (x - k - 1))?);
             inner = next;
         }
         Some(inner)

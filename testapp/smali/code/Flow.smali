@@ -30,3 +30,11 @@
         :one
     .end packed-switch
 .end method
+
+# An `if` going where it falls through: no test written.
+.method public static same(I)I
+    .registers 1
+    if-eqz p0, :next
+    :next
+    return p0
+.end method

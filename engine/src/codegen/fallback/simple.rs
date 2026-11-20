@@ -227,6 +227,10 @@ impl Render<'_> {
                     .find(|e| e.kind != EdgeKind::Exception && e.to != t)
                     .map_or(t, |e| e.to);
                 let (taken, fall) = (Self::exit_to(exits, t)?, Self::exit_to(exits, f)?);
+                // Both ways to one place: no test, just the way.
+                if t == f {
+                    return self.exit(fall, depth, None);
+                }
                 // The shorter way tested first (in braces if inline), the longer written
                 // after it: a chain of tests stays flat instead of nesting a level each.
                 let size = |x: &Exit| match x {

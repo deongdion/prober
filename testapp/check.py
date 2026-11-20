@@ -298,8 +298,9 @@ def check_case(case, failures):
             text = set(all_lines)
             # An XML attribute line may end its element: `a="b">` or `a="b"/>`.
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
+            # Each expected line: "line" must appear, "!line" must not, "N*line" exactly N
+            # times (lines compared stripped).
             for want_line in lines:
-                # "N*line": the line exactly N times.
                 counted = re.match(r"^(\d+)\*(.*)$", want_line)
                 if counted:
                     n, l = int(counted.group(1)), counted.group(2)
