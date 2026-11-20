@@ -318,6 +318,27 @@ fn run() -> anyhow::Result<i32> {
         for (by, n) in top.iter().take(6) {
             println!("  Object, defined by {by}: {n}");
         }
+        let v = &c.vars;
+        println!(
+            "variables: {} values in {} variables ({} if every phi took its arguments'); phi arguments {}: {} joined, {} defined nowhere, copied as {} interfere, {} of another kind, {} of another type; {} methods past the limit ({} arguments); {:.0} ms across threads",
+            v.values,
+            v.variables,
+            v.webs,
+            v.args,
+            v.joined,
+            v.undefined,
+            v.interfering,
+            v.kinds_apart,
+            v.types_apart,
+            v.too_large,
+            v.left,
+            v.ms
+        );
+        let mut top: Vec<_> = v.kind_pairs.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        for (by, n) in top.iter().take(6) {
+            println!("  of another kind: {by}: {n}");
+        }
         for (m, e) in k.conflict_samples.iter().take(20) {
             println!("  kind conflict: {m}: {e}");
         }

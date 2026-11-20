@@ -6,6 +6,7 @@ pub mod dom;
 mod review_tests;
 pub mod sem;
 pub mod ssa;
+pub mod vars;
 
 use std::{
     path::PathBuf,
@@ -43,6 +44,31 @@ pub struct IrCheck {
     /// Primitive kinds (`types::infer`) of the values something reads.
     pub kinds: KindCheck,
     pub refs: RefCheck,
+    pub vars: VarCheck,
+}
+
+/// Variables out of SSA (`vars::merge`).
+#[derive(Debug, Default)]
+pub struct VarCheck {
+    /// Values given a variable (calls' results and wide halves aside), the variables
+    /// they make, and those there would be if every phi took its arguments' variables.
+    pub values: u64,
+    pub variables: u64,
+    pub webs: u64,
+    /// Phi arguments, and what became of them (see [`vars::Vars`]).
+    pub args: u64,
+    pub joined: u64,
+    pub undefined: u64,
+    pub interfering: u64,
+    pub kinds_apart: u64,
+    pub types_apart: u64,
+    /// Methods past the work limit, and their phis' defined arguments.
+    pub too_large: u64,
+    pub left: u64,
+    /// Arguments copied as of another kind, by the kinds of phi and argument (a
+    /// literal's as `lit` and the kinds it may be).
+    pub kind_pairs: std::collections::BTreeMap<String, u64>,
+    pub ms: f64,
 }
 
 /// What the first stage of type inference made of the values something reads.
@@ -98,6 +124,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
     let counts: [AtomicU64; 8] = Default::default();
     let kinds = std::sync::Mutex::new(KindCheck::default());
     let refs = std::sync::Mutex::new(RefCheck::default());
+    let vars = std::sync::Mutex::new(VarCheck::default());
     let hierarchy = {
         let types: Vec<Vec<Box<str>>> = loaded
             .dexes
@@ -187,13 +214,14 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             });
             let params = crate::types::param_kinds(m.access_flags & 0x8 != 0, &sig);
             let k = crate::types::infer(&cfg, &ssa, dex, &params, sig.ret);
+            let kms = tk.elapsed().as_secs_f64() * 1000.0;
             let mut read = vec![false; ssa.values.len()];
             for &v in ssa.uses.iter().chain(ssa.phis.iter().flat_map(|p| &p.args)) {
                 read[v as usize] = true;
             }
             {
                 let mut kc = kinds.lock().unwrap_or_else(|e| e.into_inner());
-                kc.ms += tk.elapsed().as_secs_f64() * 1000.0;
+                kc.ms += kms;
                 kc.unmodeled += k.unmodeled as u64;
                 for (v, &mask) in k.of.iter().enumerate() {
                     if !read[v] || matches!(ssa.values[v].def, ssa::Def::Undef) {
@@ -235,9 +263,10 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 tries: &code.tries,
             };
             let rt = crate::reftypes::infer(&cfg, &ssa, &k, dex, &hierarchy, &rm);
+            let rms = tr.elapsed().as_secs_f64() * 1000.0;
             {
                 let mut rc = refs.lock().unwrap_or_else(|e| e.into_inner());
-                rc.ms += tr.elapsed().as_secs_f64() * 1000.0;
+                rc.ms += rms;
                 rc.joins += rt.joins as u64;
                 rc.unknown_joins += rt.unknown_joins as u64;
                 rc.capped += rt.capped as u64;
@@ -273,6 +302,43 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                         }
                         Some(_) => {}
                     }
+                }
+            }
+            let tv = Instant::now();
+            let vs = vars::merge(&cfg, &ssa, &k, &rt);
+            let vms = tv.elapsed().as_secs_f64() * 1000.0;
+            {
+                let mut vc = vars.lock().unwrap_or_else(|e| e.into_inner());
+                vc.ms += vms;
+                let mut seen = std::collections::HashSet::new();
+                for (v, &x) in vs.of.iter().enumerate() {
+                    if x != u32::MAX && ssa.values[v].reg != cfg.registers {
+                        vc.values += 1;
+                        seen.insert(x);
+                    }
+                }
+                vc.variables += seen.len() as u64;
+                vc.webs += (seen.len() as u64).saturating_sub((vs.count - vs.webs) as u64);
+                vc.args += vs.args as u64;
+                vc.joined += vs.joined as u64;
+                vc.undefined += vs.undefined as u64;
+                vc.interfering += vs.interfering as u64;
+                vc.kinds_apart += vs.kinds_apart as u64;
+                vc.types_apart += vs.types_apart as u64;
+                vc.too_large += vs.too_large as u64;
+                vc.left += vs.left as u64;
+                let show = |v: u32| {
+                    let v = v as usize;
+                    if k.literal[v] {
+                        format!("lit {:#x}", k.of[v])
+                    } else {
+                        format!("{:#x}", k.kind[v])
+                    }
+                };
+                for &(p, a) in &vs.kind_samples {
+                    *vc.kind_pairs
+                        .entry(format!("phi {} <- {}", show(p), show(a)))
+                        .or_default() += 1;
                 }
             }
             let undef = ssa.undefined_uses() > 0;
@@ -315,6 +381,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
         cfg_error_samples,
         kinds: kinds.into_inner().unwrap_or_else(|e| e.into_inner()),
         refs: refs.into_inner().unwrap_or_else(|e| e.into_inner()),
+        vars: vars.into_inner().unwrap_or_else(|e| e.into_inner()),
     })
 }
 
