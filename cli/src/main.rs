@@ -301,8 +301,8 @@ fn run() -> anyhow::Result<i32> {
         }
         let r = &c.refs;
         println!(
-            "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {} methods out of rounds; {:.0} ms across threads",
-            r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.capped, r.ms
+            "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {} methods out of rounds ({} of typing from reads); {:.0} ms across threads",
+            r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.capped, r.read_capped, r.ms
         );
         println!(
             "  typed from their reads: {} (left Object: {} read as unrelated types, {} where an unknown class leaves it open)",

@@ -109,6 +109,8 @@ pub struct Refs {
     pub unknown_joins: u32,
     /// Whether the types still changed when the rounds ran out.
     pub capped: bool,
+    /// Whether values were still typed from their reads after the last round of that.
+    pub read_capped: bool,
     /// Values typed from what reads them, and of those, the ones whose reads name no one
     /// type that is all the others (left `Object`): unrelated types, or where a class is
     /// unknown (`read_unknown`, counted in neither).
@@ -134,7 +136,7 @@ struct Supertypes {
     known: bool,
 }
 
-/// At most this many rounds of typing from reads and flowing on.
+/// At most this many rounds of typing from reads and flowing on, after the first.
 const MAX_READ_ROUNDS: u32 = 8;
 
 /// At most this many supertypes of one type are followed.
@@ -417,14 +419,8 @@ pub fn infer(
     // type it in turn.
     let mut held = vec![NONE; n];
     let (mut from_reads_typed, mut read_conflicts, mut read_unknown) = (0, 0, 0);
-    let mut rounds = 0;
-    loop {
-        // from_reads types in place, so the bound is checked before it runs.
-        if rounds == MAX_READ_ROUNDS {
-            capped = true;
-            break;
-        }
-        rounds += 1;
+    let mut read_capped = false;
+    for round in 0..=MAX_READ_ROUNDS {
         let reads = from_reads(cfg, ssa, kinds, lk, &mut t, &mut ty, ret);
         if reads.typed == 0 {
             break;
@@ -432,12 +428,18 @@ pub fn infer(
         from_reads_typed += reads.typed;
         read_conflicts += reads.unrelated;
         read_unknown += reads.unknown;
+        // A value is typed from its reads once: held, it never has no type again.
         for (h, r) in held.iter_mut().zip(&reads.held) {
             if *r != NONE {
                 *h = *r;
             }
         }
         capped |= settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &held);
+        // Still typing after the last round: what flows on from it is settled, but
+        // values it leaves with no type stay so.
+        if round == MAX_READ_ROUNDS {
+            read_capped = true;
+        }
     }
     let mut args: Vec<u32> = Vec::new();
     let mut joins = 0;
@@ -472,6 +474,7 @@ pub fn infer(
         joins,
         unknown_joins,
         capped,
+        read_capped,
         from_reads: from_reads_typed,
         read_conflicts,
         read_unknown,
@@ -491,10 +494,7 @@ fn settle(
     flowing: &[usize],
     held: &[u32],
 ) -> bool {
-    let fallback = |v: u32, x: u32| match x {
-        NONE => held.get(v as usize).copied().unwrap_or(NONE),
-        x => x,
-    };
+    let fallback = |v: u32, x: u32| fall_back(held, v, x);
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
     let uses = |i: usize| &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
     let mut args: Vec<u32> = Vec::new();
@@ -544,6 +544,15 @@ fn settle(
         }
     }
     true
+}
+
+/// The type `v` takes when what defines it gives `x`: `x`, or where that is no type, what
+/// its reads gave (`held`), if anything.
+fn fall_back(held: &[u32], v: u32, x: u32) -> u32 {
+    match x {
+        NONE => held.get(v as usize).copied().unwrap_or(NONE),
+        x => x,
+    }
 }
 
 /// What [`from_reads`] did.
@@ -1076,6 +1085,19 @@ mod tests {
         // V extends X, unknown, and implements I: with A, I is the one interface found,
         // but X may hide a nearer common type.
         assert_eq!(join(&["LV;", "LA;"]), ("LI;".to_string(), false));
+    }
+
+    #[test]
+    fn falling_back() {
+        use super::{NONE, fall_back};
+        // The first flow holds nothing: a phi or element read falls back to no type.
+        assert_eq!(fall_back(&[], 0, NONE), NONE);
+        assert_eq!(fall_back(&[], 0, 3), 3);
+        // Later, a value its reads typed falls back to that type, others to none.
+        let held = [7, NONE];
+        assert_eq!(fall_back(&held, 0, NONE), 7);
+        assert_eq!(fall_back(&held, 1, NONE), NONE);
+        assert_eq!(fall_back(&held, 0, 3), 3);
     }
 
     #[test]

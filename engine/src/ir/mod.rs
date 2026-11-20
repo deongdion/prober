@@ -79,8 +79,10 @@ pub struct RefCheck {
     /// Phis joining different types, and those left `Object` by an unknown class.
     pub joins: u64,
     pub unknown_joins: u64,
-    /// Methods whose types still changed when the rounds ran out.
+    /// Methods whose types still changed when the rounds ran out, and those still typing
+    /// values from their reads after the last round of that.
     pub capped: u64,
+    pub read_capped: u64,
     /// Values typed from their reads, and of those, the ones read as unrelated types and
     /// the ones an unknown class leaves open.
     pub from_reads: u64,
@@ -239,6 +241,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 rc.joins += rt.joins as u64;
                 rc.unknown_joins += rt.unknown_joins as u64;
                 rc.capped += rt.capped as u64;
+                rc.read_capped += rt.read_capped as u64;
                 rc.from_reads += rt.from_reads as u64;
                 rc.read_conflicts += rt.read_conflicts as u64;
                 rc.read_unknown += rt.read_unknown as u64;
