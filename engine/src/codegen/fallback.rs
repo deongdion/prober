@@ -977,12 +977,18 @@ pub fn write_class(
         }
     }
 
-    // Each element default goes to one element method `name()` (abstract, not static) that
-    // has none yet: of several (differing in return type only), the first by return type
-    // that may hold the value, else the first.
+    // Element defaults go to element methods `name()` (abstract, not static), one each; see
+    // `assign_defaults` for several of one name.
     let mut defaults: std::collections::HashMap<u32, &EncodedValue> = Default::default();
+    let mut names: Vec<(std::borrow::Cow<str>, Vec<&EncodedValue>)> = Vec::new();
     for (n, v) in &sys.defaults {
         let Ok(n) = ctx.dex.string(*n) else { continue };
+        match names.iter_mut().find(|(k, _)| *k == n) {
+            Some((_, vs)) => vs.push(v),
+            None => names.push((n, vec![v])),
+        }
+    }
+    for (n, values) in &names {
         let cands: Vec<(&str, u32)> = data
             .virtual_methods
             .iter()
@@ -991,13 +997,15 @@ pub fn write_class(
                 let mid = ctx.dex.method(m.method).ok()?;
                 let proto = ctx.dex.proto(mid.proto).ok()?;
                 let nullary = ctx.dex.type_list(proto.parameters_off).ok()?.is_empty();
-                (nullary && ctx.dex.string(mid.name).ok()? == n)
+                (nullary && ctx.dex.string(mid.name).ok()? == *n)
                     .then(|| (ctx.raw_ty(proto.return_type), m.method))
             })
             .collect();
-        let vt = ctx.value_type(v);
-        if let Some(m) = pick_default(cands, |r| vt.accepts(r), |m| defaults.contains_key(&m)) {
-            defaults.insert(m, v);
+        let types: Vec<_> = values.iter().map(|v| ctx.value_type(v)).collect();
+        for (v, m) in values.iter().zip(assign_defaults(cands, &types)) {
+            if let Some(m) = m {
+                defaults.insert(m, v);
+            }
         }
     }
     let class = ClassInfo {
@@ -1006,6 +1014,7 @@ pub fn write_class(
         simple,
         defaults: &defaults,
         is_interface: acc & F::INTERFACE != 0,
+        is_annotation: acc & F::ANNOTATION != 0,
         scope: &scope,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
@@ -1020,20 +1029,34 @@ pub fn write_class(
     Ok(())
 }
 
-/// The method `(return type, id)` an element default goes to: of those without one yet
-/// (`taken`), the first by return type that `fits`, else the first.
-fn pick_default(
+/// A test whether a value may go to a method returning the given type.
+type Pass<'p> = &'p dyn Fn(&crate::members::ValueType, &str) -> bool;
+
+/// The methods `(return type, id)` the defaults of one element name (of types `values`,
+/// in dex order) go to, one each: first every value to a method returning its type, then
+/// the rest to methods Java accepts them for, then to any left; methods are taken first
+/// by return type. Values the encoding cannot tell apart (several int literals, say) are
+/// paired in that order, which need not be the original pairing; each still compiles.
+fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
-    fits: impl Fn(&str) -> bool,
-    taken: impl Fn(u32) -> bool,
-) -> Option<u32> {
-    cands.retain(|&(_, m)| !taken(m));
+    values: &[crate::members::ValueType],
+) -> Vec<Option<u32>> {
     cands.sort();
-    cands
-        .iter()
-        .find(|(r, _)| fits(r))
-        .or(cands.first())
-        .map(|&(_, m)| m)
+    let mut free = vec![true; cands.len()];
+    let mut out = vec![None; values.len()];
+    let passes: [Pass; 3] = [&|v, r| v.accepts(r), &|v, r| v.converts(r), &|_, _| true];
+    for pass in passes {
+        for (i, v) in values.iter().enumerate() {
+            if out[i].is_some() {
+                continue;
+            }
+            if let Some(k) = (0..cands.len()).find(|&k| free[k] && pass(v, cands[k].0)) {
+                free[k] = false;
+                out[i] = Some(cands[k].1);
+            }
+        }
+    }
+    out
 }
 
 fn is_wide(ty: &str) -> bool {
@@ -1048,6 +1071,8 @@ struct ClassInfo<'a> {
     /// Element defaults of an annotation type, by method.
     defaults: &'a std::collections::HashMap<u32, &'a EncodedValue>,
     is_interface: bool,
+    /// Only annotation types may declare element defaults.
+    is_annotation: bool,
     /// Type variables in scope in the class body.
     scope: &'a ScopeVec,
 }
@@ -1314,8 +1339,15 @@ fn write_method(
 
     let Some(code) = code else {
         if let Some(v) = defaults.get(&m.method) {
-            out.push_str(" default ");
-            ctx.value(out, v);
+            if class.is_annotation {
+                out.push_str(" default ");
+                ctx.value(out, v);
+            } else {
+                // Not an annotation type: Java has no default here; shown, not declared.
+                let mut text = String::new();
+                ctx.value(&mut text, v);
+                let _ = write!(out, " /* default {} */", comment_escaped(&text));
+            }
         }
         out.push_str(";\n");
         return Ok(());
@@ -1752,39 +1784,48 @@ fn push_dec(out: &mut String, mut v: u64) {
 
 #[cfg(test)]
 mod default_tests {
-    use super::pick_default;
+    use super::assign_defaults;
     use crate::members::ValueType;
 
+    fn exact(t: &'static str) -> ValueType<'static> {
+        ValueType::Exact(t.into())
+    }
+
     #[test]
-    fn defaults_go_to_the_method_that_holds_them() {
-        let fits = |vt: ValueType<'static>| move |r: &str| vt.accepts(r);
+    fn defaults_go_to_the_methods_that_hold_them() {
         let cands = || vec![("long", 2), ("int", 1), ("p.E", 3)];
-        let exact = |t: &'static str| ValueType::Exact(t.into());
+        assert_eq!(assign_defaults(cands(), &[exact("long")]), [Some(2)]);
+        assert_eq!(assign_defaults(cands(), &[exact("p.E")]), [Some(3)]);
+        // Nothing fits or converts: the first by return type.
         assert_eq!(
-            pick_default(cands(), fits(exact("long")), |_| false),
-            Some(2)
+            assign_defaults(cands(), &[exact("java.lang.String")]),
+            [Some(1)]
         );
+        // `null` fits no primitive.
+        assert_eq!(assign_defaults(cands(), &[ValueType::Null]), [Some(3)]);
+        // Two int literals: one each.
         assert_eq!(
-            pick_default(cands(), fits(exact("p.E")), |_| false),
-            Some(3)
+            assign_defaults(cands(), &[exact("int"), exact("int")]),
+            [Some(1), Some(2)]
         );
-        // Nothing fits: the first by return type.
+        // An int literal first, then an exact `int[]`: the exact one is placed first and
+        // the literal widens to long (review 19 G1).
         assert_eq!(
-            pick_default(cands(), fits(exact("short")), |_| false),
-            Some(1)
+            assign_defaults(
+                vec![("long", 1), ("int[]", 2)],
+                &[exact("int"), exact("int[]")]
+            ),
+            [Some(1), Some(2)]
         );
-        // `null` fits no primitive; a method with a default already is skipped.
+        // More values than methods.
         assert_eq!(
-            pick_default(cands(), fits(ValueType::Null), |_| false),
-            Some(3)
+            assign_defaults(vec![("int", 1)], &[exact("int"), exact("int")]),
+            [Some(1), None]
         );
-        assert_eq!(
-            pick_default(cands(), fits(exact("int")), |m| m == 1),
-            Some(2)
-        );
-        assert_eq!(pick_default(cands(), fits(exact("int")), |_| true), None);
         assert!(!ValueType::Null.accepts("void"));
         assert!(ValueType::Array.accepts("int[][]"));
+        assert!(exact("int").converts("long[]"));
+        assert!(!exact("long").converts("int"));
     }
 }
 
