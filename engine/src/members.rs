@@ -176,26 +176,6 @@ impl ValueType<'_> {
             ValueType::Array => ret.ends_with("[]"),
         }
     }
-
-    /// True if Java accepts this value as the default of a method returning `ret`: as it
-    /// is, widened (an int literal also for byte, short and char), or as the one element
-    /// of an array.
-    pub fn converts(&self, ret: &str) -> bool {
-        if self.accepts(ret) {
-            return true;
-        }
-        let ValueType::Exact(t) = self else {
-            return false;
-        };
-        let widened: &[&str] = match &**t {
-            "int" => &["byte", "short", "char", "long", "float", "double"],
-            "byte" | "short" | "char" => &["int", "long", "float", "double"],
-            "long" => &["float", "double"],
-            "float" => &["double"],
-            _ => &[],
-        };
-        widened.contains(&ret) || ret.strip_suffix("[]").is_some_and(|e| self.converts(e))
-    }
 }
 
 fn key(class: &str, name: &str, sig: &str) -> String {
@@ -463,7 +443,6 @@ impl MemberNames {
         let (elements, others): (Vec<_>, Vec<_>) = declared.into_iter().partition(|(_, e)| *e);
         let elements: Vec<String> = elements.into_iter().map(|(k, _)| k).collect();
         names.declared.extend(others.into_iter().map(|(k, _)| k));
-        names.declared.extend(elements.iter().cloned());
         for k in &elements {
             let mut it = k.splitn(3, '\0');
             let (Some(c), Some(n), Some(sig)) = (it.next(), it.next(), it.next()) else {
@@ -482,6 +461,7 @@ impl MemberNames {
                 .or_default()
                 .push((ret.into(), alias));
         }
+        names.declared.extend(elements);
         for v in names.nullary.values_mut() {
             v.sort();
         }

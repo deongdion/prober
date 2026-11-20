@@ -64,7 +64,7 @@ pub fn escape_java_string(out: &mut String, units: &[u16]) {
 
 /// False for characters that would be invisible or confusing in a literal: controls,
 /// separators and spaces other than U+0020, format characters, private use, noncharacters
-/// and the unassigned specials block (jadx #1195). Unassigned code points elsewhere are not
+/// and the unassigned specials block. Unassigned code points elsewhere are not
 /// detected (that needs the Unicode tables).
 pub fn is_visible(c: char) -> bool {
     let u = c as u32;

@@ -121,7 +121,7 @@ struct Args {
 
 /// Exit codes: input could not be loaded, or the output is incomplete.
 /// Nothing usable was written (bad input, unreadable mapping, unwritable output); the
-/// same code as before resource support and as jadx.
+/// same code as before resource support.
 const EXIT_LOAD_ERROR: i32 = 1;
 const EXIT_INCOMPLETE: i32 = 3;
 

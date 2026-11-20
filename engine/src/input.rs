@@ -670,12 +670,16 @@ fn load_one(path: &Path) -> Result<Loaded> {
     };
     let single = |mut scan: Scan| -> Result<Loaded> {
         let mut results = DexFile::parse_all(file_name(), Arc::from(&map[..]));
-        if results.len() == 1 {
-            let dex = results.pop().expect("one result")?;
-            header_warnings(&dex, &mut scan.warnings);
-            scan.dexes.push(dex);
-        } else {
-            scan.add(results, false, 1.0);
+        match results.pop() {
+            Some(only) if results.is_empty() => {
+                let dex = only?;
+                header_warnings(&dex, &mut scan.warnings);
+                scan.dexes.push(dex);
+            }
+            last => {
+                results.extend(last);
+                scan.add(results, false, 1.0);
+            }
         }
         Ok(Loaded {
             dexes: scan.dexes,

@@ -189,7 +189,9 @@ impl<'a> P<'a> {
         while self.eat(b'/') {
             segs.push(self.ident()?);
         }
-        let first = segs.pop().expect("one segment");
+        let Some(first) = segs.pop() else {
+            return self.err();
+        };
         let package = segs.join(".");
         let mut parts = vec![(first, self.type_args()?)];
         while self.eat(b'.') {

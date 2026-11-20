@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn round_trip_with_zip64_count() {
-        let dir = std::env::temp_dir().join(format!("redex-zipout-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("zipout-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.zip");
         let mut z = super::ZipOut::create(&path).unwrap();

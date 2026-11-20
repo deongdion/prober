@@ -292,7 +292,7 @@ pub fn decode_within(
             let uri = match p.as_str() {
                 "android" => ANDROID_NS.to_string(),
                 "app" => AUTO_NS.to_string(),
-                other => format!("urn:redex:{other}"),
+                other => format!("urn:undeclared:{other}"),
             };
             let _ = write!(extra, "\n    xmlns:{p}=\"{}\"", escape_attr(&uri));
         }

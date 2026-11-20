@@ -244,7 +244,7 @@ pub fn decompile_fallback(input: &[PathBuf], opts: &Options) -> Result<Report> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .build()
-        .expect("thread pool");
+        .map_err(Error::ThreadPool)?;
     let t = Instant::now();
     let mut report = pool.install(|| run(input, opts, &pool))?;
     let t_end = t.elapsed().as_secs_f64() * 1000.0;
@@ -860,7 +860,7 @@ fn emit_resources_dir(
         let p = root.join(d);
         fs::create_dir_all(&p).map_err(|source| Error::Io { path: p, source })
     })?;
-    let archive = res.archive();
+    let archive = res.archive()?;
     let failures: Vec<(String, Error)> = (0..res.len())
         .into_par_iter()
         .filter_map(|i| {
@@ -964,22 +964,23 @@ fn write_resources_zip(
 ) -> Result<()> {
     const BATCH: usize = 4096;
     {
-        let archive = res.archive();
+        let archive = res.archive()?;
         // Batches bounded by count and by uncompressed bytes, so large media files do not
         // pile up in memory.
         const BATCH_BYTES: u64 = 16 << 20;
-        let mut batches: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
         let mut bytes = 0u64;
         for i in 0..res.len() {
             let size = res.size_hint(i, &archive);
-            let cur = batches.last_mut().expect("non-empty");
             if !cur.is_empty() && (cur.len() >= BATCH || bytes + size > BATCH_BYTES) {
-                batches.push(Vec::new());
+                batches.push(std::mem::take(&mut cur));
                 bytes = 0;
             }
             bytes += size;
-            batches.last_mut().expect("non-empty").push(i);
+            cur.push(i);
         }
+        batches.push(cur);
         let mut written = 0u64;
         for chunk in &batches {
             let done: Vec<(usize, std::io::Result<crate::zipout::Entry>)> = chunk

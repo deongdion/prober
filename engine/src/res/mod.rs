@@ -144,13 +144,15 @@ impl Claimed {
             Some((s, e)) if file && !s.is_empty() => (s, format!(".{e}")),
             _ => (name, String::new()),
         };
-        (1..)
-            .map(|n| format!("{stem}_{n}{ext}"))
-            .find(|c| {
-                let k = format!("{prefix}{c}").to_lowercase();
-                !self.files.contains(&k) && !self.dirs.contains(&k)
-            })
-            .expect("unbounded")
+        let mut n = 1u64;
+        loop {
+            let c = format!("{stem}_{n}{ext}");
+            let k = format!("{prefix}{c}").to_lowercase();
+            if !self.files.contains(&k) && !self.dirs.contains(&k) {
+                return c;
+            }
+            n += 1;
+        }
     }
 }
 
@@ -404,7 +406,7 @@ impl Resources {
     }
 
     /// The archive to pass to [`render`](Self::render).
-    pub fn archive(&self) -> zip::ZipArchive<std::io::Cursor<&[u8]>> {
-        zip::ZipArchive::new(std::io::Cursor::new(self.bytes.get())).expect("archive opened before")
+    pub fn archive(&self) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>> {
+        zip::ZipArchive::new(std::io::Cursor::new(self.bytes.get())).map_err(zip_err(&self.input))
     }
 }

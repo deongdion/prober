@@ -148,7 +148,9 @@ fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
 }
 
 impl Ssa {
-    /// SSA form of `cfg`. Panics past the analysis limits; see [`Ssa::try_build`].
+    /// SSA form of `cfg`, for tests. Panics past the analysis limits; see
+    /// [`Ssa::try_build`].
+    #[cfg(test)]
     pub fn build(cfg: &Cfg, dom: &Dom) -> Ssa {
         Self::try_build(cfg, dom).expect("method within the analysis limits")
     }

@@ -14,6 +14,9 @@ pub enum Error {
     /// signatures repeated at every use can be far larger than the input).
     #[error("generated text beyond what its code may produce")]
     TextBudget,
+    /// The worker thread pool could not be started.
+    #[error("thread pool could not be started")]
+    ThreadPool(#[source] rayon::ThreadPoolBuildError),
     #[error("io error at {path}")]
     Io {
         path: PathBuf,

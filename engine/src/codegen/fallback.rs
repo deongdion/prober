@@ -5,7 +5,7 @@
 
 use std::fmt::Write;
 
-use super::{escape_java_string, flags as F};
+use super::{escape_java_string, flags as F, notes::Note};
 use crate::signature as sig;
 
 mod simple;
@@ -321,7 +321,7 @@ impl Ctx<'_> {
                 out.push('{');
                 for (k, it) in items.iter().enumerate() {
                     if out.len() > self.limit {
-                        out.push_str(" /* ... */");
+                        let _ = write!(out, " {}", Note::Elided);
                         break;
                     }
                     if k > 0 {
@@ -377,8 +377,15 @@ pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
     }
     let mut t = String::with_capacity(s.len() + 8);
     let mut run = 0usize;
-    for c in s.chars() {
+    for (at, c) in s.char_indices() {
         let odd = run % 2 == 1;
+        if odd && c == 'u' && harmless_escape(&s[at..]) {
+            // A unicode escape of a char that neither ends the comment nor is a control
+            // char: kept as written, as the code shows it.
+            t.push(c);
+            run = 0;
+            continue;
+        }
         if odd && (c == 'u' || c.is_control()) {
             // `\u` here would start a unicode escape (as would the backslash before an
             // escaped control character): it is written as `\u005c`, which starts none.
@@ -401,6 +408,22 @@ pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
+}
+
+/// True if `s` (from the `u` after an escaping backslash) is a unicode escape whose char is
+/// harmless in a comment: no `*`, `/`, backslash, control char or surrogate.
+fn harmless_escape(s: &str) -> bool {
+    let hex = s.trim_start_matches('u');
+    let Some(digits) = hex.get(..4) else {
+        return false;
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .and_then(char::from_u32)
+        .is_some_and(|c| !c.is_control() && !matches!(c, '*' | '/' | '\\'))
 }
 
 fn escape_char(out: &mut String, c: u16) {
@@ -579,7 +602,7 @@ impl Ctx<'_> {
             });
         for (k, (name, v)) in elements.iter().enumerate() {
             if out.len() > self.limit {
-                out.push_str(" /* ... */");
+                let _ = write!(out, " {}", Note::Elided);
                 break;
             }
             if k > 0 {
@@ -668,11 +691,11 @@ impl Ctx<'_> {
                 }
             } else if a.visibility == VISIBILITY_SYSTEM {
                 out.push_str(indent);
-                out.push_str("/* ");
+                let _ = write!(out, "{}", Note::Start);
                 let mut text = String::new();
                 self.annotation(&mut text, a);
                 out.push_str(&comment_escaped(&text));
-                out.push_str(" */\n");
+                let _ = writeln!(out, "{}", Note::End);
             } else {
                 out.push_str(indent);
                 self.annotation(out, a);
@@ -691,19 +714,11 @@ impl Ctx<'_> {
 /// Comment for a body not written in full: left out at its limit, or not decoded.
 fn body_failure(out: &mut String, e: &crate::dex::reader::ReadError, stats: &mut Stats) {
     let _ = match e.kind {
-        crate::DexErrorKind::BodyTooLarge => writeln!(
-            out,
-            "        /* rest of the body left out: its text goes beyond --max-method-text */"
-        ),
-        crate::DexErrorKind::SwitchTargetsTooMany => writeln!(
-            out,
-            "        /* body left out: its switches name far more targets than it has code */"
-        ),
-        kind => writeln!(
-            out,
-            "        /* decode failed: {kind:?} at file offset {:#x} */",
-            e.offset
-        ),
+        crate::DexErrorKind::BodyTooLarge => writeln!(out, "        {}", Note::BodyBeyondLimit),
+        crate::DexErrorKind::SwitchTargetsTooMany => {
+            writeln!(out, "        {}", Note::SwitchTargetsTooMany)
+        }
+        kind => writeln!(out, "        {}", Note::DecodeFailedAt(&kind, &e.offset)),
     };
     stats.method_decode_errors += 1;
 }
@@ -732,7 +747,7 @@ pub fn write_class(
     }
     let orig = ctx.raw_ty(def.class);
     if ctx.names.renamed.contains(orig) {
-        let _ = writeln!(out, "/* renamed from: {} */", comment_text(orig));
+        let _ = writeln!(out, "{}", Note::RenamedFrom(&comment_text(orig)));
     }
     let source = if def.source_file != NO_INDEX {
         Some(dex.string(def.source_file)?)
@@ -744,7 +759,7 @@ pub fn write_class(
         None => (None, None),
     };
     if outer_dex != Some(dex.name()) {
-        let _ = writeln!(out, "/* loaded from: {} */", comment_text(dex.name()));
+        let _ = writeln!(out, "{}", Note::LoadedFrom(&comment_text(dex.name())));
     }
     if let Some(sf) = source
         .as_deref()
@@ -755,7 +770,7 @@ pub fn write_class(
             .and_then(|m| m.source_files.get(ctx.raw_ty(def.class)))
             .map(String::as_str)
             .unwrap_or(sf);
-        let _ = writeln!(out, "/* source file: {} */", comment_text(sf));
+        let _ = writeln!(out, "{}", Note::SourceFile(&comment_text(sf)));
     }
     let annotations = dex.annotations_directory(def.annotations_off)?;
     let mut hide = vec![MEMBER_CLASSES];
@@ -772,7 +787,7 @@ pub fn write_class(
     };
     let extra = extra_flags(acc, false);
     if !extra.is_empty() {
-        let _ = writeln!(out, "/* flags: {} */", extra.join(" "));
+        let _ = writeln!(out, "{}", Note::ClassFlags(&extra.join(" ")));
     }
     let kind = if acc & F::ANNOTATION != 0 {
         "@interface"
@@ -811,18 +826,18 @@ pub fn write_class(
     match (&class_sig, &sys.signature) {
         (Some(cs), _) => push_type_params(&mut scope, &cs.params),
         (None, Some(s)) => {
-            let _ = writeln!(out, "/* signature: {} */", comment_text(s));
+            let _ = writeln!(out, "{}", Note::Signature(&comment_text(s)));
         }
         (None, None) => {}
     }
     let data = dex.class_data(def.class_data_off)?;
     let mut acc = acc;
-    // Classes moved out of the default package are used from named packages (jadx #729).
+    // Classes moved out of the default package are used from named packages.
     if !nested && !orig.contains('.') && acc & F::PUBLIC == 0 {
-        let _ = writeln!(out, "/* access modified from: package-private */");
+        let _ = writeln!(out, "{}", Note::AccessModifiedFrom("package-private"));
         acc |= F::PUBLIC;
     }
-    // A member class whose constructors take no outer instance is static (jadx #2903).
+    // A member class whose constructors take no outer instance is static.
     if nested
         && sys.inner_flags.is_some()
         && !sys.enclosing_method
@@ -843,7 +858,8 @@ pub fn write_class(
         if !takes_outer {
             let _ = writeln!(
                 out,
-                "/* access modified from: non-static (no outer instance) */"
+                "{}",
+                Note::AccessModifiedFrom("non-static (no outer instance)")
             );
             acc |= F::STATIC;
         }
@@ -921,7 +937,7 @@ pub fn write_class(
             .members
             .field(ctx.raw_ty(def.class), &orig_name, ctx.raw_ty(fid.type_));
         if fname != orig_name {
-            let _ = writeln!(out, "    /* renamed from: {} */", comment_text(&orig_name));
+            let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&orig_name)));
         }
         let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[]);
         let raw_fty = ctx.raw_ty(fid.type_);
@@ -932,7 +948,7 @@ pub fn write_class(
                     .ok()
                     .and_then(|t| checked(ctx, &t, raw_fty, &scope_refs(&scope)));
                 if g.is_none() {
-                    let _ = writeln!(out, "    /* signature: {} */", comment_text(s));
+                    let _ = writeln!(out, "    {}", Note::Signature(&comment_text(s)));
                 }
                 g
             }
@@ -940,7 +956,7 @@ pub fn write_class(
         out.push_str("    ");
         let extra = extra_flags(f.access_flags, false);
         if !extra.is_empty() {
-            let _ = write!(out, "/* {} */ ", extra.join(" "));
+            let _ = write!(out, "{} ", Note::Flags(&extra.join(" ")));
         }
         modifiers(out, f.access_flags, false, true);
         let _ = write!(
@@ -978,33 +994,61 @@ pub fn write_class(
     }
 
     // Element defaults go to element methods `name()` (abstract, not static), one each; see
-    // `assign_defaults` for several of one name.
+    // `assign_defaults` for several of one name. Methods and values are grouped by name
+    // once, so the work is linear in their number.
     let mut defaults: std::collections::HashMap<u32, &EncodedValue> = Default::default();
-    let mut names: Vec<(std::borrow::Cow<str>, Vec<&EncodedValue>)> = Vec::new();
-    for (n, v) in &sys.defaults {
-        let Ok(n) = ctx.dex.string(*n) else { continue };
-        match names.iter_mut().find(|(k, _)| *k == n) {
-            Some((_, vs)) => vs.push(v),
-            None => names.push((n, vec![v])),
+    if !sys.defaults.is_empty() {
+        type Cands<'a> = Vec<(&'a str, u32)>;
+        let mut methods: std::collections::HashMap<std::borrow::Cow<str>, Cands> =
+            Default::default();
+        for m in &data.virtual_methods {
+            if m.access_flags & (F::ABSTRACT | F::STATIC) != F::ABSTRACT {
+                continue;
+            }
+            let Ok(mid) = ctx.dex.method(m.method) else {
+                continue;
+            };
+            let Ok(proto) = ctx.dex.proto(mid.proto) else {
+                continue;
+            };
+            if !ctx
+                .dex
+                .type_list(proto.parameters_off)
+                .is_ok_and(|l| l.is_empty())
+            {
+                continue;
+            }
+            let Ok(name) = ctx.dex.string(mid.name) else {
+                continue;
+            };
+            let ret = ctx.raw_ty(proto.return_type);
+            methods.entry(name).or_default().push((ret, m.method));
         }
-    }
-    for (n, values) in &names {
-        let cands: Vec<(&str, u32)> = data
-            .virtual_methods
-            .iter()
-            .filter(|m| m.access_flags & (F::ABSTRACT | F::STATIC) == F::ABSTRACT)
-            .filter_map(|m| {
-                let mid = ctx.dex.method(m.method).ok()?;
-                let proto = ctx.dex.proto(mid.proto).ok()?;
-                let nullary = ctx.dex.type_list(proto.parameters_off).ok()?.is_empty();
-                (nullary && ctx.dex.string(mid.name).ok()? == *n)
-                    .then(|| (ctx.raw_ty(proto.return_type), m.method))
-            })
-            .collect();
-        let types: Vec<_> = values.iter().map(|v| ctx.value_type(v)).collect();
-        for (v, m) in values.iter().zip(assign_defaults(cands, &types)) {
-            if let Some(m) = m {
-                defaults.insert(m, v);
+        let mut order: std::collections::HashMap<std::borrow::Cow<str>, usize> = Default::default();
+        let mut groups: Vec<(std::borrow::Cow<str>, Vec<&EncodedValue>)> = Vec::new();
+        for (n, v) in &sys.defaults {
+            let Ok(n) = ctx.dex.string(*n) else { continue };
+            match order.get(&n) {
+                Some(&g) => groups[g].1.push(v),
+                None => {
+                    order.insert(n.clone(), groups.len());
+                    groups.push((n, vec![v]));
+                }
+            }
+        }
+        let vt = |v: &EncodedValue| ctx.value_type(v);
+        for (n, values) in &groups {
+            let cands = methods.remove(n).unwrap_or_default();
+            let placed = assign_defaults(
+                cands,
+                values.len(),
+                |i, r| ctx.value_type(values[i]).accepts(r),
+                |i, r| converts(values[i], r, &vt),
+            );
+            for (v, m) in values.iter().zip(placed) {
+                if let Some(m) = m {
+                    defaults.insert(m, v);
+                }
             }
         }
     }
@@ -1029,34 +1073,117 @@ pub fn write_class(
     Ok(())
 }
 
-/// A test whether a value may go to a method returning the given type.
-type Pass<'p> = &'p dyn Fn(&crate::members::ValueType, &str) -> bool;
+/// True if Java takes `v` as the default of a method returning `ret` (JLS 9.6.2, 5.2): of
+/// its own type, widened, an integer constant narrowed to byte, short or char that keeps
+/// its value, or as the one element of an array; an array value element by element.
+/// (Byte, short and int values are written as int literals, chars as char literals.)
+fn converts<'v>(
+    v: &EncodedValue,
+    ret: &str,
+    value_type: &dyn Fn(&EncodedValue) -> crate::members::ValueType<'v>,
+) -> bool {
+    let int = match *v {
+        EncodedValue::Byte(x) => Some(i64::from(x)),
+        EncodedValue::Short(x) => Some(i64::from(x)),
+        EncodedValue::Char(x) => Some(i64::from(x)),
+        EncodedValue::Int(x) => Some(i64::from(x)),
+        _ => None,
+    };
+    let direct = match (v, int) {
+        (_, Some(n)) => match ret {
+            "byte" => i8::try_from(n).is_ok(),
+            "short" => i16::try_from(n).is_ok(),
+            "char" => u16::try_from(n).is_ok(),
+            "int" | "long" | "float" | "double" => true,
+            _ => false,
+        },
+        (EncodedValue::Long(_), _) => matches!(ret, "long" | "float" | "double"),
+        (EncodedValue::Float(_), _) => matches!(ret, "float" | "double"),
+        (EncodedValue::Array(items), _) => {
+            return ret
+                .strip_suffix("[]")
+                .is_some_and(|e| items.iter().all(|x| converts(x, e, value_type)));
+        }
+        _ => value_type(v).accepts(ret),
+    };
+    direct
+        || ret
+            .strip_suffix("[]")
+            .is_some_and(|e| !e.ends_with("[]") && converts(v, e, value_type))
+}
 
-/// The methods `(return type, id)` the defaults of one element name (of types `values`,
-/// in dex order) go to, one each: first every value to a method returning its type, then
-/// the rest to methods Java accepts them for, then to any left; methods are taken first
-/// by return type. Values the encoding cannot tell apart (several int literals, say) are
-/// paired in that order, which need not be the original pairing; each still compiles.
+/// Edges of one kind between the defaults of one name and the methods.
+type Edge<'e> = &'e dyn Fn(usize, &str) -> bool;
+
+/// Above this many value-method pairs, the defaults of one name are placed in order only.
+const MATCH_LIMIT: usize = 4096;
+
+/// The methods `(return type, id)` the `n` defaults of one element name (in dex order) go
+/// to, one each. As many values as may be go to methods returning their type (`exact`),
+/// then as many as may be to methods Java takes them for (`converts`), moving placed ones
+/// where that frees a method (a maximum matching); the rest go to methods left over.
+/// Earlier values and methods earlier by return type are tried first. Values the encoding
+/// cannot tell apart (several int literals, say) are paired in that order, which need not
+/// be the original pairing; each still compiles.
 fn assign_defaults(
     mut cands: Vec<(&str, u32)>,
-    values: &[crate::members::ValueType],
+    n: usize,
+    exact: impl Fn(usize, &str) -> bool,
+    converts: impl Fn(usize, &str) -> bool,
 ) -> Vec<Option<u32>> {
     cands.sort();
-    let mut free = vec![true; cands.len()];
-    let mut out = vec![None; values.len()];
-    let passes: [Pass; 3] = [&|v, r| v.accepts(r), &|v, r| v.converts(r), &|_, _| true];
-    for pass in passes {
-        for (i, v) in values.iter().enumerate() {
-            if out[i].is_some() {
-                continue;
-            }
-            if let Some(k) = (0..cands.len()).find(|&k| free[k] && pass(v, cands[k].0)) {
-                free[k] = false;
-                out[i] = Some(cands[k].1);
+    let mut owner: Vec<Option<usize>> = vec![None; cands.len()];
+    let mut out: Vec<Option<usize>> = vec![None; n];
+    if n.saturating_mul(cands.len()) <= MATCH_LIMIT {
+        let kinds: [Edge; 2] = [&exact, &converts];
+        for edge in kinds {
+            let adj: Vec<Vec<usize>> = (0..n)
+                .map(|i| (0..cands.len()).filter(|&k| edge(i, cands[k].0)).collect())
+                .collect();
+            for i in 0..n {
+                if out[i].is_some() {
+                    continue;
+                }
+                if let Some(&k) = adj[i].iter().find(|&&k| owner[k].is_none()) {
+                    owner[k] = Some(i);
+                    out[i] = Some(k);
+                } else {
+                    let mut seen = vec![false; cands.len()];
+                    augment(i, &adj, &mut owner, &mut out, &mut seen);
+                }
             }
         }
     }
-    out
+    for slot in out.iter_mut().filter(|o| o.is_none()) {
+        if let Some(k) = owner.iter().position(Option::is_none) {
+            owner[k] = Some(usize::MAX);
+            *slot = Some(k);
+        }
+    }
+    out.into_iter().map(|k| k.map(|k| cands[k].1)).collect()
+}
+
+/// Places value `i` on a method of `adj[i]`, moving the value on it to another of its own
+/// methods if need be (an augmenting path); false if there is no such path.
+fn augment(
+    i: usize,
+    adj: &[Vec<usize>],
+    owner: &mut [Option<usize>],
+    out: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    for &k in &adj[i] {
+        if seen[k] {
+            continue;
+        }
+        seen[k] = true;
+        if owner[k].is_none_or(|j| augment(j, adj, owner, out, seen)) {
+            owner[k] = Some(i);
+            out[i] = Some(k);
+            return true;
+        }
+    }
+    false
 }
 
 fn is_wide(ty: &str) -> bool {
@@ -1182,10 +1309,14 @@ fn write_method(
             .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
         if !ov.is_empty() {
             let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
-            let _ = writeln!(out, "    @Override // {}", comment_text(&owners.join(", ")));
+            let _ = writeln!(
+                out,
+                "    @Override {}",
+                Note::LineText(&comment_text(&owners.join(", ")))
+            );
             stats.overrides += 1;
             hide = &[OVERRIDE];
-            // An override may not narrow access (jadx #387).
+            // An override may not narrow access.
             use crate::hierarchy::access_rank;
             if access_rank(ov.access) > access_rank(acc) {
                 let was = match acc & (F::PUBLIC | F::PROTECTED | F::PRIVATE) {
@@ -1193,7 +1324,7 @@ fn write_method(
                     F::PRIVATE => "private",
                     _ => "package-private",
                 };
-                let _ = writeln!(out, "    /* access modified from: {was} */");
+                let _ = writeln!(out, "    {}", Note::AccessModifiedFrom(was));
                 acc = (acc & !(F::PUBLIC | F::PROTECTED | F::PRIVATE)) | ov.access;
             }
         }
@@ -1201,7 +1332,7 @@ fn write_method(
     let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method).unwrap_or_default();
     let mname = ctx.members.method(ctx.raw_ty(mid.class), &name, &desc);
     if mname != name {
-        let _ = writeln!(out, "    /* renamed from: {} */", comment_text(&name));
+        let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&name)));
     }
     let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide);
     let param_anns = annotations.parameters(m.method);
@@ -1254,19 +1385,19 @@ fn write_method(
             }
         }
         if !complete {
-            let _ = writeln!(out, "    /* signature: {} */", comment_text(s));
+            let _ = writeln!(out, "    {}", Note::Signature(&comment_text(s)));
         }
     }
     out.push_str("    ");
     let extra = extra_flags(acc, true);
     if !extra.is_empty() {
-        let _ = write!(out, "/* {} */ ", extra.join(" "));
+        let _ = write!(out, "{} ", Note::Flags(&extra.join(" ")));
     }
     if name == "<clinit>" {
         out.push_str("static");
     } else {
         modifiers(out, acc, true, false);
-        // Instance interface methods with code are default methods (jadx #1371).
+        // Instance interface methods with code are default methods.
         if class.is_interface
             && code_present(m)
             && acc & (F::STATIC | F::PRIVATE | F::ABSTRACT) == 0
@@ -1302,7 +1433,7 @@ fn write_method(
             }
             if let Some(n) = &param_names[i] {
                 if named_by_reg {
-                    let _ = write!(out, "{shown} {n} /* v{reg} */");
+                    let _ = write!(out, "{shown} {n} {}", Note::Register(&reg));
                 } else {
                     let _ = write!(out, "{shown} {n}");
                 }
@@ -1314,7 +1445,7 @@ fn write_method(
             reg += if is_wide(ty) { 2 } else { 1 };
         }
         out.push(')');
-        // Only throwable types may appear in a throws clause (jadx #2441); others, and
+        // Only throwable types may appear in a throws clause; others, and
         // types whose hierarchy is unknown, stay visible in a comment.
         let shown = gen_throws.as_ref().unwrap_or(&sys.throws);
         let (mut ok, mut bad) = (Vec::new(), Vec::new());
@@ -1331,8 +1462,8 @@ fn write_method(
         if !bad.is_empty() {
             let _ = write!(
                 out,
-                " /* throws (not throwable): {} */",
-                comment_text(&bad.join(", "))
+                " {}",
+                Note::ThrowsNotThrowable(&comment_text(&bad.join(", ")))
             );
         }
     }
@@ -1344,9 +1475,13 @@ fn write_method(
                 ctx.value(out, v);
             } else {
                 // Not an annotation type: Java has no default here; shown, not declared.
-                let mut text = String::new();
-                ctx.value(&mut text, v);
-                let _ = write!(out, " /* default {} */", comment_escaped(&text));
+                // Rendered in place, so the class limit counts it, then escaped.
+                let _ = write!(out, " {}", Note::DefaultStart);
+                let start = out.len();
+                ctx.value(out, v);
+                let text = out.split_off(start);
+                out.push_str(&comment_escaped(&text));
+                let _ = write!(out, "{}", Note::End);
             }
         }
         out.push_str(";\n");
@@ -1354,15 +1489,14 @@ fn write_method(
     };
     stats.methods_with_code += 1;
     out.push_str(" {\n");
-    let _ = write!(
-        out,
-        "        /* registers: {}, ins: {}, outs: {}",
-        code.registers, code.ins, code.outs
-    );
-    if !is_static {
-        let _ = write!(out, ", this: v{}", code.registers.saturating_sub(code.ins));
-    }
-    out.push_str(" */\n");
+    let this = code.registers.saturating_sub(code.ins);
+    let note = Note::Registers {
+        registers: &code.registers,
+        ins: &code.ins,
+        outs: &code.outs,
+        this: (!is_static).then_some(&this as &dyn std::fmt::Display),
+    };
+    let _ = writeln!(out, "        {note}");
 
     let mut body = String::new();
     let mut count = 0u64;
@@ -1428,7 +1562,7 @@ fn write_method(
                 count += 1;
             }
             Ok(Item::Payload(at, units)) => {
-                let _ = writeln!(body, "        {at:04x}: /* payload, {units} code units */");
+                let _ = writeln!(body, "        {at:04x}: {}", Note::Payload(&units));
             }
             Err(e) => {
                 failed = Some(e);
@@ -1476,7 +1610,7 @@ fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>,
         Event::Line(n) => {
             if *line != Some(*n) {
                 *line = Some(*n);
-                let _ = writeln!(out, "        // line {n}");
+                let _ = writeln!(out, "        {}", Note::Line(n));
             }
         }
         Event::StartLocal {
@@ -1489,21 +1623,19 @@ fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>,
             let ty = ty
                 .map(|t| ctx.ty(t).to_string())
                 .unwrap_or_else(|| "?".into());
-            let _ = write!(
-                out,
-                "        // local v{reg}: {}",
-                comment_text(&format!("{ty} {name}"))
-            );
+            let local = format!("{ty} {name}");
+            let text = comment_text(&local);
+            let _ = write!(out, "        {}", Note::Local(reg, &text));
             if let Some(sig) = s(*signature) {
-                let _ = write!(out, " /* signature: {} */", comment_text(&sig));
+                let _ = write!(out, " {}", Note::Signature(&comment_text(&sig)));
             }
             out.push('\n');
         }
         Event::EndLocal(reg) => {
-            let _ = writeln!(out, "        // end local v{reg}");
+            let _ = writeln!(out, "        {}", Note::EndLocal(reg));
         }
         Event::RestartLocal(reg) => {
-            let _ = writeln!(out, "        // restart local v{reg}");
+            let _ = writeln!(out, "        {}", Note::RestartLocal(reg));
         }
     }
 }
@@ -1570,14 +1702,14 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
                 && as_id >> 24 >= 0x7f
                 && let Some(r) = ctx.resources.and_then(|n| n.r_field(as_id))
             {
-                let _ = write!(out, " /* {} */", comment_text(&r));
+                let _ = write!(out, " {}", Note::Text(&comment_text(&r)));
             } else if insn.literal < 0 || insn.literal > 9 {
-                out.push_str(" /* ");
+                let _ = write!(out, " {}", Note::Start);
                 if insn.literal < 0 {
                     out.push('-');
                 }
                 push_dec(out, insn.literal.unsigned_abs());
-                out.push_str(" */");
+                let _ = write!(out, "{}", Note::End);
             }
         }
         F10t | F20t | F30t | F21t | F22t => {
@@ -1619,7 +1751,7 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
                     count,
                     data,
                 }) => {
-                    let _ = write!(out, " /* width {element_width}, count {count} */ {{");
+                    let _ = write!(out, " {} {{", Note::ArrayData(&element_width, &count));
                     for (k, chunk) in data.chunks(element_width.max(1) as usize).enumerate() {
                         let v = chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
                         let _ = write!(out, "{}{v:#x}", if k > 0 { ", " } else { " " });
@@ -1627,7 +1759,7 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
                     out.push_str(" }");
                 }
                 Err(e) => {
-                    let _ = write!(out, " /* bad payload: {:?} */", e.kind);
+                    let _ = write!(out, " {}", Note::BadPayload(Some(&e.kind)));
                 }
             }
         }
@@ -1784,48 +1916,105 @@ fn push_dec(out: &mut String, mut v: u64) {
 
 #[cfg(test)]
 mod default_tests {
-    use super::assign_defaults;
+    use super::{assign_defaults, converts};
+    use crate::dex::value::EncodedValue as V;
     use crate::members::ValueType;
 
     fn exact(t: &'static str) -> ValueType<'static> {
         ValueType::Exact(t.into())
     }
 
+    fn vt(v: &V) -> ValueType<'static> {
+        match v {
+            V::String(_) => exact("java.lang.String"),
+            V::Boolean(_) => exact("boolean"),
+            V::Null => ValueType::Null,
+            _ => ValueType::Unknown,
+        }
+    }
+
+    /// Where the values go among methods of these return types, by return type.
+    fn place<'a>(rets: &[&'a str], values: &[V]) -> Vec<Option<&'a str>> {
+        let cands: Vec<(&str, u32)> = rets.iter().zip(0..).map(|(&r, i)| (r, i)).collect();
+        let tag = |v: &V| match v {
+            V::Byte(_) => exact("byte"),
+            V::Short(_) => exact("short"),
+            V::Char(_) => exact("char"),
+            V::Int(_) => exact("int"),
+            V::Long(_) => exact("long"),
+            V::Float(_) => exact("float"),
+            V::Double(_) => exact("double"),
+            V::Array(x) if matches!(x.first(), Some(V::Int(_))) => exact("int[]"),
+            v => vt(v),
+        };
+        assign_defaults(
+            cands,
+            values.len(),
+            |i, r| tag(&values[i]).accepts(r),
+            |i, r| converts(&values[i], r, &vt),
+        )
+        .into_iter()
+        .map(|m| m.map(|m| rets[m as usize]))
+        .collect()
+    }
+
     #[test]
     fn defaults_go_to_the_methods_that_hold_them() {
-        let cands = || vec![("long", 2), ("int", 1), ("p.E", 3)];
-        assert_eq!(assign_defaults(cands(), &[exact("long")]), [Some(2)]);
-        assert_eq!(assign_defaults(cands(), &[exact("p.E")]), [Some(3)]);
+        let rets = ["long", "int", "java.lang.String"];
+        assert_eq!(place(&rets, &[V::Long(1)]), [Some("long")]);
         // Nothing fits or converts: the first by return type.
+        assert_eq!(place(&rets, &[V::Boolean(true)]), [Some("int")]);
+        assert_eq!(place(&rets, &[V::Null]), [Some("java.lang.String")]);
+        // Several int literals: one each, in order.
         assert_eq!(
-            assign_defaults(cands(), &[exact("java.lang.String")]),
-            [Some(1)]
-        );
-        // `null` fits no primitive.
-        assert_eq!(assign_defaults(cands(), &[ValueType::Null]), [Some(3)]);
-        // Two int literals: one each.
-        assert_eq!(
-            assign_defaults(cands(), &[exact("int"), exact("int")]),
-            [Some(1), Some(2)]
-        );
-        // An int literal first, then an exact `int[]`: the exact one is placed first and
-        // the literal widens to long (review 19 G1).
-        assert_eq!(
-            assign_defaults(
-                vec![("long", 1), ("int[]", 2)],
-                &[exact("int"), exact("int[]")]
+            place(
+                &["short", "long", "int"],
+                &[V::Int(8), V::Int(9), V::Int(7)]
             ),
-            [Some(1), Some(2)]
+            [Some("int"), Some("long"), Some("short")]
         );
+        // Review 19 G1: an int literal first, then an exact `int[]`.
+        let pair = [V::Int(7), V::Array(vec![V::Int(1), V::Int(2)])];
+        assert_eq!(
+            place(&["long", "int[]"], &pair),
+            [Some("long"), Some("int[]")]
+        );
+        // Review 20 K1, K1r, K7: an int that fits no byte or char goes to `int`.
+        for v in [[V::Int(5), V::Int(300)], [V::Int(300), V::Int(5)]] {
+            let want = if matches!(v[0], V::Int(5)) {
+                ["byte", "int"]
+            } else {
+                ["int", "byte"]
+            };
+            assert_eq!(place(&["byte", "int"], &v), want.map(Some));
+        }
+        assert_eq!(
+            place(&["char", "int"], &[V::Int(65), V::Int(70000)]),
+            [Some("char"), Some("int")]
+        );
+        // K6: -1 is no char.
+        assert_eq!(place(&["char", "short"], &[V::Int(-1)]), [Some("short")]);
+        // K2: the long goes to `double`, the int to `int[]`.
+        assert_eq!(
+            place(&["int[]", "double"], &[V::Int(7), V::Long(9)]),
+            [Some("int[]"), Some("double")]
+        );
+        // K3, K4, K5: byte to short, an int array to long[], a char to byte.
+        assert_eq!(place(&["boolean", "short"], &[V::Byte(5)]), [Some("short")]);
+        let ints = V::Array(vec![V::Int(1), V::Int(2)]);
+        assert_eq!(place(&["boolean", "long[]"], &[ints]), [Some("long[]")]);
+        assert_eq!(place(&["boolean", "byte"], &[V::Char(97)]), [Some("byte")]);
         // More values than methods.
         assert_eq!(
-            assign_defaults(vec![("int", 1)], &[exact("int"), exact("int")]),
-            [Some(1), None]
+            place(&["int"], &[V::Int(1), V::Int(2)]),
+            [Some("int"), None]
         );
+        assert!(!converts(&V::Long(1), "int", &vt));
+        assert!(!converts(&V::Int(1), "int[][]", &vt));
+        assert!(converts(&V::String(0), "java.lang.String[]", &vt));
+        assert!(!converts(&V::Array(vec![V::Int(128)]), "byte[]", &vt));
         assert!(!ValueType::Null.accepts("void"));
         assert!(ValueType::Array.accepts("int[][]"));
-        assert!(exact("int").converts("long[]"));
-        assert!(!exact("long").converts("int"));
     }
 }
 
@@ -1859,6 +2048,15 @@ mod comment_tests {
         assert_eq!(comment_escaped("a\\\\\n"), r"a\\\\u000a");
         // `*/` is broken; a backslash before `/` starts nothing and is kept.
         assert_eq!(comment_escaped("*/"), r"*\/");
+        // Escapes of harmless chars stay as the code writes them (review 20 N34).
+        assert_eq!(
+            comment_escaped(r#""l\u2028\uu0041""#),
+            r#""l\u2028\uu0041""#
+        );
+        assert_eq!(
+            comment_escaped(r"\u002f\u005c\u000a\u12"),
+            r"\u005cu002f\u005cu005c\u005cu000a\u005cu12"
+        );
         assert_eq!(comment_escaped(r"*\/"), r"*\/");
         assert_eq!(comment_escaped("x\ny"), r"x\\u000ay");
         assert_eq!(comment_escaped(r#""*/""#), r#""*\/""#);

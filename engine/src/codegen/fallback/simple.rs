@@ -5,6 +5,7 @@
 use std::{collections::BTreeSet, fmt::Write};
 
 use super::{Ctx, debug_event};
+use crate::codegen::notes::Note;
 use crate::dex::{
     CodeItem,
     debug::Event,
@@ -190,7 +191,7 @@ pub fn write_body(
                 if text_len + pre.len() >= room {
                     break;
                 }
-                let _ = writeln!(pre, "        // catch {}", super::comment_text(t));
+                let _ = writeln!(pre, "        {}", Note::Catch(&super::comment_text(t)));
             }
         }
         let (here_start, here_end) = (starts.get(&insn.offset), ends.get(&insn.offset));
@@ -214,7 +215,7 @@ pub fn write_body(
             let tr = &code.tries[ti];
             if tr.start == insn.offset {
                 opened[ti] = true;
-                let _ = write!(pre, "        // try {{ (");
+                let _ = write!(pre, "        {}", Note::TryStart);
                 for (j, h) in tr.handlers.iter().enumerate() {
                     if text_len + pre.len() >= room {
                         break;
@@ -233,7 +234,7 @@ pub fn write_body(
             }
             if tr.start + tr.count as u32 == insn.offset && opened[ti] {
                 closed[ti] = true;
-                pre.push_str("        // } end try\n");
+                let _ = writeln!(pre, "        {}", Note::TryEnd);
             }
         }
         while let Some((addr, ev)) = events.get(next_event) {
@@ -296,10 +297,10 @@ pub fn write_body(
                 let _ = write!(s, "{} = {};", v(0), v(1));
             }
             0x0a..=0x0c => {
-                let _ = write!(s, "{} = /* result */;", v(0));
+                let _ = write!(s, "{} = {};", v(0), Note::MoveResult);
             }
             0x0d => {
-                let _ = write!(s, "{} = /* caught exception */;", v(0));
+                let _ = write!(s, "{} = {};", v(0), Note::CaughtException);
             }
             0x0e => s.push_str("return;"),
             0x0f..=0x11 => {
@@ -316,9 +317,9 @@ pub fn write_body(
                     if as_id >> 24 >= 0x7f
                         && let Some(rn) = ctx.resources.and_then(|n| n.r_field(as_id))
                     {
-                        let _ = write!(s, "{x:#x} /* {} */", super::comment_text(&rn));
+                        let _ = write!(s, "{x:#x} {}", Note::Text(&super::comment_text(&rn)));
                     } else if !(-9..=9).contains(&x) {
-                        let _ = write!(s, "{x} /* {x:#x} */");
+                        let _ = write!(s, "{x} {}", Note::Text(&format!("{x:#x}")));
                     } else {
                         let _ = write!(s, "{x}");
                     }
@@ -350,7 +351,7 @@ pub fn write_body(
             }
             0x22 => {
                 let t = ctx.ty(insn.index).to_string();
-                let _ = write!(s, "{} = new {t}(); /* not initialized */", v(0));
+                let _ = write!(s, "{} = new {t}(); {}", v(0), Note::NotInitialized);
                 fold_line = Some(r[0] as usize);
                 pending_new.insert(r[0], (lines.len(), t));
             }
@@ -386,7 +387,9 @@ pub fn write_body(
                         }
                         s.push_str("});");
                     }
-                    _ => s.push_str("/* bad payload */);"),
+                    _ => {
+                        let _ = write!(s, "{});", Note::BadPayload(None));
+                    }
                 }
             }
             0x27 => {
@@ -418,7 +421,9 @@ pub fn write_body(
                             );
                         }
                     }
-                    _ => s.push_str(" /* bad payload */"),
+                    _ => {
+                        let _ = write!(s, " {}", Note::BadPayload(None));
+                    }
                 }
                 s.push_str(" }");
             }
@@ -496,7 +501,7 @@ pub fn write_body(
                             // Fold into the `new` of the same register when nothing joins
                             // between them.
                             lines[line].text = lines[line].text.replace(
-                                &format!("        v{rc} = new {t}(); /* not initialized */\n"),
+                                &format!("        v{rc} = new {t}(); {}\n", Note::NotInitialized),
                                 "",
                             );
                             let _ = write!(s, "v{rc} = new {t}({call_args});");
@@ -507,8 +512,8 @@ pub fn write_body(
                         } else {
                             let _ = write!(
                                 s,
-                                "v{rc}.<init>({call_args}); /* {} */",
-                                super::comment_text(&owner.1)
+                                "v{rc}.<init>({call_args}); {}",
+                                Note::Text(&super::comment_text(&owner.1))
                             );
                         }
                     }
@@ -562,15 +567,12 @@ pub fn write_body(
                     let _ = write!(s, "v{rr} = ");
                     skip_next = true;
                 }
-                let _ = write!(
-                    s,
-                    "/* {} */;",
-                    super::comment_escaped(
-                        raw.trim()
-                            .trim_start_matches(|c: char| c.is_ascii_hexdigit())
-                            .trim_start_matches(": ")
-                    )
+                let text = super::comment_escaped(
+                    raw.trim()
+                        .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                        .trim_start_matches(": "),
                 );
+                let _ = write!(s, "{};", Note::Text(&text));
             }
         }
         // A write to a register with a pending `new` drops it (no fold possible).
@@ -607,10 +609,13 @@ pub fn write_body(
             let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
             let _ = writeln!(
                 out,
-                "        // catch {} {{{:04x}..{end:04x}}} -> {}",
-                super::comment_text(ty),
-                tr.start,
-                label(h.addr)
+                "        {}",
+                Note::CatchRange {
+                    ty: &super::comment_text(ty),
+                    start: &tr.start,
+                    end: &end,
+                    handler: &label(h.addr),
+                }
             );
         }
     }

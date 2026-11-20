@@ -314,7 +314,7 @@ fn jvm_method_sig(d: &str) -> Option<String> {
     Some(format!("({}){}", out.join(","), jvm_type(ret)?))
 }
 
-/// Settings for readable aliases of short names (`--deobf`), as in jadx: names shorter than
+/// Settings for readable aliases of short names (`--deobf`): names shorter than
 /// `min` or longer than `max` characters are renamed with a counter and their old name.
 #[derive(Debug, Clone, Copy)]
 pub struct Deobf {

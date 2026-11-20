@@ -1,7 +1,7 @@
 //! Display names for classes and packages.
 //!
 //! App class `a.Outer$Inner` becomes `a.Outer.Inner` and is nested in its outer class
-//! when `a.Outer` is an app class (split at the last `$`, as jadx does). Invalid names get
+//! when `a.Outer` is an app class (split at the last `$`). Invalid names get
 //! valid aliases. Top-level names are unique even on case-insensitive file systems.
 //! Planning is deterministic: it follows the input load order.
 
@@ -195,15 +195,14 @@ struct Planner {
     mapped: HashSet<String>,
 }
 
-/// True for an Android resource class (`R`, `R$id`, ...), which `deobf` leaves alone as
-/// jadx does.
+/// True for an Android resource class (`R`, `R$id`, ...), which `deobf` leaves alone.
 pub fn is_r_class(raw: &str) -> bool {
     let short = raw.rsplit('.').next().unwrap_or(raw);
     short == "R" || short.starts_with("R$")
 }
 
 /// A first package segment that is a country-code top-level domain (`io`, `de`, `kr`):
-/// part of a reverse domain name, which `deobf` leaves alone as jadx does.
+/// part of a reverse domain name, which `deobf` leaves alone.
 fn is_tld_segment(pkg_prefix: &str, seg: &str) -> bool {
     pkg_prefix == seg && seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_lowercase())
 }
@@ -216,7 +215,7 @@ impl Planner {
     /// Valid package alias, unique per case-folded prefix (case-insensitive file systems).
     fn package(&mut self, pkg: &str) -> String {
         if pkg.is_empty() {
-            // Classes in the default package cannot be imported; move them (as jadx does).
+            // Classes in the default package cannot be imported; move them.
             return self.package(DEFAULT_PACKAGE);
         }
         if let Some(a) = self.packages.get(pkg) {
@@ -366,7 +365,7 @@ impl ClassNames {
         let disp = match self.outer.get(raw).map(|o| o.to_string()) {
             Some(outer_raw) => {
                 let outer_disp = self.resolve(&outer_raw, p);
-                let (_, short) = split_inner(raw).expect("inner class name");
+                let short = split_inner(raw).map_or_else(|| split(raw).1, |(_, s)| s);
                 let mapped = p.alias.get(raw).map(|a| {
                     let s = split_inner(a).map(|(_, s)| s.to_string());
                     s.unwrap_or_else(|| split(a).1.to_string())
@@ -470,7 +469,7 @@ impl ClassNames {
         if self.app.contains(base) {
             return Cow::Borrowed(raw);
         }
-        // Non-app class: nest at every `$` split, as jadx does. Its names are not renamed;
+        // Non-app class: nest at every `$` split. Its names are not renamed;
         // characters that are no part of a name are written as `_`.
         match split_inner(base) {
             Some((outer, inner)) => {

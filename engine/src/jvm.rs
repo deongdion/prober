@@ -1,6 +1,7 @@
 //! Java class files (`.class`, in jars and aars): declarations plus a bytecode listing per
 //! method, in the same style as the dex fallback output.
 
+use crate::codegen::notes::Note;
 use std::{collections::HashMap, fmt::Write};
 
 /// A problem in a class file.
@@ -554,7 +555,7 @@ fn modifiers(acc: u16, kind: u8) -> String {
         extra.push("varargs");
     }
     if !extra.is_empty() {
-        s = format!("/* {} */ {s}", extra.join(" "));
+        s = format!("{} {s}", Note::Flags(&extra.join(" ")));
     }
     if !s.is_empty() {
         s.push(' ');
@@ -779,10 +780,7 @@ fn write_code(cf: &ClassFile, code: &[u8], room: usize, out: &mut String) -> Res
     let max_locals = r.u2()?;
     let len = r.u4()? as usize;
     let bc = r.bytes(len)?;
-    let _ = writeln!(
-        out,
-        "        /* max stack: {max_stack}, max locals: {max_locals} */"
-    );
+    let _ = writeln!(out, "        {}", Note::MaxStack(&max_stack, &max_locals));
     // Line numbers and local variables from the code's own attributes.
     let ex_n = r.u2()?;
     let mut handlers = Vec::new();
@@ -822,18 +820,18 @@ fn write_code(cf: &ClassFile, code: &[u8], room: usize, out: &mut String) -> Res
     let mut b = R { d: bc, p: 0 };
     while b.p < bc.len() {
         if out.len() > room {
-            let _ = writeln!(out, "        /* code text beyond its limit */");
+            let _ = writeln!(out, "        {}", Note::CodeBeyondLimit);
             return Ok(());
         }
         let pc = b.p as u32;
         if let Some(line) = lines.get(&pc) {
-            let _ = writeln!(out, "        // line {line}");
+            let _ = writeln!(out, "        {}", Note::Line(line));
         }
         while li < locals.len() && locals[li].0 <= pc {
             let _ = writeln!(
                 out,
-                "        // {}",
-                crate::codegen::fallback::comment_text(&locals[li].1)
+                "        {}",
+                Note::LineText(&crate::codegen::fallback::comment_text(&locals[li].1))
             );
             li += 1;
         }
@@ -953,7 +951,7 @@ fn write_code(cf: &ClassFile, code: &[u8], room: usize, out: &mut String) -> Res
     }
     for (s, e, h, t) in handlers {
         if out.len() > room {
-            let _ = writeln!(out, "        /* code text beyond its limit */");
+            let _ = writeln!(out, "        {}", Note::CodeBeyondLimit);
             return Ok(());
         }
         let ty = if t == 0 {
@@ -1003,20 +1001,20 @@ pub fn render(
     {
         let _ = writeln!(
             out,
-            "{pad}/* source file: {} */",
-            crate::codegen::fallback::comment_text(&s)
+            "{pad}{}",
+            Note::SourceFile(&crate::codegen::fallback::comment_text(&s))
         );
     }
     if indent == 0 {
-        let _ = writeln!(out, "{pad}/* class file version {} */", cf.major);
+        let _ = writeln!(out, "{pad}{}", Note::ClassFileVersion(&cf.major));
     }
     if let Some(sig) = ClassFile::attr(&cf.attrs, "Signature")
         .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
     {
         let _ = writeln!(
             out,
-            "{pad}/* signature: {} */",
-            crate::codegen::fallback::comment_text(&sig)
+            "{pad}{}",
+            Note::Signature(&crate::codegen::fallback::comment_text(&sig))
         );
     }
     let kind = if flags & 0x2000 != 0 {
@@ -1076,8 +1074,8 @@ pub fn render(
                 // Not a constant a field may hold: shown, not used.
                 let _ = write!(
                     out,
-                    " /* ConstantValue: {} */",
-                    crate::codegen::fallback::comment_text(&text)
+                    " {}",
+                    Note::ConstantValue(&crate::codegen::fallback::comment_text(&text))
                 );
             }
         }
@@ -1093,8 +1091,8 @@ pub fn render(
         {
             let _ = writeln!(
                 out,
-                "{pad}    /* signature: {} */",
-                crate::codegen::fallback::comment_text(&sig)
+                "{pad}    {}",
+                Note::Signature(&crate::codegen::fallback::comment_text(&sig))
             );
         }
         let (params, ret) = split_method(&m.desc);
@@ -1160,7 +1158,7 @@ pub fn render(
                 let mut body = String::new();
                 let room = method_limit.min(limit.saturating_sub(out.len()));
                 if let Err(e) = write_code(cf, code, room, &mut body) {
-                    let _ = writeln!(body, "        /* decode failed: {e:?} */");
+                    let _ = writeln!(body, "        {}", Note::DecodeFailed(&e));
                 }
                 for line in body.lines() {
                     let _ = writeln!(out, "{pad}{line}");

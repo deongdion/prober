@@ -25,7 +25,7 @@ impl AttrValues {
     /// `vertical`, or `top|left` for flags; `None` if the value has no name.
     pub fn decode(&self, value: u32) -> Option<String> {
         // Several names for one value (`fill_parent`, `match_parent`): the last declared
-        // wins, as in jadx.
+        // wins.
         if !self.flags {
             return self
                 .values
@@ -34,7 +34,7 @@ impl AttrValues {
                 .find(|(v, _)| *v == value)
                 .map(|(_, n)| n.to_string());
         }
-        // As jadx: largest masks first; an exact match ends the search.
+        // Largest masks first; an exact match ends the search.
         let mut last: HashMap<u32, &(u32, Box<str>)> = HashMap::new();
         for e in &self.values {
             last.insert(e.0, e);
@@ -44,7 +44,7 @@ impl AttrValues {
         if let Some((_, n)) = sorted.iter().find(|e| e.0 == value) {
             return Some(n.to_string());
         }
-        // As jadx: take disjoint masks, largest first.
+        // Take disjoint masks, largest first.
         let mut rest = value;
         let mut parts = Vec::new();
         for (mask, name) in &sorted {
@@ -274,7 +274,11 @@ impl Names {
                 (v.data >> 12) & 0xf,
                 (v.data >> 4) & 0xf
             ),
-            t => format!("0x{:x} /* type 0x{t:02x} */", v.data),
+            t => format!(
+                "0x{:x} {}",
+                v.data,
+                crate::codegen::notes::Note::ResourceType(&t)
+            ),
         })
     }
 

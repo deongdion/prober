@@ -1,4 +1,4 @@
-//! Platform classpath (Android SDK classes) loaded from the bundled jadx `core.jcst` data.
+//! Platform classpath (Android SDK classes) loaded from the bundled `core.jcst` data.
 
 use std::collections::HashMap;
 
@@ -43,7 +43,7 @@ struct R<'a> {
     p: usize,
 }
 
-const HEADER: &[u8] = b"jadx-cst";
+const HEADER: &[u8] = b"clsp-cst";
 const VERSION: u8 = 5;
 
 fn bad(p: usize) -> Error {

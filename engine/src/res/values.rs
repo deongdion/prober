@@ -472,7 +472,7 @@ fn styled(t: &Table, idx: u32) -> String {
                 if o.len() > most_out {
                     return android_escape(&text);
                 }
-                let (end, i) = stack.pop().expect("non-empty");
+                let Some((end, i)) = stack.pop() else { break };
                 let _ = write!(o, "</{}>", list[i].2);
                 if end > b {
                     reopen.push((end, i));

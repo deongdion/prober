@@ -36,7 +36,7 @@ enum Cmd {
 
 #[derive(Parser)]
 struct RunArgs {
-    /// Result name (e.g. "jadx-full-decompile").
+    /// Result name (e.g. "full-decompile").
     #[arg(long)]
     name: String,
     /// Measured repetitions.
