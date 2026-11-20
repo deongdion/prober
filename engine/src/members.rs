@@ -140,8 +140,28 @@ pub struct MemberNames {
     pub renamed_methods: u64,
 }
 
-/// Return type and alias of a renamed method without parameters.
+/// Return type and output name of a method without parameters.
 type Nullary = (Box<str>, Box<str>);
+
+/// What the encoding of an annotation value tells of its type.
+pub enum ValueType {
+    /// Nothing (null, method handles, ...).
+    Unknown,
+    /// This type, as the planner names types (`int`, `java.lang.String`, `a.B[]`).
+    Exact(String),
+    /// Some array type (an empty array).
+    Array,
+}
+
+impl ValueType {
+    fn accepts(&self, ret: &str) -> bool {
+        match self {
+            ValueType::Unknown => false,
+            ValueType::Exact(t) => t == ret,
+            ValueType::Array => ret.ends_with("[]"),
+        }
+    }
+}
 
 fn key(class: &str, name: &str, sig: &str) -> String {
     let mut k = String::with_capacity(class.len() + name.len() + sig.len() + 2);
@@ -402,20 +422,25 @@ impl MemberNames {
             })
             .collect();
         names.declared.extend(declared);
-        for (k, alias) in &names.methods {
+        // Methods without parameters (annotation elements) declared with a name renamed
+        // somewhere, whether renamed themselves or not.
+        for k in &names.declared {
             let mut it = k.splitn(3, '\0');
             let (Some(c), Some(n), Some(sig)) = (it.next(), it.next(), it.next()) else {
                 continue;
             };
-            if let Some(ret) = sig.strip_prefix("()")
-                && names.declared.contains(k)
-            {
-                names
-                    .nullary
-                    .entry(format!("{c}\0{n}"))
-                    .or_default()
-                    .push((ret.into(), alias.clone()));
+            let Some(ret) = sig.strip_prefix("()") else {
+                continue;
+            };
+            if !names.renamed_method_names.contains(n) {
+                continue;
             }
+            let alias: Box<str> = names.methods.get(k).cloned().unwrap_or_else(|| n.into());
+            names
+                .nullary
+                .entry(format!("{c}\0{n}"))
+                .or_default()
+                .push((ret.into(), alias));
         }
         for v in names.nullary.values_mut() {
             v.sort();
@@ -692,31 +717,35 @@ impl MemberNames {
 
     /// Output name of element `name` of annotation class `class`: the name of its method
     /// `name()`, declared there or in a supertype. Of several such methods (they differ in
-    /// return type only), the one returning `ret` if given, else the first by return type.
+    /// return type only), the nearest one whose return type `ret` accepts, else the
+    /// nearest one, first by return type.
     pub fn annotation_element<'a>(
         &'a self,
         class: &str,
         name: &'a str,
-        ret: Option<&str>,
+        ret: &ValueType,
     ) -> &'a str {
         if !self.renamed_method_names.contains(name) {
             return name;
         }
         let mut queue = std::collections::VecDeque::from([class.to_string()]);
         let mut seen = HashSet::new();
+        let mut nearest: Option<&str> = None;
         while let Some(c) = queue.pop_front() {
             if !seen.insert(c.clone()) {
                 continue;
             }
             if let Some(v) = self.nullary.get(&format!("{c}\0{name}")) {
-                let hit = ret.and_then(|r| v.iter().find(|(t, _)| &**t == r));
-                return hit.or(v.first()).map(|(_, a)| &**a).unwrap_or(name);
+                if let Some((_, a)) = v.iter().find(|(t, _)| ret.accepts(t)) {
+                    return a;
+                }
+                nearest = nearest.or(v.first().map(|(_, a)| &**a));
             }
             if let Some(ps) = self.parents.get(c.as_str()) {
                 queue.extend(ps.iter().map(|p| p.to_string()));
             }
         }
-        name
+        nearest.unwrap_or(name)
     }
 
     /// Like [`method`](Self::method); `sig` is computed only for names renamed somewhere.

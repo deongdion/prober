@@ -1311,6 +1311,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invokedynamic_names_a_method_descriptor() {
+        // Pool: 1 "accept", 2 "(La/B;)Lc/D;", 3 NameAndType, 4 InvokeDynamic, 5 "T",
+        // 6 Class T, 7 "java/lang/Object", 8 Class Object.
+        let mut d = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 9];
+        let utf8 = |d: &mut Vec<u8>, s: &str| {
+            d.push(1);
+            d.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            d.extend_from_slice(s.as_bytes());
+        };
+        utf8(&mut d, "accept");
+        utf8(&mut d, "(La/B;)Lc/D;");
+        d.extend_from_slice(&[12, 0, 1, 0, 2]);
+        d.extend_from_slice(&[18, 0, 0, 0, 3]);
+        utf8(&mut d, "T");
+        d.extend_from_slice(&[7, 0, 5]);
+        utf8(&mut d, "java/lang/Object");
+        d.extend_from_slice(&[7, 0, 7]);
+        d.extend_from_slice(&[0, 0x21, 0, 6, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let cf = ClassFile::parse(&d).unwrap();
+        assert_eq!(cf.const_text(4), "dynamic#0:accept:(a.B):c.D");
+    }
+
+    #[test]
     fn descriptors() {
         assert_eq!(desc_type("[[Ljava/lang/String;"), "java.lang.String[][]");
         assert_eq!(method_desc("(IJ[BLa/B;)V"), "(int, long, byte[], a.B):void");
