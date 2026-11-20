@@ -639,8 +639,7 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     for (lit, v, at) in lit_pairs {
         let r = cl.find(v) as usize;
         // A constant joined in that is no `0` or `1` is no boolean (nor `null`). The high
-        // half of a wide one (H) points to nothing: a class that may be H is read as one
-        // and so is H alone, and an unread phi is not built, so this only keeps H out.
+        // half of a wide one (H) points to nothing: it is no value of its own.
         if lit_kind[lit as usize] & (Z | H) == 0 {
             hints.push((v, lit_kind[lit as usize]));
         }
@@ -876,6 +875,17 @@ mod tests {
         let k = kinds(&moved, 3, ALL, &Nothing(ALL, b'I'));
         let v = (0..k.of.len())
             .find(|&v| !k.literal[v] && k.of[v] == I | Z | F)
+            .expect("phi");
+        assert_eq!((k.kind[v], k.guessed[v]), (I, true));
+        // const/4 v2, 0; const-wide/16 v0, 1; if-eqz v2, L; const/4 v1, 0;
+        // L: invoke-custom {v1}, c: the call site reads the phi of a high half and 0 as
+        // anything, and the high half points to no kind.
+        let high = [
+            0x0212, 0x0016, 0x0001, 0x0238, 0x0003, 0x0112, 0x10fc, 0x0000, 0x0001, 0x000e,
+        ];
+        let k = kinds(&high, 3, ALL, &Nothing(ALL, b'I'));
+        let v = (0..k.of.len())
+            .find(|&v| !k.literal[v] && k.of[v] == ALL)
             .expect("phi");
         assert_eq!((k.kind[v], k.guessed[v]), (I, true));
         assert_eq!(super::first(Z | L), Z);
