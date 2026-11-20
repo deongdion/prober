@@ -92,3 +92,17 @@
     :h
     return-void
 .end method
+
+# A `new` and its constructor call in one range: one statement, in a `try`.
+.method public static make()Ljava/lang/Object;
+    .registers 1
+    :a
+    new-instance v0, Ljava/lang/Object;
+    invoke-direct {v0}, Ljava/lang/Object;-><init>()V
+    :b
+    return-object v0
+    .catchall {:a .. :b} :h
+    :h
+    const/4 v0, 0
+    return-object v0
+.end method

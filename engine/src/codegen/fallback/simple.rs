@@ -107,6 +107,8 @@ struct Render<'a> {
     catches: &'a dyn Fn(u32) -> Option<Vec<(String, u32)>>,
     /// Per handler offset, the variable its caught exception goes to.
     caught: &'a HashMap<u32, String>,
+    /// Offsets of `new`s folded into their constructor call.
+    folded: &'a std::collections::HashSet<u32>,
     /// The name of a `catch`'s exception.
     exn: &'a str,
     out: String,
@@ -302,11 +304,11 @@ impl Render<'_> {
         let last = insns.last().map(|i| i.offset);
         let to_handler = blk.succs.iter().any(|e| e.kind == EdgeKind::Exception);
         for i in insns {
-            // A throw to a handler is written by a `catch` around its statement. None:
-            // only a `new` folded into its constructor call, which a `catch` with the same
-            // handlers takes (folding stops at the range's ends).
+            // A throw to a handler is written by a `catch` around its statement, except
+            // a `new` folded into its constructor call: a `catch` with the same handlers
+            // takes that (folding stops at the range's ends).
             let throws = Some(i.offset) == last && to_handler;
-            let unwritten = throws && i.opcode != 0x22;
+            let unwritten = throws && !self.folded.contains(&i.offset);
             let jump = if Some(i.offset) == last {
                 self.jumps.get(&i.offset)
             } else {
@@ -544,6 +546,8 @@ pub fn write_body(
     let mut copy_after_branch = false;
     // Per handler offset, the variable taking its caught exception.
     let mut caught: HashMap<u32, String> = HashMap::new();
+    // Offsets of `new`s folded into their constructor call.
+    let mut folded: std::collections::HashSet<u32> = Default::default();
     let mut head = String::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
@@ -1019,6 +1023,7 @@ pub fn write_body(
                                 && let Some(at) = l.text.find(&gone)
                             {
                                 l.text.replace_range(at..at + gone.len(), "");
+                                folded.insert(l.offset);
                                 let (s0, s1) = l.stmt;
                                 if at >= s0 && at + gone.len() <= s1 {
                                     l.stmt = (s0, s1 - gone.len());
@@ -1194,6 +1199,7 @@ pub fn write_body(
                     )
                 },
                 caught: &caught,
+                folded: &folded,
                 exn: &exn,
                 out: String::new(),
                 limit: room.saturating_sub(head.len()),
