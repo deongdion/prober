@@ -89,7 +89,7 @@ pub fn verify(plan: &Plan, cfg: &Cfg) -> Result<(), String> {
     match first_block(&plan.nodes) {
         Some(0) => {}
         Some(b) => return Err(format!("starts with block {b}, not the entry")),
-        None => return Err("no block".to_string()),
+        None => return Err("no first block (empty, or nested too deep)".to_string()),
     }
     let mut seen = vec![0u32; cfg.blocks.len()];
     let mut scopes: Vec<(bool, u32)> = Vec::new();
@@ -781,6 +781,13 @@ mod tests {
         assert_eq!(
             verify(&p, &cfg),
             Err(format!("starts with block {ret}, not the entry"))
+        );
+        // Nothing at all.
+        let mut p = plan(&cfg, &dom, &code).expect("plan");
+        p.nodes.clear();
+        assert_eq!(
+            verify(&p, &cfg),
+            Err("no first block (empty, or nested too deep)".to_string())
         );
     }
 

@@ -503,6 +503,10 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "continue C0003;",
                   "L0024: {",
                   "!L001c:",
+                  # `L: { if (c) break L; X }` as `if (!c) { X }`, nested by test.
+                  "!L000e: {",
+                  "=" + " " * 8 + "if (r0 != false) {",
+                  "=" + " " * 16 + "return r0_2;",
                   "r2_1 = r2_1 - 1;",
                   "r3_1 = c / 3.0f;",
                   "r6_3 = cmpl(r4_4, 0.0d);",

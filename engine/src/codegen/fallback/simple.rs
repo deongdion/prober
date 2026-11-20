@@ -30,6 +30,49 @@ struct Line {
     stmt: (usize, usize),
 }
 
+/// `code` (a labeled block's, lines indented `ind`) with each line `{test} {brk}` right
+/// in it (a test in `guards`) made `{opposite} {` around the lines after it; `None`
+/// unless every `brk` is such a line (and one is).
+fn unguard(code: &str, guards: &[(String, String)], brk: &str, ind: &str) -> Option<String> {
+    let tail = format!(" {brk}");
+    let mut out = String::with_capacity(code.len() + code.len() / 4);
+    let mut level = 0usize;
+    for line in code.split_inclusive('\n') {
+        let core = line.strip_suffix('\n').unwrap_or(line);
+        let opposite = core
+            .strip_prefix(ind)
+            .and_then(|r| r.strip_suffix(&tail))
+            .and_then(|t| guards.iter().find(|(g, _)| g == t))
+            .map(|(_, o)| o);
+        match opposite {
+            Some(o) => {
+                out.push_str(ind);
+                out.push_str(&"    ".repeat(level));
+                out.push_str(o);
+                out.push_str(" {\n");
+                level += 1;
+            }
+            None if core.is_empty() => out.push_str(line),
+            None => {
+                out.push_str(&"    ".repeat(level));
+                out.push_str(line);
+            }
+        }
+    }
+    if level == 0 || code.matches(brk).count() != level {
+        return None;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for k in (0..level).rev() {
+        out.push_str(ind);
+        out.push_str(&"    ".repeat(k));
+        out.push_str("}\n");
+    }
+    Some(out)
+}
+
 /// `text` without the ranges `drop` (in order, not overlapping) that lie before `end`,
 /// up to `end`.
 fn cut(text: &str, drop: &[(usize, usize)], end: usize) -> Option<String> {
@@ -123,6 +166,10 @@ struct Render<'a> {
     /// exit), so the next `try` with the same catches can take them in.
     last_try: Option<(usize, usize, usize, String)>,
     plain: bool,
+    /// Per labeled block, the tests written `if (test) break L;` to it, each with its
+    /// opposite: when every `break` to it is one of them right in it, each becomes
+    /// `if (opposite) {` around the rest instead, and the block goes.
+    guards: HashMap<u32, Vec<(String, String)>>,
 }
 
 impl Render<'_> {
@@ -169,10 +216,22 @@ impl Render<'_> {
                     let brk = format!("break {l};");
                     // The whole line, from the end of the one before (the opener at least).
                     let last = format!("\n{}{brk}\n", " ".repeat(8 + 4 * (depth + 1)));
-                    let falls =
+                    let mut falls =
                         self.out.len() + 1 >= body + last.len() && self.out.ends_with(&last);
                     if falls {
                         self.out.truncate(self.out.len() - last.len() + 1);
+                    }
+                    let ind = " ".repeat(8 + 4 * (depth + 1));
+                    if let Some(code) = self.out.get(body..)
+                        && let Some(nested) = self
+                            .guards
+                            .remove(b)
+                            .and_then(|g| unguard(code, &g, &brk, &ind))
+                    {
+                        self.out.truncate(body);
+                        self.out.push_str(&nested);
+                        // The code after each test runs on to the end, as its `break`.
+                        falls = true;
                     }
                     match self.out.get(body..) {
                         // No `break` left to it: the code without the block.
@@ -399,13 +458,19 @@ impl Render<'_> {
                     Exit::Inline(n) => size_of(n, SIZE_CAP),
                     _ => 0,
                 };
-                if size(fall) < size(taken) {
-                    self.exit(fall, depth, Some(opposite))?;
-                    self.exit(taken, depth, None)?;
+                let (first, test, other, second) = if size(fall) < size(taken) {
+                    (fall, opposite, cond, taken)
                 } else {
-                    self.exit(taken, depth, Some(cond))?;
-                    self.exit(fall, depth, None)?;
+                    (taken, cond, opposite, fall)
+                };
+                self.exit(first, depth, Some(test))?;
+                if let Exit::Break(c) = first {
+                    self.guards
+                        .entry(*c)
+                        .or_default()
+                        .push((test.clone(), other.clone()));
                 }
+                self.exit(second, depth, None)?;
             }
             Some(Jump {
                 kind: JumpKind::Switch(head, cases),
@@ -1227,6 +1292,7 @@ pub fn write_body(
                 open: Vec::new(),
                 last_try: None,
                 plain: false,
+                guards: HashMap::new(),
             };
             r.nodes(nodes, 0).map(|()| r.out)
         }
@@ -1326,4 +1392,41 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
         (ctx.raw_ty(m.class).to_string(), ctx.ty(m.class).to_string()),
         params,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unguard;
+
+    fn guards() -> Vec<(String, String)> {
+        vec![
+            ("if (a == 0)".to_string(), "if (a != 0)".to_string()),
+            ("if (b == 0)".to_string(), "if (b != 0)".to_string()),
+        ]
+    }
+
+    #[test]
+    fn tests_breaking_out_become_ifs_around_the_rest() {
+        let ind = "    ";
+        let code = "    x();\n    if (a == 0) break L0004;\n    y();\n\n    if (b == 0) break L0004;\n    return;\n";
+        let want = "    x();\n    if (a != 0) {\n        y();\n\n        if (b != 0) {\n            return;\n        }\n    }\n";
+        assert_eq!(
+            unguard(code, &guards(), "break L0004;", ind).as_deref(),
+            Some(want)
+        );
+    }
+
+    #[test]
+    fn any_other_break_keeps_the_block() {
+        let ind = "    ";
+        let brk = "break L0004;";
+        // Deeper in: not right in the block.
+        let deeper = "    if (a == 0) break L0004;\n    while (true) {\n        if (b == 0) break L0004;\n    }\n";
+        assert_eq!(unguard(deeper, &guards(), brk, ind), None);
+        // A test not recorded as one.
+        let other = "    if (c == 0) break L0004;\n    y();\n";
+        assert_eq!(unguard(other, &guards(), brk, ind), None);
+        // No test at all.
+        assert_eq!(unguard("    y();\n", &guards(), brk, ind), None);
+    }
 }
