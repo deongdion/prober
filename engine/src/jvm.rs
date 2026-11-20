@@ -1159,9 +1159,11 @@ pub type Rendered = (Vec<RenderedFile>, Vec<(String, ClassErrorKind)>);
 
 /// A top-level class rendered with the classes nested in it.
 pub struct RenderedFile {
-    /// Dotted name of the top-level class.
+    /// Dotted name of the top-level class, as in the input (not as written in code): it
+    /// matches dex classes, `--class` and the index.
     pub name: String,
-    /// Dotted binary names (`a.B$C`) of the classes nested in it, at any depth.
+    /// Dotted binary names (`a.B$C`) of the classes nested in it, at any depth, as in the
+    /// input.
     pub nested: Vec<String>,
     pub text: String,
 }
@@ -1253,12 +1255,12 @@ pub(crate) fn render_all(
             let mut stack = vec![cf.name.as_str()];
             while let Some(n) = stack.pop() {
                 for c in children.get(n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    nested.push(java_name(&c.name));
+                    nested.push(c.name.replace('/', "."));
                     stack.push(&c.name);
                 }
             }
             Ok(RenderedFile {
-                name: java_name(&cf.name),
+                name: cf.name.replace('/', "."),
                 nested,
                 text: out,
             })
