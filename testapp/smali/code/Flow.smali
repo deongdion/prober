@@ -106,3 +106,17 @@
     const/4 v0, 0
     return-object v0
 .end method
+
+# A release throwing back into its handler, which is entered from two places: blocks,
+# with that throw noted rather than caught.
+.method public static release(Ljava/lang/Object;Z)V
+    .registers 2
+    if-eqz p1, :x
+    :h
+    const/4 p1, 0
+    :x
+    monitor-exit p0
+    :end
+    return-void
+    .catchall {:x .. :end} :h
+.end method

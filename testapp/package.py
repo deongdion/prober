@@ -531,6 +531,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "!break L0002;",
                   "5*} catch (java.lang.Throwable e) {",
                   "5*try {",
+                  "// a throw here goes to the handler at 0x2 (no catch written)",
                   # The handler of the catch-all no `catch` takes is not written.
                   "!return 4;",
                   "return 3;",

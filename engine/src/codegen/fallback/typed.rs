@@ -56,7 +56,7 @@ pub struct Typed {
     pub copies: u32,
     pub objects: u32,
     /// The body as labeled blocks and loops; `None` where the graph has no such form.
-    pub flow: Option<Vec<super::flow::Node>>,
+    pub flow: Option<super::flow::Plan>,
 }
 
 /// What a statement writing a literal becomes.

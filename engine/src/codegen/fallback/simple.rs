@@ -14,7 +14,7 @@ use crate::dex::{
     insn::{Insn, Item, Payload},
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::flow::{Exit, Node};
 use crate::ir::cfg::{Cfg, EdgeKind};
@@ -108,7 +108,9 @@ struct Render<'a> {
     /// Per handler offset, the variable its caught exception goes to.
     caught: &'a HashMap<u32, String>,
     /// Offsets of `new`s folded into their constructor call.
-    folded: &'a std::collections::HashSet<u32>,
+    folded: &'a HashSet<u32>,
+    /// Exception edges (block, handler) no `catch` takes.
+    uncaught: &'a HashSet<(u32, u32)>,
     /// The name of a `catch`'s exception.
     exn: &'a str,
     out: String,
@@ -302,7 +304,17 @@ impl Render<'_> {
             .insns
             .get(blk.insns.start as usize..blk.insns.end as usize)?;
         let last = insns.last().map(|i| i.offset);
-        let to_handler = blk.succs.iter().any(|e| e.kind == EdgeKind::Exception);
+        let gone = self.uncaught;
+        let thrown = |taken: bool| {
+            blk.succs
+                .iter()
+                .filter(move |e| {
+                    e.kind == EdgeKind::Exception && gone.contains(&(b, e.to)) != taken
+                })
+                .map(|e| e.to)
+        };
+        let to_handler = thrown(true).next().is_some();
+        let uncaught: Vec<u32> = thrown(false).collect();
         for i in insns {
             // A throw to a handler is written by a `catch` around its statement, except
             // a `new` folded into its constructor call: a `catch` with the same handlers
@@ -323,6 +335,12 @@ impl Render<'_> {
             let (s, e) = line.stmt;
             let head = cut(&line.text, &line.drop, s)?;
             self.put(depth, &head);
+            if Some(i.offset) == last {
+                for &h in &uncaught {
+                    let at = self.first(h)?;
+                    self.stmt(depth, &Note::Uncaught(&at).to_string());
+                }
+            }
             if jump.is_some() {
                 if throws {
                     return None;
@@ -547,7 +565,7 @@ pub fn write_body(
     // Per handler offset, the variable taking its caught exception.
     let mut caught: HashMap<u32, String> = HashMap::new();
     // Offsets of `new`s folded into their constructor call.
-    let mut folded: std::collections::HashSet<u32> = Default::default();
+    let mut folded: HashSet<u32> = Default::default();
     let mut head = String::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
@@ -1165,8 +1183,9 @@ pub fn write_body(
     let flow = typed
         .as_ref()
         .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
+    let flow = flow.map(|(cfg, plan)| (cfg, &plan.nodes, plan));
     let written = match (flow, &failed) {
-        (Some((cfg, nodes)), None) if !copy_after_branch => {
+        (Some((cfg, nodes, plan)), None) if !copy_after_branch => {
             let mut r = Render {
                 cfg,
                 block_at: cfg
@@ -1184,7 +1203,7 @@ pub fn write_body(
                         .tries
                         .iter()
                         .find(|t| t.start <= o && o < t.start + t.count as u32)?;
-                    let mut seen = std::collections::HashSet::new();
+                    let mut seen = HashSet::new();
                     Some(
                         tr.handlers
                             .iter()
@@ -1200,6 +1219,7 @@ pub fn write_body(
                 },
                 caught: &caught,
                 folded: &folded,
+                uncaught: &plan.uncaught,
                 exn: &exn,
                 out: String::new(),
                 limit: room.saturating_sub(head.len()),

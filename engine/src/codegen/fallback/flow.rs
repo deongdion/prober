@@ -16,7 +16,10 @@
 //! An exception edge is taken by a `catch` around the throwing statement, which leaves
 //! like any branch: a handler is a join (or a loop head, for an edge back), never
 //! inline. A retreating edge to a block that does not dominate its source (an
-//! irreducible graph) has no form here: [`plan`] gives `None`.
+//! irreducible graph) has no form here. One kind is left out instead: a `monitor-exit`
+//! throwing back to a handler that does not dominate it (a `synchronized` block's
+//! handler, covering its own release, entered from two places). Its graph is planned
+//! without those edges, which [`Plan::uncaught`] lists; any other gives `None`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -51,9 +54,84 @@ pub enum Node {
 /// Nesting (blocks, loops, inline code) past this many levels is not planned (`None`).
 const MAX_DEPTH: usize = 400;
 
-/// The method's code as nodes; `None` for an irreducible graph or one nested too deep.
-/// `code` gives the switches' cases: one edge of the graph may be several of them.
-pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Vec<Node>> {
+/// A method's code as nodes.
+#[derive(Debug)]
+pub struct Plan {
+    pub nodes: Vec<Node>,
+    /// Exception edges (block, handler) left out: no `catch` takes them.
+    pub uncaught: HashSet<(u32, u32)>,
+}
+
+/// The method's code as nodes; `None` for an irreducible graph (but for the edges
+/// [`Plan::uncaught`] leaves out) or one nested too deep. `code` gives the switches'
+/// cases: one edge of the graph may be several of them.
+pub fn plan(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Plan> {
+    if let Some(nodes) = plan_on(cfg, dom, code) {
+        return Some(Plan {
+            nodes,
+            uncaught: HashSet::new(),
+        });
+    }
+    let uncaught = released_back(cfg, dom)?;
+    let reduced = without(cfg, &uncaught);
+    let dom = Dom::new(&reduced);
+    let nodes = plan_on(&reduced, &dom, code)?;
+    Some(Plan { nodes, uncaught })
+}
+
+/// The exception edges from a `monitor-exit` to a handler before it that does not
+/// dominate it; `None` if there are none.
+fn released_back(cfg: &Cfg, dom: &Dom) -> Option<HashSet<(u32, u32)>> {
+    let n = cfg.blocks.len();
+    if dom.rpo.len() != n {
+        return None;
+    }
+    let mut order = vec![0u32; n];
+    for (k, &b) in dom.rpo.iter().enumerate() {
+        *order.get_mut(b as usize)? = k as u32;
+    }
+    let mut out = HashSet::new();
+    for (b, blk) in cfg.blocks.iter().enumerate() {
+        let b = b as u32;
+        let releases = blk
+            .insns
+            .end
+            .checked_sub(1)
+            .filter(|_| !blk.insns.is_empty())
+            .and_then(|l| cfg.insns.get(l as usize))
+            .is_some_and(|i| i.opcode == 0x1e);
+        if !releases {
+            continue;
+        }
+        for e in blk.succs.iter().filter(|e| e.kind == EdgeKind::Exception) {
+            if !dom.dominates(e.to, b) && order.get(e.to as usize)? <= order.get(b as usize)? {
+                out.insert((b, e.to));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `cfg` without the edges `gone`.
+fn without(cfg: &Cfg, gone: &HashSet<(u32, u32)>) -> Cfg {
+    let mut blocks = cfg.blocks.clone();
+    for (b, blk) in blocks.iter_mut().enumerate() {
+        let b = b as u32;
+        blk.succs
+            .retain(|e| e.kind != EdgeKind::Exception || !gone.contains(&(b, e.to)));
+        blk.preds
+            .retain(|&(p, k)| k != EdgeKind::Exception || !gone.contains(&(p, b)));
+    }
+    Cfg {
+        insns: cfg.insns.clone(),
+        blocks,
+        registers: cfg.registers,
+        ins: cfg.ins,
+        unreachable: cfg.unreachable,
+    }
+}
+
+fn plan_on(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Vec<Node>> {
     let n = cfg.blocks.len();
     if dom.idom.len() != n || dom.children.len() != n || dom.rpo.len() != n {
         return None;
@@ -363,7 +441,7 @@ mod tests {
         };
         let cfg = Cfg::build(&code).expect("cfg");
         let dom = Dom::new(&cfg);
-        let p = plan(&cfg, &dom, &code)?;
+        let p = plan(&cfg, &dom, &code)?.nodes;
         let name = |b: u32| {
             let blk = &cfg.blocks[b as usize];
             if blk.insns.is_empty() {
@@ -491,6 +569,42 @@ mod tests {
         let units = [0x00db, 0x0100, 0x000f];
         let s = shape(&units, 1, 1, tries);
         assert_eq!(s.as_deref(), Some("E (L2{W0{0 b2 c0;}}2;);"));
+    }
+
+    #[test]
+    fn a_release_throwing_back_into_its_handler_is_left_out() {
+        // 0: if-eqz v1, +3; 2: const/4 v1, 0; 3: monitor-exit v0 (catch-all to 2);
+        // 4: return-void. 2 and 3 form a cycle entered at both: without the throw back
+        // to 2, a join.
+        let tries = |addr| {
+            vec![TryBlock {
+                start: 3,
+                count: 1,
+                handlers: vec![CatchHandler { type_: None, addr }],
+            }]
+        };
+        let units = [0x0138, 0x0003, 0x0112, 0x001e, 0x000e];
+        let bytes: Vec<u8> = units.iter().flat_map(|u: &u16| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 2,
+            ins: 2,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: tries(2),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let p = plan(&cfg, &dom, &code).expect("plan");
+        assert_eq!(p.uncaught.len(), 1);
+        let s = shape(&units, 2, 2, tries(2));
+        assert_eq!(s.as_deref(), Some("E (L3{0 (2 b3;) b3;}3 (4;););"));
+        // Any other instruction throwing back so stays irreducible: monitor-enter.
+        let units = [0x0138, 0x0003, 0x0112, 0x001d, 0x000e];
+        assert_eq!(shape(&units, 2, 2, tries(2)), None);
     }
 
     #[test]

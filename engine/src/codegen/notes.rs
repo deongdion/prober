@@ -56,6 +56,8 @@ pub(crate) enum Note<'a> {
     EndLocal(&'a dyn Display),
     RestartLocal(&'a dyn Display),
     Catch(&'a str),
+    /// A throw to the handler at a code offset that no `catch` is written for.
+    Uncaught(&'a dyn fmt::LowerHex),
     CatchRange {
         ty: &'a str,
         start: &'a dyn fmt::LowerHex,
@@ -140,6 +142,11 @@ impl Display for Note<'_> {
                 "// catch {ty} {{{:04x}..{:04x}}} -> {handler}",
                 Hex(*start),
                 Hex(*end)
+            ),
+            Note::Uncaught(at) => write!(
+                f,
+                "// a throw here goes to the handler at {:#x} (no catch written)",
+                at
             ),
             Note::TryStart => f.write_str("// try { ("),
             Note::TryEnd => f.write_str("// } end try"),
