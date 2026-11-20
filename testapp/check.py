@@ -294,13 +294,19 @@ def check_case(case, failures):
             if not f.is_file():
                 failures.append(f"{name}: missing output file {rel}")
                 continue
-            all_lines = [l.strip() for l in f.read_text(encoding="utf-8", errors="replace").split(chr(10))]
+            raw_lines = f.read_text(encoding="utf-8", errors="replace").split(chr(10))
+            all_lines = [l.strip() for l in raw_lines]
             text = set(all_lines)
+            indented = {l.rstrip() for l in raw_lines}
             # An XML attribute line may end its element: `a="b">` or `a="b"/>`.
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
             # Each expected line: "line" must appear, "!line" must not, "N*line" exactly N
-            # times (lines compared stripped).
+            # times (lines compared stripped); "=line" must appear with its indentation.
             for want_line in lines:
+                if want_line.startswith("="):
+                    if want_line[1:] not in indented:
+                        failures.append(f"{name}: {rel}: missing indented line: {want_line[1:]!r}")
+                    continue
                 counted = re.match(r"^(\d+)\*(.*)$", want_line)
                 if counted:
                     n, l = int(counted.group(1)), counted.group(2)

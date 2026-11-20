@@ -30,6 +30,14 @@ struct Line {
     stmt: (usize, usize),
 }
 
+/// Whether `text` has a line other than a comment.
+fn has_code(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        !l.is_empty() && !l.starts_with("//")
+    })
+}
+
 /// `text` without the ranges `drop` (in order, not overlapping) that lie before `end`,
 /// up to `end`.
 fn cut(text: &str, drop: &[(usize, usize)], end: usize) -> Option<String> {
@@ -268,7 +276,8 @@ impl Render<'_> {
             {
                 let since = self.out.split_off(end);
                 self.out.truncate(start);
-                self.put(depth + 1, &since);
+                // Already at `depth`: one level more.
+                self.put(1, &since);
             }
             _ => self.stmt(depth, "try {"),
         }
@@ -301,6 +310,10 @@ impl Render<'_> {
             };
             let (s, e) = line.stmt;
             let head = cut(&line.text, &line.drop, s)?;
+            // Copies (which may read a constant that throws) stay out of any `try`.
+            if has_code(&head) {
+                self.plain = false;
+            }
             self.put(depth, &head);
             if jump.is_some() {
                 continue;
@@ -321,7 +334,11 @@ impl Render<'_> {
                 }
                 self.put(depth, stmt);
             }
-            self.put(depth, line.text.get(e..)?);
+            let tail = line.text.get(e..)?;
+            if has_code(tail) {
+                self.plain = false;
+            }
+            self.put(depth, tail);
         }
         // The successor reached by not jumping: the first normal one (the graph adds it
         // before any target).
@@ -1159,6 +1176,7 @@ pub fn write_body(
                         .tries
                         .iter()
                         .find(|t| t.start <= o && o < t.start + t.count as u32)?;
+                    let mut seen = std::collections::HashSet::new();
                     Some(
                         tr.handlers
                             .iter()
@@ -1166,6 +1184,9 @@ pub fn write_body(
                                 let ty = h.type_.map_or("java.lang.Throwable", |i| ctx.ty(i));
                                 (ty.to_string(), h.addr)
                             })
+                            // A type caught again (a catch-all is `Throwable`) is caught
+                            // by the first: no `catch`.
+                            .filter(|(ty, _)| seen.insert(ty.clone()))
                             .collect(),
                     )
                 },

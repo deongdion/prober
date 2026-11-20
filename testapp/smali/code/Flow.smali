@@ -59,3 +59,36 @@
     const/4 v0, 0
     return v0
 .end method
+
+# A catch of Throwable and a catch-all after it: the second is never taken, one `catch`.
+.method public static twice(Ljava/lang/Object;)I
+    .registers 2
+    :a
+    invoke-virtual {p0}, Ljava/lang/Object;->hashCode()I
+    move-result v0
+    :b
+    return v0
+    .catch Ljava/lang/Throwable; {:a .. :b} :h
+    .catchall {:a .. :b} :g
+    :h
+    const/4 v0, 3
+    return v0
+    :g
+    const/4 v0, 4
+    return v0
+.end method
+
+# A line between two statements of one range: one `try`, the line in it.
+.method public static lines(Ljava/lang/Object;)V
+    .registers 1
+    :a
+    .line 7
+    invoke-virtual {p0}, Ljava/lang/Object;->hashCode()I
+    .line 8
+    invoke-virtual {p0}, Ljava/lang/Object;->toString()Ljava/lang/String;
+    :b
+    return-void
+    .catchall {:a .. :b} :h
+    :h
+    return-void
+.end method

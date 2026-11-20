@@ -485,6 +485,8 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r2_6 = e;",
                   "} catch (java.lang.Throwable e) {",
                   "1*} catch (java.lang.NumberFormatException e) {",
+                  # Code a merged `try` takes in: one level in, as the statement.
+                  "=" + " " * 40 + "r2_3 = (java.lang.String) r2_2;",
                   "!// try {",
                   "!// } end try",
                   "switch (v) {",
@@ -527,7 +529,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "!if (v1 == 0) break L0002;",
                   "!L0002: {",
                   "!break L0002;",
-                  "2*} catch (java.lang.Throwable e) {",
+                  "4*} catch (java.lang.Throwable e) {",
+                  # A merged `try` takes the line between its statements in, as them.
+                  "=" + " " * 16 + "// line 8",
               ]}})
 cases.append({"name": "--no-debug-info", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["--no-debug-info"],
