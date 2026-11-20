@@ -581,6 +581,34 @@ impl Ctx<'_> {
 ///
 /// `nested` classes get no package line; `inner` holds already written inner classes,
 /// placed after the fields.
+/// Comment for a body not written in full: left out at its limit, or not decoded.
+fn body_failure(out: &mut String, e: &crate::dex::reader::ReadError, stats: &mut Stats) {
+    let _ = match e.kind {
+        crate::DexErrorKind::BodyTooLarge => writeln!(
+            out,
+            "        /* rest of the body left out: its text goes beyond --max-method-text */"
+        ),
+        crate::DexErrorKind::SwitchTargetsTooMany => writeln!(
+            out,
+            "        /* body left out: its switches name far more targets than it has code */"
+        ),
+        kind => writeln!(
+            out,
+            "        /* decode failed: {kind:?} at file offset {:#x} */",
+            e.offset
+        ),
+    };
+    stats.method_decode_errors += 1;
+}
+
+/// Length of nested class text `cls` once copied into its outer class, indented.
+pub(crate) fn nested_len(cls: &str) -> usize {
+    1 + cls
+        .lines()
+        .map(|l| if l.is_empty() { 1 } else { l.len() + 5 })
+        .sum::<usize>()
+}
+
 pub fn write_class(
     ctx: &Ctx,
     def: &ClassDef,
@@ -827,6 +855,7 @@ pub fn write_class(
         }
     }
 
+    // As counted by `nested_len`.
     for cls in inner {
         out.push('\n');
         for line in cls.lines() {
@@ -1181,12 +1210,7 @@ fn write_method(
             return Err(crate::Error::OutputLimit);
         }
         if let Some(e) = failed {
-            let _ = writeln!(
-                out,
-                "        /* decode failed: {:?} at file offset {:#x} */",
-                e.kind, e.offset
-            );
-            stats.method_decode_errors += 1;
+            body_failure(out, &e, stats);
         }
         stats.insns += count;
         out.push_str("    }\n");
@@ -1253,12 +1277,7 @@ fn write_method(
         return Err(crate::Error::OutputLimit);
     }
     if let Some(e) = failed {
-        let _ = writeln!(
-            out,
-            "        /* decode failed: {:?} at file offset {:#x} */",
-            e.kind, e.offset
-        );
-        stats.method_decode_errors += 1;
+        body_failure(out, &e, stats);
     }
     stats.insns += count;
     out.push_str("    }\n");

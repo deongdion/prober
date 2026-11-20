@@ -337,14 +337,24 @@ impl Resources {
                     Some(apk) => self.input.join(apk),
                     None => self.input.clone(),
                 };
+                let compressed = e.compressed_size();
                 let buf = crate::input::read_entry(&mut e, &input, &[], &self.budget)
                     .map_err(std::io::Error::other)?;
                 if axml::is_binary_xml(&buf) {
-                    // Decoded text can be much larger than the entry: it is taken from what
-                    // the input may expand to as it is written.
+                    // Decoded text can be much larger than the entry. Each document may
+                    // write 4 KiB plus 64 times its compressed size or 8 times its size,
+                    // whichever is less (real ones: at most 9.5 and 1.9 times), whatever
+                    // the others write: which documents are written does not depend on
+                    // their order. The input's budget bounds them all besides.
+                    let own = (4u64 << 10).saturating_add(
+                        compressed
+                            .saturating_mul(64)
+                            .min((buf.len() as u64).saturating_mul(8)),
+                    );
                     let (mut refused, mut taken) = (false, 0u64);
                     let text = axml::decode_within(&buf, &self.names, &mut |n| {
-                        refused = !self.budget.take(n as u64);
+                        refused =
+                            taken.saturating_add(n as u64) > own || !self.budget.take(n as u64);
                         if !refused {
                             taken += n as u64;
                         }

@@ -48,7 +48,24 @@ pub struct Loaded {
     pub dexes: Vec<DexFile>,
     /// Java class files (from jars, aars or `.class` inputs): (entry name, bytes).
     pub classes: Vec<(String, Vec<u8>)>,
+    /// Bytes of the input the class files took (less than their size when compressed).
+    pub class_weight: u64,
     pub warnings: Vec<Warning>,
+}
+
+/// Bytes of the input `len` bytes took, read at `cost` input bytes per byte.
+fn weigh(len: usize, cost: f64) -> u64 {
+    (len as f64 * cost).ceil() as u64
+}
+
+/// Input bytes per byte of an entry, in an archive read at `cost`: its compressed size
+/// over its size, never more than the archive's own.
+fn entry_cost<R: Read>(entry: &zip::read::ZipFile<'_, R>, cost: f64) -> f64 {
+    let size = entry.size();
+    if size == 0 {
+        return cost;
+    }
+    cost * (entry.compressed_size() as f64 / size as f64).min(1.0)
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
@@ -369,14 +386,17 @@ struct Scan<'p> {
     budget: std::sync::Arc<Budget>,
     dexes: Vec<DexFile>,
     classes: Vec<(String, Vec<u8>)>,
+    class_weight: u64,
     warnings: Vec<Warning>,
 }
 
 impl Scan<'_> {
-    fn add(&mut self, results: Vec<Result<DexFile>>, extra: bool) {
+    /// Adds parsed dex files read at `cost` input bytes per byte.
+    fn add(&mut self, results: Vec<Result<DexFile>>, extra: bool, cost: f64) {
         for r in results {
             match r {
-                Ok(dex) => {
+                Ok(mut dex) => {
+                    dex.set_weight(weigh(dex.byte_len(), cost));
                     header_warnings(&dex, &mut self.warnings);
                     if extra {
                         self.warnings.push(Warning::ExtraDex {
@@ -390,8 +410,9 @@ impl Scan<'_> {
         }
     }
 
-    /// Loads every dex in the zip `bytes`, whose entries are shown as `prefix` + name.
-    fn zip(&mut self, bytes: &[u8], prefix: &str, depth: u32) -> Result<()> {
+    /// Loads every dex in the zip `bytes`, whose entries are shown as `prefix` + name;
+    /// each of its bytes took `cost` bytes of the input.
+    fn zip(&mut self, bytes: &[u8], prefix: &str, depth: u32, cost: f64) -> Result<()> {
         let path = self.path;
         let zip_err = |source| Error::Zip {
             path: path.to_path_buf(),
@@ -440,58 +461,69 @@ impl Scan<'_> {
         }
 
         let budget = self.budget.clone();
-        let read = |index: usize| -> Result<Vec<u8>> {
+        // An entry's bytes, with the input bytes each of them took.
+        let read_weighed = |index: usize| -> Result<(Vec<u8>, f64)> {
             let mut archive = archive.clone();
             let mut entry = archive.by_index(index).map_err(zip_err)?;
-            read_entry(&mut entry, path, &[], &budget)
+            let c = entry_cost(&entry, cost);
+            Ok((read_entry(&mut entry, path, &[], &budget)?, c))
         };
-        let results: Vec<Vec<Result<DexFile>>> = standard
+        let read = |index: usize| read_weighed(index).map(|(b, _)| b);
+        let results: Vec<(Vec<Result<DexFile>>, f64)> = standard
             .par_iter()
-            .map(|(_, index, name)| match read(*index) {
-                Ok(buf) => DexFile::parse_all(format!("{prefix}{name}"), buf.into()),
-                Err(e) => vec![Err(e)],
+            .map(|(_, index, name)| match read_weighed(*index) {
+                Ok((buf, c)) => (DexFile::parse_all(format!("{prefix}{name}"), buf.into()), c),
+                Err(e) => (vec![Err(e)], cost),
             })
             .collect();
-        for r in results {
-            self.add(r, false);
+        for (r, c) in results {
+            self.add(r, false, c);
         }
-        let classes: Vec<Result<(String, Vec<u8>)>> = class_entries
+        let classes: Vec<Result<(String, Vec<u8>, f64)>> = class_entries
             .par_iter()
-            .map(|&(index, name)| Ok((format!("{prefix}{name}"), read(index)?)))
+            .map(|&(index, name)| {
+                let (buf, c) = read_weighed(index)?;
+                Ok((format!("{prefix}{name}"), buf, c))
+            })
             .collect();
         for c in classes {
             match c {
-                Ok(c) => self.classes.push(c),
+                Ok((name, buf, c)) => {
+                    self.class_weight += weigh(buf.len(), c);
+                    self.classes.push((name, buf));
+                }
                 Err(error) => self.warnings.push(Warning::SkippedEntry { error }),
             }
         }
 
         // Other entries: dex by magic or `.dex` name, zips (nested APKs, jars) recursively.
-        type Sniffed<'n> = (usize, &'n str, Option<Result<Vec<u8>>>);
+        type Sniffed<'n> = (usize, &'n str, f64, Option<Result<Vec<u8>>>);
         let sniffed: Vec<Sniffed> = sniff
             .par_iter()
             .map(|&(index, name)| {
                 let mut archive = archive.clone();
                 let Ok(mut entry) = archive.by_index(index) else {
-                    return (index, name, None);
+                    return (index, name, cost, None);
                 };
+                let c = entry_cost(&entry, cost);
                 let mut magic = [0u8; 4];
                 let n = entry.read(&mut magic).unwrap_or(0);
                 let dex = n == 4 && &magic == b"dex\n" || name.ends_with(".dex");
                 let zip = n == 4 && &magic == b"PK\x03\x04" && depth < MAX_DEPTH;
                 if !(dex || zip) {
-                    return (index, name, None);
+                    return (index, name, c, None);
                 }
                 (
                     index,
                     name,
+                    c,
                     Some(read_entry(&mut entry, path, &magic[..n], &budget)),
                 )
             })
             .collect();
-        let mut extra: Vec<(&str, Vec<u8>)> = Vec::new();
-        let mut nested: Vec<(&str, Vec<u8>)> = Vec::new();
-        for (_, name, buf) in sniffed {
+        let mut extra: Vec<(&str, Vec<u8>, f64)> = Vec::new();
+        let mut nested: Vec<(&str, Vec<u8>, f64)> = Vec::new();
+        for (_, name, c, buf) in sniffed {
             let buf = match buf {
                 Some(Ok(buf)) => buf,
                 Some(Err(error)) => {
@@ -501,9 +533,9 @@ impl Scan<'_> {
                 None => continue,
             };
             if buf.starts_with(b"PK\x03\x04") {
-                nested.push((name, buf));
+                nested.push((name, buf, c));
             } else {
-                extra.push((name, buf));
+                extra.push((name, buf, c));
             }
         }
         // Nested APKs of a bundle (a zip without its own app code) are app code; the base
@@ -517,10 +549,10 @@ impl Scan<'_> {
         nested.sort_by(|a, b| {
             bundle_rank(a.0, package.as_deref()).cmp(&bundle_rank(b.0, package.as_deref()))
         });
-        for (name, buf) in nested {
+        for (name, buf, c) in nested {
             let inner = format!("{prefix}{name}!");
             let before = self.dexes.len();
-            if let Err(error) = self.zip(&buf, &inner, depth + 1) {
+            if let Err(error) = self.zip(&buf, &inner, depth + 1, c) {
                 self.warnings.push(Warning::SkippedEntry { error });
             }
             if !(bundle && name.ends_with(".apk")) {
@@ -537,9 +569,9 @@ impl Scan<'_> {
                 }
             }
         }
-        for (name, buf) in extra {
+        for (name, buf, c) in extra {
             let r = DexFile::parse_all(format!("{prefix}{name}"), buf.into());
-            self.add(r, true);
+            self.add(r, true, c);
         }
         Ok(())
     }
@@ -556,12 +588,14 @@ pub fn load_all(paths: &[PathBuf]) -> Result<Loaded> {
     let mut all = Loaded {
         dexes: Vec::new(),
         classes: Vec::new(),
+        class_weight: 0,
         warnings: Vec::new(),
     };
     for path in paths {
         let loaded = load_one(path)?;
         all.dexes.extend(loaded.dexes);
         all.classes.extend(loaded.classes);
+        all.class_weight += loaded.class_weight;
         all.warnings.extend(loaded.warnings);
     }
     Ok(all)
@@ -581,6 +615,7 @@ fn load_one(path: &Path) -> Result<Loaded> {
         budget: std::sync::Arc::new(Budget::for_input(map.len() as u64)),
         dexes: Vec::new(),
         classes: Vec::new(),
+        class_weight: 0,
         warnings: Vec::new(),
     };
     let single = |mut scan: Scan| -> Result<Loaded> {
@@ -590,11 +625,12 @@ fn load_one(path: &Path) -> Result<Loaded> {
             header_warnings(&dex, &mut scan.warnings);
             scan.dexes.push(dex);
         } else {
-            scan.add(results, false);
+            scan.add(results, false, 1.0);
         }
         Ok(Loaded {
             dexes: scan.dexes,
             classes: scan.classes,
+            class_weight: scan.class_weight,
             warnings: scan.warnings,
         })
     };
@@ -603,13 +639,15 @@ fn load_one(path: &Path) -> Result<Loaded> {
     }
     if map.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
         scan.classes.push((file_name(), map.to_vec()));
+        scan.class_weight = map.len() as u64;
         return Ok(Loaded {
             dexes: scan.dexes,
             classes: scan.classes,
+            class_weight: scan.class_weight,
             warnings: scan.warnings,
         });
     }
-    if let Err(error) = scan.zip(&map, "", 0) {
+    if let Err(error) = scan.zip(&map, "", 0, 1.0) {
         // Not a zip: report it as a dex unless it looks like a broken zip.
         if !map.starts_with(b"PK") {
             return single(scan);
@@ -633,6 +671,7 @@ fn load_one(path: &Path) -> Result<Loaded> {
     Ok(Loaded {
         dexes: scan.dexes,
         classes: scan.classes,
+        class_weight: scan.class_weight,
         warnings: scan.warnings,
     })
 }

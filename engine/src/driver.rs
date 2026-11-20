@@ -354,6 +354,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             return Ok(report);
         }
         let class_files = std::mem::take(&mut loaded.classes);
+        let class_weight = loaded.class_weight;
         report.warnings = loaded.warnings;
         let dexes = loaded.dexes;
         report.dex_names = dexes.iter().map(|d| d.name().to_string()).collect();
@@ -638,6 +639,10 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         // their size; the smallest, under 2 KB, under 3 KB). No budget is shared, so a
         // dex cannot take what another's classes need.
         use crate::input::TextBudget;
+        // Size counted for a budget: at most 16 times the input bytes it took, so zeros
+        // padded onto a compressed dex add nothing (real dex and class files compress to
+        // no less than 0.15 of their size).
+        let counted = |size: u64, weight: u64| size.min(weight.saturating_mul(16));
         // Sub-dexes of one v41 container share one budget: each reads the whole container.
         let mut dex_texts: Vec<std::sync::Arc<TextBudget>> = Vec::with_capacity(dexes.len());
         for (i, d) in dexes.iter().enumerate() {
@@ -646,12 +651,15 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 .filter(|&p| dexes[p].same_file(d))
                 .map(|p| dex_texts[p].clone());
             dex_texts.push(shared.unwrap_or_else(|| {
-                std::sync::Arc::new(TextBudget::new(16 << 10, d.byte_len() as u64))
+                std::sync::Arc::new(TextBudget::new(
+                    16 << 10,
+                    counted(d.byte_len() as u64, d.weight()),
+                ))
             }));
         }
         if opts.sources && !class_files.is_empty() {
             let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
-            let texts = TextBudget::new(4 << 20, class_bytes);
+            let texts = TextBudget::new(4 << 20, counted(class_bytes, class_weight));
             let (files, failed) = crate::jvm::render_all(&class_files, &texts, opts.text_limits);
             let taken: HashSet<String> = planned
                 .iter()
@@ -1049,10 +1057,23 @@ impl Program<'_> {
             .map(|s| &**s)
             .unwrap_or("");
         let mut children = Vec::new();
+        // Text of the nested classes as copied in here, indented.
+        let mut children_len = 0usize;
         for &(cdi, cdef) in self.inner.get(raw).map(Vec::as_slice).unwrap_or(&[]) {
             let mut s = String::new();
-            match self.render(cdi, cdef, true, &mut s, stats, failures) {
-                Ok(()) => children.push(s),
+            let written = self
+                .render(cdi, cdef, true, &mut s, stats, failures)
+                .and_then(|()| {
+                    // Indenting it grows it; that is taken from its own dex's budget.
+                    let len = fallback::nested_len(&s);
+                    if !self.dex_texts[cdi].spend((len - s.len()) as u64) {
+                        return Err(Error::TextBudget);
+                    }
+                    children_len += len;
+                    Ok(())
+                });
+            match written.map(|()| s) {
+                Ok(s) => children.push(s),
                 Err(error) => {
                     let class = self.dexes[cdi]
                         .class_def(cdef)
@@ -1093,9 +1114,8 @@ impl Program<'_> {
                 .and_then(|d| odex.string(d.source_file).ok());
             Some((odex.name(), sf.map(|s| s.into_owned())))
         });
-        // Nested classes took their text from the budget as they were written; their
-        // text is copied in here, indented (at most three times as long).
-        let children_len: usize = children.iter().map(String::len).sum();
+        // Nested classes took their text, indented as copied in here, from their own
+        // dex's budget as they were written.
         let texts = &self.dex_texts[di];
         let left = texts.left();
         if left == 0 {
@@ -1104,7 +1124,7 @@ impl Program<'_> {
         // The class limit bounds its own text; nested classes, possibly from another dex,
         // were bounded by theirs.
         let by_budget = left < self.limits.class;
-        let nested_room = children_len.saturating_mul(3);
+        let nested_room = children_len;
         let full = self.limits.class.min(left).saturating_add(nested_room);
         // A first attempt within a small limit, which nearly every class fits; a class
         // past it is written again within the full limit while failed attempts have not

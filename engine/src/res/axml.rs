@@ -38,7 +38,7 @@ pub fn decode(d: &[u8], names: &Names) -> Option<String> {
     decode_within(d, names, &mut |_| true)
 }
 
-/// [`decode`], asking `grow` for every 64 KiB of text as it is written (and the rest at
+/// [`decode`], asking `grow` for every 4 KiB of text as it is written (and the rest at
 /// the end); `None` once it refuses.
 pub fn decode_within(
     d: &[u8],
@@ -47,7 +47,7 @@ pub fn decode_within(
 ) -> Option<String> {
     let mut granted = 0usize;
     let mut within = |len: usize, grow: &mut dyn FnMut(usize) -> bool| -> bool {
-        if len <= granted + (64 << 10) {
+        if len <= granted + (4 << 10) {
             return true;
         }
         let ok = grow(len - granted);

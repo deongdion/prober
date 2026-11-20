@@ -29,6 +29,9 @@ pub struct DexFile {
     data: Arc<[u8]>,
     /// Offset of this dex's header in `data`; 0 except for later sub-dexes of a container.
     base: usize,
+    /// Bytes of the input this file took: its size, or less when it came compressed
+    /// from an archive (zeros padded onto a dex cost next to nothing).
+    weight: u64,
     strings: Range,
     types: Range,
     protos: Range,
@@ -279,6 +282,7 @@ impl DexFile {
             call_sites: Range { size: 0, off: 0 },
             method_handles: Range { size: 0, off: 0 },
             name: name.clone(),
+            weight: data.len() as u64,
             data,
             base,
         };
@@ -439,6 +443,16 @@ impl DexFile {
     /// Size of the file holding this dex (the whole container for a v41 container dex).
     pub fn byte_len(&self) -> usize {
         self.data.len()
+    }
+
+    /// Bytes of the input this file took (see [`DexFile::set_weight`]).
+    pub fn weight(&self) -> u64 {
+        self.weight
+    }
+
+    /// Sets the bytes of the input this file took, at most its size.
+    pub fn set_weight(&mut self, weight: u64) {
+        self.weight = weight.min(self.data.len() as u64);
     }
 
     /// Whether `other` is read from the same file (sub-dexes of one v41 container).
