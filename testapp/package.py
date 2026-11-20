@@ -516,6 +516,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "case 1: break L0005;",
                   "case 2: break L0005;",
                   "1*return 1;",
+                  "1*return v1;",
                   "!L0002: {",
                   "!break L0002;",
               ]}})

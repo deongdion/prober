@@ -130,17 +130,17 @@ impl Render<'_> {
                     self.open.pop();
                     // A `break` last in the block goes where its end goes anyway.
                     let brk = format!("break {l};");
-                    let last = format!("{}{brk}\n", " ".repeat(8 + 4 * (depth + 1)));
-                    if self.out.ends_with(&last) {
-                        self.out.truncate(self.out.len() - last.len());
+                    // The whole line, from the end of the one before (the opener at least).
+                    let last = format!("\n{}{brk}\n", " ".repeat(8 + 4 * (depth + 1)));
+                    if self.out.len() + 1 >= body + last.len() && self.out.ends_with(&last) {
+                        self.out.truncate(self.out.len() - last.len() + 1);
                     }
                     match self.out.get(body..) {
                         // No `break` left to it: the code without the block.
                         Some(code) if !code.contains(&brk) => {
                             let mut flat = String::with_capacity(code.len());
-                            for line in code.lines() {
+                            for line in code.split_inclusive('\n') {
                                 flat.push_str(line.strip_prefix("    ").unwrap_or(line));
-                                flat.push('\n');
                             }
                             self.out.truncate(start);
                             self.out.push_str(&flat);

@@ -33,7 +33,7 @@
 
 # An `if` going where it falls through: no test written.
 .method public static same(I)I
-    .registers 1
+    .registers 2
     if-eqz p0, :next
     :next
     return p0
