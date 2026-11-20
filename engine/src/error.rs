@@ -7,10 +7,13 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A class whose source text grows beyond its limit, or beyond what the input may
-    /// produce in all (signatures repeated at every use can be far larger than the input).
-    #[error("generated text beyond its limit")]
+    /// A class whose source text grows beyond the class limit (`TextLimits`).
+    #[error("generated text beyond the class limit")]
     OutputLimit,
+    /// A class written when its dex had written all the text it may (64 times its size;
+    /// signatures repeated at every use can be far larger than the input).
+    #[error("generated text beyond what its code may produce")]
+    TextBudget,
     #[error("io error at {path}")]
     Io {
         path: PathBuf,
@@ -66,6 +69,9 @@ pub enum DexErrorKind {
     TypeListsTooLarge,
     /// A method body whose text grows beyond its limit; the rest of it is left out.
     BodyTooLarge,
+    /// A method whose switches name far more targets than it has code (one large table
+    /// shared by many switches); its body is left out.
+    SwitchTargetsTooMany,
 }
 
 /// Dex id sections, used in error data.

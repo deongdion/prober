@@ -633,24 +633,19 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         }
         // Java class files: one file per top-level class not already defined in dex.
         let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
-        // Source text: of the run, 256 MiB plus 64 times the code read; of each dex, and
-        // of all class files together, 4 MiB plus 64 times its size (real dex files write
-        // at most 8.2 times their size).
-        use crate::input::{TextBudget, Texts};
-        let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
-        let code_bytes: u64 = dexes.iter().map(|d| d.byte_len() as u64).sum::<u64>() + class_bytes;
-        let run_texts = TextBudget::new(256 << 20, code_bytes);
+        // Source text: each dex may write 16 KiB plus 64 times its size, all class files
+        // together 4 MiB plus 64 times theirs (real dex files write at most 8.2 times
+        // their size; the smallest, under 2 KB, under 3 KB). No budget is shared, so a
+        // dex cannot take what another's classes need.
+        use crate::input::TextBudget;
         let dex_texts: Vec<TextBudget> = dexes
             .iter()
-            .map(|d| TextBudget::new(4 << 20, d.byte_len() as u64))
+            .map(|d| TextBudget::new(16 << 10, d.byte_len() as u64))
             .collect();
         if opts.sources && !class_files.is_empty() {
-            let unit = TextBudget::new(4 << 20, class_bytes);
-            let texts = Texts {
-                run: &run_texts,
-                unit: &unit,
-            };
-            let (files, failed) = crate::jvm::render_all(&class_files, texts, opts.text_limits);
+            let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
+            let texts = TextBudget::new(4 << 20, class_bytes);
+            let (files, failed) = crate::jvm::render_all(&class_files, &texts, opts.text_limits);
             let taken: HashSet<String> = planned
                 .iter()
                 .map(|p| p.rel_path.to_string_lossy().to_lowercase())
@@ -721,6 +716,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     class: entry,
                     error: match kind {
                         crate::jvm::ClassErrorKind::OutputLimit => Error::OutputLimit,
+                        crate::jvm::ClassErrorKind::TextBudget => Error::TextBudget,
                         kind => Error::InvalidClassFile { kind },
                     },
                 });
@@ -747,7 +743,6 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         let (zip_out, resources_ms) = join_resources(&mut report)?;
         let t2 = Instant::now();
         let prog = Program {
-            run_texts: &run_texts,
             dex_texts: &dex_texts,
             limits: opts.text_limits,
             dexes: &dexes,
@@ -1021,7 +1016,6 @@ struct Program<'a> {
     simple: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
     /// Text of the run's classes, and of each dex's.
-    run_texts: &'a crate::input::TextBudget,
     dex_texts: &'a [crate::input::TextBudget],
     limits: TextLimits,
 }
@@ -1095,16 +1089,16 @@ impl Program<'_> {
         // Nested classes took their text from the budget as they were written; their
         // text is copied in here, indented (at most three times as long).
         let children_len: usize = children.iter().map(String::len).sum();
-        let texts = crate::input::Texts {
-            run: self.run_texts,
-            unit: &self.dex_texts[di],
-        };
+        let texts = &self.dex_texts[di];
         let left = texts.left();
         if left == 0 {
-            return Err(Error::OutputLimit);
+            return Err(Error::TextBudget);
         }
+        // The class limit bounds its own text; nested classes, possibly from another dex,
+        // were bounded by theirs.
+        let by_budget = left < self.limits.class;
         let nested_room = children_len.saturating_mul(3);
-        let full = self.limits.class.min(left.saturating_add(nested_room));
+        let full = self.limits.class.min(left).saturating_add(nested_room);
         // A first attempt within a small limit, which nearly every class fits; a class
         // past it is written again within the full limit while failed attempts have not
         // used up their own budget. Text of failed attempts is taken from that budget,
@@ -1122,18 +1116,24 @@ impl Program<'_> {
                 Ok(()) => {
                     stats.add(&st);
                     if !texts.spend(own) {
-                        return Err(Error::OutputLimit);
+                        return Err(Error::TextBudget);
                     }
                     return Ok(());
                 }
                 Err(e) => {
                     let again = texts.waste(own);
-                    if matches!(e, Error::OutputLimit) && limit < full && again {
+                    if !matches!(e, Error::OutputLimit) {
+                        return Err(e);
+                    }
+                    if limit < full {
+                        if !again {
+                            return Err(Error::TextBudget);
+                        }
                         out.truncate(start);
                         limit = full;
                         continue;
                     }
-                    return Err(e);
+                    return Err(if by_budget { Error::TextBudget } else { e });
                 }
             }
         }

@@ -10,8 +10,10 @@ pub enum ClassErrorKind {
     BadMagic,
     Truncated,
     BadConstant,
-    /// The class's text grows beyond its limit.
+    /// The class's text grows beyond the class limit.
     OutputLimit,
+    /// Class files had written all the text they may.
+    TextBudget,
     /// Its members and interfaces name far more text than the file holds (one long
     /// constant named again and again).
     NamesTooLarge,
@@ -1145,7 +1147,7 @@ pub struct RenderedFile {
 /// Renders every top-level class with its nested ones; each takes its text from `budget`.
 pub(crate) fn render_all(
     classes: &[(String, Vec<u8>)],
-    texts: crate::input::Texts,
+    texts: &crate::input::TextBudget,
     limits: crate::driver::TextLimits,
 ) -> Rendered {
     use rayon::prelude::*;
@@ -1199,19 +1201,29 @@ pub(crate) fn render_all(
             let mut out = String::new();
             // As for dex classes: a small first attempt, then the full limit while failed
             // attempts have budget left; they do not take from the run's budget.
-            let full = limits.class.min(texts.left());
+            let left = texts.left();
+            let by_budget = left < limits.class;
+            let full = limits.class.min(left);
             let mut limit = full.min(256 << 10);
+            let spent = || Err((cf.name.clone(), ClassErrorKind::TextBudget));
             loop {
                 out.clear();
                 if render(cf, &children, 0, limit, limits.method, &mut out) {
                     if !texts.spend(out.len() as u64) {
-                        return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
+                        return spent();
                     }
                     break;
                 }
-                if texts.waste(out.len() as u64) && limit < full {
+                let again = texts.waste(out.len() as u64);
+                if limit < full {
+                    if !again {
+                        return spent();
+                    }
                     limit = full;
                     continue;
+                }
+                if by_budget {
+                    return spent();
                 }
                 return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
             }

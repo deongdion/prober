@@ -125,7 +125,7 @@ pub fn write_body(
             0,
             Some(crate::dex::reader::ReadError {
                 offset: code.insns.file_offset,
-                kind: crate::DexErrorKind::BodyTooLarge,
+                kind: crate::DexErrorKind::SwitchTargetsTooMany,
             }),
         );
     };

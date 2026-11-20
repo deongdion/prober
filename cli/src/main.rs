@@ -386,7 +386,7 @@ fn run() -> anyhow::Result<i32> {
         .count();
     if over > 0 {
         eprintln!(
-            "  note: {over} classes went past --max-class-text (or the text this input may produce); a larger value writes them"
+            "  note: {over} classes went past --max-class-text; a larger value (0: no limit) writes them"
         );
     }
     if report.failures.len() > shown {
