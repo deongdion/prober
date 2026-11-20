@@ -190,7 +190,7 @@ pub fn write_body(
                 if text_len + pre.len() >= room {
                     break;
                 }
-                let _ = writeln!(pre, "        // catch {t}");
+                let _ = writeln!(pre, "        // catch {}", super::comment_text(t));
             }
         }
         let (here_start, here_end) = (starts.get(&insn.offset), ends.get(&insn.offset));
@@ -225,7 +225,7 @@ pub fn write_body(
                     let _ = write!(
                         pre,
                         "{} -> {}",
-                        h.type_.map(|i| ctx.ty(i)).unwrap_or("*"),
+                        super::comment_text(h.type_.map(|i| ctx.ty(i)).unwrap_or("*")),
                         label(h.addr)
                     );
                 }
@@ -316,7 +316,7 @@ pub fn write_body(
                     if as_id >> 24 >= 0x7f
                         && let Some(rn) = ctx.resources.and_then(|n| n.r_field(as_id))
                     {
-                        let _ = write!(s, "{x:#x} /* {rn} */");
+                        let _ = write!(s, "{x:#x} /* {} */", super::comment_text(&rn));
                     } else if !(-9..=9).contains(&x) {
                         let _ = write!(s, "{x} /* {x:#x} */");
                     } else {
@@ -505,7 +505,11 @@ pub fn write_body(
                         } else if Some(rc) == this_reg && raw_owner == class_raw {
                             let _ = write!(s, "this({call_args});");
                         } else {
-                            let _ = write!(s, "v{rc}.<init>({call_args}); /* {} */", owner.1);
+                            let _ = write!(
+                                s,
+                                "v{rc}.<init>({call_args}); /* {} */",
+                                super::comment_text(&owner.1)
+                            );
                         }
                     }
                     // invoke-super: the superclass, or a default method of an interface.
@@ -561,9 +565,11 @@ pub fn write_body(
                 let _ = write!(
                     s,
                     "/* {} */;",
-                    raw.trim()
-                        .trim_start_matches(|c: char| c.is_ascii_hexdigit())
-                        .trim_start_matches(": ")
+                    super::comment_escaped(
+                        raw.trim()
+                            .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                            .trim_start_matches(": ")
+                    )
                 );
             }
         }
@@ -601,7 +607,8 @@ pub fn write_body(
             let ty = h.type_.map(|i| ctx.ty(i)).unwrap_or("*");
             let _ = writeln!(
                 out,
-                "        // catch {ty} {{{:04x}..{end:04x}}} -> {}",
+                "        // catch {} {{{:04x}..{end:04x}}} -> {}",
+                super::comment_text(ty),
                 tr.start,
                 label(h.addr)
             );

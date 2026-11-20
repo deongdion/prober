@@ -337,21 +337,34 @@ impl Ctx<'_> {
     }
 }
 
-/// `s` as the text of a one-line comment: control characters escaped and `*/` broken,
-/// so a name from the input cannot end the comment or the line.
-fn comment_text(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains(|c: char| c.is_control()) && !s.contains("*/") {
+/// `s` as the text of a one-line comment: control characters escaped, backslashes
+/// doubled (javac reads `\u002a` as `*` even in a comment) and `*/` broken, so text from
+/// the input cannot end the comment or the line.
+pub(crate) fn comment_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(|c: char| c.is_control() || c == '\\') && !s.contains("*/") {
         return std::borrow::Cow::Borrowed(s);
     }
-    let mut t = String::with_capacity(s.len());
+    let mut t = String::with_capacity(s.len() + 8);
     for c in s.chars() {
-        if c.is_control() {
-            let _ = write!(t, "\\u{:04x}", c as u32);
+        if c == '\\' {
+            t.push_str("\\\\");
+        } else if c.is_control() {
+            let _ = write!(t, "\\\\u{:04x}", c as u32);
         } else {
             t.push(c);
         }
     }
     std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
+}
+
+/// Text already escaped as Java source (literals with their backslashes doubled) as the
+/// text of a comment: only `*/` is broken.
+pub(crate) fn comment_escaped(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains("*/") {
+        std::borrow::Cow::Owned(s.replace("*/", "*\\/"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 fn escape_char(out: &mut String, c: u16) {
@@ -581,7 +594,9 @@ impl Ctx<'_> {
             } else if a.visibility == VISIBILITY_SYSTEM {
                 out.push_str(indent);
                 out.push_str("/* ");
-                self.annotation(out, a);
+                let mut text = String::new();
+                self.annotation(&mut text, a);
+                out.push_str(&comment_escaped(&text));
                 out.push_str(" */\n");
             } else {
                 out.push_str(indent);
@@ -642,7 +657,7 @@ pub fn write_class(
     }
     let orig = ctx.raw_ty(def.class);
     if ctx.names.renamed.contains(orig) {
-        let _ = writeln!(out, "/* renamed from: {orig} */");
+        let _ = writeln!(out, "/* renamed from: {} */", comment_text(orig));
     }
     let source = if def.source_file != NO_INDEX {
         Some(dex.string(def.source_file)?)
@@ -721,7 +736,7 @@ pub fn write_class(
     match (&class_sig, &sys.signature) {
         (Some(cs), _) => push_type_params(&mut scope, &cs.params),
         (None, Some(s)) => {
-            let _ = writeln!(out, "/* signature: {s} */");
+            let _ = writeln!(out, "/* signature: {} */", comment_text(s));
         }
         (None, None) => {}
     }
@@ -831,7 +846,7 @@ pub fn write_class(
             .members
             .field(ctx.raw_ty(def.class), &orig_name, ctx.raw_ty(fid.type_));
         if fname != orig_name {
-            let _ = writeln!(out, "    /* renamed from: {orig_name} */");
+            let _ = writeln!(out, "    /* renamed from: {} */", comment_text(&orig_name));
         }
         let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[]);
         let raw_fty = ctx.raw_ty(fid.type_);
@@ -842,7 +857,7 @@ pub fn write_class(
                     .ok()
                     .and_then(|t| checked(ctx, &t, raw_fty, &scope_refs(&scope)));
                 if g.is_none() {
-                    let _ = writeln!(out, "    /* signature: {s} */");
+                    let _ = writeln!(out, "    /* signature: {} */", comment_text(s));
                 }
                 g
             }
@@ -1028,7 +1043,7 @@ fn write_method(
             .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
         if !ov.is_empty() {
             let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
-            let _ = writeln!(out, "    @Override // {}", owners.join(", "));
+            let _ = writeln!(out, "    @Override // {}", comment_text(&owners.join(", ")));
             stats.overrides += 1;
             hide = &[OVERRIDE];
             // An override may not narrow access (jadx #387).
@@ -1047,7 +1062,7 @@ fn write_method(
     let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method).unwrap_or_default();
     let mname = ctx.members.method(ctx.raw_ty(mid.class), &name, &desc);
     if mname != name {
-        let _ = writeln!(out, "    /* renamed from: {name} */");
+        let _ = writeln!(out, "    /* renamed from: {} */", comment_text(&name));
     }
     let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide);
     let param_anns = annotations.parameters(m.method);
@@ -1100,7 +1115,7 @@ fn write_method(
             }
         }
         if !complete {
-            let _ = writeln!(out, "    /* signature: {s} */");
+            let _ = writeln!(out, "    /* signature: {} */", comment_text(s));
         }
     }
     out.push_str("    ");
@@ -1327,9 +1342,13 @@ fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>,
             let ty = ty
                 .map(|t| ctx.ty(t).to_string())
                 .unwrap_or_else(|| "?".into());
-            let _ = write!(out, "        // local v{reg}: {ty} {name}");
+            let _ = write!(
+                out,
+                "        // local v{reg}: {}",
+                comment_text(&format!("{ty} {name}"))
+            );
             if let Some(sig) = s(*signature) {
-                let _ = write!(out, " /* signature: {sig} */");
+                let _ = write!(out, " /* signature: {} */", comment_text(&sig));
             }
             out.push('\n');
         }
@@ -1404,7 +1423,7 @@ fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut
                 && as_id >> 24 >= 0x7f
                 && let Some(r) = ctx.resources.and_then(|n| n.r_field(as_id))
             {
-                let _ = write!(out, " /* {r} */");
+                let _ = write!(out, " /* {} */", comment_text(&r));
             } else if insn.literal < 0 || insn.literal > 9 {
                 out.push_str(" /* ");
                 if insn.literal < 0 {

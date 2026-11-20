@@ -801,7 +801,11 @@ fn write_code(cf: &ClassFile, code: &[u8], room: usize, out: &mut String) -> Res
             let _ = writeln!(out, "        // line {line}");
         }
         while li < locals.len() && locals[li].0 <= pc {
-            let _ = writeln!(out, "        // {}", locals[li].1);
+            let _ = writeln!(
+                out,
+                "        // {}",
+                crate::codegen::fallback::comment_text(&locals[li].1)
+            );
             li += 1;
         }
         let op = b.u1()?;
@@ -968,7 +972,11 @@ pub fn render(
     if let Some(s) = ClassFile::attr(&cf.attrs, "SourceFile")
         .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
     {
-        let _ = writeln!(out, "{pad}/* source file: {s} */");
+        let _ = writeln!(
+            out,
+            "{pad}/* source file: {} */",
+            crate::codegen::fallback::comment_text(&s)
+        );
     }
     if indent == 0 {
         let _ = writeln!(out, "{pad}/* class file version {} */", cf.major);
@@ -976,7 +984,11 @@ pub fn render(
     if let Some(sig) = ClassFile::attr(&cf.attrs, "Signature")
         .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
     {
-        let _ = writeln!(out, "{pad}/* signature: {sig} */");
+        let _ = writeln!(
+            out,
+            "{pad}/* signature: {} */",
+            crate::codegen::fallback::comment_text(&sig)
+        );
     }
     let kind = if flags & 0x2000 != 0 {
         "@interface"
@@ -1043,7 +1055,11 @@ pub fn render(
         if let Some(sig) = ClassFile::attr(&m.attrs, "Signature")
             .and_then(|d| utf8(&cf.pool, u16::from_be_bytes([*d.first()?, *d.get(1)?])))
         {
-            let _ = writeln!(out, "{pad}    /* signature: {sig} */");
+            let _ = writeln!(
+                out,
+                "{pad}    /* signature: {} */",
+                crate::codegen::fallback::comment_text(&sig)
+            );
         }
         let (params, ret) = split_method(&m.desc);
         // Parameter names from MethodParameters, when present.

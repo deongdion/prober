@@ -1059,10 +1059,12 @@ impl Program<'_> {
         let mut children = Vec::new();
         // Text of the nested classes as copied in here, indented.
         let mut children_len = 0usize;
+        // Counted only if this class is written: its nested classes are written with it.
+        let mut child_stats = Stats::default();
         for &(cdi, cdef) in self.inner.get(raw).map(Vec::as_slice).unwrap_or(&[]) {
             let mut s = String::new();
             let written = self
-                .render(cdi, cdef, true, &mut s, stats, failures)
+                .render(cdi, cdef, true, &mut s, &mut child_stats, failures)
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
                     let len = fallback::nested_len(&s);
@@ -1145,6 +1147,7 @@ impl Program<'_> {
                         return Err(Error::TextBudget);
                     }
                     stats.add(&st);
+                    stats.add(&child_stats);
                     return Ok(());
                 }
                 Err(e) => {

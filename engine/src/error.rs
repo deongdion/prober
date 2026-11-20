@@ -33,6 +33,12 @@ pub enum Error {
         size: u64,
         compressed: u64,
     },
+    /// The input's entries together have expanded to all it may (64 MiB plus 64 times
+    /// its size); which entries are left out then depends on the order they are read.
+    #[error(
+        "archive entry {entry} in {path} left out: the input's entries have expanded to all the input may"
+    )]
+    InputExpanded { path: PathBuf, entry: String },
     #[error("no dex entries in {path}")]
     NoDex { path: PathBuf },
     #[error("invalid bundled classpath data at {offset:#x}")]

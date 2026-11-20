@@ -217,12 +217,13 @@ pub(crate) fn read_entry<R: Read>(
     budget: &Budget,
 ) -> Result<Vec<u8>> {
     let compressed = entry.compressed_size();
+    // The entry's own limit; past what the input may still expand to, it is left out
+    // for that reason instead.
     let limit = if entry.compression() == zip::CompressionMethod::Stored {
         MAX_ENTRY
     } else {
         MAX_ENTRY.min(RATIO_FROM.max(compressed.saturating_mul(MAX_RATIO)))
-    }
-    .min(budget.left());
+    };
     let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
     let too_large = |size: u64| Error::EntryTooLarge {
         path: path.to_path_buf(),
@@ -230,14 +231,21 @@ pub(crate) fn read_entry<R: Read>(
         size,
         compressed,
     };
+    let spent = || Error::InputExpanded {
+        path: path.to_path_buf(),
+        entry: name.clone(),
+    };
     if entry.size() > limit {
         return Err(too_large(entry.size()));
+    }
+    if entry.size() > budget.left() {
+        return Err(spent());
     }
     // Memory is taken from the budget as it is used, so entries read at once cannot
     // together go beyond it.
     let cap = entry.size().min(MAX_RESERVE).max(prefix.len() as u64);
     if !budget.take(cap) {
-        return Err(too_large(entry.size()));
+        return Err(spent());
     }
     let mut charged = cap;
     let mut buf = Vec::with_capacity(cap as usize);
@@ -255,9 +263,13 @@ pub(crate) fn read_entry<R: Read>(
             }
         };
         let need = (buf.len() + n) as u64;
-        if need > limit || (need > charged && !budget.take(need - charged)) {
+        if need > limit {
             budget.give(charged);
             return Err(too_large(need));
+        }
+        if need > charged && !budget.take(need - charged) {
+            budget.give(charged);
+            return Err(spent());
         }
         charged = charged.max(need);
         buf.extend_from_slice(&chunk[..n]);
