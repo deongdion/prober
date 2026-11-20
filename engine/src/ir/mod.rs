@@ -86,7 +86,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 }
                 Err(e) => {
                     counts[4].fetch_add(1, Relaxed);
-                    let mut f = failures.lock().expect("lock");
+                    let mut f = failures.lock().unwrap_or_else(|e| e.into_inner());
                     if f.2.len() < 20 {
                         f.2.push((name(), e.to_string()));
                     }
@@ -112,7 +112,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             }
             let undef = ssa.undefined_uses() > 0;
             if r.is_err() || undef || ms > 50.0 {
-                let mut f = failures.lock().expect("lock");
+                let mut f = failures.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = r {
                     f.0.push((name(), e));
                 }
@@ -132,7 +132,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
         }
     });
     let (verify_failures, undefined, cfg_error_samples, (largest_method_ms, largest_method)) =
-        failures.into_inner().expect("lock");
+        failures.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok(IrCheck {
         methods: counts[0].load(Relaxed),
         blocks: counts[1].load(Relaxed),
