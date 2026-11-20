@@ -337,6 +337,23 @@ impl Ctx<'_> {
     }
 }
 
+/// `s` as the text of a one-line comment: control characters escaped and `*/` broken,
+/// so a name from the input cannot end the comment or the line.
+fn comment_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(|c: char| c.is_control()) && !s.contains("*/") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut t = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            let _ = write!(t, "\\u{:04x}", c as u32);
+        } else {
+            t.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(t.replace("*/", "*\\/"))
+}
+
 fn escape_char(out: &mut String, c: u16) {
     let mut s = String::new();
     escape_java_string(&mut s, &[c]);
@@ -637,7 +654,7 @@ pub fn write_class(
         None => (None, None),
     };
     if outer_dex != Some(dex.name()) {
-        let _ = writeln!(out, "/* loaded from: {} */", dex.name());
+        let _ = writeln!(out, "/* loaded from: {} */", comment_text(dex.name()));
     }
     if let Some(sf) = source
         .as_deref()
@@ -648,7 +665,7 @@ pub fn write_class(
             .and_then(|m| m.source_files.get(ctx.raw_ty(def.class)))
             .map(String::as_str)
             .unwrap_or(sf);
-        let _ = writeln!(out, "/* source file: {sf} */");
+        let _ = writeln!(out, "/* source file: {} */", comment_text(sf));
     }
     let annotations = dex.annotations_directory(def.annotations_off)?;
     let mut hide = vec![MEMBER_CLASSES];

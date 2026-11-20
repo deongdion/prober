@@ -58,14 +58,51 @@ fn weigh(len: usize, cost: f64) -> u64 {
     (len as f64 * cost).ceil() as u64
 }
 
+/// Where entries' data may end in an archive of `len` bytes: every local header, the
+/// central directory and the end, sorted.
+pub(crate) fn data_bounds<R: Read + std::io::Seek + Clone>(
+    archive: &zip::ZipArchive<R>,
+    len: u64,
+) -> Vec<u64> {
+    let mut bounds: Vec<u64> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .clone()
+                .by_index_raw(i)
+                .ok()
+                .map(|e| e.header_start())
+        })
+        .collect();
+    bounds.push(archive.central_directory_start());
+    bounds.push(len);
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+}
+
+/// Compressed size of an opened entry as the archive holds it: what its header says, but
+/// no more than the bytes up to the next header (a header may claim more than it has, and
+/// inflating stops at the end of the stream).
+pub(crate) fn held_size<R: Read>(entry: &zip::read::ZipFile<'_, R>, bounds: &[u64]) -> u64 {
+    let claimed = entry.compressed_size();
+    let Some(start) = entry.data_start() else {
+        return claimed;
+    };
+    let end = bounds
+        .get(bounds.partition_point(|&b| b <= start))
+        .copied()
+        .unwrap_or(start);
+    claimed.min(end.saturating_sub(start))
+}
+
 /// Input bytes per byte of an entry, in an archive read at `cost`: its compressed size
-/// over its size, never more than the archive's own.
-fn entry_cost<R: Read>(entry: &zip::read::ZipFile<'_, R>, cost: f64) -> f64 {
+/// as held over its size, never more than the archive's own.
+fn entry_cost<R: Read>(entry: &zip::read::ZipFile<'_, R>, cost: f64, bounds: &[u64]) -> f64 {
     let size = entry.size();
     if size == 0 {
         return cost;
     }
-    cost * (entry.compressed_size() as f64 / size as f64).min(1.0)
+    cost * (held_size(entry, bounds) as f64 / size as f64).min(1.0)
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
@@ -419,6 +456,7 @@ impl Scan<'_> {
             source,
         };
         let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(zip_err)?;
+        let bounds = data_bounds(&archive, bytes.len() as u64);
         let names: Vec<(usize, String)> = (0..archive.len())
             .filter_map(|i| Some((i, archive.name_for_index(i)?.ok()?.to_string())))
             .collect();
@@ -465,7 +503,7 @@ impl Scan<'_> {
         let read_weighed = |index: usize| -> Result<(Vec<u8>, f64)> {
             let mut archive = archive.clone();
             let mut entry = archive.by_index(index).map_err(zip_err)?;
-            let c = entry_cost(&entry, cost);
+            let c = entry_cost(&entry, cost, &bounds);
             Ok((read_entry(&mut entry, path, &[], &budget)?, c))
         };
         let read = |index: usize| read_weighed(index).map(|(b, _)| b);
@@ -505,7 +543,7 @@ impl Scan<'_> {
                 let Ok(mut entry) = archive.by_index(index) else {
                     return (index, name, cost, None);
                 };
-                let c = entry_cost(&entry, cost);
+                let c = entry_cost(&entry, cost, &bounds);
                 let mut magic = [0u8; 4];
                 let n = entry.read(&mut magic).unwrap_or(0);
                 let dex = n == 4 && &magic == b"dex\n" || name.ends_with(".dex");

@@ -68,6 +68,8 @@ pub struct Resources {
     pub warnings: Vec<ResWarning>,
     /// What entries of the input may still expand to.
     budget: crate::input::Budget,
+    /// Where entries' data may end in the archive (see `input::data_bounds`).
+    bounds: Vec<u64>,
 }
 
 fn zip_err(path: &Path) -> impl Fn(zip::result::ZipError) -> Error + '_ {
@@ -277,6 +279,7 @@ impl Resources {
             }
         }
 
+        let bounds = crate::input::data_bounds(&archive, data.len() as u64);
         // Output paths: unique ignoring case, values files first so they keep their names.
         let mut files: Vec<(String, Source)> = Vec::new();
         let mut paths = Claimed::default();
@@ -298,6 +301,7 @@ impl Resources {
         }
         Ok(Some(Resources {
             budget,
+            bounds,
             bytes,
             input: path.to_path_buf(),
             apk,
@@ -337,7 +341,7 @@ impl Resources {
                     Some(apk) => self.input.join(apk),
                     None => self.input.clone(),
                 };
-                let compressed = e.compressed_size();
+                let compressed = crate::input::held_size(&e, &self.bounds);
                 let buf = crate::input::read_entry(&mut e, &input, &[], &self.budget)
                     .map_err(std::io::Error::other)?;
                 if axml::is_binary_xml(&buf) {
@@ -351,10 +355,10 @@ impl Resources {
                             .saturating_mul(64)
                             .min((buf.len() as u64).saturating_mul(8)),
                     );
-                    let (mut refused, mut taken) = (false, 0u64);
+                    let (mut refused, mut over_own, mut taken) = (false, false, 0u64);
                     let text = axml::decode_within(&buf, &self.names, &mut |n| {
-                        refused =
-                            taken.saturating_add(n as u64) > own || !self.budget.take(n as u64);
+                        over_own = taken.saturating_add(n as u64) > own;
+                        refused = over_own || !self.budget.take(n as u64);
                         if !refused {
                             taken += n as u64;
                         }
@@ -364,9 +368,17 @@ impl Resources {
                     if refused || text.is_none() {
                         self.budget.give(taken);
                     }
+                    // Past its own budget a document is refused whatever the others did;
+                    // past the input's, only once the others have taken it (which depends
+                    // on their order).
                     if refused {
+                        let why = if over_own {
+                            "beyond its own budget (64 times its compressed size)"
+                        } else {
+                            "beyond what the whole input may expand to"
+                        };
                         return Err(std::io::Error::other(format!(
-                            "{}: decoded XML beyond what the input may expand to",
+                            "{}: decoded XML {why}",
                             self.files[i].0
                         )));
                     }

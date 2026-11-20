@@ -1066,7 +1066,7 @@ impl Program<'_> {
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
                     let len = fallback::nested_len(&s);
-                    if !self.dex_texts[cdi].spend((len - s.len()) as u64) {
+                    if !self.dex_texts[cdi].spend(len.saturating_sub(s.len()) as u64) {
                         return Err(Error::TextBudget);
                     }
                     children_len += len;
@@ -1141,10 +1141,10 @@ impl Program<'_> {
             let own = (out.len() - start).saturating_sub(children_len) as u64;
             match written {
                 Ok(()) => {
-                    stats.add(&st);
                     if !texts.spend(own) {
                         return Err(Error::TextBudget);
                     }
+                    stats.add(&st);
                     return Ok(());
                 }
                 Err(e) => {
