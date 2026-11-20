@@ -1,6 +1,13 @@
 //! Variables out of SSA: the values a phi links share one Java variable where none of
 //! them is live where another is defined and they are of one type; otherwise the phi's
-//! variable takes a copy of the argument where its predecessor ends.
+//! variable takes a copy of the argument on the edge from that predecessor.
+//!
+//! Where that copy goes is the writer's to place, on the edge and not merely at the end
+//! of the predecessor: along an exception edge, before the throwing instruction (the
+//! handler sees no write of it); from a predecessor with other successors, on that edge
+//! alone (a variable live along another must keep its value); and a block's copies
+//! together, as one parallel copy (a phi may take another phi's value of the block).
+//! Interference here is only that of the SSA values, which assumes copies so placed.
 //!
 //! Liveness is that of the SSA values. A phi's argument is live out of its predecessor;
 //! along an exception edge, only up to the throwing instruction that ends it, before
@@ -177,11 +184,13 @@ fn merge_by<'a>(cfg: &Cfg, ssa: &Ssa, key: &dyn Fn(u32) -> Option<Key<'a>>) -> V
     // Values a phi links: they alone may share a variable.
     let mut cand = vec![NONE; n];
     let mut members: Vec<u32> = Vec::new();
+    let mut keys: Vec<Key> = Vec::new();
     for p in &ssa.phis {
         for v in std::iter::once(p.value).chain(p.args.iter().copied()) {
-            if defined(v) && !wide_half(v) && cand[v as usize] == NONE {
+            if let (true, Some(k), NONE) = (defined(v), key(v), cand[v as usize]) {
                 cand[v as usize] = members.len() as u32;
                 members.push(v);
+                keys.push(k);
             }
         }
     }
@@ -339,9 +348,14 @@ fn merge_by<'a>(cfg: &Cfg, ssa: &Ssa, key: &dyn Fn(u32) -> Option<Key<'a>>) -> V
         }
     }
 
+    // A pair met at several points is one edge.
+    for a in &mut adj {
+        a.sort_unstable();
+        a.dedup();
+    }
+
     // Phis take their arguments' variables where they can.
     let mut parent: Vec<u32> = (0..members.len() as u32).collect();
-    let mut keys: Vec<Key> = members.iter().filter_map(|&v| key(v)).collect();
     let mut held: Vec<Vec<u32>> = (0..members.len() as u32).map(|c| vec![c]).collect();
     let mut web: Vec<u32> = parent.clone();
     for p in &ssa.phis {

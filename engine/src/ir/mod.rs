@@ -329,10 +329,11 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                 vc.left += vs.left as u64;
                 let show = |v: u32| {
                     let v = v as usize;
-                    if k.literal[v] {
-                        format!("lit {:#x}", k.of[v])
+                    let at = |x: &[u8]| x.get(v).copied().unwrap_or(0);
+                    if k.literal.get(v).copied().unwrap_or(false) {
+                        format!("lit {:#x}", at(&k.of))
                     } else {
-                        format!("{:#x}", k.kind[v])
+                        format!("{:#x}", at(&k.kind))
                     }
                 };
                 for &(p, a) in &vs.kind_samples {
