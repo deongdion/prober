@@ -161,6 +161,15 @@ impl Hierarchy {
         Hierarchy { app, clsp }
     }
 
+    /// Direct supertypes of `class` (superclass first), from the app or the platform;
+    /// `None` if neither has it.
+    pub fn parents(&self, class: &str) -> Option<&[Box<str>]> {
+        match self.app.get(class) {
+            Some(c) => Some(&c.parents),
+            None => self.clsp.get(class).map(|c| &c.parents[..]),
+        }
+    }
+
     /// True if app class `class` declares a method called `name`.
     pub fn has_method_named(&self, class: &str, name: &str) -> bool {
         self.app

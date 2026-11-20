@@ -42,6 +42,7 @@ pub struct IrCheck {
     pub cfg_error_samples: Vec<(String, String)>,
     /// Primitive kinds (`types::infer`) of the values something reads.
     pub kinds: KindCheck,
+    pub refs: RefCheck,
 }
 
 /// What the first stage of type inference made of the values something reads.
@@ -63,12 +64,49 @@ pub struct KindCheck {
     pub ms: f64,
 }
 
+/// Reference types (`reftypes::infer`) of the values read as references.
+#[derive(Debug, Default)]
+pub struct RefCheck {
+    /// References read (not `null` constants).
+    pub values: u64,
+    /// Of those, values no type is named for (`null` only, or `invoke-custom`).
+    pub untyped: u64,
+    /// Untyped values by what defines them.
+    pub untyped_by: std::collections::BTreeMap<String, u64>,
+    /// Of the typed, those typed `Object`, and by what defines them.
+    pub object: u64,
+    pub object_by: std::collections::BTreeMap<String, u64>,
+    /// Phis joining different types, and those left `Object` by an unknown class.
+    pub joins: u64,
+    pub unknown_joins: u64,
+    pub ms: f64,
+}
+
 /// Builds and verifies the CFG, dominators and SSA form of every method in `input`.
 pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
     let loaded = crate::input::load_all(input)?;
     let t = Instant::now();
     let counts: [AtomicU64; 8] = Default::default();
     let kinds = std::sync::Mutex::new(KindCheck::default());
+    let refs = std::sync::Mutex::new(RefCheck::default());
+    let hierarchy = {
+        let types: Vec<Vec<Box<str>>> = loaded
+            .dexes
+            .iter()
+            .map(|dex| {
+                (0..dex.type_count())
+                    .map(|i| match dex.type_descriptor(i) {
+                        Ok(d) => crate::dex::descriptor_to_java(&d)
+                            .into_owned()
+                            .into_boxed_str(),
+                        Err(_) => format!("type@{i}").into_boxed_str(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let clsp = std::sync::Arc::new(crate::clsp::Classpath::core()?);
+        crate::hierarchy::Hierarchy::build(&loaded.dexes, &types, clsp)
+    };
     let failures =
         std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new(), (0f64, String::new())));
     let jobs: Vec<(&DexFile, u32)> = loaded
@@ -178,6 +216,45 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
                     }
                 }
             }
+            let tr = Instant::now();
+            let ptypes = crate::reftypes::param_types(dex, m.method, m.access_flags & 0x8 != 0)
+                .unwrap_or_default();
+            let rt = crate::reftypes::infer(&cfg, &ssa, &k, dex, &hierarchy, &ptypes, &code.tries);
+            {
+                let mut rc = refs.lock().unwrap_or_else(|e| e.into_inner());
+                rc.ms += tr.elapsed().as_secs_f64() * 1000.0;
+                rc.joins += rt.joins as u64;
+                rc.unknown_joins += rt.unknown_joins as u64;
+                for (v, &was_read) in read.iter().enumerate() {
+                    // A call's result is counted where `move-result` takes it.
+                    if !was_read
+                        || ssa.values[v].reg == cfg.registers
+                        || k.literal[v]
+                        || k.kind[v] != crate::types::kind::L
+                        || matches!(ssa.values[v].def, ssa::Def::Undef)
+                    {
+                        continue;
+                    }
+                    rc.values += 1;
+                    let by = || match ssa.values[v].def {
+                        ssa::Def::Insn(i) => format!("op {:#04x}", cfg.insns[i as usize].opcode),
+                        ssa::Def::Phi(_) => "a phi".to_string(),
+                        ssa::Def::Param => "a parameter".to_string(),
+                        ssa::Def::Undef => "nothing".to_string(),
+                    };
+                    match rt.get(v as u32) {
+                        None => {
+                            rc.untyped += 1;
+                            *rc.untyped_by.entry(by()).or_default() += 1;
+                        }
+                        Some("Ljava/lang/Object;") => {
+                            rc.object += 1;
+                            *rc.object_by.entry(by()).or_default() += 1;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
             let undef = ssa.undefined_uses() > 0;
             if r.is_err() || undef || ms > 50.0 {
                 let mut f = failures.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,6 +294,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
         largest_method,
         cfg_error_samples,
         kinds: kinds.into_inner().unwrap_or_else(|e| e.into_inner()),
+        refs: refs.into_inner().unwrap_or_else(|e| e.into_inner()),
     })
 }
 

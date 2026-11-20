@@ -299,6 +299,21 @@ fn run() -> anyhow::Result<i32> {
             let g = k.guessed.get(mask).copied().unwrap_or(0);
             println!("  ambiguous {mask:#09b}: {n} ({g} not settled by their reads)");
         }
+        let r = &c.refs;
+        println!(
+            "references: {} read, {} untyped, {} typed Object; {} phis join types, {} of them left Object by an unknown class; {:.0} ms across threads",
+            r.values, r.untyped, r.object, r.joins, r.unknown_joins, r.ms
+        );
+        let mut top: Vec<_> = r.untyped_by.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        for (by, n) in top.iter().take(4) {
+            println!("  untyped, defined by {by}: {n}");
+        }
+        let mut top: Vec<_> = r.object_by.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        for (by, n) in top.iter().take(6) {
+            println!("  Object, defined by {by}: {n}");
+        }
         for (m, e) in k.conflict_samples.iter().take(20) {
             println!("  kind conflict: {m}: {e}");
         }

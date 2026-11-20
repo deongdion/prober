@@ -14,6 +14,7 @@ pub mod kotlin;
 pub mod mapping;
 pub mod members;
 pub mod progress;
+pub mod reftypes;
 pub mod rename;
 pub mod res;
 pub mod signature;
