@@ -54,9 +54,12 @@ fn rewhile(
     let own = format!("break {l};");
     let mut body: Vec<String> = body
         .iter()
-        .map(|line| match exit {
-            Some((brk, _)) => line.replace(brk, &own),
-            None => line.to_string(),
+        .map(|line| {
+            // A `break` ends its line (text in a literal never does: a quote follows).
+            match exit.and_then(|(brk, _)| line.strip_suffix(&format!("{brk}\n"))) {
+                Some(code) => format!("{code}{own}\n"),
+                None => line.to_string(),
+            }
         })
         .collect();
     let mut before = String::new();
@@ -355,8 +358,8 @@ impl Render<'_> {
                 }
                 Node::Loop(b, inner) => {
                     let l = loop_label(self.first(*b)?);
-                    self.stmt(depth, &format!("{l}: while (true) {{"));
                     let start = self.out.len();
+                    self.stmt(depth, &format!("{l}: while (true) {{"));
                     self.open.push((true, *b));
                     self.nodes(inner, depth + 1)?;
                     self.open.pop();

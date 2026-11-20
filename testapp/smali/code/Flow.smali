@@ -120,3 +120,11 @@
     return-void
     .catchall {:x .. :end} :h
 .end method
+
+# A loop never left: no block around it, no last `continue`, no label.
+.method public static spin(I)V
+    .registers 1
+    :top
+    add-int/lit8 p0, p0, 1
+    goto :top
+.end method
