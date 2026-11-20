@@ -530,6 +530,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "!L0002: {",
                   "!break L0002;",
                   "4*} catch (java.lang.Throwable e) {",
+                  # The handler of the catch-all no `catch` takes is not written.
+                  "!return 4;",
+                  "return 3;",
                   # A merged `try` takes the line between its statements in, as them.
                   "=" + " " * 16 + "// line 8",
               ]}})

@@ -30,14 +30,6 @@ struct Line {
     stmt: (usize, usize),
 }
 
-/// Whether `text` has a line other than a comment.
-fn has_code(text: &str) -> bool {
-    text.lines().any(|l| {
-        let l = l.trim();
-        !l.is_empty() && !l.starts_with("//")
-    })
-}
-
 /// `text` without the ranges `drop` (in order, not overlapping) that lie before `end`,
 /// up to `end`.
 fn cut(text: &str, drop: &[(usize, usize)], end: usize) -> Option<String> {
@@ -138,6 +130,10 @@ impl Render<'_> {
     /// Text already indented by 8, indented by `depth` more levels.
     fn put(&mut self, depth: usize, text: &str) {
         for l in text.lines() {
+            if l.is_empty() {
+                self.out.push('\n');
+                continue;
+            }
             for _ in 0..depth {
                 self.out.push_str("    ");
             }
@@ -169,7 +165,9 @@ impl Render<'_> {
                     let brk = format!("break {l};");
                     // The whole line, from the end of the one before (the opener at least).
                     let last = format!("\n{}{brk}\n", " ".repeat(8 + 4 * (depth + 1)));
-                    if self.out.len() + 1 >= body + last.len() && self.out.ends_with(&last) {
+                    let falls =
+                        self.out.len() + 1 >= body + last.len() && self.out.ends_with(&last);
+                    if falls {
                         self.out.truncate(self.out.len() - last.len() + 1);
                     }
                     match self.out.get(body..) {
@@ -182,6 +180,12 @@ impl Render<'_> {
                             self.out.truncate(start);
                             self.out.push_str(&flat);
                             self.plain = false;
+                            // Nothing goes to the block's end (its code never runs off
+                            // the end): the join's code after it, the rest here, is
+                            // never reached (a handler no `catch` takes).
+                            if !falls {
+                                return Some(());
+                            }
                         }
                         _ => self.stmt(depth, "}"),
                     }
@@ -310,10 +314,6 @@ impl Render<'_> {
             };
             let (s, e) = line.stmt;
             let head = cut(&line.text, &line.drop, s)?;
-            // Copies (which may read a constant that throws) stay out of any `try`.
-            if has_code(&head) {
-                self.plain = false;
-            }
             self.put(depth, &head);
             if jump.is_some() {
                 continue;
@@ -334,11 +334,9 @@ impl Render<'_> {
                 }
                 self.put(depth, stmt);
             }
-            let tail = line.text.get(e..)?;
-            if has_code(tail) {
-                self.plain = false;
-            }
-            self.put(depth, tail);
+            // Copies after it (moves of variables and numeric constants, which never
+            // throw: a merged `try` may take them in).
+            self.put(depth, line.text.get(e..)?);
         }
         // The successor reached by not jumping: the first normal one (the graph adds it
         // before any target).
