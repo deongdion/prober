@@ -66,9 +66,8 @@ pub enum LiteralDef {
 }
 
 impl Typed {
-    /// The value instruction `offset` reads (`def` false) or writes in register `reg`.
-    fn value(&self, offset: u32, reg: u32, def: bool) -> Option<(u32, u32)> {
-        let i = *self.at.get(&offset)?;
+    /// The values instruction `i` reads (`def` false) or writes.
+    fn operands(&self, i: u32, def: bool) -> Option<&[u32]> {
         let (at, all) = if def {
             (&self.ssa.def_at, &self.ssa.defs)
         } else {
@@ -78,45 +77,88 @@ impl Typed {
             *at.get(i as usize)? as usize,
             *at.get(i as usize + 1)? as usize,
         );
-        let v = *all
-            .get(s..e)?
-            .iter()
-            .find(|&&v| self.ssa.values.get(v as usize).map(|x| x.reg) == Some(reg))?;
-        Some((i, v))
+        all.get(s..e)
+    }
+
+    /// The value instruction `offset` reads (`def` false) or writes in register `reg`,
+    /// with the instruction's index and the value's position among its operands: at
+    /// `slot` if that is in `reg`, else the first in it.
+    fn value(
+        &self,
+        offset: u32,
+        reg: u32,
+        def: bool,
+        slot: Option<usize>,
+    ) -> Option<(u32, u32, u32)> {
+        let i = *self.at.get(&offset)?;
+        let ops = self.operands(i, def)?;
+        let in_reg = |v: u32| self.ssa.values.get(v as usize).map(|x| x.reg) == Some(reg);
+        let j = match slot.filter(|&j| ops.get(j).is_some_and(|&v| in_reg(v))) {
+            Some(j) => j,
+            None => ops.iter().position(|&v| in_reg(v))?,
+        };
+        Some((i, j as u32, *ops.get(j)?))
     }
 
     /// The text of register `reg` as instruction `offset` reads it (`def` false) or
-    /// writes it: its variable, or a literal it reads.
-    pub fn name(&self, ctx: &Ctx, offset: u32, reg: u32, def: bool) -> Option<String> {
-        let (i, v) = self.value(offset, reg, def)?;
+    /// writes it: its variable, or a literal it reads. `slot` is the operand's position
+    /// among the instruction's reads where one register may be read twice (call
+    /// arguments).
+    pub fn name(
+        &self,
+        ctx: &Ctx,
+        offset: u32,
+        reg: u32,
+        def: bool,
+        slot: Option<usize>,
+    ) -> Option<String> {
+        let (i, j, v) = self.value(offset, reg, def, slot)?;
         if !def && let Some(&(op, x)) = self.lits.get(&v) {
-            let k = match self.kinds.lit_read.get(&(i, v)) {
+            let of = self.kinds.of.get(v as usize).copied().unwrap_or(0);
+            let moved = self
+                .cfg
+                .insns
+                .get(i as usize)
+                .is_some_and(|x| matches!(x.opcode, 0x01..=0x09));
+            let k = match self.kinds.lit_read.get(&(i, j)) {
                 Some(&k) => k,
                 // A move reads it as what it writes.
-                None => self
-                    .ssa
-                    .defs
-                    .get(*self.ssa.def_at.get(i as usize)? as usize)
+                None if moved => self
+                    .operands(i, true)
+                    .and_then(|d| d.first())
                     .and_then(|&d| self.vars.of.get(d as usize))
                     .and_then(|&x| self.var_kind.get(x as usize))
                     .copied()
-                    .unwrap_or(0),
+                    .unwrap_or(of),
+                None => of,
             };
-            let of = self.kinds.of.get(v as usize).copied().unwrap_or(0);
             return Some(literal(ctx, op, x, if k & of != 0 { k & of } else { of }));
         }
         let x = *self.vars.of.get(v as usize)?;
         self.names.get(x as usize).cloned()
     }
 
+    /// Whether register `reg` read at `offset` holds parameter register `param`'s value
+    /// on entry, through the moves copying it.
+    pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> bool {
+        self.value(offset, reg, false, None)
+            .and_then(|(_, _, v)| param_of(&self.cfg, &self.ssa, v))
+            == Some(param)
+    }
+
+    /// Whether copies are written before or after the statement at `offset`.
+    pub fn copies_at(&self, offset: u32) -> bool {
+        self.before.contains_key(&offset) || self.after.contains_key(&offset)
+    }
+
     /// What register `reg` is compared with by a test against zero at `offset`: `null`
     /// for a reference, `false` for a boolean, else `0`.
     pub fn zero(&self, offset: u32, reg: u32) -> &'static str {
-        let Some((i, v)) = self.value(offset, reg, false) else {
+        let Some((i, j, v)) = self.value(offset, reg, false, None) else {
             return "0";
         };
         let k = match self.lits.get(&v) {
-            Some(_) => self.kinds.lit_read.get(&(i, v)).copied().unwrap_or(I),
+            Some(_) => self.kinds.lit_read.get(&(i, j)).copied().unwrap_or(I),
             None => self.kinds.kind.get(v as usize).copied().unwrap_or(I),
         };
         match k & k.wrapping_neg() {
@@ -129,7 +171,7 @@ impl Typed {
     /// For an instruction writing a literal in register `reg`, what its statement
     /// becomes; `None` for any other.
     pub fn literal_def(&self, ctx: &Ctx, offset: u32, reg: u32) -> Option<LiteralDef> {
-        let (_, v) = self.value(offset, reg, true)?;
+        let (_, _, v) = self.value(offset, reg, true, None)?;
         let &(op, x) = self.lits.get(&v)?;
         let var = *self.vars.of.get(v as usize)?;
         if var == NONE || !self.shared.get(var as usize).copied().unwrap_or(false) {
@@ -146,26 +188,54 @@ impl Typed {
 
 /// Java text of the constant `x` loaded by `op`, read as kinds `k` (the first of them).
 fn literal(ctx: &Ctx, op: u8, x: i64, k: u8) -> String {
-    let k = k & k.wrapping_neg();
-    let wide = op >= 0x16;
-    match k {
-        L if x == 0 => "null".to_string(),
-        Z if x == 0 || x == 1 => (x == 1).to_string(),
-        F if !wide => float(f32::from_bits(x as u32) as f64, "f", "Float"),
-        D if wide => float(f64::from_bits(x as u64), "d", "Double"),
-        _ if wide => format!("{x}L"),
-        _ => super::simple::int_literal(ctx, x as i32),
+    match constant(op, x, k) {
+        Some(t) => t,
+        None => super::simple::int_literal(ctx, x as i32),
     }
 }
 
-fn float(f: f64, suffix: &str, class: &str) -> String {
-    if f.is_nan() {
+/// [`literal`] but for an int, which it leaves to the caller (`None`).
+fn constant(op: u8, x: i64, k: u8) -> Option<String> {
+    let k = k & k.wrapping_neg();
+    let wide = op >= 0x16;
+    Some(match k {
+        L if x == 0 => "null".to_string(),
+        Z if x == 0 || x == 1 => (x == 1).to_string(),
+        F if !wide => {
+            let f = f32::from_bits(x as u32);
+            float(
+                f.is_nan(),
+                f.is_infinite(),
+                f > 0.0,
+                format!("{f:?}f"),
+                "Float",
+            )
+        }
+        D if wide => {
+            let f = f64::from_bits(x as u64);
+            float(
+                f.is_nan(),
+                f.is_infinite(),
+                f > 0.0,
+                format!("{f:?}d"),
+                "Double",
+            )
+        }
+        _ if wide => format!("{x}L"),
+        _ => return None,
+    })
+}
+
+/// A float or double literal: `text` (its shortest form, which reads back as it), or
+/// the constant naming NaN or an infinity.
+fn float(nan: bool, infinite: bool, positive: bool, text: String, class: &str) -> String {
+    if nan {
         format!("{class}.NaN")
-    } else if f.is_infinite() {
-        let sign = if f > 0.0 { "POSITIVE" } else { "NEGATIVE" };
+    } else if infinite {
+        let sign = if positive { "POSITIVE" } else { "NEGATIVE" };
         format!("{class}.{sign}_INFINITY")
     } else {
-        format!("{f:?}{suffix}")
+        text
     }
 }
 
@@ -218,9 +288,13 @@ pub fn build(
     // The constant of each literal: its `const`, through the moves copying it.
     let mut lits: HashMap<u32, (u8, i64)> = HashMap::new();
     let mut moves: HashMap<u32, Vec<u32>> = HashMap::new();
+    let slice = |at: &[u32], all: &'_ [u32], i: usize| -> Option<std::ops::Range<usize>> {
+        let r = *at.get(i)? as usize..*at.get(i + 1)? as usize;
+        all.get(r.clone()).map(|_| r)
+    };
     for (i, insn) in cfg.insns.iter().enumerate() {
-        let defs = &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
-        let uses = &ssa.uses[ssa.use_at[i] as usize..ssa.use_at[i + 1] as usize];
+        let defs = &ssa.defs[slice(&ssa.def_at, &ssa.defs, i)?];
+        let uses = &ssa.uses[slice(&ssa.use_at, &ssa.uses, i)?];
         match insn.opcode {
             0x12..=0x19 => {
                 if let Some(&d) = defs.first() {
@@ -253,6 +327,20 @@ pub fn build(
     let mut ty: Vec<Option<String>> = vec![None; n];
     let mut var_kind = vec![0u8; n];
     let mut lit_kinds = vec![u8::MAX; n];
+    // The kinds' and variables' vectors are per SSA value, and variable numbers are below
+    // `vars.count` (each as `vars::merge` gives them).
+    if [
+        kinds.literal.len(),
+        kinds.of.len(),
+        kinds.kind.len(),
+        vars.of.len(),
+    ]
+    .iter()
+    .any(|&l| l != ssa.values.len())
+        || vars.of.iter().any(|&x| x != NONE && x as usize >= n)
+    {
+        return None;
+    }
     for (v, &x) in vars.of.iter().enumerate() {
         if x == NONE {
             continue;
@@ -294,16 +382,24 @@ pub fn build(
     // Names: a parameter's variable takes its name; others `r<register>`, then
     // `r<register>_<n>` for the register's next variables, by first value. Variables of
     // literals alone are never written.
+    // `this` cannot be assigned: a variable holding it and other values takes a name of
+    // its own and is set to `this` first.
     let mut names = vec![String::new(); n];
+    let mut this_copy: Option<u32> = None;
     for (v, val) in ssa.values.iter().enumerate() {
         let x = vars.of[v];
         if x != NONE
             && matches!(val.def, Def::Param)
             && let Some((_, name)) = params.iter().find(|(r, _)| *r == val.reg)
         {
-            names[x as usize] = name.clone();
+            if name == "this" && size[x as usize] > 1 {
+                this_copy = Some(x);
+            } else {
+                names[x as usize] = name.clone();
+            }
         }
     }
+    let taken: std::collections::HashSet<&str> = params.iter().map(|(_, n)| n.as_str()).collect();
     let mut per_reg: HashMap<u32, u32> = HashMap::new();
     let mut declared: Vec<u32> = Vec::new();
     let pseudo = cfg.registers;
@@ -317,13 +413,7 @@ pub fn build(
             names[xi] = "?".to_string();
             continue;
         }
-        let k = per_reg.entry(val.reg).or_insert(0);
-        names[xi] = if *k == 0 {
-            format!("r{}", val.reg)
-        } else {
-            format!("r{}_{k}", val.reg)
-        };
-        *k += 1;
+        names[xi] = fresh(val.reg, per_reg.entry(val.reg).or_insert(0), &taken);
         if val.reg != pseudo {
             declared.push(x);
         }
@@ -364,6 +454,11 @@ pub fn build(
         }
         typed.decls.push(format!("{t} {};", typed.names[xi]));
     }
+    if let Some(x) = this_copy
+        && let Some(name) = typed.names.get(x as usize)
+    {
+        typed.entry.push(format!("{name} = this;"));
+    }
 
     for (site, p, a) in copy_sites(&typed.cfg, &typed.ssa, &typed.vars.of) {
         let (xp, xa) = (typed.vars.of[p as usize], typed.vars.of[a as usize]);
@@ -380,6 +475,40 @@ pub fn build(
         }
     }
     Some(typed)
+}
+
+/// The parameter register whose value on entry value `v` is, through the moves copying
+/// it; `None` for any other value.
+fn param_of(cfg: &Cfg, ssa: &Ssa, mut v: u32) -> Option<u32> {
+    // Each step goes to a move's source: a chain of at most as many values as there are.
+    for _ in 0..ssa.values.len() {
+        let val = ssa.values.get(v as usize)?;
+        match val.def {
+            Def::Param => return Some(val.reg),
+            Def::Insn(i) if matches!(cfg.insns.get(i as usize)?.opcode, 0x01..=0x09) => {
+                let at = *ssa.use_at.get(i as usize)? as usize;
+                v = *ssa.uses.get(at)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The next name of register `reg`'s variables (`r<reg>`, then `r<reg>_<n>`) that no
+/// parameter has; `next` counts those given.
+fn fresh(reg: u32, next: &mut u32, taken: &std::collections::HashSet<&str>) -> String {
+    loop {
+        let name = if *next == 0 {
+            format!("r{reg}")
+        } else {
+            format!("r{reg}_{next}")
+        };
+        *next += 1;
+        if !taken.contains(name.as_str()) {
+            return name;
+        }
+    }
 }
 
 /// Where a copy is written: before the first statement, or before or after the
@@ -422,8 +551,10 @@ fn copy_sites(cfg: &Cfg, ssa: &Ssa, of: &[u32]) -> Vec<(Site, u32, u32)> {
                     .end
                     .checked_sub(1)
                     .filter(|_| !blk.insns.is_empty());
+                // The graph's one block without instructions is its entry (block 0).
                 let site = match last.and_then(|l| cfg.insns.get(l as usize)) {
-                    None => Site::Entry,
+                    None if b == 0 => Site::Entry,
+                    None => continue,
                     Some(insn) => {
                         let branch = matches!(insn.opcode, 0x28..=0x2c | 0x32..=0x3d);
                         if e.kind == EdgeKind::Exception || branch {
@@ -442,9 +573,10 @@ fn copy_sites(cfg: &Cfg, ssa: &Ssa, of: &[u32]) -> Vec<(Site, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Site, copy_sites};
+    use super::{Site, constant, copy_sites, fresh, param_of};
     use crate::dex::{CatchHandler, CodeItem, TryBlock, insn::Insns};
     use crate::ir::{cfg::Cfg, dom::Dom, ssa::Ssa};
+    use crate::types::kind::{D, F, I, J, L, Z};
 
     /// Copy sites of a method whose values each have a variable of their own, by the
     /// offsets of the sites.
@@ -471,6 +603,66 @@ mod tests {
             .collect();
         s.sort_by_key(|x| format!("{x:?}"));
         s
+    }
+
+    #[test]
+    fn constants_are_written_as_read() {
+        let narrow = 0x12;
+        let wide = 0x18;
+        assert_eq!(constant(narrow, 0, L).as_deref(), Some("null"));
+        assert_eq!(constant(narrow, 1, Z).as_deref(), Some("true"));
+        assert_eq!(constant(narrow, 0, Z | I).as_deref(), None);
+        // A float as its shortest form, not as the double it widens to.
+        let tenth = 0.1f32.to_bits() as i64;
+        assert_eq!(constant(narrow, tenth, F).as_deref(), Some("0.1f"));
+        assert_eq!(constant(narrow, tenth, I | F).as_deref(), None);
+        let nan = f32::NAN.to_bits() as i64;
+        assert_eq!(constant(narrow, nan, F).as_deref(), Some("Float.NaN"));
+        let inf = f64::NEG_INFINITY.to_bits() as i64;
+        assert_eq!(
+            constant(wide, inf, D).as_deref(),
+            Some("Double.NEGATIVE_INFINITY")
+        );
+        assert_eq!(
+            constant(wide, 0.1f64.to_bits() as i64, D).as_deref(),
+            Some("0.1d")
+        );
+        assert_eq!(constant(wide, 3, J).as_deref(), Some("3L"));
+    }
+
+    #[test]
+    fn copies_of_a_parameter_are_it() {
+        // move-object v0, v2; move-object v1, v0; return-object v1, v2 the parameter.
+        let units: [u16; 3] = [0x2007, 0x0107, 0x0111];
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 3,
+            ins: 1,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let ret = ssa.uses[ssa.use_at[2] as usize];
+        assert_eq!(param_of(&cfg, &ssa, ret), Some(2));
+        let moved = ssa.uses[ssa.use_at[1] as usize];
+        assert_eq!(param_of(&cfg, &ssa, moved), Some(2));
+    }
+
+    #[test]
+    fn names_avoid_parameters() {
+        let taken = ["r1", "r1_1"].into_iter().collect();
+        let mut next = 0;
+        assert_eq!(fresh(1, &mut next, &taken), "r1_2");
+        assert_eq!(fresh(1, &mut next, &taken), "r1_3");
+        let mut next = 0;
+        assert_eq!(fresh(2, &mut next, &taken), "r2");
     }
 
     #[test]

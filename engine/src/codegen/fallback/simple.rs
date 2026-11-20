@@ -151,7 +151,20 @@ pub fn write_body(
     let mut lines: Vec<Line> = Vec::new();
     let typed = super::typed::build(ctx, code, method, this_reg.is_none(), params);
     let var = |offset: u32, reg: u32, def: bool| -> String {
-        match typed.as_ref().and_then(|t| t.name(ctx, offset, reg, def)) {
+        match typed
+            .as_ref()
+            .and_then(|t| t.name(ctx, offset, reg, def, None))
+        {
+            Some(n) => n,
+            None => format!("v{reg}"),
+        }
+    };
+    // A call argument by its position among the call's registers.
+    let arg = |offset: u32, reg: u32, slot: usize| -> String {
+        match typed
+            .as_ref()
+            .and_then(|t| t.name(ctx, offset, reg, false, Some(slot)))
+        {
             Some(n) => n,
             None => format!("v{reg}"),
         }
@@ -234,6 +247,10 @@ pub fn write_body(
         };
         count += 1;
         let mut pre = String::new();
+        // Copies here may read an allocation: it stays where it is.
+        if typed.as_ref().is_some_and(|t| t.copies_at(insn.offset)) {
+            pending_new.clear();
+        }
         if targets.contains(&insn.offset) {
             // A label ends any `new` folding: control may join here.
             pending_new.clear();
@@ -347,6 +364,15 @@ pub fn write_body(
         let reg = |i: usize| r.get(i).copied().unwrap_or(0);
         let u = |i: usize| var(insn.offset, reg(i), false);
         let d = |i: usize| var(insn.offset, reg(i), true);
+        // The receiver is `this`: its register, or (from the IR) a copy of it there.
+        let is_this = |rc: u32| {
+            Some(rc) == this_reg
+                || this_reg.is_some_and(|t| {
+                    typed
+                        .as_ref()
+                        .is_some_and(|x| x.is_param(insn.offset, rc, t))
+                })
+        };
         // Registers written by this instruction end `new` folding for them.
         let mut fold_line: Option<usize> = None;
         match insn.opcode {
@@ -426,7 +452,8 @@ pub fn write_body(
                 let t = ctx.ty(insn.index);
                 let a: Vec<String> = args(&insn)
                     .iter()
-                    .map(|x| var(insn.offset, *x, false))
+                    .enumerate()
+                    .map(|(j, x)| arg(insn.offset, *x, j))
                     .collect();
                 if let Some(rr) = result_reg {
                     let _ = write!(s, "{} = ", var(rr.1, rr.0, true));
@@ -540,12 +567,16 @@ pub fn write_body(
                 let regs = args(&insn);
                 let (name, owner, wide) = method_parts(ctx, insn.index);
                 // Receiver, then one or two registers per parameter.
-                let mut it = regs.iter();
-                let recv = if kind == 3 { None } else { it.next().copied() };
+                let mut it = regs.iter().enumerate();
+                let recv = if kind == 3 {
+                    None
+                } else {
+                    it.next().map(|(_, &x)| x)
+                };
                 let mut a = Vec::new();
                 for w in &wide {
-                    if let Some(x) = it.next() {
-                        a.push(var(insn.offset, *x, false));
+                    if let Some((j, x)) = it.next() {
+                        a.push(arg(insn.offset, *x, j));
                     }
                     if *w {
                         it.next();
@@ -576,9 +607,9 @@ pub fn write_body(
                                 "{} = new {t}({call_args});",
                                 var(insn.offset, rc, false)
                             );
-                        } else if Some(rc) == this_reg && Some(raw_owner.as_str()) == super_raw {
+                        } else if is_this(rc) && Some(raw_owner.as_str()) == super_raw {
                             let _ = write!(s, "super({call_args});");
-                        } else if Some(rc) == this_reg && raw_owner == class_raw {
+                        } else if is_this(rc) && raw_owner == class_raw {
                             let _ = write!(s, "this({call_args});");
                         } else {
                             let _ = write!(
@@ -590,7 +621,7 @@ pub fn write_body(
                         }
                     }
                     // invoke-super: the superclass, or a default method of an interface.
-                    (1, Some(rc)) if Some(rc) == this_reg => {
+                    (1, Some(rc)) if is_this(rc) => {
                         if Some(raw_owner.as_str()) == super_raw {
                             let _ = write!(s, "super.{name}({call_args});");
                         } else {
@@ -662,6 +693,9 @@ pub fn write_body(
             let _ = writeln!(text, "        {s}");
         }
         text.push_str(&copies(after, insn.offset));
+        if typed.as_ref().is_some_and(|t| t.copies_at(insn.offset)) {
+            pending_new.clear();
+        }
         lines.push(Line {
             offset: insn.offset,
             text,

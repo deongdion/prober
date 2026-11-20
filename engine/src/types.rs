@@ -126,8 +126,10 @@ pub struct Kinds {
     /// Instructions whose operands did not match their description (malformed code).
     pub unmodeled: u32,
     /// The kinds a literal may be where an instruction reads it, by (instruction,
-    /// value): what the instruction takes there, or the kind of the value it is one
-    /// type with (a compared operand). Absent where nothing says (a move).
+    /// operand position among its uses): what the instruction takes there, and the kind
+    /// of a value it is one type with (a compared operand). Absent where nothing says (a
+    /// move). By position, as one literal may be read twice as two types (`m(0, null)`
+    /// from one register).
     pub lit_read: std::collections::HashMap<(u32, u32), u8>,
 }
 
@@ -422,6 +424,9 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     let mut conflicts = Vec::new();
     // Checks left for the end: a literal read as kinds, or of one type with a value.
     let mut lit_reads: Vec<(u32, u8, Option<u32>)> = Vec::new();
+    let mut lit_read: std::collections::HashMap<(u32, u32), u8> = Default::default();
+    // Literal operands one type with a value: (instruction, position, value).
+    let mut lit_with: Vec<(u32, u32, u32)> = Vec::new();
     let mut lit_pairs: Vec<(u32, u32, Option<u32>)> = Vec::new();
     // Kinds reads name exactly (an `add-int` operand is an int), to settle values left
     // with several kinds.
@@ -532,13 +537,16 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             continue;
         }
         let at = Some(i as u32);
-        for (&v, &k) in uses.iter().zip(&m.uses) {
+        for (j, (&v, &k)) in uses.iter().zip(&m.uses).enumerate() {
             // A boolean may be read as an int (ART's verifier takes it so, and d8 writes
             // `z ? 1 : 0` as `z`); the Java text then converts it.
             if k.count_ones() == 1 && !literal[v as usize] {
                 hints.push((v, k));
             }
             let k = if k & I != 0 { k | Z } else { k };
+            if literal[v as usize] {
+                *lit_read.entry((i as u32, j as u32)).or_insert(ALL) &= k;
+            }
             narrow(&mut cl, &mut conflicts, &mut lit_reads, v, k, at);
         }
         for (&v, &k) in defs.iter().zip(&m.defs) {
@@ -551,6 +559,14 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
                 Slot::U(k) => uses[k],
                 Slot::D(k) => defs[k],
             };
+            for (s, o) in [(a, b), (b, a)] {
+                if let Slot::U(j) = s
+                    && literal[pick(s) as usize]
+                    && !literal[pick(o) as usize]
+                {
+                    lit_with.push((i as u32, j as u32, pick(o)));
+                }
+            }
             same(
                 &mut cl,
                 &mut conflicts,
@@ -635,18 +651,12 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             }
         }
     }
-    let mut lit_read: std::collections::HashMap<(u32, u32), u8> = Default::default();
-    for &(v, k, at) in &lit_reads {
-        if let Some(i) = at {
-            *lit_read.entry((i, v)).or_insert(ALL) &= k;
-        }
-    }
     for (v, k, at) in lit_reads {
         if meet(lit_kind[v as usize], k) == 0 {
             conflicts.push(Conflict { value: v, insn: at });
         }
     }
-    for &(lit, v, at) in &lit_pairs {
+    for (lit, v, at) in lit_pairs {
         let r = cl.find(v) as usize;
         // A constant joined in that is no `0` or `1` is no boolean (nor `null`). The high
         // half of a wide one (H) points to nothing: it is no value of its own.
@@ -692,10 +702,8 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
             first(if p != 0 { p } else { m })
         };
     }
-    for &(lit, v, at) in &lit_pairs {
-        if let Some(i) = at {
-            *lit_read.entry((i, lit)).or_insert(ALL) &= kind[v as usize];
-        }
+    for (i, j, v) in lit_with {
+        *lit_read.entry((i, j)).or_insert(ALL) &= kind[v as usize];
     }
     Kinds {
         of,
@@ -908,6 +916,52 @@ mod tests {
         assert_eq!((k.kind[v], k.guessed[v]), (I, true));
         assert_eq!(super::first(Z | L), Z);
         assert_eq!(super::first(J | D), J);
+    }
+
+    #[test]
+    fn a_literal_read_twice_takes_each_kind() {
+        // const/4 v0, 0; invoke-static {v0, v0}, m(int, Object); return-void: the one
+        // literal is an int at the first argument and null at the second.
+        struct IntAndObject;
+        impl Lookup for IntAndObject {
+            fn field(&self, _: u32) -> Option<u8> {
+                None
+            }
+            fn method(&self, _: u32) -> Option<Sig> {
+                Some(Sig {
+                    params: vec![I, L],
+                    ret: ALL,
+                })
+            }
+            fn proto(&self, _: u32) -> Option<Sig> {
+                None
+            }
+            fn element(&self, _: u32) -> Option<u8> {
+                None
+            }
+        }
+        let units: [u16; 5] = [0x0012, 0x2071, 0x0000, 0x0000, 0x000e];
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let item = CodeItem {
+            registers: 1,
+            ins: 0,
+            outs: 2,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&item).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let k = infer(&cfg, &ssa, &IntAndObject, &[], ALL);
+        assert!(k.conflicts.is_empty());
+        let first = k.lit_read.get(&(1, 0)).copied().unwrap_or(0);
+        assert_eq!(first & L, 0);
+        assert_ne!(first & I, 0);
+        assert_eq!(k.lit_read.get(&(1, 1)), Some(&L));
     }
 
     #[test]
