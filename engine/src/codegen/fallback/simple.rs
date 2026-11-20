@@ -91,9 +91,11 @@ fn rewhile(
     {
         body.pop();
     }
+    // A `break` or `continue` ends its line (a literal never does).
+    let again = format!("continue {l};\n");
     let named = body
         .iter()
-        .any(|x| x.contains(&own) || x.contains(&format!("continue {l};")));
+        .any(|x| x.ends_with(&format!("{own}\n")) || x.ends_with(&again));
     let mut out = before;
     out.push_str(ind);
     if named {
@@ -1560,6 +1562,12 @@ C: while (a != 0) {
 }
 "
             )
+        );
+        // Text in a literal names nothing: no label.
+        let code = "C: while (true) {\n    x(\"continue C;\");\n    continue C;\n}\n";
+        assert_eq!(
+            rewhile(code, "C", "", None).as_deref(),
+            Some("while (true) {\n    x(\"continue C;\");\n}\n")
         );
         // A `continue` not last stays, with the label.
         let code = "C: while (true) {
