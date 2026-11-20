@@ -1164,7 +1164,7 @@ fn targets<'v>(
 type Edge<'e> = &'e dyn Fn(usize, &str) -> bool;
 
 /// Up to this many value-method pairs, the defaults of one name are matched by testing
-/// every pair (but for untyped arrays, which get none); above it, through the return
+/// every pair (but for non-empty untyped arrays, which get none); above it, through the return
 /// types each value may go to (`targets`).
 const MATCH_LIMIT: usize = 4096;
 
@@ -1186,8 +1186,8 @@ const MATCH_DEPTH: usize = 64;
 /// The rest go to methods left over. Earlier values and methods earlier by return type
 /// are tried first. Values the encoding cannot tell apart (several int literals, say) are
 /// paired in that order, which need not be the original pairing; each still compiles.
-/// Arrays whose first element is null or an array of unknown type, which Java takes
-/// nowhere, get no method of their own. Above `MATCH_LIMIT` pairs, the edges come from
+/// Arrays whose first element is null, of no known type, or an array of either, which
+/// Java takes nowhere, get no method of their own. Above `MATCH_LIMIT` pairs, the edges come from
 /// `targets`, and the matching stops looking for moves past `MATCH_BUDGET` steps or
 /// `MATCH_DEPTH` moves: then values only take free methods.
 fn assign_defaults(
@@ -1243,8 +1243,8 @@ fn assign_defaults(
                 v
             };
             adj.push(match kind {
-                // Arrays whose first element is null or an array of unknown type: Java
-                // takes them nowhere, so they go to methods left over rather than take
+                // Arrays whose first element is null, of no known type, or an array of
+                // either: Java takes them nowhere, so they go to methods left over rather than take
                 // one a value that compiles could have (review 24 N48).
                 Targets::Arrays { all: false } => Adj::Own(Vec::new()),
                 // Below the limit every pair is tested.
@@ -2141,7 +2141,8 @@ mod default_tests {
     /// Where the values go among methods of these return types, by return type.
     fn place<'a>(rets: &[&'a str], values: &[V]) -> Vec<Option<&'a str>> {
         let cands: Vec<(&str, u32)> = rets.iter().zip(0..).map(|(&r, i)| (r, i)).collect();
-        // As `Ctx::value_type`: an array has its first element's type, if that has one.
+        // As `Ctx::value_type`: an array has its first element's type, if that has one
+        // (scalars as `vt`, so enums, classes and annotations are of no known type here).
         fn tag(v: &V) -> ValueType<'static> {
             match v {
                 V::Byte(_) => exact("byte"),
@@ -2254,6 +2255,20 @@ mod default_tests {
                 .iter()
                 .all(|r| r.is_some_and(|r| r.starts_with("p.T")))
         );
+        // An array of a value of no known type takes no method either, at any size
+        // (review 26 N56).
+        let mt = || V::Array(vec![V::MethodType(0)]);
+        assert_eq!(
+            place(&["int[]"], &[mt(), V::Array(vec![V::Int(1)])]),
+            [None, Some("int[]")]
+        );
+        let mut rets: Vec<&str> = many.iter().map(String::as_str).take(69).collect();
+        rets.push("int[]");
+        let mut values: Vec<V> = (0..70).map(|_| mt()).collect();
+        values.push(V::Array(vec![V::Int(1)]));
+        let got = place(&rets, &values);
+        assert_eq!(got[70], Some("int[]"));
+        assert!(got[..70].iter().all(|r| r != &Some("int[]")));
         // `{null}` takes no method from a value that compiles (review 24 N48).
         assert_eq!(
             place(
