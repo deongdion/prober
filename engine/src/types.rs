@@ -118,7 +118,7 @@ pub struct Kinds {
     pub literal: Vec<bool>,
     /// Per SSA value, one kind: of those it may have, the one its reads point to, else
     /// the first of int, boolean, float, long, double, reference (`guessed`). A literal's
-    /// is its kinds, decided per read; 0 on a conflict.
+    /// is its kinds, decided per read. A value whose kinds conflict has 0.
     pub kind: Vec<u8>,
     /// Whether `kind` was picked by that order, nothing pointing to it.
     pub guessed: Vec<bool>,
@@ -638,7 +638,9 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     }
     for (lit, v, at) in lit_pairs {
         let r = cl.find(v) as usize;
-        // A constant joined in that is no `0` or `1` is no boolean (nor `null`).
+        // A constant joined in that is no `0` or `1` is no boolean (nor `null`). The high
+        // half of a wide one (H) points to nothing: a class that may be H is read as one
+        // and so is H alone, and an unread phi is not built, so this only keeps H out.
         if lit_kind[lit as usize] & (Z | H) == 0 {
             hints.push((v, lit_kind[lit as usize]));
         }
@@ -867,7 +869,9 @@ mod tests {
             .find(|&v| !k.literal[v] && k.of[v] == I | Z | L)
             .expect("phi");
         assert_eq!((k.kind[v], k.guessed[v]), (I, false));
-        // ... L: move v2, v0: an int or a float still; the first, int, is guessed.
+        // ... L: move v2, v0: an int or a float still; the first, int, is guessed. (Of
+        // two kinds pointed to, the first is also the first of the value's own here: the
+        // path is reached, the choice not told apart.)
         let moved = [0x0112, 0x0012, 0x0138, 0x0003, 0x2012, 0x0201, 0x000e];
         let k = kinds(&moved, 3, ALL, &Nothing(ALL, b'I'));
         let v = (0..k.of.len())
