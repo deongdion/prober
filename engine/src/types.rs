@@ -118,8 +118,9 @@ pub struct Kinds {
     pub literal: Vec<bool>,
     /// Per SSA value, one kind: of those it may have, the one its reads point to, else
     /// the first of int, boolean, float, long, double, reference (`guessed`). A literal's
-    /// is decided per read.
+    /// is its kinds, decided per read; 0 on a conflict.
     pub kind: Vec<u8>,
+    /// Whether `kind` was picked by that order, nothing pointing to it.
     pub guessed: Vec<bool>,
     pub conflicts: Vec<Conflict>,
     /// Instructions whose operands did not match their description (malformed code).
@@ -638,7 +639,7 @@ pub fn infer(cfg: &Cfg, ssa: &Ssa, lk: &dyn Lookup, params: &[u8], ret: u8) -> K
     for (lit, v, at) in lit_pairs {
         let r = cl.find(v) as usize;
         // A constant joined in that is no `0` or `1` is no boolean (nor `null`).
-        if lit_kind[lit as usize] & Z == 0 {
+        if lit_kind[lit as usize] & (Z | H) == 0 {
             hints.push((v, lit_kind[lit as usize]));
         }
         if meet(lit_kind[lit as usize], cl.mask[r]) == 0 && cl.mask[r] != 0 {
@@ -854,6 +855,23 @@ mod tests {
         let k = kinds(&test, 3, ALL, &Nothing(ALL, b'I'));
         let v = (0..k.of.len())
             .find(|&v| !k.literal[v] && k.of[v] == I | Z | L)
+            .expect("phi");
+        assert_eq!((k.kind[v], k.guessed[v]), (I, true));
+        // const/4 v1, 0; const/4 v0, 0; if-eqz v1, L; const/4 v0, 2; L: if-eqz v0, M:
+        // the constant 2 makes the phi no boolean and no reference.
+        let two = [
+            0x0112, 0x0012, 0x0138, 0x0003, 0x2012, 0x0038, 0x0002, 0x000e,
+        ];
+        let k = kinds(&two, 3, ALL, &Nothing(ALL, b'I'));
+        let v = (0..k.of.len())
+            .find(|&v| !k.literal[v] && k.of[v] == I | Z | L)
+            .expect("phi");
+        assert_eq!((k.kind[v], k.guessed[v]), (I, false));
+        // ... L: move v2, v0: an int or a float still; the first, int, is guessed.
+        let moved = [0x0112, 0x0012, 0x0138, 0x0003, 0x2012, 0x0201, 0x000e];
+        let k = kinds(&moved, 3, ALL, &Nothing(ALL, b'I'));
+        let v = (0..k.of.len())
+            .find(|&v| !k.literal[v] && k.of[v] == I | Z | F)
             .expect("phi");
         assert_eq!((k.kind[v], k.guessed[v]), (I, true));
         assert_eq!(super::first(Z | L), Z);
