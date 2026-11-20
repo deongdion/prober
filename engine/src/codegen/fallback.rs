@@ -565,24 +565,19 @@ impl Ctx<'_> {
         if elements.is_empty() {
             return;
         }
-        let a = Annotation {
-            visibility: 0,
-            type_,
-            elements: elements.to_vec(),
-        };
         out.push('(');
         // `@Ann(x)` only if the element is still named `value`.
-        let single_value = a.elements.len() == 1
-            && self.dex.string(a.elements[0].0).is_ok_and(|n| {
+        let single_value = elements.len() == 1
+            && self.dex.string(elements[0].0).is_ok_and(|n| {
                 n == "value"
                     && self
                         .members
                         .annotation_element(self.raw_ty(type_), "value", || {
-                            self.value_type(&a.elements[0].1)
+                            self.value_type(&elements[0].1)
                         })
                         == "value"
             });
-        for (k, (name, v)) in a.elements.iter().enumerate() {
+        for (k, (name, v)) in elements.iter().enumerate() {
             if out.len() > self.limit {
                 out.push_str(" /* ... */");
                 break;
@@ -982,15 +977,16 @@ pub fn write_class(
         }
     }
 
-    // Each element default goes to one method `name()`: of several (differing in return
-    // type only), the first by return type that may hold the value, else the first.
+    // Each element default goes to one element method `name()` (abstract, not static) that
+    // has none yet: of several (differing in return type only), the first by return type
+    // that may hold the value, else the first.
     let mut defaults: std::collections::HashMap<u32, &EncodedValue> = Default::default();
     for (n, v) in &sys.defaults {
         let Ok(n) = ctx.dex.string(*n) else { continue };
-        let mut cands: Vec<(&str, u32)> = data
+        let cands: Vec<(&str, u32)> = data
             .virtual_methods
             .iter()
-            .chain(&data.direct_methods)
+            .filter(|m| m.access_flags & (F::ABSTRACT | F::STATIC) == F::ABSTRACT)
             .filter_map(|m| {
                 let mid = ctx.dex.method(m.method).ok()?;
                 let proto = ctx.dex.proto(mid.proto).ok()?;
@@ -999,9 +995,8 @@ pub fn write_class(
                     .then(|| (ctx.raw_ty(proto.return_type), m.method))
             })
             .collect();
-        cands.sort();
         let vt = ctx.value_type(v);
-        if let Some(&(_, m)) = cands.iter().find(|(r, _)| vt.accepts(r)).or(cands.first()) {
+        if let Some(m) = pick_default(cands, |r| vt.accepts(r), |m| defaults.contains_key(&m)) {
             defaults.insert(m, v);
         }
     }
@@ -1023,6 +1018,22 @@ pub fn write_class(
     out.push_str("}\n");
     stats.classes += 1;
     Ok(())
+}
+
+/// The method `(return type, id)` an element default goes to: of those without one yet
+/// (`taken`), the first by return type that `fits`, else the first.
+fn pick_default(
+    mut cands: Vec<(&str, u32)>,
+    fits: impl Fn(&str) -> bool,
+    taken: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    cands.retain(|&(_, m)| !taken(m));
+    cands.sort();
+    cands
+        .iter()
+        .find(|(r, _)| fits(r))
+        .or(cands.first())
+        .map(|&(_, m)| m)
 }
 
 fn is_wide(ty: &str) -> bool {
@@ -1737,6 +1748,44 @@ fn push_dec(out: &mut String, mut v: u64) {
     }
     // SAFETY: only ASCII digits were written.
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::pick_default;
+    use crate::members::ValueType;
+
+    #[test]
+    fn defaults_go_to_the_method_that_holds_them() {
+        let fits = |vt: ValueType<'static>| move |r: &str| vt.accepts(r);
+        let cands = || vec![("long", 2), ("int", 1), ("p.E", 3)];
+        let exact = |t: &'static str| ValueType::Exact(t.into());
+        assert_eq!(
+            pick_default(cands(), fits(exact("long")), |_| false),
+            Some(2)
+        );
+        assert_eq!(
+            pick_default(cands(), fits(exact("p.E")), |_| false),
+            Some(3)
+        );
+        // Nothing fits: the first by return type.
+        assert_eq!(
+            pick_default(cands(), fits(exact("short")), |_| false),
+            Some(1)
+        );
+        // `null` fits no primitive; a method with a default already is skipped.
+        assert_eq!(
+            pick_default(cands(), fits(ValueType::Null), |_| false),
+            Some(3)
+        );
+        assert_eq!(
+            pick_default(cands(), fits(exact("int")), |m| m == 1),
+            Some(2)
+        );
+        assert_eq!(pick_default(cands(), fits(exact("int")), |_| true), None);
+        assert!(!ValueType::Null.accepts("void"));
+        assert!(ValueType::Array.accepts("int[][]"));
+    }
 }
 
 #[cfg(test)]

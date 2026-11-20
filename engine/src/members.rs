@@ -162,7 +162,15 @@ impl ValueType<'_> {
             ValueType::Unknown => false,
             ValueType::Null => !matches!(
                 ret,
-                "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
+                "boolean"
+                    | "byte"
+                    | "char"
+                    | "short"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "double"
+                    | "void"
             ),
             ValueType::Exact(t) => t == ret,
             ValueType::Array => ret.ends_with("[]"),
@@ -408,7 +416,7 @@ impl MemberNames {
             return names;
         }
         // Declarations of renamed names anywhere, for reference resolution.
-        let declared: Vec<String> = first
+        let declared: Vec<(String, bool)> = first
             .par_iter()
             .flat_map_iter(|&(raw, di, d)| {
                 let c = read_class(&dexes[di], &types[di], d);
@@ -416,22 +424,29 @@ impl MemberNames {
                 if let Some(c) = c {
                     for f in &c.fields {
                         if names.renamed_field_names.contains(&f.name) {
-                            out.push(key(raw, &f.name, &f.sig));
+                            out.push((key(raw, &f.name, &f.sig), false));
                         }
                     }
                     for m in &c.methods {
                         if names.renamed_method_names.contains(&m.name) {
-                            out.push(key(raw, &m.name, &m.sig));
+                            // Annotation elements are abstract instance methods.
+                            let element = m.flags & 0x0408 == 0x0400;
+                            out.push((key(raw, &m.name, &m.sig), element));
                         }
                     }
                 }
                 out
             })
             .collect();
-        names.declared.extend(declared);
-        // Methods without parameters (annotation elements) declared with a name renamed
-        // somewhere, whether renamed themselves or not.
-        for k in &names.declared {
+        // Abstract instance methods without parameters (annotation elements) declared with
+        // a name renamed somewhere, whether renamed themselves or not.
+        let elements: Vec<String> = declared
+            .iter()
+            .filter(|(_, e)| *e)
+            .map(|(k, _)| k.clone())
+            .collect();
+        names.declared.extend(declared.into_iter().map(|(k, _)| k));
+        for k in &elements {
             let mut it = k.splitn(3, '\0');
             let (Some(c), Some(n), Some(sig)) = (it.next(), it.next(), it.next()) else {
                 continue;
