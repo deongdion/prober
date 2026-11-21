@@ -561,7 +561,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
               ]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
-              "inlined": ["t.smali.Mood$1"],
+              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2"],
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
@@ -631,6 +631,17 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Count.java": ["public static final t.smali.Count ONE;"],
               "sources/t/smali/Named.java": ["public static final t.smali.Named ONE;"],
               "sources/t/smali/Called.java": ["public static final t.smali.Called ONE;"],
+              # An enum field or a field read of a body's class, a method type
+              # constant, a body's class named by another class, a constant written or
+              # the array read by another class: left as they are.
+              "sources/t/smali/Kept.java": ["public static final t.smali.Kept ONE;"],
+              "sources/t/smali/Typed.java": ["public static final t.smali.Typed ONE;"],
+              "sources/t/smali/Handle.java": ["public static final t.smali.Handle ONE;"],
+              "sources/t/smali/Seen.java": ["public static final t.smali.Seen ONE;"],
+              "sources/t/smali/Set.java": ["public static final t.smali.Set ONE;"],
+              "sources/t/smali/Vals.java": ["public static final t.smali.Vals ONE;"],
+              # Two bodies through the first body's marker class.
+              "sources/t/smali/Pair.java": ["=    ONE {", "=    TWO {", "~Pair$"],
               "sources/t/smali/Leak.java": [
                   # A register a left-out instruction set read later: left as it is.
                   "public static final t.smali.Leak ONE;",
@@ -645,7 +656,8 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   ">class G<T> {" + chr(10) + "" + chr(10) + "G() {",
                   "r0 = this.new A();",
                   "r0_1 = this.new G<>();",
-                  "r0_2 = ((t.smali.Out) null).new A();",
+                  # Made with a null outer instance: left as it is.
+                  "r0_2 = new t.smali.Out.N(null);",
                   # Marked static yet keeping its outer instance: written as inner.
                   ">class S {" + chr(10) + "" + chr(10) + "S() {",
                   "!static class S {",
@@ -662,11 +674,18 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   # ...and so are two such fields, `this` written, a first parameter of
                   # another type, the parameter written before its store or hand-on,
                   # and the field read in a constructor.
-                  "9*/* synthetic */ final t.smali.Out this$0;",
+                  "11*/* synthetic */ final t.smali.Out this$0;",
                   "this.this$0 = null;",
                   "r1 = this.this$0;",
                   # The outer instance handed on to super(...) by Java itself.
                   "~Out.this.super(",
+                  # Another outer instance handed to super(...): passed.
+                  "v2.super();",
+                  # Read through a subclass's name: the superclass left as it is.
+                  "r0 = this.this$0;",
+                  # The parameter holding another value too: a variable of its own.
+                  "r1 = t.smali.Out.this;",
+                  "~Out.this = ",
                   "L(t.smali.Out v1) {",
                   "X(t.smali.Out v1) {",
                   "M(t.smali.Out v1) {",

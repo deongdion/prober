@@ -8,7 +8,7 @@ use std::fmt::Write;
 use super::{escape_java_string, flags as F, notes::Note};
 use crate::signature as sig;
 
-mod enums;
+pub(crate) mod enums;
 mod flow;
 pub(crate) mod outer;
 mod simple;
@@ -58,6 +58,9 @@ pub struct Ctx<'a> {
     /// Inner classes written with their outer instance implicit (see `outer`), by raw
     /// name.
     pub outer_this: &'a std::collections::HashMap<Box<str>, outer::OuterThis>,
+    /// Enums other classes rely on in a way their constant list would break (see
+    /// `enums::shared`), by raw name.
+    pub shared_enums: &'a std::collections::HashSet<Box<str>>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -2120,11 +2123,7 @@ fn write_method(
         // Uses of an inner class's outer instance.
         let edit = edit.or_else(|| {
             class.outer_this.map(|o| simple::Edit {
-                outer: Some((
-                    o.field.clone(),
-                    ctx.names.display(&o.outer).into_owned(),
-                    o.passes_to.is_some(),
-                )),
+                outer: Some((o.field.clone(), ctx.names.display(&o.outer).into_owned())),
                 ..Default::default()
             })
         });

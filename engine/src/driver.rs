@@ -507,6 +507,56 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 (!ms.params.is_empty()).then_some((raw, ms.params))
             })
             .collect();
+        // Enums other classes rely on in a way their constant list would break (simple
+        // mode, see `enums::shared`).
+        let shared_enums: std::collections::HashSet<Box<str>> = if opts.simple {
+            let flags_super = |di: usize, d: u32| -> Option<(u32, &str)> {
+                let def = dexes.get(di)?.class_def(d).ok()?;
+                let sup = orig_types.get(di)?.get(def.superclass as usize)?;
+                Some((def.access_flags, &**sup))
+            };
+            let enums: std::collections::HashSet<&str> = first_list
+                .iter()
+                .filter(|&&(_, di, d)| {
+                    flags_super(di, d).is_some_and(|(f, s)| {
+                        f & crate::codegen::flags::ENUM != 0 && s == "java.lang.Enum"
+                    })
+                })
+                .map(|&(raw, _, _)| raw)
+                .collect();
+            let bodies: HashMap<&str, &str> = first_list
+                .iter()
+                .filter_map(|&(raw, di, d)| {
+                    let (f, s) = flags_super(di, d)?;
+                    let e = enums.get(s)?;
+                    (f & crate::codegen::flags::ENUM != 0).then_some((raw, *e))
+                })
+                .collect();
+            if bodies.is_empty() && enums.is_empty() {
+                Default::default()
+            } else {
+                first_list
+                    .par_iter()
+                    .filter_map(|&(_, di, d)| {
+                        Some(fallback::enums::shared(
+                            dexes.get(di)?,
+                            orig_types.get(di)?,
+                            d,
+                            &enums,
+                            &bodies,
+                        ))
+                    })
+                    .reduce(Default::default, |mut a, b| {
+                        a.extend(b);
+                        a
+                    })
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect()
+            }
+        } else {
+            Default::default()
+        };
         // Inner classes written with their outer instance implicit (simple mode): those of
         // the shape `outer::candidate` takes whose field no other class uses.
         let outer_this: HashMap<Box<str>, fallback::outer::OuterThis> = if opts.simple {
@@ -527,6 +577,13 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     .map(|c| (raw, c))
                 })
                 .collect();
+            let supers: HashMap<&str, &str> = first_list
+                .iter()
+                .filter_map(|&(raw, di, d)| {
+                    let def = dexes.get(di)?.class_def(d).ok()?;
+                    Some((raw, &**orig_types.get(di)?.get(def.superclass as usize)?))
+                })
+                .collect();
             let bad: std::collections::HashSet<&str> = if found.is_empty() {
                 Default::default()
             } else {
@@ -535,6 +592,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     .filter_map(|&(_, di, d)| {
                         Some(fallback::outer::used_elsewhere(
                             &found,
+                            &supers,
                             dexes.get(di)?,
                             orig_types.get(di)?,
                             d,
@@ -828,6 +886,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             simple: opts.simple,
             mapping: opts.mapping.as_ref(),
             outer_this: &outer_this,
+            shared_enums: &shared_enums,
         };
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
@@ -1087,6 +1146,8 @@ struct Program<'a> {
     mapping: Option<&'a crate::mapping::Mapping>,
     /// Inner classes written with their outer instance implicit.
     outer_this: &'a HashMap<Box<str>, fallback::outer::OuterThis>,
+    /// Enums whose constant list other classes would break.
+    shared_enums: &'a std::collections::HashSet<Box<str>>,
     /// Text of the run's classes, and of each dex's.
     dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
@@ -1325,6 +1386,7 @@ impl Program<'_> {
             mapping: self.mapping,
             constant_body: false,
             outer_this: self.outer_this,
+            shared_enums: self.shared_enums,
         }
     }
 }

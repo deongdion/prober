@@ -23,20 +23,15 @@ pub struct OuterThis {
     /// The class has type parameters of its own (its creations then take `<>`: a
     /// qualified creation may not use a raw type).
     pub generic: bool,
-    /// The superclass its constructors also hand the outer instance to, as the first
-    /// argument of `super(...)`: an inner class of the same outer class. When that is
-    /// written so too, Java hands it on by itself; otherwise it is passed as
-    /// `Outer.this`.
-    pub passes_to: Option<Box<str>>,
 }
 
-fn ty(types: &[Box<str>], idx: u32) -> &str {
+pub(super) fn ty(types: &[Box<str>], idx: u32) -> &str {
     types.get(idx as usize).map_or("", |s| s)
 }
 
 /// Decoded instructions of the code at `code_off`, with the register count and the
 /// parameter register count; None when unreadable or absent.
-fn insns(dex: &DexFile, code_off: u32) -> Option<(Vec<Insn>, u32, u32)> {
+pub(super) fn insns(dex: &DexFile, code_off: u32) -> Option<(Vec<Insn>, u32, u32)> {
     if code_off == 0 {
         return None;
     }
@@ -64,6 +59,8 @@ fn writes_first(op: u8) -> bool {
             | 0x52..=0x58
             | 0x60..=0x66
             | 0x7b..=0xe2
+            | 0xfe
+            | 0xff
     )
 }
 
@@ -131,8 +128,6 @@ pub fn candidate(
     let is_field =
         |idx: u32| field_ref(dex, types, idx).is_some_and(|(c, n, _)| c == raw && n == fname);
     let mut ctors = 0;
-    let sup = ty(types, def.superclass).to_string();
-    let mut passes_to = None;
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         let (name, _, params) = method_ref(dex, types, m.method)?;
         let is_static = m.access_flags & F::STATIC != 0;
@@ -197,13 +192,6 @@ pub fn candidate(
                 {
                     return None;
                 }
-                // Handed first to `super(...)` of an inner class of the same outer class.
-                let to_super = method_ref(dex, types, call.index).is_some_and(|(n, c, ps)| {
-                    n == "<init>" && c == sup && ps.first().map(String::as_str) == Some(outer)
-                });
-                if to_super && ca.get(1) == Some(&p) {
-                    passes_to = Some(sup.clone().into_boxed_str());
-                }
             }
         } else {
             // Reads of the field from `this` only.
@@ -218,14 +206,17 @@ pub fn candidate(
         outer: outer.into(),
         field: fname.into(),
         generic: false,
-        passes_to,
     })
 }
 
-/// Classes of `found` (raw name to candidate) whose outer instance field class `def_idx`
-/// reads or writes from outside them.
+/// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written
+/// so: it reads or writes the outer instance field from outside them, or through
+/// another class's name (`supers` maps a class to its superclass), or makes one (or a
+/// subclass calls its constructor) with a literal null outer instance, which
+/// `outer.new Inner()` could not pass on.
 pub fn used_elsewhere<'a>(
     found: &HashMap<&'a str, OuterThis>,
+    supers: &HashMap<&str, &str>,
     dex: &DexFile,
     types: &[Box<str>],
     def_idx: u32,
@@ -242,16 +233,55 @@ pub fn used_elsewhere<'a>(
         let Some((ins, ..)) = insns(dex, m.code_off) else {
             continue;
         };
-        for i in &ins {
+        for (k, i) in ins.iter().enumerate() {
+            if matches!(i.opcode, 0x70 | 0x76) {
+                let Some((n, c, _)) = method_ref(dex, types, i.index) else {
+                    continue;
+                };
+                if n != "<init>" {
+                    continue;
+                }
+                let Some((&key, _)) = found.get_key_value(c.as_str()) else {
+                    continue;
+                };
+                // The outer instance's register, last written by a literal null.
+                let Some(&r) = args(i).get(1) else {
+                    continue;
+                };
+                let last = ins
+                    .get(..k)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .find(|w| writes_first(w.opcode) && w.regs().first() == Some(&r));
+                if last.is_some_and(|w| matches!(w.opcode, 0x12..=0x15) && w.literal == 0) {
+                    bad.insert(key);
+                }
+                continue;
+            }
             if !matches!(i.opcode, 0x52..=0x5f) {
                 continue;
             }
             let Some((c, n, _)) = field_ref(dex, types, i.index) else {
                 continue;
             };
-            if let Some((&k, o)) = found.get_key_value(c.as_str())
-                && c != me
-                && *o.field == *n
+            // The class named, or the first of its superclasses that is a candidate.
+            let mut at = c.as_str();
+            let mut steps = 0;
+            let hit = loop {
+                if let Some((&k, o)) = found.get_key_value(at) {
+                    break (*o.field == *n).then_some(k);
+                }
+                match supers.get(at) {
+                    Some(&s) if steps < 64 => {
+                        at = s;
+                        steps += 1;
+                    }
+                    _ => break None,
+                }
+            };
+            if let Some(k) = hit
+                && (k != me || c != k)
             {
                 bad.insert(k);
             }

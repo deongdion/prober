@@ -21,8 +21,8 @@
     new-instance v0, Lt/smali/Out$G;
     invoke-direct {v0, p0}, Lt/smali/Out$G;-><init>(Lt/smali/Out;)V
     const/4 v1, 0
-    new-instance v0, Lt/smali/Out$A;
-    invoke-direct {v0, v1}, Lt/smali/Out$A;-><init>(Lt/smali/Out;)V
+    new-instance v0, Lt/smali/Out$N;
+    invoke-direct {v0, v1}, Lt/smali/Out$N;-><init>(Lt/smali/Out;)V
     return-object v0
 .end method
 

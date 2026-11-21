@@ -427,18 +427,18 @@ pub fn build(
     // Names: a parameter's variable takes its name; others `r<register>`, then
     // `r<register>_<n>` for the register's next variables, by first value. Variables of
     // literals alone are never written.
-    // `this` cannot be assigned: a variable holding it and other values takes a name of
-    // its own and is set to `this` first.
+    // `this` (or an outer instance, `Outer.this`) cannot be assigned: a variable holding
+    // it and other values takes a name of its own and is set to it first.
     let mut names = vec![String::new(); n];
-    let mut this_copy: Option<u32> = None;
+    let mut this_copy: Vec<(u32, String)> = Vec::new();
     for (v, val) in ssa.values.iter().enumerate() {
         let x = vars.of[v];
         if x != NONE
             && matches!(val.def, Def::Param)
             && let Some((_, name)) = params.iter().find(|(r, _)| *r == val.reg)
         {
-            if name == "this" && size[x as usize] > 1 {
-                this_copy = Some(x);
+            if (name == "this" || name.ends_with(".this")) && size[x as usize] > 1 {
+                this_copy.push((x, name.clone()));
             } else {
                 names[x as usize] = name.clone();
             }
@@ -509,10 +509,10 @@ pub fn build(
             *slot = t;
         }
     }
-    if let Some(x) = this_copy
-        && let Some(name) = typed.names.get(x as usize)
-    {
-        typed.entry.push(format!("{name} = this;"));
+    for (x, src) in this_copy {
+        if let Some(name) = typed.names.get(x as usize) {
+            typed.entry.push(format!("{name} = {src};"));
+        }
     }
 
     for (site, p, a) in copy_sites(&typed.cfg, &typed.ssa, &typed.vars.of) {

@@ -11,7 +11,7 @@ use super::simple::args;
 use super::{Ctx, Inner};
 use crate::codegen::flags as F;
 use crate::dex::insn::{Insn, Item};
-use crate::dex::{ClassData, ClassDef};
+use crate::dex::{ClassData, ClassDef, DexFile};
 
 /// How an enum class is written.
 #[derive(Debug, Default)]
@@ -357,9 +357,108 @@ fn array_items(
 
 /// The plan for enum class `def` with members `data`, or None when it is not of the
 /// shapes handled.
+/// Enums a class other than them and their constants' bodies relies on in a way their
+/// constant list would break, found in class `def_idx`: one naming a body's class
+/// (`bodies` maps a candidate body's raw name to its enum's) other than the body itself
+/// and its enum, or writing an enum's field or using its array field (`enums` holds
+/// the raw names of the enums).
+pub fn shared(
+    dex: &DexFile,
+    types: &[Box<str>],
+    def_idx: u32,
+    enums: &HashSet<&str>,
+    bodies: &HashMap<&str, &str>,
+) -> HashSet<String> {
+    use super::outer::{insns, ty};
+    let mut found = HashSet::new();
+    let Ok(def) = dex.class_def(def_idx) else {
+        return found;
+    };
+    let me = ty(types, def.class);
+    let mark = |t: &str, found: &mut HashSet<String>| {
+        let t = t.trim_end_matches("[]");
+        if let Some(&e) = bodies.get(t)
+            && t != me
+            && e != me
+        {
+            found.insert(e.to_string());
+        }
+    };
+    let proto = |idx: u32| -> Vec<&str> {
+        let Ok(p) = dex.proto(idx) else {
+            return Vec::new();
+        };
+        let mut v = vec![ty(types, p.return_type)];
+        if let Ok(l) = dex.type_list(p.parameters_off) {
+            v.extend(l.iter().map(|t| ty(types, *t)));
+        }
+        v
+    };
+    let Ok(data) = dex.class_data(def.class_data_off) else {
+        return found;
+    };
+    for f in data.static_fields.iter().chain(&data.instance_fields) {
+        if let Ok(x) = dex.field(f.field) {
+            mark(ty(types, x.type_), &mut found);
+        }
+    }
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        if let Ok(x) = dex.method(m.method) {
+            for t in proto(x.proto) {
+                mark(t, &mut found);
+            }
+        }
+        let Some((ins, ..)) = insns(dex, m.code_off) else {
+            continue;
+        };
+        for i in &ins {
+            match i.opcode {
+                0x1c | 0x1f | 0x20 | 0x22..=0x25 => mark(ty(types, i.index), &mut found),
+                0x52..=0x6d => {
+                    let Ok(f) = dex.field(i.index) else {
+                        continue;
+                    };
+                    let (c, t) = (ty(types, f.class), ty(types, f.type_));
+                    mark(c, &mut found);
+                    mark(t, &mut found);
+                    // A constant written, or the array of them used.
+                    if c != me
+                        && enums.contains(c)
+                        && ((matches!(i.opcode, 0x67..=0x6d) && t == c)
+                            || t.strip_suffix("[]") == Some(c))
+                    {
+                        found.insert(c.to_string());
+                    }
+                }
+                0x6e..=0x72 | 0x74..=0x78 => {
+                    let Ok(x) = dex.method(i.index) else {
+                        continue;
+                    };
+                    let c = ty(types, x.class);
+                    mark(c, &mut found);
+                    // A body's call of its enum's constructor (`plan` checks it): the
+                    // marker parameter names a body class.
+                    if bodies.get(me) == Some(&c) && dex.string(x.name).is_ok_and(|n| n == "<init>")
+                    {
+                        continue;
+                    }
+                    for t in proto(x.proto) {
+                        mark(t, &mut found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Option<EnumPlan> {
     let raw = ctx.raw_ty(def.class);
-    if def.access_flags & F::ENUM == 0 || ctx.raw_ty(def.superclass) != "java.lang.Enum" {
+    if def.access_flags & F::ENUM == 0
+        || ctx.raw_ty(def.superclass) != "java.lang.Enum"
+        || ctx.shared_enums.contains(raw)
+    {
         return None;
     }
     let arr = format!("{raw}[]");
@@ -705,6 +804,11 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         .collect();
     if !bodies.is_empty() {
         let names_body = |t: &str| bodies.contains(t.trim_end_matches("[]"));
+        for f in data.static_fields.iter().chain(&data.instance_fields) {
+            if names_body(ctx.raw_ty(ctx.dex.field(f.field).ok()?.type_)) {
+                return None;
+            }
+        }
         for m in data.direct_methods.iter().chain(&data.virtual_methods) {
             if plan.methods.contains(&m.method) {
                 continue;
@@ -724,10 +828,11 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
                 }
                 let named = match i.opcode {
                     0x1c | 0x1f | 0x20 | 0x22..=0x25 => names_body(ctx.raw_ty(i.index)),
-                    0x52..=0x6d => ctx
-                        .dex
-                        .field(i.index)
-                        .is_ok_and(|f| names_body(ctx.raw_ty(f.class))),
+                    0x52..=0x6d => ctx.dex.field(i.index).is_ok_and(|f| {
+                        names_body(ctx.raw_ty(f.class)) || names_body(ctx.raw_ty(f.type_))
+                    }),
+                    // Method handles and call sites may name anything.
+                    0xfa..=0xff => true,
                     0x6e..=0x72 | 0x74..=0x78 => {
                         markers.contains(&i.index)
                             || method(ctx, i.index).is_some_and(|(_, c, p, r)| {
