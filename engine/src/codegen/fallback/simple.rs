@@ -1787,12 +1787,16 @@ pub fn write_body(
         head = head
             .lines()
             .filter(|l| {
-                // Declarations only: entry copies (`r0 = v1;`) stay.
-                l.contains('=')
-                    || l.trim_end()
+                // A declaration (`T r0;`) or an entry copy (`r0 = v1;`, no other effect).
+                let name = match l.split_once(" = ") {
+                    Some((lhs, _)) => lhs.trim(),
+                    None => l
+                        .trim_end()
                         .strip_suffix(';')
                         .and_then(|d| d.rsplit(' ').next())
-                        .is_none_or(|name| mentions(&body, name))
+                        .unwrap_or(""),
+                };
+                name.is_empty() || mentions(&body, name)
             })
             .map(|l| format!("{l}\n"))
             .collect();

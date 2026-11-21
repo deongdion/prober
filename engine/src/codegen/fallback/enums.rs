@@ -50,7 +50,17 @@ fn plain_body(ctx: &Ctx, def_idx: u32, cls: &str, raw: &str, data: &ClassData) -
         return None;
     }
     let sub = ctx.dex.class_data(def.class_data_off).ok()?;
-    // Its class is written as the enum's: no instruction may make or test for it.
+    // Its class is written as the enum's: it may declare no static member (one would be
+    // read as the enum's).
+    if !sub.static_fields.is_empty()
+        || sub
+            .direct_methods
+            .iter()
+            .any(|m| m.access_flags & F::STATIC != 0)
+    {
+        return None;
+    }
+    // Nor may an instruction make or test for it.
     for m in sub.direct_methods.iter().chain(&sub.virtual_methods) {
         if m.code_off == 0 {
             continue;
@@ -481,6 +491,8 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
     let mut pending: Vec<u32> = Vec::new();
     // The constant each register holds (a constant just made, or one read).
     let mut holds: HashMap<u32, u32> = HashMap::new();
+    // Synthetic constructors left out with the bodies that reach them.
+    let mut markers: HashSet<u32> = HashSet::new();
     let mut k = 0;
     let at = |k: usize| ins.get(k);
     while let Some(i) = at(k) {
@@ -510,6 +522,7 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             for marker in plain_body(ctx, c.def?, made, raw, data)? {
                 plan.ctors.remove(&marker);
                 plan.methods.insert(marker);
+                markers.insert(marker);
             }
             Some(j)
         };
@@ -682,5 +695,52 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         }
     }
     plan.fields.extend(consts.keys());
+    // A body's class and the constructors left out are not written: nothing else of the
+    // enum may name them.
+    let bodies: HashSet<&str> = plan
+        .bodies
+        .values()
+        .filter_map(|&j| inner.get(j))
+        .map(|c| &*c.raw)
+        .collect();
+    if !bodies.is_empty() {
+        let names_body = |t: &str| bodies.contains(t.trim_end_matches("[]"));
+        for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+            if plan.methods.contains(&m.method) {
+                continue;
+            }
+            let (_, _, params, ret) = method(ctx, m.method)?;
+            if params.iter().any(|p| names_body(p)) || names_body(&ret) {
+                return None;
+            }
+            if m.code_off == 0 {
+                continue;
+            }
+            let (mins, ..) = insns(ctx, m.code_off)?;
+            let skipped = Some(m.code_off) == clinit;
+            for i in &mins {
+                if skipped && plan.skip.contains(&i.offset) {
+                    continue;
+                }
+                let named = match i.opcode {
+                    0x1c | 0x1f | 0x20 | 0x22..=0x25 => names_body(ctx.raw_ty(i.index)),
+                    0x52..=0x6d => ctx
+                        .dex
+                        .field(i.index)
+                        .is_ok_and(|f| names_body(ctx.raw_ty(f.class))),
+                    0x6e..=0x72 | 0x74..=0x78 => {
+                        markers.contains(&i.index)
+                            || method(ctx, i.index).is_some_and(|(_, c, p, r)| {
+                                names_body(&c) || names_body(&r) || p.iter().any(|x| names_body(x))
+                            })
+                    }
+                    _ => false,
+                };
+                if named {
+                    return None;
+                }
+            }
+        }
+    }
     Some(plan)
 }

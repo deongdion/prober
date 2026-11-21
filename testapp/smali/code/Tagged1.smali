@@ -11,6 +11,7 @@
     name = null
 .end annotation
 
+
 .method constructor <init>(Ljava/lang/String;I)V
     .registers 4
     const/4 v0, 0

@@ -1055,11 +1055,12 @@ impl Program<'_> {
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
     ) -> Result<()> {
-        self.render_as(di, def_idx, nested, false, out, stats, failures)
+        self.render_as(di, def_idx, nested, false, true, out, stats, failures)
     }
 
     /// `render`; with `body`, the class is written as an enum constant's body (see
-    /// `Ctx::constant_body`).
+    /// `Ctx::constant_body`). Without `count`, its text (and its nested classes') is not
+    /// taken from the budget: a second writing of a class the budget counts once.
     #[allow(clippy::too_many_arguments)]
     fn render_as(
         &self,
@@ -1067,6 +1068,7 @@ impl Program<'_> {
         def_idx: u32,
         nested: bool,
         body: bool,
+        count: bool,
         out: &mut String,
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
@@ -1086,11 +1088,11 @@ impl Program<'_> {
             let mut s = String::new();
             let mut cs = Stats::default();
             let written = self
-                .render(cdi, cdef, true, &mut s, &mut cs, failures)
+                .render_as(cdi, cdef, true, false, count, &mut s, &mut cs, failures)
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
                     let len = fallback::nested_len(&s);
-                    if !self.dex_texts[cdi].spend(len.saturating_sub(s.len()) as u64) {
+                    if count && !self.dex_texts[cdi].spend(len.saturating_sub(s.len()) as u64) {
                         return Err(Error::TextBudget);
                     }
                     children_len += len;
@@ -1118,11 +1120,13 @@ impl Program<'_> {
                         })
                         .and_then(|_| {
                             let mut b = String::new();
+                            // The budget took the class once, as written above.
                             self.render_as(
                                 cdi,
                                 cdef,
                                 true,
                                 true,
+                                false,
                                 &mut b,
                                 &mut Stats::default(),
                                 &mut Vec::new(),
@@ -1219,7 +1223,7 @@ impl Program<'_> {
             let own = (out.len() - start).saturating_sub(children_len) as u64;
             match written {
                 Ok(()) => {
-                    if !texts.spend(own) {
+                    if count && !texts.spend(own) {
                         return Err(Error::TextBudget);
                     }
                     stats.add(&st);
@@ -1227,7 +1231,7 @@ impl Program<'_> {
                     return Ok(());
                 }
                 Err(e) => {
-                    let again = texts.waste(own);
+                    let again = !count || texts.waste(own);
                     if !matches!(e, Error::OutputLimit) {
                         return Err(e);
                     }

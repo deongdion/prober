@@ -626,6 +626,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               ],
               # A body testing for its own class: left as it is.
               "sources/t/smali/Tagged.java": ["public static final t.smali.Tagged ONE;"],
+              # A body with a static member, an enum method naming a body's class, a
+              # synthetic constructor also called elsewhere: left as they are.
+              "sources/t/smali/Count.java": ["public static final t.smali.Count ONE;"],
+              "sources/t/smali/Named.java": ["public static final t.smali.Named ONE;"],
+              "sources/t/smali/Called.java": ["public static final t.smali.Called ONE;"],
               "sources/t/smali/Leak.java": [
                   # A register a left-out instruction set read later: left as it is.
                   "public static final t.smali.Leak ONE;",
