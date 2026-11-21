@@ -7,8 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Ctx;
 use super::simple::args;
+use super::{Ctx, Inner};
 use crate::codegen::flags as F;
 use crate::dex::insn::{Insn, Item};
 use crate::dex::{ClassData, ClassDef};
@@ -32,6 +32,89 @@ pub struct EnumPlan {
     /// ordinal)` (left out, false) or `this(name, ordinal, ...)` (written without the
     /// two, true).
     pub ctors: HashMap<u32, (u32, bool)>,
+    /// Constants with a body: the field and the nested class (index in the list given)
+    /// written as it.
+    pub bodies: HashMap<u32, usize>,
+}
+
+/// For class `def_idx` named `cls`, a subclass of enum `raw` (members `data`) whose
+/// constructors only hand their parameters, in order, on to one of the enum's with the
+/// same parameters: a constant's body, which has no constructor of its own. A
+/// constructor may instead add a null argument for a synthetic constructor of the enum
+/// that only hands the rest on (one a compiler adds to reach a private constructor);
+/// those are returned, as the body's class they name is not written. None when it is
+/// not of these shapes.
+fn plain_body(ctx: &Ctx, def_idx: u32, cls: &str, raw: &str, data: &ClassData) -> Option<Vec<u32>> {
+    let def = ctx.dex.class_def(def_idx).ok()?;
+    if ctx.raw_ty(def.class) != cls || ctx.raw_ty(def.superclass) != raw {
+        return None;
+    }
+    let sub = ctx.dex.class_data(def.class_data_off).ok()?;
+    // Its class is written as the enum's: no instruction may make or test for it.
+    for m in sub.direct_methods.iter().chain(&sub.virtual_methods) {
+        if m.code_off == 0 {
+            continue;
+        }
+        let (ins, ..) = insns(ctx, m.code_off)?;
+        if ins.iter().any(|i| {
+            matches!(i.opcode, 0x1c | 0x1f | 0x20 | 0x22..=0x25)
+                && ctx.raw_ty(i.index).trim_end_matches("[]") == cls
+        }) {
+            return None;
+        }
+    }
+    let mut ctors = 0;
+    let mut markers = Vec::new();
+    for m in &sub.direct_methods {
+        let (name, _, params, _) = method(ctx, m.method)?;
+        if name != "<init>" {
+            continue;
+        }
+        ctors += 1;
+        let (ins, regs, ins_n, _) = insns(ctx, m.code_off)?;
+        let this = u32::from(regs.checked_sub(ins_n)?);
+        let all: Vec<u32> = (this..u32::from(regs)).collect();
+        let to_enum = |call: &Insn, extra: &[u32]| -> Option<Vec<String>> {
+            let (n, c, p, _) = method(ctx, call.index)?;
+            let mut want = all.clone();
+            want.extend_from_slice(extra);
+            (matches!(call.opcode, 0x70 | 0x76) && args(call) == want && n == "<init>" && c == raw)
+                .then_some(p)
+        };
+        match ins.as_slice() {
+            [call, ret] if ret.opcode == 0x0e && to_enum(call, &[])? == params => {}
+            [null, call, ret] if ret.opcode == 0x0e && null.opcode == 0x12 && null.literal == 0 => {
+                let n = *null.regs().first()?;
+                if n >= this {
+                    return None;
+                }
+                let target = to_enum(call, &[n])?;
+                if target.get(..target.len().checked_sub(1)?) != Some(params.as_slice()) {
+                    return None;
+                }
+                // The enum's constructor: synthetic, handing all but the last on.
+                let em = data
+                    .direct_methods
+                    .iter()
+                    .find(|e| e.method == call.index && e.access_flags & F::SYNTHETIC != 0)?;
+                let (eins, eregs, eins_n, _) = insns(ctx, em.code_off)?;
+                let ethis = u32::from(eregs.checked_sub(eins_n)?);
+                let rest: Vec<u32> = (ethis..u32::from(eregs).checked_sub(1)?).collect();
+                let ok = matches!(eins.as_slice(), [c, r]
+                    if r.opcode == 0x0e
+                        && matches!(c.opcode, 0x70 | 0x76)
+                        && args(c) == rest
+                        && method(ctx, c.index)
+                            .is_some_and(|(n, cl, p, _)| n == "<init>" && cl == raw && p == params));
+                if !ok {
+                    return None;
+                }
+                markers.push(em.method);
+            }
+            _ => return None,
+        }
+    }
+    (ctors > 0).then_some(markers)
 }
 
 /// One decoded instruction list, payloads left out, with the register count, the
@@ -82,6 +165,8 @@ fn lit_text(ctx: &Ctx, l: Lit, ty: &str, shown: &str) -> Option<String> {
         (Lit::Int(0), "boolean") => Some("false".to_string()),
         (Lit::Int(1), "boolean") => Some("true".to_string()),
         (Lit::Wide(v), "long") => Some(format!("{v}L")),
+        (Lit::Int(v), "float") => super::typed::float_text(v, false),
+        (Lit::Wide(v), "double") => super::typed::float_text(v, true),
         (Lit::Str(i), "java.lang.String") => {
             let mut s = String::new();
             ctx.string_lit(&mut s, i);
@@ -150,6 +235,7 @@ fn writes_wide(op: u8) -> bool {
             | 0x53
             | 0x61
             | 0x7d
+            | 0x7e
             | 0x80
             | 0x81
             | 0x83
@@ -261,7 +347,7 @@ fn array_items(
 
 /// The plan for enum class `def` with members `data`, or None when it is not of the
 /// shapes handled.
-pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
+pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Option<EnumPlan> {
     let raw = ctx.raw_ty(def.class);
     if def.access_flags & F::ENUM == 0 || ctx.raw_ty(def.superclass) != "java.lang.Enum" {
         return None;
@@ -371,16 +457,17 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
         }
     }
     let values_field = values_field?;
-    // The array field is left out: no other method may use it.
+    // The array field is left out: no other method may use it; the constants are
+    // stored by `<clinit>` alone.
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if plan.methods.contains(&m.method) || Some(m.code_off) == clinit || m.code_off == 0 {
             continue;
         }
         let (ins, ..) = insns(ctx, m.code_off)?;
-        if ins
-            .iter()
-            .any(|i| matches!(i.opcode, 0x60..=0x6d) && i.index == values_field)
-        {
+        if ins.iter().any(|i| {
+            (matches!(i.opcode, 0x60..=0x6d) && i.index == values_field)
+                || (matches!(i.opcode, 0x67..=0x6d) && consts.contains_key(&i.index))
+        }) {
             return None;
         }
     }
@@ -405,9 +492,27 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
             k += 1;
             continue;
         }
-        if i.opcode != 0x22 || ctx.raw_ty(i.index) != raw {
+        if i.opcode != 0x22 {
             break;
         }
+        // The enum, or a subclass of it written as the constant's body.
+        let made = ctx.raw_ty(i.index);
+        let body = if made == raw {
+            None
+        } else {
+            let j = inner.iter().position(|c| *c.raw == *made)?;
+            let c = inner.get(j)?;
+            if c.body.is_none() || plan.bodies.values().any(|&b| b == j) {
+                return None;
+            }
+            // Synthetic constructors of the enum it reaches are not written: they name
+            // its class.
+            for marker in plain_body(ctx, c.def?, made, raw, data)? {
+                plan.ctors.remove(&marker);
+                plan.methods.insert(marker);
+            }
+            Some(j)
+        };
         let inst = *i.regs().first()?;
         // Literals loaded for the call may come between.
         let mut j = k + 1;
@@ -435,7 +540,7 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
             return None;
         }
         let (cname, cclass, ps, _) = method(ctx, call.index)?;
-        if cname != "<init>" || cclass != raw {
+        if cname != "<init>" || cclass != made {
             return None;
         }
         let name = match lits.get(regs.get(1)?)? {
@@ -467,6 +572,9 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
             return None;
         }
         plan.constants.push((put.index, cargs));
+        if let Some(j) = body {
+            plan.bodies.insert(put.index, j);
+        }
         plan.skip.extend(pending.drain(..));
         plan.skip.extend(loads);
         plan.skip.extend([i.offset, call.offset, put.offset]);
@@ -566,8 +674,10 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
         if matches!(i.opcode, 0x27..=0x2c | 0x32..=0x3d) && !dirty.is_empty() {
             return None;
         }
-        // The array field is written nowhere else.
-        if i.opcode == 0x69 && i.index == values_field {
+        // The array field and the constants are written nowhere else.
+        if matches!(i.opcode, 0x67..=0x6d)
+            && (i.index == values_field || consts.contains_key(&i.index))
+        {
             return None;
         }
     }

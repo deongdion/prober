@@ -851,6 +851,16 @@ const UNOPS: [&str; 21] = [
     "(short) ",
 ];
 
+/// Whether `text` names `name` as a whole word.
+fn mentions(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(at, _)| {
+        let before = text.get(..at).and_then(|t| t.chars().next_back());
+        let after = text.get(at + name.len()..).and_then(|t| t.chars().next());
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
+}
+
 /// Changes to a body for an enum's constants (see `enums`): instructions left out,
 /// reads of the array of the constants written as `values()`, and a constructor call
 /// written without its first two arguments (the name and ordinal).
@@ -1771,6 +1781,22 @@ pub fn write_body(
             lines.iter().map(|l| l.text.as_str()).collect()
         }
     };
+    // With instructions left out, variables only they used are not declared (a type
+    // they name may not be written at all).
+    if edit.is_some() {
+        head = head
+            .lines()
+            .filter(|l| {
+                // Declarations only: entry copies (`r0 = v1;`) stay.
+                l.contains('=')
+                    || l.trim_end()
+                        .strip_suffix(';')
+                        .and_then(|d| d.rsplit(' ').next())
+                        .is_none_or(|name| mentions(&body, name))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+    }
     // A constructor's `super(...)` or `this(...)` must come first: the declarations go
     // after it when it is the first statement.
     let is_ctor = this_reg.is_some()

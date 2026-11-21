@@ -561,6 +561,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
               ]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
+              "inlined": ["t.smali.Mood$1"],
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
@@ -606,18 +607,33 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Dup.java": ["public static final t.smali.Dup ONE;"],
               "sources/t/smali/Twice.java": ["public static final t.smali.Twice ONE;"],
               "sources/t/smali/Later.java": ["public static final t.smali.Later ONE;"],
+              "sources/t/smali/Reset.java": ["public static final t.smali.Reset ONE;"],
+              "sources/t/smali/Again.java": ["public static final t.smali.Again ONE;"],
+              # A wide pair written over a left-out register before it is read: restored.
+              "sources/t/smali/Flip.java": [">public enum Flip {" + chr(10) + "ONE;"],
               # A constructor made public: written without `public`.
               "sources/t/smali/Open.java": [">public enum Open {" + chr(10) + "ONE;", "=" + " " * 4 + "Open() {"],
+              # A constant with a body: its class (reached through a synthetic
+              # constructor taking a null) written as the body, the class named as the
+              # enum's inside it; neither constructor written.
+              "sources/t/smali/Mood.java": [
+                  ">public enum Mood {" + chr(10) + "ONE {",
+                  "r0 = t.smali.Mood.helper();",
+                  ">}," + chr(10) + "TWO;",
+                  "1*private Mood() {",
+                  "~AnonymousClass",
+                  "~Mood$1",
+              ],
+              # A body testing for its own class: left as it is.
+              "sources/t/smali/Tagged.java": ["public static final t.smali.Tagged ONE;"],
               "sources/t/smali/Leak.java": [
                   # A register a left-out instruction set read later: left as it is.
                   "public static final t.smali.Leak ONE;",
                   "LAST = r1;",
               ],
               "sources/t/smali/Odd.java": [
-                  # A float argument: left as it is.
-                  "public enum Odd {",
-                  "public static final t.smali.Odd ONE;",
-                  "super(v1, v2);",
+                  # Float and double arguments.
+                  ">public enum Odd {" + chr(10) + "ONE(1.0f, 2.0d);",
               ],
               "sources/t/smali/Lab.java": [
                   # super() taken out of the labeled block it starts.

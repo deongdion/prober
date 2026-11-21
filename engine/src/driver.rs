@@ -1055,6 +1055,22 @@ impl Program<'_> {
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
     ) -> Result<()> {
+        self.render_as(di, def_idx, nested, false, out, stats, failures)
+    }
+
+    /// `render`; with `body`, the class is written as an enum constant's body (see
+    /// `Ctx::constant_body`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_as(
+        &self,
+        di: usize,
+        def_idx: u32,
+        nested: bool,
+        body: bool,
+        out: &mut String,
+        stats: &mut Stats,
+        failures: &mut Vec<ClassFailure>,
+    ) -> Result<()> {
         let dex = &self.dexes[di];
         let def = dex.class_def(def_idx)?;
         let raw = self.orig_types[di]
@@ -1082,7 +1098,45 @@ impl Program<'_> {
                     Ok(())
                 });
             match written.map(|()| s) {
-                Ok(s) => children.push(s),
+                Ok(text) => {
+                    let child = self.dexes[cdi].class_def(cdef).ok();
+                    let craw = child
+                        .as_ref()
+                        .and_then(|d| self.orig_types[cdi].get(d.class as usize))
+                        .cloned()
+                        .unwrap_or_default();
+                    // A subclass of an enum, possibly one of its constants: also written
+                    // as a constant's body, which the enum may use instead.
+                    let body = child
+                        .filter(|d| {
+                            self.simple
+                                && d.access_flags & crate::codegen::flags::ENUM != 0
+                                && self.orig_types[cdi]
+                                    .get(d.superclass as usize)
+                                    .map(|s| &**s)
+                                    == Some(raw)
+                        })
+                        .and_then(|_| {
+                            let mut b = String::new();
+                            self.render_as(
+                                cdi,
+                                cdef,
+                                true,
+                                true,
+                                &mut b,
+                                &mut Stats::default(),
+                                &mut Vec::new(),
+                            )
+                            .ok()
+                            .map(|()| b)
+                        });
+                    children.push(fallback::Inner {
+                        raw: craw,
+                        def: (cdi == di).then_some(cdef),
+                        text,
+                        body,
+                    });
+                }
                 Err(error) => {
                     let class = self.dexes[cdi]
                         .class_def(cdef)
@@ -1141,9 +1195,24 @@ impl Program<'_> {
         // not from the run's: classes that cannot be written do not starve the others.
         let mut limit = full.min(FIRST_ATTEMPT.saturating_add(nested_room));
         let start = out.len();
+        // A constant's body has no name: its class is written as the enum's (the enum
+        // checks the body never tests for its own class, see `enums`).
+        let body_types: Option<Vec<Box<str>>> = body.then(|| {
+            let mut t = self.types[di].to_vec();
+            if let Some(sup) = self.types[di].get(def.superclass as usize).cloned()
+                && let Some(own) = t.get_mut(def.class as usize)
+            {
+                *own = sup;
+            }
+            t
+        });
         loop {
             let mut ctx = self.ctx(di, dex, &outer_scope, &outer_origin);
             ctx.limit = limit;
+            ctx.constant_body = body;
+            if let Some(t) = &body_types {
+                ctx.types = t;
+            }
             let mut st = Stats::default();
             let written = fallback::write_class(&ctx, &def, nested, &children, out, &mut st);
             // Its own text; that of nested classes was spent when they were written.
@@ -1198,6 +1267,7 @@ impl Program<'_> {
             resources: self.res_names,
             simple: self.simple,
             mapping: self.mapping,
+            constant_body: false,
         }
     }
 }

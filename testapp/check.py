@@ -374,7 +374,8 @@ def check_case(case, failures):
             # A class filter: only these top-level classes and their nested classes.
             keep = lambda r: any(r == o or r.startswith(o + "$") for o in case["only"])
             truth = {r: c for r, c in truth.items() if keep(r)}
-        missing = sorted(set(truth) - set(got))
+        # Classes written as an enum constant's body have no declaration of their own.
+        missing = sorted(set(truth) - set(got) - set(case.get("inlined", [])))
         extra = sorted(set(got) - set(truth))
         if missing:
             failures.append(f"{name}: {len(missing)} classes missing from output, e.g. {missing[:5]}")

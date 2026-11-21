@@ -265,6 +265,12 @@ fn constant(op: u8, x: i64, k: u8) -> Option<String> {
     })
 }
 
+/// Java text of a float (`wide` false: 32 bits of `x`) or double literal.
+pub(super) fn float_text(x: i64, wide: bool) -> Option<String> {
+    let (op, k) = if wide { (0x16, D) } else { (0x12, F) };
+    constant(op, x, k)
+}
+
 /// A float or double literal: `text` (its shortest form, which reads back as it), or
 /// the constant naming NaN or an infinity.
 fn float(nan: bool, infinite: bool, positive: bool, text: String, class: &str) -> String {

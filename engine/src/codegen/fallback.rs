@@ -51,6 +51,19 @@ pub struct Ctx<'a> {
     pub limit: usize,
     /// Most text of one method body; the rest of it is left out with a comment.
     pub method_limit: usize,
+    /// Written as an enum constant's body: its members only, without its constructors
+    /// (the enum uses it only when they just hand on to the enum's, see `enums`).
+    pub constant_body: bool,
+}
+
+/// A nested class already written: its raw name, its class def when in the same dex
+/// as its outer class, its text, and for a subclass of an enum its text as a constant's
+/// body.
+pub struct Inner {
+    pub raw: Box<str>,
+    pub def: Option<u32>,
+    pub text: String,
+    pub body: Option<String>,
 }
 
 /// Type variables in scope: name and erasure (raw Java name).
@@ -778,11 +791,12 @@ pub fn write_class(
     ctx: &Ctx,
     def: &ClassDef,
     nested: bool,
-    inner: &[String],
+    inner: &[Inner],
     out: &mut String,
     stats: &mut Stats,
 ) -> Result<()> {
     let dex = ctx.dex;
+    let start = out.len();
     let name = ctx.ty(def.class);
     let (pkg, simple) = split_class_name(name);
     if !pkg.is_empty() && !nested {
@@ -963,9 +977,10 @@ pub fn write_class(
         }
     }
     out.push_str(" {\n");
+    let header_end = out.len();
     // An enum's constants first, as Java lists them.
     let enum_plan = if ctx.simple {
-        enums::plan(ctx, def, &data)
+        enums::plan(ctx, def, &data, inner)
     } else {
         None
     };
@@ -978,6 +993,23 @@ pub fn write_class(
             let _ = write!(out, "    {name}");
             if !args.is_empty() {
                 let _ = write!(out, "({})", args.join(", "));
+            }
+            // A constant with a body of its own.
+            if let Some(body) = p
+                .bodies
+                .get(field)
+                .and_then(|&j| inner.get(j))
+                .and_then(|c| c.body.as_deref())
+            {
+                out.push_str(" {\n");
+                for line in body.lines() {
+                    if !line.is_empty() {
+                        out.push_str("    ");
+                        out.push_str(line);
+                    }
+                    out.push('\n');
+                }
+                out.push_str("    }");
             }
             out.push_str(if k + 1 == p.constants.len() {
                 ";\n"
@@ -1078,9 +1110,16 @@ pub fn write_class(
     }
 
     // As counted by `nested_len`.
-    for cls in inner {
+    for (j, cls) in inner.iter().enumerate() {
+        // Written as a constant's body.
+        if enum_plan
+            .as_ref()
+            .is_some_and(|p| p.bodies.values().any(|&b| b == j))
+        {
+            continue;
+        }
         out.push('\n');
-        for line in cls.lines() {
+        for line in cls.text.lines() {
             if !line.is_empty() {
                 out.push_str("    ");
                 out.push_str(line);
@@ -1173,11 +1212,28 @@ pub fn write_class(
             stats.bridges += 1;
             continue;
         }
+        if ctx.constant_body
+            && dex
+                .method(m.method)
+                .ok()
+                .and_then(|x| dex.string(x.name).ok())
+                .is_some_and(|n| n == "<init>")
+        {
+            continue;
+        }
         out.push('\n');
         write_method(ctx, m, &class, &annotations, out, stats)?;
         if out.len() > ctx.limit {
             return Err(crate::Error::OutputLimit);
         }
+    }
+    if ctx.constant_body {
+        // Members only: the declaration and the closing brace are the constant's.
+        if let Some(members) = out.get(header_end..).map(str::to_string) {
+            out.truncate(start);
+            out.push_str(members.trim_start_matches('\n'));
+        }
+        return Ok(());
     }
     out.push_str("}\n");
     stats.classes += 1;
