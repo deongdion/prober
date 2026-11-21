@@ -1,0 +1,493 @@
+//! Enum constants for simple mode: an enum class whose `<clinit>` makes each constant
+//! as `new E("NAME", ordinal, literals...)` stored to its field is written with Java's
+//! constant list, its constructors without the name and ordinal, and without what a
+//! Java compiler writes again (`values()`, `valueOf(String)`, the array of the
+//! constants and the method building it). Anything not of these shapes leaves the
+//! class as it is.
+
+use std::collections::{HashMap, HashSet};
+
+use super::Ctx;
+use super::simple::args;
+use crate::codegen::flags as F;
+use crate::dex::insn::{Insn, Item};
+use crate::dex::{ClassData, ClassDef};
+
+/// How an enum class is written.
+#[derive(Debug, Default)]
+pub struct EnumPlan {
+    /// Constants in ordinal order: the field and its arguments' Java text.
+    pub constants: Vec<(u32, Vec<String>)>,
+    /// Fields not declared: the constants and the array of them.
+    pub fields: HashSet<u32>,
+    /// Methods not written: `values()`, `valueOf(String)` and the one building the array.
+    pub methods: HashSet<u32>,
+    /// Instructions of `<clinit>` (by offset) not written.
+    pub skip: HashSet<u32>,
+    /// Instructions of `<clinit>` reading the array of the constants (its building
+    /// method's call, or the field), written as `values()`: the same constants in the
+    /// same order, in an array of its own.
+    pub values_at: HashSet<u32>,
+    /// Constructors (method index) and the offset of their first call, `super(name,
+    /// ordinal)` (left out, false) or `this(name, ordinal, ...)` (written without the
+    /// two, true).
+    pub ctors: HashMap<u32, (u32, bool)>,
+}
+
+/// One decoded instruction list, payloads left out, with the register count, the
+/// parameter register count and whether it has try blocks; None when unreadable.
+fn insns(ctx: &Ctx, code_off: u32) -> Option<(Vec<Insn>, u16, u16, bool)> {
+    let code = ctx.dex.code_item(code_off).ok()?;
+    let mut v = Vec::new();
+    for item in code.insns.iter() {
+        match item {
+            Ok(Item::Insn(i)) => v.push(i),
+            Ok(Item::Payload(..)) => {}
+            Err(_) => return None,
+        }
+    }
+    Some((v, code.registers, code.ins, !code.tries.is_empty()))
+}
+
+/// A register's known value in `<clinit>`.
+#[derive(Clone, Copy)]
+enum Lit {
+    Int(i64),
+    Wide(i64),
+    Str(u32),
+}
+
+/// The literal a `const*` instruction loads.
+fn lit_of(i: &Insn) -> Option<Lit> {
+    match i.opcode {
+        0x12..=0x15 => Some(Lit::Int(i.literal)),
+        0x16..=0x19 => Some(Lit::Wide(i.literal)),
+        0x1a | 0x1b => Some(Lit::Str(i.index)),
+        _ => None,
+    }
+}
+
+/// Java text of literal `l` as a value of raw type `ty`; None for types not handled.
+fn lit_text(ctx: &Ctx, l: Lit, ty: &str) -> Option<String> {
+    match (l, ty) {
+        (Lit::Int(v), "int") => Some((v as i32).to_string()),
+        (Lit::Int(v), "short") => Some(format!("(short) {v}")),
+        (Lit::Int(v), "byte") => Some(format!("(byte) {v}")),
+        (Lit::Int(v), "char") => {
+            let mut s = String::new();
+            super::escape_char(&mut s, u16::try_from(v).ok()?);
+            Some(s)
+        }
+        (Lit::Int(0), "boolean") => Some("false".to_string()),
+        (Lit::Int(1), "boolean") => Some("true".to_string()),
+        (Lit::Wide(v), "long") => Some(format!("{v}L")),
+        (Lit::Str(i), "java.lang.String") => {
+            let mut s = String::new();
+            ctx.string_lit(&mut s, i);
+            Some(s)
+        }
+        // A null reference.
+        (Lit::Int(0), t) if !is_primitive(t) => Some("null".to_string()),
+        _ => None,
+    }
+}
+
+fn is_primitive(t: &str) -> bool {
+    matches!(
+        t,
+        "int" | "short" | "byte" | "char" | "boolean" | "long" | "float" | "double" | "void"
+    )
+}
+
+/// Name, raw class, raw parameter types and raw return type of method `idx`.
+fn method(ctx: &Ctx, idx: u32) -> Option<(String, String, Vec<String>, String)> {
+    let m = ctx.dex.method(idx).ok()?;
+    let p = ctx.dex.proto(m.proto).ok()?;
+    let l = ctx.dex.type_list(p.parameters_off).ok()?;
+    Some((
+        ctx.dex.string(m.name).ok()?.into_owned(),
+        ctx.raw_ty(m.class).to_string(),
+        l.iter().map(|t| ctx.raw_ty(*t).to_string()).collect(),
+        ctx.raw_ty(p.return_type).to_string(),
+    ))
+}
+
+/// Whether an instruction writes its first register without reading it (its other
+/// registers it reads). Others read all theirs.
+fn writes_first(op: u8) -> bool {
+    matches!(
+        op,
+        0x01..=0x0d
+            | 0x12..=0x1c
+            | 0x20..=0x23
+            | 0x2d..=0x31
+            | 0x44..=0x4a
+            | 0x52..=0x58
+            | 0x60..=0x66
+            | 0x7b..=0xaf
+            | 0xd0..=0xe2
+    )
+}
+
+/// Whether an instruction writes its first register after reading it (`check-cast`,
+/// two-address arithmetic).
+fn reads_and_writes_first(op: u8) -> bool {
+    matches!(op, 0x1f | 0xb0..=0xcf)
+}
+
+/// An array of type `arr` built from `ins[start..]`: `filled-new-array` (or its range
+/// form) and `move-result-object`, or `new-array` of a literal length filled slot by slot
+/// with `aput-object`. `fields` gives the constant a register holds (`sget-object` in
+/// the code updates it). Returns the index past it, the array's register and the
+/// constants in slot order.
+fn array_items(
+    ctx: &Ctx,
+    ins: &[Insn],
+    start: usize,
+    arr: &str,
+    fields: &mut HashMap<u32, u32>,
+    consts: &HashMap<u32, String>,
+) -> Option<(usize, u32, Vec<u32>)> {
+    let mut lits: HashMap<u32, i64> = HashMap::new();
+    let mut slots: Option<(u32, Vec<Option<u32>>)> = None;
+    let mut k = start;
+    while let Some(i) = ins.get(k) {
+        let first = i.regs().first().copied();
+        match i.opcode {
+            0x62 if consts.contains_key(&i.index) => {
+                fields.insert(first?, i.index);
+            }
+            0x12..=0x15 => {
+                fields.remove(&first?);
+                lits.insert(first?, i.literal);
+            }
+            0x24 | 0x25 if slots.is_none() && ctx.raw_ty(i.index) == arr => {
+                let res = ins.get(k + 1)?;
+                if res.opcode != 0x0c {
+                    return None;
+                }
+                let items = args(i)
+                    .iter()
+                    .map(|r| fields.get(r).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                return Some((k + 2, *res.regs().first()?, items));
+            }
+            0x23 if slots.is_none() && ctx.raw_ty(i.index) == arr => {
+                let n = usize::try_from(*lits.get(i.regs().get(1)?)?).ok()?;
+                if n > consts.len() {
+                    return None;
+                }
+                fields.remove(&first?);
+                slots = Some((first?, vec![None; n]));
+            }
+            0x4d => {
+                let (a, s) = slots.as_mut()?;
+                let regs = i.regs();
+                if regs.get(1) != Some(a) {
+                    return None;
+                }
+                let at = usize::try_from(*lits.get(regs.get(2)?)?).ok()?;
+                *s.get_mut(at)? = Some(*fields.get(regs.first()?)?);
+                if s.iter().all(Option::is_some) {
+                    let a = *a;
+                    let items = s.iter().copied().collect::<Option<Vec<_>>>()?;
+                    return Some((k + 1, a, items));
+                }
+            }
+            _ => return None,
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The plan for enum class `def` with members `data`, or None when it is not of the
+/// shapes handled.
+pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
+    let raw = ctx.raw_ty(def.class);
+    if def.access_flags & F::ENUM == 0 || ctx.raw_ty(def.superclass) != "java.lang.Enum" {
+        return None;
+    }
+    let arr = format!("{raw}[]");
+    let mut plan = EnumPlan::default();
+    // The constants' fields, by their names.
+    let mut consts: HashMap<u32, String> = HashMap::new();
+    for f in &data.static_fields {
+        if f.access_flags & F::ENUM == 0 {
+            continue;
+        }
+        let fid = ctx.dex.field(f.field).ok()?;
+        let name = ctx.dex.string(fid.name).ok()?;
+        let ty = ctx.raw_ty(fid.type_);
+        // The constant's name in the output must be the name it is made with.
+        if ty != raw || ctx.members.field(raw, &name, ty) != name {
+            return None;
+        }
+        consts.insert(f.field, name.into_owned());
+    }
+    if consts.is_empty() {
+        return None;
+    }
+    let own_static = |idx: u32, ty: &str| -> bool {
+        data.static_fields.iter().any(|f| f.field == idx)
+            && ctx
+                .dex
+                .field(idx)
+                .is_ok_and(|fid| ctx.raw_ty(fid.type_) == ty)
+    };
+    // The field `values()` copies.
+    let mut values_field: Option<u32> = None;
+    let mut clinit = None;
+    let mut values_method: Option<(u32, u32)> = None;
+    for m in &data.direct_methods {
+        let (name, _, params, ret) = method(ctx, m.method)?;
+        let is_static = m.access_flags & F::STATIC != 0;
+        match name.as_str() {
+            "<clinit>" => clinit = Some(m.code_off),
+            "<init>" => {
+                // First `super(name, ordinal)` or `this(name, ordinal, ...)`, those two
+                // parameters read nowhere else.
+                if params.get(..2) != Some(&["java.lang.String".to_string(), "int".to_string()])
+                    || m.code_off == 0
+                {
+                    return None;
+                }
+                let (ins, regs, ins_n, _) = insns(ctx, m.code_off)?;
+                let this = u32::from(regs.checked_sub(ins_n)?);
+                let first = ins.first()?;
+                let call = args(first);
+                if !matches!(first.opcode, 0x70 | 0x76)
+                    || call.get(..3) != Some(&[this, this + 1, this + 2])
+                {
+                    return None;
+                }
+                let (cname, cclass, cparams, _) = method(ctx, first.index)?;
+                let delegates = match (cname.as_str(), cclass.as_str()) {
+                    ("<init>", "java.lang.Enum") => false,
+                    ("<init>", c) if c == raw && cparams.get(..2) == params.get(..2) => true,
+                    _ => return None,
+                };
+                if ins
+                    .get(1..)?
+                    .iter()
+                    .any(|i| args(i).iter().any(|&r| r == this + 1 || r == this + 2))
+                {
+                    return None;
+                }
+                plan.ctors.insert(m.method, (first.offset, delegates));
+            }
+            "values" if params.is_empty() && ret == arr && is_static => {
+                let (ins, ..) = insns(ctx, m.code_off)?;
+                let ok = matches!(ins.as_slice(), [a, b, c, d, e]
+                    if a.opcode == 0x62 && own_static(a.index, &arr)
+                        && b.opcode == 0x6e
+                        && method(ctx, b.index).is_some_and(|x| x.0 == "clone")
+                        && c.opcode == 0x0c && d.opcode == 0x1f && e.opcode == 0x11);
+                let a = ins.first().filter(|_| ok)?;
+                values_field = Some(a.index);
+                plan.methods.insert(m.method);
+            }
+            "valueOf" if params == ["java.lang.String"] && ret == raw && is_static => {
+                let (ins, ..) = insns(ctx, m.code_off)?;
+                let ok = matches!(ins.as_slice(), [a, b, c, d, e]
+                    if a.opcode == 0x1c && ctx.raw_ty(a.index) == raw
+                        && b.opcode == 0x71
+                        && method(ctx, b.index)
+                            .is_some_and(|x| x.0 == "valueOf" && x.1 == "java.lang.Enum")
+                        && c.opcode == 0x0c && d.opcode == 0x1f && e.opcode == 0x11);
+                if !ok {
+                    return None;
+                }
+                plan.methods.insert(m.method);
+            }
+            _ if params.is_empty()
+                && ret == arr
+                && m.access_flags & (F::STATIC | F::SYNTHETIC) == F::STATIC | F::SYNTHETIC =>
+            {
+                values_method = Some((m.method, m.code_off));
+            }
+            _ => {}
+        }
+    }
+    let values_field = values_field?;
+    // `<clinit>`: the constants, then the array of them.
+    let (ins, _, _, has_tries) = insns(ctx, clinit?)?;
+    if has_tries {
+        return None;
+    }
+    let mut lits: HashMap<u32, Lit> = HashMap::new();
+    // Literals loaded before a constant's `new`, skipped with it.
+    let mut pending: Vec<u32> = Vec::new();
+    // The constant each register holds (a constant just made, or one read).
+    let mut holds: HashMap<u32, u32> = HashMap::new();
+    let mut k = 0;
+    let at = |k: usize| ins.get(k);
+    while let Some(i) = at(k) {
+        if let Some(l) = lit_of(i) {
+            let r = *i.regs().first()?;
+            lits.insert(r, l);
+            holds.remove(&r);
+            pending.push(i.offset);
+            k += 1;
+            continue;
+        }
+        if i.opcode != 0x22 || ctx.raw_ty(i.index) != raw {
+            break;
+        }
+        let inst = *i.regs().first()?;
+        // Literals loaded for the call may come between.
+        let mut j = k + 1;
+        let mut loads = Vec::new();
+        while let Some(c) = at(j) {
+            let Some(l) = lit_of(c) else {
+                break;
+            };
+            let r = *c.regs().first()?;
+            if r == inst {
+                return None;
+            }
+            lits.insert(r, l);
+            holds.remove(&r);
+            loads.push(c.offset);
+            j += 1;
+        }
+        let (call, put) = (at(j)?, at(j + 1)?);
+        let regs = args(call);
+        if !matches!(call.opcode, 0x70 | 0x76)
+            || regs.first() != Some(&inst)
+            || put.opcode != 0x69
+            || put.regs().first() != Some(&inst)
+        {
+            return None;
+        }
+        let (cname, cclass, ps, _) = method(ctx, call.index)?;
+        if cname != "<init>" || cclass != raw {
+            return None;
+        }
+        let name = match lits.get(regs.get(1)?)? {
+            Lit::Str(s) => ctx.dex.string(*s).ok()?.into_owned(),
+            _ => return None,
+        };
+        match lits.get(regs.get(2)?)? {
+            Lit::Int(o) if *o == plan.constants.len() as i64 => {}
+            _ => return None,
+        }
+        if consts.get(&put.index) != Some(&name) {
+            return None;
+        }
+        // The other arguments, one or two registers each.
+        let mut cargs = Vec::new();
+        let mut r = 3;
+        for p in ps.get(2..)? {
+            cargs.push(lit_text(ctx, *lits.get(regs.get(r)?)?, p)?);
+            r += if matches!(p.as_str(), "long" | "double") {
+                2
+            } else {
+                1
+            };
+        }
+        if r != regs.len() {
+            return None;
+        }
+        plan.constants.push((put.index, cargs));
+        plan.skip.extend(pending.drain(..));
+        plan.skip.extend(loads);
+        plan.skip.extend([i.offset, call.offset, put.offset]);
+        lits.remove(&inst);
+        holds.insert(inst, put.index);
+        k = j + 2;
+    }
+    if plan.constants.len() != consts.len() {
+        return None;
+    }
+    // Literals loaded after the last constant stay, and are read again below.
+    let k = k.checked_sub(pending.len())?;
+    let order: Vec<u32> = plan.constants.iter().map(|(f, _)| *f).collect();
+    // The array: from a method building it, or built here; then stored.
+    let (k, a) = match values_method {
+        Some((vm, vcode)) if at(k).is_some_and(|c| c.opcode == 0x71 && c.index == vm) => {
+            // That method lists the constants in order and returns them.
+            let (vins, ..) = insns(ctx, vcode)?;
+            let (end, a, items) = array_items(ctx, &vins, 0, &arr, &mut HashMap::new(), &consts)?;
+            let ret = vins.get(end)?;
+            if items != order || end + 1 != vins.len() || ret.opcode != 0x11 || ret.regs() != [a] {
+                return None;
+            }
+            let (call, res) = (at(k)?, at(k + 1)?);
+            if res.opcode != 0x0c {
+                return None;
+            }
+            plan.values_at.insert(call.offset);
+            plan.methods.insert(vm);
+            (k + 2, *res.regs().first()?)
+        }
+        _ => {
+            let (end, a, items) = array_items(ctx, &ins, k, &arr, &mut holds, &consts)?;
+            if items != order {
+                return None;
+            }
+            for i in ins.get(k..end)? {
+                plan.skip.insert(i.offset);
+            }
+            (end, a)
+        }
+    };
+    let put = at(k)?;
+    if put.opcode != 0x69 || put.index != values_field || put.regs() != [a] {
+        return None;
+    }
+    plan.skip.insert(put.offset);
+    plan.fields.insert(values_field);
+    // Registers last written by a skipped instruction may not be read after it (up to
+    // the first jump: past it, any path could); a read of the array field is written as
+    // `values()`.
+    let mut dirty: HashSet<u32> = HashSet::new();
+    for i in ins.get(..=k)? {
+        let Some(&r) = i.regs().first() else {
+            continue;
+        };
+        if writes_first(i.opcode) || reads_and_writes_first(i.opcode) {
+            if plan.skip.contains(&i.offset) && !plan.values_at.contains(&i.offset) {
+                dirty.insert(r);
+                if matches!(i.opcode, 0x16..=0x19) {
+                    dirty.insert(r + 1);
+                }
+            } else {
+                dirty.remove(&r);
+                dirty.remove(&(r + 1));
+            }
+        }
+    }
+    for i in ins.get(k + 1..)? {
+        if i.opcode == 0x62 && i.index == values_field {
+            plan.values_at.insert(i.offset);
+        }
+        let regs = args(i);
+        let (w, reads): (Option<u32>, &[u32]) = if writes_first(i.opcode) {
+            (regs.first().copied(), regs.get(1..).unwrap_or(&[]))
+        } else if reads_and_writes_first(i.opcode) {
+            (regs.first().copied(), &regs)
+        } else {
+            (None, &regs)
+        };
+        if reads
+            .iter()
+            .any(|r| dirty.contains(r) || (*r > 0 && dirty.contains(&(r - 1))))
+        {
+            return None;
+        }
+        if let Some(w) = w {
+            dirty.remove(&w);
+            dirty.remove(&(w + 1));
+        }
+        if matches!(i.opcode, 0x27..=0x2c | 0x32..=0x3d) && !dirty.is_empty() {
+            return None;
+        }
+        // The array field is written nowhere else.
+        if i.opcode == 0x69 && i.index == values_field {
+            return None;
+        }
+    }
+    plan.fields.extend(consts.keys());
+    Some(plan)
+}

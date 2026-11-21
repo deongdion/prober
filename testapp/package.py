@@ -517,10 +517,18 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r2_1 = r2_1 - 1;",
                   "r3_1 = c / 3.0f;",
                   "r6_3 = r4_4 > 0.0d ? 1 : r4_4 == 0.0d ? 0 : -1;",
-                  # A field of this class set by its name (a `final` one may be set no
-                  # other way); no last `return;` (an initializer may not have one).
-                  "=" + " " * 12 + "RED = r0;",
-                  "!t.code.Control.Color.RED = r0;",
+                  # An enum with its constants listed, its constructor without the name
+                  # and ordinal, and nothing Java writes again; no last `return;` (an
+                  # initializer may not have one).
+                  "=" + " " * 4 + "static enum Color {",
+                  ">RED," + chr(10) + "GREEN," + chr(10) + "BLUE;",
+                  "~RED = r0;",
+                  "~$VALUES",
+                  "~$values()",
+                  "~Color valueOf(",
+                  "r0_3 = t.code.Control.Color.values();",
+                  "private Color() {",
+                  "~super(v1, v2);",
                   "!return;",
                   # A `new` array filled right after: one array creation.
                   "r0 = new int[]{5, 4, 3, 2, 1, 0, -1, 100000 /* 0x186a0 */};",
@@ -572,6 +580,34 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "return (char) v0;",
                   "t.smali.Narrow.wide((short) r0);",
                   "t.smali.Narrow.wide(v0);",
+              ],
+              "sources/t/smali/Shade.java": [
+                  # Constants with their arguments; constructors without the name and
+                  # ordinal, super(name, ordinal) left out and this(...) without the two;
+                  # the array read again after it is stored as values().
+                  ">public enum Shade {" + chr(10) + 'DARK("d", 300),' + chr(10) + 'LIGHT("l");',
+                  "private Shade(java.lang.String v3) {",
+                  "private Shade(java.lang.String v3, int v4) {",
+                  "this(v3);",
+                  "r0_3 = t.smali.Shade.values();",
+                  "~super(v1, v2)",
+                  "~$VALUES =",
+                  "~Shade[] values()",
+                  "~Shade valueOf(",
+                  "~DARK = r0",
+                  "~new t.smali.Shade",
+                  '~r3 = "d"',
+              ],
+              "sources/t/smali/Leak.java": [
+                  # A register a left-out instruction set read later: left as it is.
+                  "public static final t.smali.Leak ONE;",
+                  "LAST = r1;",
+              ],
+              "sources/t/smali/Odd.java": [
+                  # A float argument: left as it is.
+                  "public enum Odd {",
+                  "public static final t.smali.Odd ONE;",
+                  "super(v1, v2);",
               ],
               "sources/t/smali/Lab.java": [
                   # super() taken out of the labeled block it starts.

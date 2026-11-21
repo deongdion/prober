@@ -443,6 +443,9 @@ fn run() -> anyhow::Result<i32> {
         if s.flow_mismatches > 0 {
             eprintln!("  plans failing the edge check: {}", s.flow_mismatches);
         }
+        if s.enums > 0 {
+            eprintln!("  enums with their constants: {}", s.enums);
+        }
         if s.bridges > 0 {
             eprintln!("  bridge methods left out: {}", s.bridges);
         }
@@ -555,6 +558,7 @@ fn run() -> anyhow::Result<i32> {
             "goto_methods": s.goto_methods,
             "flow_mismatches": s.flow_mismatches,
             "bridges": s.bridges,
+            "enums": s.enums,
             "phi_copies": s.copies,
             "object_vars": s.object_vars,
             "load_ms": t.load_ms,

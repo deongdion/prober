@@ -8,6 +8,7 @@ use std::fmt::Write;
 use super::{escape_java_string, flags as F, notes::Note};
 use crate::signature as sig;
 
+mod enums;
 mod flow;
 mod simple;
 mod typed;
@@ -132,6 +133,8 @@ pub struct Stats {
     /// `simple` mode: bridge methods left out (each only calls the method it stands
     /// for, which a compiler writes again).
     pub bridges: u64,
+    /// `simple` mode: enum classes written with their constants.
+    pub enums: u64,
 }
 
 impl Stats {
@@ -149,6 +152,7 @@ impl Stats {
         self.goto_methods += o.goto_methods;
         self.flow_mismatches += o.flow_mismatches;
         self.bridges += o.bridges;
+        self.enums += o.enums;
         self.copies += o.copies;
         self.object_vars += o.object_vars;
     }
@@ -905,6 +909,9 @@ pub fn write_class(
     }
     let class_acc = if acc & F::INTERFACE != 0 {
         acc & !F::ABSTRACT
+    } else if ctx.simple && acc & F::ENUM != 0 {
+        // Java has no `final` or `abstract` for an enum class.
+        acc & !(F::FINAL | F::ABSTRACT)
     } else {
         acc
     };
@@ -914,7 +921,7 @@ pub fn write_class(
         false,
         false,
     );
-    if acc & F::ABSTRACT != 0 && acc & F::INTERFACE == 0 {
+    if class_acc & F::ABSTRACT != 0 && acc & F::INTERFACE == 0 {
         out.push_str("abstract ");
     }
     let _ = write!(out, "{kind} {simple}");
@@ -956,6 +963,32 @@ pub fn write_class(
         }
     }
     out.push_str(" {\n");
+    // An enum's constants first, as Java lists them.
+    let enum_plan = if ctx.simple {
+        enums::plan(ctx, def, &data)
+    } else {
+        None
+    };
+    if let Some(p) = &enum_plan {
+        stats.enums += 1;
+        for (k, (field, args)) in p.constants.iter().enumerate() {
+            let fid = dex.field(*field)?;
+            let name = dex.string(fid.name)?;
+            ctx.annotations(out, annotations.field(*field), "    ", &[]);
+            let _ = write!(out, "    {name}");
+            if !args.is_empty() {
+                let _ = write!(out, "({})", args.join(", "));
+            }
+            out.push_str(if k + 1 == p.constants.len() {
+                ";\n"
+            } else {
+                ",\n"
+            });
+            if out.len() > ctx.limit {
+                return Err(crate::Error::OutputLimit);
+            }
+        }
+    }
 
     let static_values = if def.static_values_off != 0 {
         let mut c = Cursor::new(dex.data(), def.static_values_off as usize);
@@ -976,6 +1009,12 @@ pub fn write_class(
         .chain(&data.instance_fields)
         .enumerate()
     {
+        if enum_plan
+            .as_ref()
+            .is_some_and(|p| p.fields.contains(&f.field))
+        {
+            continue;
+        }
         let fid = dex.field(f.field)?;
         let orig_name = dex.string(fid.name)?;
         let fname = ctx
@@ -1121,8 +1160,15 @@ pub fn write_class(
         is_interface: acc & F::INTERFACE != 0,
         is_annotation: acc & F::ANNOTATION != 0,
         scope: &scope,
+        enum_plan: enum_plan.as_ref(),
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        if enum_plan
+            .as_ref()
+            .is_some_and(|p| p.methods.contains(&m.method))
+        {
+            continue;
+        }
         if ctx.simple && plain_bridge(ctx, m, class.raw) {
             stats.bridges += 1;
             continue;
@@ -1477,6 +1523,8 @@ struct ClassInfo<'a> {
     is_annotation: bool,
     /// Type variables in scope in the class body.
     scope: &'a ScopeVec,
+    /// How an enum's constants are written, in simple mode.
+    enum_plan: Option<&'a enums::EnumPlan>,
 }
 
 /// Whether `m` is a bridge a compiler writes again from what the output declares:
@@ -1825,11 +1873,24 @@ fn write_method(
             let _ = write!(out, "{ret} {mname}");
         }
         out.push('(');
+        // An enum constructor's name and ordinal are Java's own.
+        let hidden = if class
+            .enum_plan
+            .is_some_and(|p| p.ctors.contains_key(&m.method))
+        {
+            2
+        } else {
+            0
+        };
         for (i, t) in params.iter().enumerate() {
             if out.len() > ctx.limit {
                 return Err(crate::Error::OutputLimit);
             }
-            if i > 0 {
+            if i < hidden {
+                reg += if is_wide(ctx.ty(*t)) { 2 } else { 1 };
+                continue;
+            }
+            if i > hidden {
                 out.push_str(", ");
             }
             let ty = ctx.ty(*t);
@@ -1937,6 +1998,30 @@ fn write_method(
             names.push((r, n));
             r += if is_wide(ctx.ty(*t)) { 2 } else { 1 };
         }
+        // Instructions an enum's constants and constructors leave out.
+        let edit = class.enum_plan.and_then(|p| {
+            if let Some(&(at, delegates)) = p.ctors.get(&m.method) {
+                Some(if delegates {
+                    simple::Edit {
+                        drop_two: Some(at),
+                        ..Default::default()
+                    }
+                } else {
+                    simple::Edit {
+                        skip: std::iter::once(at).collect(),
+                        ..Default::default()
+                    }
+                })
+            } else if name == "<clinit>" {
+                Some(simple::Edit {
+                    skip: p.skip.clone(),
+                    values_at: p.values_at.clone(),
+                    drop_two: None,
+                })
+            } else {
+                None
+            }
+        });
         let (count, failed) = simple::write_body(
             ctx,
             &code,
@@ -1946,6 +2031,7 @@ fn write_method(
             class.raw,
             class.super_raw,
             events,
+            edit.as_ref(),
             out,
             stats,
         );

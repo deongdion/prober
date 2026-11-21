@@ -752,7 +752,7 @@ fn label(off: u32) -> String {
 }
 
 /// Registers of an invoke or filled-new-array, in order.
-fn args(insn: &Insn) -> Vec<u32> {
+pub(super) fn args(insn: &Insn) -> Vec<u32> {
     match insn.range {
         Some((start, count)) => (start..start + count as u32).collect(),
         None => insn.regs().to_vec(),
@@ -851,6 +851,16 @@ const UNOPS: [&str; 21] = [
     "(short) ",
 ];
 
+/// Changes to a body for an enum's constants (see `enums`): instructions left out,
+/// reads of the array of the constants written as `values()`, and a constructor call
+/// written without its first two arguments (the name and ordinal).
+#[derive(Default)]
+pub struct Edit {
+    pub skip: std::collections::HashSet<u32>,
+    pub values_at: std::collections::HashSet<u32>,
+    pub drop_two: Option<u32>,
+}
+
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
 /// error, if decoding stopped early.
 #[allow(clippy::too_many_arguments)]
@@ -863,6 +873,7 @@ pub fn write_body(
     class_raw: &str,
     super_raw: Option<&str>,
     events: &[(u32, Event)],
+    edit: Option<&Edit>,
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
@@ -1180,6 +1191,23 @@ pub fn write_body(
         // A `new` array just before, for a `fill-array-data` to fold into.
         let array_before = array_new.take();
         match insn.opcode {
+            _ if edit.is_some_and(|e| e.skip.contains(&insn.offset)) => {}
+            // The array of an enum's constants: `values()`, Java's own.
+            0x62 if edit.is_some_and(|e| e.values_at.contains(&insn.offset)) => {
+                let owner = ctx
+                    .dex
+                    .field(insn.index)
+                    .map(|f| ctx.ty(f.class))
+                    .unwrap_or_default();
+                let _ = write!(s, "{} = {owner}.values();", d(0));
+            }
+            0x71 if edit.is_some_and(|e| e.values_at.contains(&insn.offset)) => {
+                if let Some(rr) = result_reg {
+                    let (_, owner, _) = method_parts(ctx, insn.index);
+                    let _ = write!(s, "{} = {}.values();", var(rr.1, rr.0, true), owner.1);
+                    skip_next = true;
+                }
+            }
             0x00 => {}
             // A literal moved or loaded: written where it is read, or assigned to the
             // variable a phi gives it.
@@ -1509,7 +1537,11 @@ pub fn write_body(
                         it.next();
                     }
                 }
-                let call_args = a.join(", ");
+                let call_args = if edit.is_some_and(|e| e.drop_two == Some(insn.offset)) {
+                    a.get(2..).unwrap_or_default().join(", ")
+                } else {
+                    a.join(", ")
+                };
                 if let Some(rr) = result_reg {
                     let _ = write!(s, "{} = ", var(rr.1, rr.0, true));
                     skip_next = true;
