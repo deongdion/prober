@@ -63,11 +63,25 @@ fn array_items(ctx: &Ctx, elem: &str, width: u16, data: &[u8]) -> Option<String>
             }
             "char" => super::escape_char(&mut out, x as u16),
             "int" => out.push_str(&int_literal(ctx, x as u32 as i32)),
-            "float" => super::float_lit(&mut out, f64::from(f32::from_bits(x as u32)), true),
+            "float" => {
+                let f = f32::from_bits(x as u32);
+                if f.is_nan() && x as u32 != f32::NAN.to_bits() {
+                    let _ = write!(out, "java.lang.Float.intBitsToFloat({:#x})", x as u32);
+                } else {
+                    super::float_lit(&mut out, f64::from(f), true);
+                }
+            }
             "long" => {
                 let _ = write!(out, "{}L", x as i64);
             }
-            _ => super::float_lit(&mut out, f64::from_bits(x), false),
+            _ => {
+                let f = f64::from_bits(x);
+                if f.is_nan() && x != f64::NAN.to_bits() {
+                    let _ = write!(out, "java.lang.Double.longBitsToDouble({x:#x}L)");
+                } else {
+                    super::float_lit(&mut out, f, false);
+                }
+            }
         }
     }
     Some(out)
@@ -1168,6 +1182,9 @@ pub fn write_body(
                         if let Some((_, at_line, old, _, size)) = &new_before
                             && *size == n.to_string()
                             && !targets.contains(&insn.offset)
+                            // No try range starts or ends between them.
+                            && !starts.contains_key(&insn.offset)
+                            && !ends.contains_key(&insn.offset)
                             && let Some(eq) = old.find(" = new ")
                             && let Some(l) = lines.get_mut(*at_line)
                             && let Some(at) = l.text.find(old.as_str())

@@ -188,3 +188,55 @@
     move-result-object v0
     return-object v0
 .end method
+
+# A bridge taking other parameter types stands for a generic signature: it stays.
+.method public take(Ljava/lang/String;)V
+    .registers 2
+    return-void
+.end method
+
+.method public synthetic bridge take(Ljava/lang/Object;)V
+    .registers 2
+    check-cast p1, Ljava/lang/String;
+    invoke-virtual {p0, p1}, Lt/smali/Flow;->take(Ljava/lang/String;)V
+    return-void
+.end method
+
+# A NaN of other bits than Java's own is written by its bits.
+.method static oddNaN()F
+    .registers 1
+    const v0, 0x7fc00001
+    return v0
+.end method
+
+.method static oddNaNs()[F
+    .registers 1
+    const/4 v0, 0x1
+    new-array v0, v0, [F
+    fill-array-data v0, :data
+    return-object v0
+    :data
+    .array-data 4
+        0x7fc00001
+    .end array-data
+.end method
+
+# A try range starting at the fill: the `new` and the fill stay apart.
+.method static fillInTry()[I
+    .registers 2
+    const/4 v0, 0x1
+    new-array v0, v0, [I
+    :start
+    fill-array-data v0, :data
+    :end
+    return-object v0
+    :handler
+    move-exception v1
+    const/4 v0, 0x0
+    return-object v0
+    .catchall {:start .. :end} :handler
+    :data
+    .array-data 4
+        0x7
+    .end array-data
+.end method

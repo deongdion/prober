@@ -1446,9 +1446,11 @@ struct ClassInfo<'a> {
     scope: &'a ScopeVec,
 }
 
-/// Whether `m` is a bridge a compiler writes: synthetic, flagged a bridge, and its code
-/// only the call of a method of the same name in class `raw`, with moves, casts, the
-/// result and a return around it.
+/// Whether `m` is a bridge a compiler writes again from what the output declares:
+/// synthetic, flagged a bridge, its code only the call of a method of the same name and
+/// the same parameter types in class `raw` (with moves, casts, the result and a return
+/// around it), so only the return type differs. A bridge taking other parameter types
+/// stands for a generic signature the output may not have: it stays.
 fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
     if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC || m.code_off == 0 {
         return false;
@@ -1471,6 +1473,16 @@ fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
                 };
                 if callee.name != own.name || ctx.raw_ty(callee.class) != raw {
                     return false;
+                }
+                let params = |proto: u32| {
+                    ctx.dex
+                        .proto(proto)
+                        .and_then(|p| ctx.dex.type_list(p.parameters_off))
+                        .ok()
+                };
+                match (params(own.proto), params(callee.proto)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => return false,
                 }
                 calls += 1;
             }

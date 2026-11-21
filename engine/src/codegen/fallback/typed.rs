@@ -227,6 +227,13 @@ fn constant(op: u8, x: i64, k: u8) -> Option<String> {
     Some(match k {
         L if x == 0 => "null".to_string(),
         Z if x == 0 || x == 1 => (x == 1).to_string(),
+        // A NaN of other bits than Java's own: by its bits.
+        F if !wide && f32::from_bits(x as u32).is_nan() && x as u32 != f32::NAN.to_bits() => {
+            format!("java.lang.Float.intBitsToFloat({:#x})", x as u32)
+        }
+        D if wide && f64::from_bits(x as u64).is_nan() && x as u64 != f64::NAN.to_bits() => {
+            format!("java.lang.Double.longBitsToDouble({:#x}L)", x as u64)
+        }
         F if !wide => {
             let f = f32::from_bits(x as u32);
             float(

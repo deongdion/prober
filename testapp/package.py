@@ -531,13 +531,14 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r0_2 = new double[]{0.5d, -1.25d, Double.NaN};",
                   "r0_3 = new char[]{'a', 'b', '\\n'};",
               ],
-              # Bridges only calling the method they stand for go (a compiler writes
-              # them again); one doing more stays.
+              # Bridges only calling the method they stand for with the same parameter
+              # types go (a compiler writes them again); one taking other types (a
+              # generic signature) stays.
               "sources/t/over/b/Derived.java": [
                   "public java.lang.String covariant() {",
                   "~covariant_1(",
                   "~get_1(",
-                  "~compareTo(java.lang.Object",
+                  "/* synthetic bridge */ public int compareTo(java.lang.Object v1) {",
               ],
               "sources/t/nest/Nesting.java": [
                   "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",
@@ -557,6 +558,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "r0 = new byte[]{1, -1, 127};",
                   "r0 = new boolean[]{false, true};",
                   "/* synthetic bridge */ public java.lang.Object name_1() {",
+                  "/* synthetic bridge */ public void take(java.lang.Object v1) {",
+                  "return java.lang.Float.intBitsToFloat(0x7fc00001);",
+                  "r0 = new float[]{java.lang.Float.intBitsToFloat(0x7fc00001)};",
+                  "r0 = new int[1];",
+                  "java.lang.System.arraycopy(new int[]{7}, 0, r0, 0, 1);",
                   "if (v0 == 0) goto L0004;",
                   "if (v0 != 0) goto L0002;",
                   "L0002:",
@@ -568,8 +574,8 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "!if (v1 == 0) break L0002;",
                   "!L0002: {",
                   "!break L0002;",
-                  "5*} catch (java.lang.Throwable e) {",
-                  "5*try {",
+                  "6*} catch (java.lang.Throwable e) {",
+                  "6*try {",
                   "=" + " " * 8 + "while (true) {",
                   "!continue C0000;",
                   "// a throw here goes to the handler at 0x2 (no catch written)",
