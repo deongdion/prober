@@ -302,9 +302,14 @@ def read_test(body, helpers=frozenset()):
     # Inside a chain on something other than the decompiled code: its calls are skipped.
     other = False
     i = 0
+    paren = 0
     while i < len(toks):
         kind, text, _ = toks[i]
-        if kind == "sym" and text == ";":
+        if kind == "sym" and text == "(":
+            paren += 1
+        elif kind == "sym" and text == ")":
+            paren -= 1
+        elif kind == "sym" and text == ";" and paren == 0:
             strip, other = [], False
         if kind == "word" and i + 1 < len(toks) and toks[i + 1][1] == "(":
             # The call's arguments.
@@ -335,6 +340,8 @@ def read_test(body, helpers=frozenset()):
                     partial = True
                 i = j + 1
                 continue
+            elif text in TARGETS and target is not None:
+                partial = True
             elif text == "searchCls" and target is None:
                 # searchCls(<classes>, "name"): the name; the classes are the test's
                 # smali files.
@@ -509,7 +516,7 @@ public final class Assert {
 """
 
 
-def build_java(src, pkg, outer, keep, work):
+def build_java(src, pkg, outer, keep, work, debug=True):
     head = IMPORT_DROP.sub("", src[:src.index(f"class {outer}")])
     head = re.sub(r"^(\s*package\s+[\w.]+\s*;)", r"\1\nimport static check.Assert.*;", head, count=1, flags=re.M)
     head = re.sub(r"^\s*@\w+(\([^)]*\))?\s*$", "", head, flags=re.M)
@@ -526,7 +533,7 @@ def build_java(src, pkg, outer, keep, work):
         f.write(CHECKS_STUB)
     cls = os.path.join(work, "classes")
     os.makedirs(cls, exist_ok=True)
-    run(["javac", "-nowarn", "-proc:none", "-encoding", "UTF-8", "-g", "--release", "8", "-cp", ANDROID, "-d", cls, path, stub])
+    run(["javac", "-nowarn", "-proc:none", "-encoding", "UTF-8", *(["-g"] if debug else []), "--release", "8", "-cp", ANDROID, "-d", cls, path, stub])
     d8(cls, os.path.join(work, "dex"))
 
 
@@ -612,7 +619,8 @@ def harvest(root, out):
             body_at = body_brace(text)
             head = text[:body_at] if body_at >= 0 else text
             code_head = re.sub(r"/\*.*?\*/|//[^\n]*", "", head, flags=re.S)
-            mn = re.search(r"(\w+)\s*\([^()]*\)\s*(throws\s[\w.,\s]+)?$", code_head.strip())
+            mn = None if "=" in re.sub(r"\([^()]*\)", "", code_head) else re.search(
+                r"[\w>\]?]\s+(\w+)\s*\((?:[^()]|\([^()]*\))*\)\s*(throws\s[\w.,\s]+)?$", code_head.strip())
             if mn and body_at >= 0:
                 methods.append((mn.group(1), text[body_at:], bool(re.search(r"@(Test|TestWithProfiles)\b", code_head)),
                                 "@NotYetImplemented" in code_head))
@@ -649,7 +657,7 @@ def harvest(root, out):
                         if not isinstance(arg, dict):
                             raise RuntimeError("target class not a class literal")
                         cls = f"{pkg}.{name}${arg['class']}"
-                        ikey = ("java",)
+                        ikey = ("java", "noDebugInfo" not in t["setup"])
                     else:
                         raise RuntimeError(f"input not understood: {base} {target}")
                     if ikey not in inputs:
@@ -659,7 +667,7 @@ def harvest(root, out):
                             run(["java", "-cp", SMALI_CP, "com.android.tools.smali.smali.Main", "assemble",
                                  "--api", "26", "-o", os.path.join(d, "dex", "classes.dex"), *ikey[1]])
                         else:
-                            build_java(src, pkg, name, keep, d)
+                            build_java(src, pkg, name, keep, d, debug=ikey[1])
                         dexes = sorted(glob.glob(os.path.join(d, "dex", "*.dex")))
                         if len(dexes) != 1:
                             raise RuntimeError(f"{len(dexes)} dex files")

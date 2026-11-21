@@ -7,8 +7,9 @@ For each test method of each <corpus-dir>/<category>/<Test>/test.json (see
 harvest.py): decompiles its input into <work-dir>, reads the file of its class, and
 checks each assert (a count of a text, counting overlapping ones as the reference
 does; at least one; exactly one of several), with the comments its chain strips taken
-out first. Setup calls are followed where the CLI has the option (no debug info,
-deobfuscation); a test needing another is counted apart ("options").
+out first. Setup calls are followed where the CLI has the option (deobfuscation with
+the reference's lengths; no debug info is in how harvest.py built the input); a test
+needing another is counted apart ("options").
 Prints per category: tests with every assert passing, failing, without output or
 asserts, needing options, and expected failures (`nyi`, not in the others).
 Writes <work-dir>/results.json. Options after the work dir go to the CLI (default:
@@ -23,7 +24,7 @@ import subprocess
 import sys
 
 # Setup calls and the CLI options doing the same; None: nothing to do.
-FOLLOWED = {"noDebugInfo": ["--no-debug-info"], "enableDeobfuscation": ["--deobf"],
+FOLLOWED = {"noDebugInfo": None, "enableDeobfuscation": ["--deobf", "--deobf-min", "2", "--deobf-max", "64"],
             "disableCompilation": None, "allowWarnInCode": None, "forceDecompiledCheck": None,
             "useDexInput": None, "disableInlineAssertions": None}
 
