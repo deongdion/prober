@@ -15,7 +15,7 @@
 .end method
 
 .method make()Ljava/lang/Object;
-    .registers 3
+    .registers 4
     new-instance v0, Lt/smali/Out$A;
     invoke-direct {v0, p0}, Lt/smali/Out$A;-><init>(Lt/smali/Out;)V
     new-instance v0, Lt/smali/Out$G;
@@ -23,6 +23,9 @@
     const/4 v1, 0
     new-instance v0, Lt/smali/Out$N;
     invoke-direct {v0, v1}, Lt/smali/Out$N;-><init>(Lt/smali/Out;)V
+    move-object v2, v1
+    new-instance v0, Lt/smali/Out$C;
+    invoke-direct {v0, v2}, Lt/smali/Out$C;-><init>(Lt/smali/Out;)V
     return-object v0
 .end method
 

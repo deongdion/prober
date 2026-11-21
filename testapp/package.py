@@ -547,14 +547,15 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r0_2 = new double[]{0.5d, -1.25d, Double.NaN};",
                   "r0_3 = new char[]{'a', 'b', '\\n'};",
               ],
-              # Bridges only calling the method they stand for with the same parameter
-              # types go (a compiler writes them again); one taking other types (a
-              # generic signature) stays.
+              # Bridges only calling the method they stand for go (a compiler writes
+              # them again): with the same parameter types, or with others when the
+              # class is declared with type arguments for a supertype.
               "sources/t/over/b/Derived.java": [
                   "public java.lang.String covariant() {",
                   "~covariant_1(",
                   "~get_1(",
-                  "/* synthetic bridge */ public int compareTo(java.lang.Object v1) {",
+                  "public int compareTo(t.over.b.Derived o /* v2 */) {",
+                  "~compareTo(java.lang.Object",
               ],
               "sources/t/nest/Nesting.java": [
                   "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",
@@ -640,6 +641,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Seen.java": ["public static final t.smali.Seen ONE;"],
               "sources/t/smali/Set.java": ["public static final t.smali.Set ONE;"],
               "sources/t/smali/Vals.java": ["public static final t.smali.Vals ONE;"],
+              "sources/t/smali/Hand.java": ["public static final t.smali.Hand ONE;"],
               # Two bodies through the first body's marker class.
               "sources/t/smali/Pair.java": ["=    ONE {", "=    TWO {", "~Pair$"],
               "sources/t/smali/Leak.java": [
@@ -658,6 +660,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "r0_1 = this.new G<>();",
                   # Made with a null outer instance: left as it is.
                   "r0_2 = new t.smali.Out.N(null);",
+                  "r0_3 = new t.smali.Out.C(null);",
+                  # A subclass's own field of the same name read through its name:
+                  # the superclass written as inner all the same.
+                  ">class J {" + chr(10) + "" + chr(10) + "J() {",
+                  "v1.super();",
                   # Marked static yet keeping its outer instance: written as inner.
                   ">class S {" + chr(10) + "" + chr(10) + "S() {",
                   "!static class S {",
@@ -674,7 +681,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   # ...and so are two such fields, `this` written, a first parameter of
                   # another type, the parameter written before its store or hand-on,
                   # and the field read in a constructor.
-                  "11*/* synthetic */ final t.smali.Out this$0;",
+                  "13*/* synthetic */ final t.smali.Out this$0;",
                   "this.this$0 = null;",
                   "r1 = this.this$0;",
                   # The outer instance handed on to super(...) by Java itself.
@@ -693,6 +700,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               ],
               # A class in an interface: left as it is.
               "sources/t/smali/OutI.java": ["/* synthetic */ final t.smali.OutI this$0;"],
+              # A bridge taking other types in a class without type arguments: stays.
+              "sources/t/smali/Bridged.java": [
+                  "/* synthetic bridge */ public int compareTo(java.lang.Object v1) {",
+              ],
               "sources/t/smali/Odd.java": [
                   # Float and double arguments.
                   ">public enum Odd {" + chr(10) + "ONE(1.0f, 2.0d);",

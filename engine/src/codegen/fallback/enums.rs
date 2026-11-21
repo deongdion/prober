@@ -11,6 +11,7 @@ use super::simple::args;
 use super::{Ctx, Inner};
 use crate::codegen::flags as F;
 use crate::dex::insn::{Insn, Item};
+use crate::dex::value::EncodedValue;
 use crate::dex::{ClassData, ClassDef, DexFile};
 
 /// How an enum class is written.
@@ -355,8 +356,6 @@ fn array_items(
     None
 }
 
-/// The plan for enum class `def` with members `data`, or None when it is not of the
-/// shapes handled.
 /// Enums a class other than them and their constants' bodies relies on in a way their
 /// constant list would break, found in class `def_idx`: one naming a body's class
 /// (`bodies` maps a candidate body's raw name to its enum's) other than the body itself
@@ -393,6 +392,31 @@ pub fn shared(
             v.extend(l.iter().map(|t| ty(types, *t)));
         }
         v
+    };
+    // A method handle: its field (written, for a static put of a constant) or method.
+    let handle = |h: u32, found: &mut HashSet<String>| {
+        let Ok(mh) = dex.method_handle(h) else {
+            return;
+        };
+        if mh.kind <= 3 {
+            let Ok(f) = dex.field(mh.target) else {
+                return;
+            };
+            let (c, t) = (ty(types, f.class), ty(types, f.type_));
+            mark(c, found);
+            mark(t, found);
+            if c != me
+                && enums.contains(c)
+                && ((mh.kind == 0 && t == c) || t.strip_suffix("[]") == Some(c))
+            {
+                found.insert(c.to_string());
+            }
+        } else if let Ok(m) = dex.method(mh.target) {
+            mark(ty(types, m.class), found);
+            for t in proto(m.proto) {
+                mark(t, found);
+            }
+        }
     };
     let Ok(data) = dex.class_data(def.class_data_off) else {
         return found;
@@ -446,6 +470,34 @@ pub fn shared(
                         mark(t, &mut found);
                     }
                 }
+                // Method handles, method types and call sites name what they hold.
+                0xfa | 0xfb => {
+                    for t in proto(i.index2) {
+                        mark(t, &mut found);
+                    }
+                }
+                0xfc | 0xfd => {
+                    let mut todo = dex.call_site(i.index).unwrap_or_default();
+                    while let Some(v) = todo.pop() {
+                        match v {
+                            EncodedValue::MethodHandle(h) => handle(h, &mut found),
+                            EncodedValue::MethodType(p) => {
+                                for t in proto(p) {
+                                    mark(t, &mut found);
+                                }
+                            }
+                            EncodedValue::Type(t) => mark(ty(types, t), &mut found),
+                            EncodedValue::Array(a) => todo.extend(a),
+                            _ => {}
+                        }
+                    }
+                }
+                0xfe => handle(i.index, &mut found),
+                0xff => {
+                    for t in proto(i.index) {
+                        mark(t, &mut found);
+                    }
+                }
                 _ => {}
             }
         }
@@ -453,6 +505,8 @@ pub fn shared(
     found
 }
 
+/// The plan for enum class `def` with members `data`, or None when it is not of the
+/// shapes handled.
 pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Option<EnumPlan> {
     let raw = ctx.raw_ty(def.class);
     if def.access_flags & F::ENUM == 0

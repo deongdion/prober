@@ -584,6 +584,25 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     Some((raw, &**orig_types.get(di)?.get(def.superclass as usize)?))
                 })
                 .collect();
+            // Instance fields of each class named as some candidate's field is.
+            let field_names: std::collections::HashSet<&str> =
+                found.values().map(|o| &*o.field).collect();
+            let declares: HashMap<&str, Vec<String>> = first_list
+                .iter()
+                .filter_map(|&(raw, di, d)| {
+                    let dex = dexes.get(di)?;
+                    let data = dex.class_data(dex.class_def(d).ok()?.class_data_off).ok()?;
+                    let v: Vec<String> = data
+                        .instance_fields
+                        .iter()
+                        .filter_map(|f| {
+                            let n = dex.string(dex.field(f.field).ok()?.name).ok()?;
+                            field_names.contains(&*n).then(|| n.into_owned())
+                        })
+                        .collect();
+                    (!v.is_empty()).then_some((raw, v))
+                })
+                .collect();
             let bad: std::collections::HashSet<&str> = if found.is_empty() {
                 Default::default()
             } else {
@@ -593,6 +612,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                         Some(fallback::outer::used_elsewhere(
                             &found,
                             &supers,
+                            &declares,
                             dexes.get(di)?,
                             orig_types.get(di)?,
                             d,

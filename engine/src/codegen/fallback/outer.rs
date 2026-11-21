@@ -211,12 +211,15 @@ pub fn candidate(
 
 /// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written
 /// so: it reads or writes the outer instance field from outside them, or through
-/// another class's name (`supers` maps a class to its superclass), or makes one (or a
-/// subclass calls its constructor) with a literal null outer instance, which
-/// `outer.new Inner()` could not pass on.
+/// another class's name (`supers` maps a class to its superclass; `declares` gives the
+/// instance fields a class declares among the candidates' field names, and the field
+/// meant is the one of the first class from the named one up that declares it), or
+/// makes one (or a subclass calls its constructor) with a literal null outer instance
+/// (through moves and casts), which `outer.new Inner()` could not pass on.
 pub fn used_elsewhere<'a>(
     found: &HashMap<&'a str, OuterThis>,
     supers: &HashMap<&str, &str>,
+    declares: &HashMap<&str, Vec<String>>,
     dex: &DexFile,
     types: &[Box<str>],
     def_idx: u32,
@@ -244,17 +247,42 @@ pub fn used_elsewhere<'a>(
                 let Some((&key, _)) = found.get_key_value(c.as_str()) else {
                     continue;
                 };
-                // The outer instance's register, last written by a literal null.
+                // The outer instance's register, last written by a literal null (a cast
+                // keeps the value; a move hands on another register's).
                 let Some(&r) = args(i).get(1) else {
                     continue;
                 };
-                let last = ins
-                    .get(..k)
-                    .unwrap_or_default()
-                    .iter()
-                    .rev()
-                    .find(|w| writes_first(w.opcode) && w.regs().first() == Some(&r));
-                if last.is_some_and(|w| matches!(w.opcode, 0x12..=0x15) && w.literal == 0) {
+                let mut reg = r;
+                let mut end = k;
+                let mut null = false;
+                for _ in 0..64 {
+                    let last = ins
+                        .get(..end)
+                        .unwrap_or_default()
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, w)| {
+                            writes_first(w.opcode)
+                                && w.opcode != 0x1f
+                                && w.regs().first() == Some(&reg)
+                        });
+                    match last {
+                        Some((_, w)) if matches!(w.opcode, 0x12..=0x15) => {
+                            null = w.literal == 0;
+                            break;
+                        }
+                        Some((at, w)) if matches!(w.opcode, 0x07..=0x09) => {
+                            let Some(&from) = w.regs().get(1) else {
+                                break;
+                            };
+                            reg = from;
+                            end = at;
+                        }
+                        _ => break,
+                    }
+                }
+                if null {
                     bad.insert(key);
                 }
                 continue;
@@ -265,12 +293,15 @@ pub fn used_elsewhere<'a>(
             let Some((c, n, _)) = field_ref(dex, types, i.index) else {
                 continue;
             };
-            // The class named, or the first of its superclasses that is a candidate.
+            // The first class from the one named up declaring a field of that name.
             let mut at = c.as_str();
             let mut steps = 0;
             let hit = loop {
-                if let Some((&k, o)) = found.get_key_value(at) {
-                    break (*o.field == *n).then_some(k);
+                if declares.get(at).is_some_and(|v| v.contains(&n)) {
+                    break found
+                        .get_key_value(at)
+                        .filter(|(_, o)| *o.field == *n)
+                        .map(|(&k, _)| k);
                 }
                 match supers.get(at) {
                     Some(&s) if steps < 64 => {

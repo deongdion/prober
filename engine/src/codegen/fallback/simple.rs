@@ -871,9 +871,9 @@ pub struct Edit {
     pub drop_two: Option<u32>,
     /// An inner class's outer instance left implicit (see `outer`): the field holding
     /// it, stored by constructors (left out) and read as `Outer.this`, and the outer
-    /// class as written; `this(...)` is written without it, and so is `super(...)` of
-    /// an inner class of the same outer class that is handed it.
-    pub outer: Option<(Box<str>, String)>,
+    /// class as written and by raw name; `this(...)` is written without it, and so is
+    /// `super(...)` of an inner class of the same outer class that is handed it.
+    pub outer: Option<(Box<str>, String, Box<str>)>,
 }
 
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
@@ -932,7 +932,7 @@ pub fn write_body(
     // The outer class as written when field `idx` holds this inner class's outer
     // instance (see `Edit::outer`).
     let outer_field = |idx: u32| -> Option<&str> {
-        let (name, outer) = edit.and_then(|e| e.outer.as_ref())?;
+        let (name, outer, _) = edit.and_then(|e| e.outer.as_ref())?;
         let f = ctx.dex.field(idx).ok()?;
         (ctx.raw_ty(f.class) == class_raw && ctx.dex.string(f.name).ok()?.as_ref() == &**name)
             .then_some(outer.as_str())
@@ -1634,8 +1634,8 @@ pub fn write_body(
                                 // same outer class: Java does it by itself.
                                 Some(o)
                                     if edit.and_then(|e| e.outer.as_ref()).is_some_and(
-                                        |(_, w)| {
-                                            *w == ctx.names.display(&o.outer)
+                                        |(_, w, raw)| {
+                                            *raw == o.outer
                                                 && a.first()
                                                     .is_some_and(|x| *x == format!("{w}.this"))
                                         },

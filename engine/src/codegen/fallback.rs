@@ -1214,6 +1214,12 @@ pub fn write_class(
             }
         }
     }
+    // A supertype written with type arguments.
+    let generic_supers = class_sig.as_ref().is_some_and(|cs| {
+        std::iter::once(&cs.superclass)
+            .chain(&cs.interfaces)
+            .any(|t| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty())))
+    });
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1232,7 +1238,7 @@ pub fn write_class(
         {
             continue;
         }
-        if ctx.simple && plain_bridge(ctx, m, class.raw) {
+        if ctx.simple && plain_bridge(ctx, m, class.raw, generic_supers) {
             stats.bridges += 1;
             continue;
         }
@@ -1609,11 +1615,6 @@ struct ClassInfo<'a> {
     outer_this: Option<&'a outer::OuterThis>,
 }
 
-/// Whether `m` is a bridge a compiler writes again from what the output declares:
-/// synthetic, flagged a bridge, its code only the call of a method of the same name and
-/// the same parameter types in class `raw` (with moves, casts, the result and a return
-/// around it), so only the return type differs. A bridge taking other parameter types
-/// stands for a generic signature the output may not have: it stays.
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
 /// to with `sput*` (empty without one); None when its code cannot be read. A reference
 /// naming a subclass, or a class whose superclasses are not known, may mean a field of
@@ -1697,7 +1698,15 @@ fn default_value(ty: &str) -> &'static str {
     }
 }
 
-fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
+/// Whether `m` is a bridge a compiler writes again from what the output declares:
+/// synthetic, flagged a bridge, its code only the call of a method of the same name in
+/// class `raw` (with moves, casts, the result and a return around it), taking the same
+/// parameter types (only the return type differs) or, when the class is declared with
+/// type arguments for a supertype (`generic`), as many: the bridge then stands for the
+/// supertype's generic method, which the declaration makes a compiler bridge again.
+/// Otherwise a bridge taking other parameter types stands for a generic signature the
+/// output does not have: it stays.
+fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: bool) -> bool {
     // An instance method, not private (a bridge overrides), calling another method.
     if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC
         || m.access_flags & (F::STATIC | F::PRIVATE) != 0
@@ -1735,7 +1744,7 @@ fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
                         .ok()
                 };
                 match (params(own.proto), params(callee.proto)) {
-                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), Some(b)) if a == b || (generic && a.len() == b.len()) => {}
                     _ => return false,
                 }
                 calls += 1;
@@ -2123,7 +2132,11 @@ fn write_method(
         // Uses of an inner class's outer instance.
         let edit = edit.or_else(|| {
             class.outer_this.map(|o| simple::Edit {
-                outer: Some((o.field.clone(), ctx.names.display(&o.outer).into_owned())),
+                outer: Some((
+                    o.field.clone(),
+                    ctx.names.display(&o.outer).into_owned(),
+                    o.outer.clone(),
+                )),
                 ..Default::default()
             })
         });
