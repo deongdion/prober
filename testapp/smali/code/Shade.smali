@@ -6,6 +6,7 @@
 
 .field public static final enum DARK:Lt/smali/Shade;
 .field public static final enum LIGHT:Lt/smali/Shade;
+.field public static final enum NONE:Lt/smali/Shade;
 .field private static final synthetic $VALUES:[Lt/smali/Shade;
 .field public static COUNT:I
 .field private final tag:Ljava/lang/String;
@@ -26,13 +27,22 @@
     const-string v3, "l"
     invoke-direct {v0, v1, v2, v3}, Lt/smali/Shade;-><init>(Ljava/lang/String;ILjava/lang/String;)V
     sput-object v0, Lt/smali/Shade;->LIGHT:Lt/smali/Shade;
-    const/4 v0, 2
+    new-instance v0, Lt/smali/Shade;
+    const-string v1, "NONE"
+    const/4 v2, 2
+    const/4 v3, 0
+    invoke-direct {v0, v1, v2, v3}, Lt/smali/Shade;-><init>(Ljava/lang/String;ILjava/lang/String;)V
+    sput-object v0, Lt/smali/Shade;->NONE:Lt/smali/Shade;
+    const/4 v0, 3
     new-array v0, v0, [Lt/smali/Shade;
     sget-object v1, Lt/smali/Shade;->DARK:Lt/smali/Shade;
     const/4 v2, 0
     aput-object v1, v0, v2
     sget-object v1, Lt/smali/Shade;->LIGHT:Lt/smali/Shade;
     const/4 v2, 1
+    aput-object v1, v0, v2
+    sget-object v1, Lt/smali/Shade;->NONE:Lt/smali/Shade;
+    const/4 v2, 2
     aput-object v1, v0, v2
     sput-object v0, Lt/smali/Shade;->$VALUES:[Lt/smali/Shade;
     sget-object v0, Lt/smali/Shade;->$VALUES:[Lt/smali/Shade;

@@ -1856,7 +1856,16 @@ fn write_method(
     if name == "<clinit>" {
         out.push_str("static");
     } else {
-        modifiers(out, acc, true, false);
+        // An enum constructor may be private at most (a shrinker may have opened it).
+        let shown = if class
+            .enum_plan
+            .is_some_and(|p| p.ctors.contains_key(&m.method))
+        {
+            acc & !(F::PUBLIC | F::PROTECTED)
+        } else {
+            acc
+        };
+        modifiers(out, shown, true, false);
         // Instance interface methods with code are default methods.
         if class.is_interface
             && code_present(m)

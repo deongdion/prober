@@ -585,11 +585,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   # Constants with their arguments; constructors without the name and
                   # ordinal, super(name, ordinal) left out and this(...) without the two;
                   # the array read again after it is stored as values().
-                  ">public enum Shade {" + chr(10) + 'DARK("d", 300),' + chr(10) + 'LIGHT("l");',
+                  ">public enum Shade {" + chr(10) + 'DARK("d", 300),' + chr(10) + 'LIGHT("l"),' + chr(10) + "NONE((java.lang.String) null);",
                   "private Shade(java.lang.String v3) {",
                   "private Shade(java.lang.String v3, int v4) {",
                   "this(v3);",
-                  "r0_3 = t.smali.Shade.values();",
+                  "r0_4 = t.smali.Shade.values();",
                   "~super(v1, v2)",
                   "~$VALUES =",
                   "~Shade[] values()",
@@ -598,6 +598,16 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "~new t.smali.Shade",
                   '~r3 = "d"',
               ],
+              # Shapes not restored: a left-out register read after another is written,
+              # the array read by another method, a field stored twice, this(name,
+              # ordinal, name).
+              "sources/t/smali/Reread.java": ["public static final t.smali.Reread ONE;"],
+              "sources/t/smali/Peek.java": ["public static final t.smali.Peek ONE;"],
+              "sources/t/smali/Dup.java": ["public static final t.smali.Dup ONE;"],
+              "sources/t/smali/Twice.java": ["public static final t.smali.Twice ONE;"],
+              "sources/t/smali/Later.java": ["public static final t.smali.Later ONE;"],
+              # A constructor made public: written without `public`.
+              "sources/t/smali/Open.java": [">public enum Open {" + chr(10) + "ONE;", "=" + " " * 4 + "Open() {"],
               "sources/t/smali/Leak.java": [
                   # A register a left-out instruction set read later: left as it is.
                   "public static final t.smali.Leak ONE;",

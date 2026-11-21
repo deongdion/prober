@@ -67,8 +67,9 @@ fn lit_of(i: &Insn) -> Option<Lit> {
     }
 }
 
-/// Java text of literal `l` as a value of raw type `ty`; None for types not handled.
-fn lit_text(ctx: &Ctx, l: Lit, ty: &str) -> Option<String> {
+/// Java text of literal `l` as a value of raw type `ty` (written `shown`); None for types
+/// not handled.
+fn lit_text(ctx: &Ctx, l: Lit, ty: &str, shown: &str) -> Option<String> {
     match (l, ty) {
         (Lit::Int(v), "int") => Some((v as i32).to_string()),
         (Lit::Int(v), "short") => Some(format!("(short) {v}")),
@@ -86,8 +87,9 @@ fn lit_text(ctx: &Ctx, l: Lit, ty: &str) -> Option<String> {
             ctx.string_lit(&mut s, i);
             Some(s)
         }
-        // A null reference.
-        (Lit::Int(0), t) if !is_primitive(t) => Some("null".to_string()),
+        // A null reference, cast to the parameter's type so the same constructor is
+        // chosen among overloads.
+        (Lit::Int(0), t) if !is_primitive(t) => Some(format!("({shown}) null")),
         _ => None,
     }
 }
@@ -112,6 +114,14 @@ fn method(ctx: &Ctx, idx: u32) -> Option<(String, String, Vec<String>, String)> 
     ))
 }
 
+/// Parameter types of method `idx` as written.
+fn shown_params(ctx: &Ctx, idx: u32) -> Option<Vec<String>> {
+    let m = ctx.dex.method(idx).ok()?;
+    let p = ctx.dex.proto(m.proto).ok()?;
+    let l = ctx.dex.type_list(p.parameters_off).ok()?;
+    Some(l.iter().map(|t| ctx.ty(*t).to_string()).collect())
+}
+
 /// Whether an instruction writes its first register without reading it (its other
 /// registers it reads). Others read all theirs.
 fn writes_first(op: u8) -> bool {
@@ -126,6 +136,54 @@ fn writes_first(op: u8) -> bool {
             | 0x60..=0x66
             | 0x7b..=0xaf
             | 0xd0..=0xe2
+    )
+}
+
+/// Whether an instruction's first register, when written, is a wide pair.
+fn writes_wide(op: u8) -> bool {
+    matches!(
+        op,
+        0x04..=0x06
+            | 0x0b
+            | 0x16..=0x19
+            | 0x45
+            | 0x53
+            | 0x61
+            | 0x7d
+            | 0x80
+            | 0x81
+            | 0x83
+            | 0x86
+            | 0x88
+            | 0x89
+            | 0x8b
+            | 0x9b..=0xa5
+            | 0xab..=0xaf
+            | 0xbb..=0xc5
+            | 0xcb..=0xcf
+    )
+}
+
+/// Whether an instruction may read a wide pair from a register it names (its other
+/// half is the next register). Calls name both halves.
+fn reads_wide(op: u8) -> bool {
+    matches!(
+        op,
+        0x04..=0x06
+            | 0x10
+            | 0x2f..=0x31
+            | 0x4c
+            | 0x5a
+            | 0x68
+            | 0x7d
+            | 0x7e
+            | 0x80
+            | 0x84..=0x86
+            | 0x8a..=0x8c
+            | 0x9b..=0xa5
+            | 0xab..=0xaf
+            | 0xbb..=0xc5
+            | 0xcb..=0xcf
     )
 }
 
@@ -258,6 +316,9 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
                 let call = args(first);
                 if !matches!(first.opcode, 0x70 | 0x76)
                     || call.get(..3) != Some(&[this, this + 1, this + 2])
+                    || call
+                        .get(3..)
+                        .is_some_and(|rest| rest.iter().any(|&r| r == this + 1 || r == this + 2))
                 {
                     return None;
                 }
@@ -310,6 +371,19 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
         }
     }
     let values_field = values_field?;
+    // The array field is left out: no other method may use it.
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        if plan.methods.contains(&m.method) || Some(m.code_off) == clinit || m.code_off == 0 {
+            continue;
+        }
+        let (ins, ..) = insns(ctx, m.code_off)?;
+        if ins
+            .iter()
+            .any(|i| matches!(i.opcode, 0x60..=0x6d) && i.index == values_field)
+        {
+            return None;
+        }
+    }
     // `<clinit>`: the constants, then the array of them.
     let (ins, _, _, has_tries) = insns(ctx, clinit?)?;
     if has_tries {
@@ -372,14 +446,17 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
             Lit::Int(o) if *o == plan.constants.len() as i64 => {}
             _ => return None,
         }
-        if consts.get(&put.index) != Some(&name) {
+        if consts.get(&put.index) != Some(&name)
+            || plan.constants.iter().any(|(f, _)| *f == put.index)
+        {
             return None;
         }
         // The other arguments, one or two registers each.
         let mut cargs = Vec::new();
         let mut r = 3;
-        for p in ps.get(2..)? {
-            cargs.push(lit_text(ctx, *lits.get(regs.get(r)?)?, p)?);
+        let shown = shown_params(ctx, call.index)?;
+        for (p, s) in ps.iter().zip(&shown).skip(2) {
+            cargs.push(lit_text(ctx, *lits.get(regs.get(r)?)?, p, s)?);
             r += if matches!(p.as_str(), "long" | "double") {
                 2
             } else {
@@ -447,14 +524,17 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
             continue;
         };
         if writes_first(i.opcode) || reads_and_writes_first(i.opcode) {
+            let wide = writes_wide(i.opcode);
             if plan.skip.contains(&i.offset) && !plan.values_at.contains(&i.offset) {
                 dirty.insert(r);
-                if matches!(i.opcode, 0x16..=0x19) {
+                if wide {
                     dirty.insert(r + 1);
                 }
             } else {
                 dirty.remove(&r);
-                dirty.remove(&(r + 1));
+                if wide {
+                    dirty.remove(&(r + 1));
+                }
             }
         }
     }
@@ -470,15 +550,18 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData) -> Option<EnumPlan> {
         } else {
             (None, &regs)
         };
+        let wide = reads_wide(i.opcode);
         if reads
             .iter()
-            .any(|r| dirty.contains(r) || (*r > 0 && dirty.contains(&(r - 1))))
+            .any(|r| dirty.contains(r) || (wide && dirty.contains(&(r + 1))))
         {
             return None;
         }
         if let Some(w) = w {
             dirty.remove(&w);
-            dirty.remove(&(w + 1));
+            if writes_wide(i.opcode) {
+                dirty.remove(&(w + 1));
+            }
         }
         if matches!(i.opcode, 0x27..=0x2c | 0x32..=0x3d) && !dirty.is_empty() {
             return None;
