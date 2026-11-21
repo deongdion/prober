@@ -21,6 +21,8 @@
     aput-byte p1, p2, v0
     const/4 v1, 0x5
     aput-byte v1, p2, v0
+    const/16 v1, 0xc8
+    aput-byte v1, p2, v0
     iput-short p1, p0, Lt/smali/Narrow;->sh:S
     sput-char p1, Lt/smali/Narrow;->ch:C
     const/16 v1, 0x7f

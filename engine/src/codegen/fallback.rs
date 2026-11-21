@@ -1010,8 +1010,14 @@ pub fn write_class(
             fty.as_deref().unwrap_or(ctx.ty(fid.type_)),
             fname
         );
+        let assigned = clinit_puts
+            .as_ref()
+            .is_some_and(|p| p.contains(&(fid.name, fid.type_)));
         if i < data.static_fields.len()
             && let Some(v) = static_values.get(i)
+            // A final static `<clinit>` assigns may have no initializer too: one of the
+            // default value (listed only for a later value) is what it holds anyway.
+            && !(f.access_flags & F::FINAL != 0 && assigned && is_default(v))
         {
             out.push_str(" = ");
             ctx.value(out, v);
@@ -1531,6 +1537,22 @@ fn may_extend(ctx: &Ctx, sub: &str, sup: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `v` is the default value of its type (`-0.0` is not).
+fn is_default(v: &EncodedValue) -> bool {
+    match v {
+        EncodedValue::Byte(x) => *x == 0,
+        EncodedValue::Short(x) => *x == 0,
+        EncodedValue::Char(x) => *x == 0,
+        EncodedValue::Int(x) => *x == 0,
+        EncodedValue::Long(x) => *x == 0,
+        EncodedValue::Float(x) => x.to_bits() == 0,
+        EncodedValue::Double(x) => x.to_bits() == 0,
+        EncodedValue::Boolean(x) => !*x,
+        EncodedValue::Null => true,
+        _ => false,
+    }
 }
 
 /// Java text of the default value of raw type `ty`.

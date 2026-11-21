@@ -903,11 +903,6 @@ pub fn write_body(
             None => format!("v{reg}"),
         }
     };
-    // An operand `text` (register `reg` read at `offset`) going where a `want` value
-    // goes: cast when `want` is byte, short or char and the operand's variable is a wider
-    // or other integral one (the store truncates as the cast does; a returned or passed
-    // value is in range, the verifier sees to it). A literal is cast only as a call
-    // argument (`call`): elsewhere a constant in range converts by itself.
     // Declared types of the parameters by their names (`this` not among them).
     let param_ty: HashMap<&str, String> = params
         .iter()
@@ -915,6 +910,13 @@ pub fn write_body(
         .map(|(_, n)| n.as_str())
         .zip(param_types(ctx, method))
         .collect();
+    // An operand `text` (register `reg` read at `offset`) going where a `want` value
+    // goes: cast when `want` is byte, short or char and the operand's variable is a wider
+    // or other integral one. A store truncates as the cast does, and the verifier keeps
+    // a passed value in range; a returned one it does not check, so code no Java compiler
+    // made may return a value out of range, which the cast (needed to compile) cuts. A
+    // literal is cast as a call argument (`call`) or out of range: elsewhere a constant
+    // in range converts by itself.
     let narrow = |want: &str, offset: u32, reg: u32, text: String, call: bool| -> String {
         if !matches!(want, "byte" | "short" | "char") {
             return text;
@@ -924,7 +926,7 @@ pub fn write_body(
             .unwrap_or(&text)
             .starts_with(|c: char| c.is_ascii_digit());
         let cast = if literal {
-            call
+            call || !literal_fits(&text, want)
         } else {
             typed
                 .as_ref()
@@ -1794,6 +1796,32 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 
 /// Output name, (raw owner, display owner) and parameter display types of a method ref.
 /// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
+/// Whether integer literal `text` (decimal or `0x` hex, maybe negative, maybe with a
+/// comment after it) is in the range of `want` (byte, short or char); false when it
+/// cannot be read.
+fn literal_fits(text: &str, want: &str) -> bool {
+    let num = text.split(' ').next().unwrap_or_default();
+    let (neg, mag) = match num.strip_prefix('-') {
+        Some(m) => (true, m),
+        None => (false, num),
+    };
+    let mag = match mag.strip_prefix("0x") {
+        Some(h) => i64::from_str_radix(h, 16).ok(),
+        None => mag.parse::<i64>().ok(),
+    };
+    let Some(m) = mag else {
+        return false;
+    };
+    let v = if neg { -m } else { m };
+    let (lo, hi) = match want {
+        "byte" => (-128, 127),
+        "short" => (-32768, 32767),
+        "char" => (0, 65535),
+        _ => return false,
+    };
+    (lo..=hi).contains(&v)
+}
+
 /// Raw type names of the parameters of method `idx` (empty when not readable).
 fn param_types(ctx: &Ctx, idx: u32) -> Vec<String> {
     ctx.dex
@@ -1845,7 +1873,19 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ctor_call_split, rewhile, unguard, without_last_return};
+    use super::{ctor_call_split, literal_fits, rewhile, unguard, without_last_return};
+
+    #[test]
+    fn literals_in_range_are_seen() {
+        assert!(literal_fits("127", "byte"));
+        assert!(literal_fits("-128", "byte"));
+        assert!(!literal_fits("128", "byte"));
+        assert!(!literal_fits("200 /* 0xc8 */", "byte"));
+        assert!(literal_fits("0x7fff", "short"));
+        assert!(!literal_fits("-1", "char"));
+        assert!(literal_fits("65535", "char"));
+        assert!(!literal_fits("1.0f", "char"));
+    }
 
     #[test]
     fn a_first_constructor_call_is_found() {
