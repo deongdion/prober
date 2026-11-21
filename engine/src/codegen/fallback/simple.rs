@@ -100,7 +100,11 @@ fn ctor_call_split(text: &str) -> Option<(String, String)> {
         let start = at;
         at += line.len();
         let t = line.trim();
-        if t.is_empty() || t.starts_with("//") {
+        // A comment of its own line (`/* */` holding no other end).
+        let block_comment = t.starts_with("/*")
+            && t.ends_with("*/")
+            && t.find("*/").is_some_and(|e| e + 2 == t.len());
+        if t.is_empty() || t.starts_with("//") || block_comment {
             continue;
         }
         let indent = 8 + 4 * depth;
@@ -116,7 +120,12 @@ fn ctor_call_split(text: &str) -> Option<(String, String)> {
             depth += 1;
             continue;
         }
-        if !((body.starts_with("super(") || body.starts_with("this(")) && t.ends_with(");")) {
+        // The statement without a comment after it.
+        let code = match t.find(" /* ") {
+            Some(i) if t.ends_with("*/") => t.get(..i).unwrap_or(t),
+            _ => t,
+        };
+        if !((body.starts_with("super(") || body.starts_with("this(")) && code.ends_with(");")) {
             return None;
         }
         return Some(match labels_at {
@@ -894,6 +903,51 @@ pub fn write_body(
             None => format!("v{reg}"),
         }
     };
+    // An operand `text` (register `reg` read at `offset`) going where a `want` value
+    // goes: cast when `want` is byte, short or char and the operand's variable is a wider
+    // or other integral one (the store truncates as the cast does; a returned or passed
+    // value is in range, the verifier sees to it). A literal is cast only as a call
+    // argument (`call`): elsewhere a constant in range converts by itself.
+    // Declared types of the parameters by their names (`this` not among them).
+    let param_ty: HashMap<&str, String> = params
+        .iter()
+        .filter(|(r, _)| Some(*r) != this_reg)
+        .map(|(_, n)| n.as_str())
+        .zip(param_types(ctx, method))
+        .collect();
+    let narrow = |want: &str, offset: u32, reg: u32, text: String, call: bool| -> String {
+        if !matches!(want, "byte" | "short" | "char") {
+            return text;
+        }
+        let literal = text
+            .strip_prefix('-')
+            .unwrap_or(&text)
+            .starts_with(|c: char| c.is_ascii_digit());
+        let cast = if literal {
+            call
+        } else {
+            typed
+                .as_ref()
+                .and_then(|t| t.type_at(offset, reg))
+                .or_else(|| param_ty.get(text.as_str()).map(String::as_str))
+                .is_some_and(|have| {
+                    matches!(have, "int" | "short" | "char" | "byte")
+                        && have != want
+                        && !(have == "byte" && want == "short")
+                })
+        };
+        if cast {
+            format!("({want}) {text}")
+        } else {
+            text
+        }
+    };
+    let ret_raw = ctx
+        .dex
+        .method(method)
+        .and_then(|m| ctx.dex.proto(m.proto))
+        .map(|p| ctx.raw_ty(p.return_type).to_string())
+        .unwrap_or_default();
     let empty: HashMap<u32, Vec<String>> = HashMap::new();
     let (before, after) = match &typed {
         Some(t) => (&t.before, &t.after),
@@ -1138,7 +1192,8 @@ pub fn write_body(
             }
             0x0e => s.push_str("return;"),
             0x0f..=0x11 => {
-                let _ = write!(s, "return {};", u(0));
+                let v = narrow(&ret_raw, insn.offset, reg(0), u(0), false);
+                let _ = write!(s, "return {v};");
             }
             0x12..=0x19 => {
                 let wide = insn.opcode >= 0x16;
@@ -1359,13 +1414,27 @@ pub fn write_body(
                 let _ = write!(s, "{} = {}[{}];", d(0), u(1), u(2));
             }
             0x4b..=0x51 => {
-                let _ = write!(s, "{}[{}] = {};", u(1), u(2), u(0));
+                let want = match insn.opcode {
+                    0x4f => "byte",
+                    0x50 => "char",
+                    0x51 => "short",
+                    _ => "",
+                };
+                let v = narrow(want, insn.offset, reg(0), u(0), false);
+                let _ = write!(s, "{}[{}] = {v};", u(1), u(2));
             }
             0x52..=0x58 => {
                 let _ = write!(s, "{} = {}.{};", d(0), u(1), field_name(ctx, insn.index));
             }
             0x59..=0x5f => {
-                let _ = write!(s, "{}.{} = {};", u(1), field_name(ctx, insn.index), u(0));
+                let v = narrow(
+                    &field_raw(ctx, insn.index),
+                    insn.offset,
+                    reg(0),
+                    u(0),
+                    false,
+                );
+                let _ = write!(s, "{}.{} = {v};", u(1), field_name(ctx, insn.index));
             }
             0x60..=0x66 => {
                 let _ = write!(s, "{} = {};", d(0), static_field(ctx, insn.index));
@@ -1394,7 +1463,14 @@ pub fn write_body(
                     }
                     _ => static_field(ctx, insn.index),
                 };
-                let _ = write!(s, "{field} = {};", u(0));
+                let v = narrow(
+                    &field_raw(ctx, insn.index),
+                    insn.offset,
+                    reg(0),
+                    u(0),
+                    false,
+                );
+                let _ = write!(s, "{field} = {v};");
             }
             0x6e..=0x72 | 0x74..=0x78 => {
                 let kind = if insn.opcode >= 0x74 {
@@ -1412,9 +1488,11 @@ pub fn write_body(
                     it.next().map(|(_, &x)| x)
                 };
                 let mut a = Vec::new();
-                for w in &wide {
+                let param_raw = param_types(ctx, insn.index);
+                for (k, w) in wide.iter().enumerate() {
                     if let Some((j, x)) = it.next() {
-                        a.push(arg(insn.offset, *x, j));
+                        let want = param_raw.get(k).map(String::as_str).unwrap_or("");
+                        a.push(narrow(want, insn.offset, *x, arg(insn.offset, *x, j), true));
                     }
                     if *w {
                         it.next();
@@ -1716,6 +1794,24 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 
 /// Output name, (raw owner, display owner) and parameter display types of a method ref.
 /// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
+/// Raw type names of the parameters of method `idx` (empty when not readable).
+fn param_types(ctx: &Ctx, idx: u32) -> Vec<String> {
+    ctx.dex
+        .method(idx)
+        .and_then(|m| ctx.dex.proto(m.proto))
+        .and_then(|p| ctx.dex.type_list(p.parameters_off))
+        .map(|l| l.iter().map(|t| ctx.raw_ty(*t).to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Raw type name of field `idx` (empty when not readable).
+fn field_raw(ctx: &Ctx, idx: u32) -> String {
+    ctx.dex
+        .field(idx)
+        .map(|f| ctx.raw_ty(f.type_).to_string())
+        .unwrap_or_default()
+}
+
 fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
     let Ok(m) = ctx.dex.method(idx) else {
         return (
@@ -1763,6 +1859,15 @@ mod tests {
             )
         );
         assert_eq!(split("        this(0);\n"), pair("        this(0);\n", ""));
+        // Comments: block ones of their own line, one after the call.
+        assert_eq!(
+            split("        /* a */\n        super(); /* b */\n        x();\n"),
+            pair(
+                "        /* a */\n        super(); /* b */\n",
+                "        x();\n"
+            )
+        );
+        assert_eq!(split("        /* a */ x();\n        super();\n"), None);
         // Taken out of labeled blocks it opens.
         assert_eq!(
             split(

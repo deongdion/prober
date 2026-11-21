@@ -530,6 +530,10 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
               "sources/t/decl/Kinds.java": [
                   ">super();" + chr(10) + "java.lang.IllegalArgumentException r0;",
               ],
+              # A char held in an int variable passed where a char goes.
+              "sources/t/code/Lambdas.java": [
+                  "r1_2 = java.lang.Character.valueOf((char) r1_1);",
+              ],
               "sources/t/consts/Constants.java": [
                   "r0_1 = new long[]{1L, -1L, 9223372036854775807L};",
                   "r0_2 = new double[]{0.5d, -1.25d, Double.NaN};",
@@ -550,7 +554,17 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
-              "files": {"sources/t/smali/Lab.java": [
+              "files": {"sources/t/smali/Narrow.java": [
+                  "v4[0] = (byte) v3;",
+                  "v4[0] = 5;",
+                  "this.sh = (short) v3;",
+                  "ch = (char) v3;",
+                  "t.smali.Narrow.take((byte) 127 /* 0x7f */);",
+                  "return (char) v0;",
+                  "t.smali.Narrow.wide((short) r0);",
+                  "t.smali.Narrow.wide(v0);",
+              ],
+              "sources/t/smali/Lab.java": [
                   # super() taken out of the labeled block it starts.
                   ">super();" + chr(10) + "L000b: {",
                   "=" + " " * 8 + "super();",
