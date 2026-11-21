@@ -1017,7 +1017,9 @@ pub fn write_class(
             ctx.value(out, v);
         } else if i < data.static_fields.len()
             && f.access_flags & F::FINAL != 0
-            && clinit_puts.as_ref().is_some_and(|p| !p.contains(&f.field))
+            && clinit_puts
+                .as_ref()
+                .is_some_and(|p| !p.contains(&(fid.name, fid.type_)))
         {
             // A final static the class never assigns holds its default value, which
             // Java wants written.
@@ -1476,9 +1478,13 @@ struct ClassInfo<'a> {
 /// the same parameter types in class `raw` (with moves, casts, the result and a return
 /// around it), so only the return type differs. A bridge taking other parameter types
 /// stands for a generic signature the output may not have: it stays.
-/// The field indexes `<clinit>` among `methods` stores to with `sput*` (empty without
-/// one); None when its code cannot be read.
-fn static_puts(ctx: &Ctx, methods: &[EncodedMethod]) -> Option<std::collections::HashSet<u32>> {
+/// The fields (name and type index; a reference may name another class) `<clinit>`
+/// among `methods` stores to with `sput*` (empty without one); None when its code
+/// cannot be read.
+fn static_puts(
+    ctx: &Ctx,
+    methods: &[EncodedMethod],
+) -> Option<std::collections::HashSet<(u32, u32)>> {
     let mut puts = std::collections::HashSet::new();
     for m in methods {
         let mid = ctx.dex.method(m.method).ok()?;
@@ -1488,7 +1494,8 @@ fn static_puts(ctx: &Ctx, methods: &[EncodedMethod]) -> Option<std::collections:
         for item in ctx.dex.code_item(m.code_off).ok()?.insns.iter() {
             match item {
                 Ok(crate::dex::insn::Item::Insn(i)) if (0x67..=0x6d).contains(&i.opcode) => {
-                    puts.insert(i.index);
+                    let field = ctx.dex.field(i.index).ok()?;
+                    puts.insert((field.name, field.type_));
                 }
                 Ok(_) => {}
                 Err(_) => return None,

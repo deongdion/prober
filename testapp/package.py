@@ -559,6 +559,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "public static final java.lang.String NAME = null;",
                   "public static final int SET;",
                   "public static int open;",
+                  "public static final int KID;",
               ],
               "sources/t/smali/ThisMoved.java": [
                   "super();",
