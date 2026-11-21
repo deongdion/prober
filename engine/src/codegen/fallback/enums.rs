@@ -359,7 +359,8 @@ fn array_items(
 /// The names enum class `def_idx` makes its constants with, where they differ from
 /// their fields' names (an obfuscated build renames the fields, not the strings): field
 /// name, field type and the name, for each constant field `<clinit>` stores a
-/// `new E(name, ...)` (or a subclass's) to, its name a valid identifier made once.
+/// `new E(name, ...)` (or a subclass's) to, its name a valid identifier made once, in a
+/// `<clinit>` without branches or catches.
 pub fn constant_names(
     dex: &DexFile,
     types: &[Box<str>],
@@ -388,9 +389,25 @@ pub fn constant_names(
         dex.method(m.method)
             .is_ok_and(|x| dex.string(x.name).is_ok_and(|n| n == "<clinit>"))
     });
-    let Some((ins, ..)) = clinit.and_then(|m| insns(dex, m.code_off)) else {
+    let Some(clinit) = clinit else {
         return out;
     };
+    // Straight code only: a branch could join other names to one constructor call.
+    if dex
+        .code_item(clinit.code_off)
+        .is_ok_and(|c| !c.tries.is_empty())
+    {
+        return out;
+    }
+    let Some((ins, ..)) = insns(dex, clinit.code_off) else {
+        return out;
+    };
+    if ins
+        .iter()
+        .any(|i| matches!(i.opcode, 0x28..=0x2c | 0x32..=0x3d))
+    {
+        return out;
+    }
     // Registers holding a string, and objects made with a name.
     let mut strings: HashMap<u32, String> = HashMap::new();
     let mut named: HashMap<u32, String> = HashMap::new();

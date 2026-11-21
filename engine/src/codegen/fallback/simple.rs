@@ -139,6 +139,247 @@ fn ctor_call_split(text: &str) -> Option<(String, String)> {
     None
 }
 
+/// Whether `name` is a variable the typed pass names (`r<register>[_<n>]`).
+fn is_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('r') else {
+        return false;
+    };
+    let (reg, n) = match rest.split_once('_') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(reg) && n.is_none_or(digits)
+}
+
+/// Byte offsets in `text` of variable `name` read as a whole word (not a member
+/// `x.name`, nor inside a string or character literal).
+fn reads_of(text: &str, name: &str) -> Vec<usize> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut quoted = vec![false; text.len() + 1];
+    let mut q: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if let Some(open) = q {
+            if let Some(slot) = quoted.get_mut(i) {
+                *slot = true;
+            }
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                q = None;
+            }
+        } else if c == '"' || c == '\'' {
+            q = Some(c);
+            if let Some(slot) = quoted.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let before = text.get(..at).and_then(|t| t.chars().next_back());
+            let after = text.get(at + name.len()..).and_then(|t| t.chars().next());
+            !before.is_some_and(|c| word(c) || c == '.')
+                && !after.is_some_and(word)
+                && !quoted.get(at).copied().unwrap_or(true)
+        })
+        .collect()
+}
+
+/// Whether expression `e` has a space outside brackets and literals (it is not one
+/// operand by itself).
+fn spaced(e: &str) -> bool {
+    let mut depth = 0i32;
+    let mut q: Option<char> = None;
+    let mut escaped = false;
+    for c in e.chars() {
+        if let Some(open) = q {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                q = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => q = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ' ' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A constructor body whose statements before its first `super(...)` or `this(...)`
+/// (comments aside, each a line of its own right in the body) only set variables
+/// (`rN = e;`), each read once after, by a later one of them or the call and by nothing
+/// past the call: each value written where it is read, so that the call comes first
+/// (its arguments may be computed). Only when that keeps the order the values were
+/// computed in (a literal or a name alone may move), and no value is computed under a
+/// condition (`?:`, `&&`, `||`). The new body and the variables gone; None otherwise.
+fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
+    struct Def {
+        name: String,
+        expr: String,
+    }
+    let mut defs: Vec<Def> = Vec::new();
+    let mut kept = String::new();
+    let mut at = 0;
+    let mut call: Option<(String, usize)> = None;
+    for line in body.split_inclusive('\n') {
+        at += line.len();
+        let t = line.trim();
+        let block_comment = t.starts_with("/*")
+            && t.ends_with("*/")
+            && t.find("*/").is_some_and(|e| e + 2 == t.len());
+        if t.is_empty() || t.starts_with("//") || block_comment {
+            kept.push_str(line);
+            continue;
+        }
+        let code = line
+            .strip_prefix("        ")
+            .filter(|l| !l.starts_with(' '))?;
+        let code = code.trim_end();
+        let head = code.split('(').next().unwrap_or("");
+        if head == "super" || head == "this" || head.ends_with(".super") {
+            if !code.ends_with(");") {
+                return None;
+            }
+            call = Some((code.to_string(), at));
+            break;
+        }
+        let (name, expr) = code.split_once(" = ")?;
+        let expr = expr.strip_suffix(';')?;
+        if !is_temp(name)
+            || !reads_of(expr, name).is_empty()
+            || expr.contains(" ? ")
+            || expr.contains("&&")
+            || expr.contains("||")
+        {
+            return None;
+        }
+        defs.push(Def {
+            name: name.to_string(),
+            expr: expr.to_string(),
+        });
+    }
+    let (mut call_text, end) = call?;
+    if defs.is_empty() {
+        return None;
+    }
+    let rest = body.get(end..)?;
+    // Each variable read once, by a later statement or the call; none past the call.
+    let mut reader: Vec<usize> = Vec::new();
+    for (k, d) in defs.iter().enumerate() {
+        if !reads_of(rest, &d.name).is_empty() {
+            return None;
+        }
+        let mut found = None;
+        let mut n = 0;
+        for (j, later) in defs.iter().enumerate().skip(k + 1) {
+            let r = reads_of(&later.expr, &d.name).len();
+            n += r;
+            if r > 0 {
+                found = Some(j);
+            }
+        }
+        let r = reads_of(&call_text, &d.name).len();
+        n += r;
+        if r > 0 {
+            found = Some(defs.len());
+        }
+        if n != 1 {
+            return None;
+        }
+        reader.push(found?);
+    }
+    // The order the values are computed in once written in place: a reader computes
+    // what it reads (left to right) before itself.
+    let pure = |e: &str| {
+        e.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            || e.strip_prefix('-')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            || (e.len() >= 2
+                && e.starts_with('"')
+                && e.ends_with('"')
+                && !e
+                    .get(1..e.len() - 1)
+                    .is_some_and(|m| m.contains(['"', '\\'])))
+    };
+    fn order(
+        node: usize,
+        defs: &[(String, String, bool)],
+        call: &str,
+        seq: &mut Vec<usize>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > defs.len() {
+            return None;
+        }
+        let text = match defs.get(node) {
+            Some((_, e, _)) => e.as_str(),
+            None => call,
+        };
+        let mut reads: Vec<(usize, usize)> = defs
+            .iter()
+            .enumerate()
+            .take(node.min(defs.len()))
+            .flat_map(|(k, (n, _, _))| reads_of(text, n).into_iter().map(move |p| (p, k)))
+            .collect();
+        reads.sort_unstable();
+        for (_, k) in reads {
+            order(k, defs, call, seq, depth + 1)?;
+            if defs.get(k).is_some_and(|d| !d.2) {
+                seq.push(k);
+            }
+        }
+        Some(())
+    }
+    let flat: Vec<(String, String, bool)> = defs
+        .iter()
+        .map(|d| (d.name.clone(), d.expr.clone(), pure(&d.expr)))
+        .collect();
+    let mut seq = Vec::new();
+    order(defs.len(), &flat, &call_text, &mut seq, 0)?;
+    let effects: Vec<usize> = (0..defs.len())
+        .filter(|&k| !flat.get(k).is_some_and(|d| d.2))
+        .collect();
+    if seq != effects {
+        return None;
+    }
+    // Written in place, first first (a value read by a later statement goes into it
+    // before that is written into its own reader).
+    let mut exprs: Vec<String> = defs.iter().map(|d| d.expr.clone()).collect();
+    for k in 0..defs.len() {
+        let (name, e) = (defs.get(k)?.name.clone(), exprs.get(k)?.clone());
+        let target = match reader.get(k).copied()? {
+            j if j == defs.len() => &mut call_text,
+            j => exprs.get_mut(j)?,
+        };
+        let p = *reads_of(target, &name).first()?;
+        let before = target.get(..p)?.trim_end().chars().next_back();
+        let after = target.get(p + name.len()..)?.trim_start().chars().next();
+        let whole = matches!(before, Some('(' | ',')) && matches!(after, Some(')' | ','));
+        let text = if spaced(&e) && !whole {
+            format!("({e})")
+        } else {
+            e
+        };
+        target.replace_range(p..p + name.len(), &text);
+    }
+    let gone = defs.into_iter().map(|d| d.name).collect();
+    Some((format!("{kept}        {call_text}\n{rest}"), gone))
+}
+
 /// Whether trimmed line `t` opens a labeled block `L<hex>: {`.
 fn is_label_open(t: &str) -> bool {
     t.strip_prefix('L')
@@ -1848,7 +2089,7 @@ pub fn write_body(
         }
         _ => None,
     };
-    let body = match written {
+    let mut body = match written {
         Some(text) => {
             stats.structured_methods += 1;
             text
@@ -1889,6 +2130,21 @@ pub fn write_body(
             .ok()
             .and_then(|m| ctx.dex.string(m.name).ok())
             .is_some_and(|n| n == "<init>");
+    // Values computed for the call's arguments written in them.
+    if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body) {
+        body = b;
+        head = head
+            .lines()
+            .filter(|l| {
+                let decl = l
+                    .trim_end()
+                    .strip_suffix(';')
+                    .and_then(|d| d.rsplit(' ').next());
+                !decl.is_some_and(|n| gone.iter().any(|g| g == n))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+    }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
             out.push_str(&call);
@@ -2042,7 +2298,9 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ctor_call_split, literal_fits, rewhile, unguard, without_last_return};
+    use super::{
+        ctor_call_split, inline_ctor_prefix, literal_fits, rewhile, unguard, without_last_return,
+    };
 
     #[test]
     fn literals_in_range_are_seen() {
@@ -2101,7 +2359,85 @@ mod tests {
         assert_eq!(split("        super.f();\n"), None);
         assert_eq!(split("        superb();\n"), None);
         assert_eq!(split("        super(a,\n            b);\n"), None);
-        assert_eq!(split(""), None);
+    }
+
+    #[test]
+    fn inline_ctor_prefix_cases() {
+        let f = |s: &str| inline_ctor_prefix(s).map(|(b, g)| (b, g.join(",")));
+        // A value read by the call.
+        assert_eq!(
+            f("        // line 3\n        r1 = v1.size();\n        super(r1);\n        x();\n"),
+            Some((
+                "        // line 3\n        super(v1.size());\n        x();\n".into(),
+                "r1".into()
+            ))
+        );
+        // A chain, kept in order; an operand with spaces is put in brackets.
+        assert_eq!(
+            f(
+                "        r1 = a();\n        r2 = r1 + 1;\n        r3 = b(r2);\n        this(r3, r2_1);\n"
+            ),
+            Some((
+                "        this(b(a() + 1), r2_1);\n".into(),
+                "r1,r2,r3".into()
+            ))
+        );
+        assert_eq!(
+            f("        r1 = a();\n        r2 = r1 + 1;\n        r3 = r2.b();\n        this(r3);\n"),
+            Some(("        this((a() + 1).b());\n".into(), "r1,r2,r3".into()))
+        );
+        // Two values computed in the order the call reads them; or not.
+        assert_eq!(
+            f("        r1 = a();\n        r2 = b();\n        super(r1, r2);\n"),
+            Some(("        super(a(), b());\n".into(), "r1,r2".into()))
+        );
+        assert_eq!(
+            f("        r1 = a();\n        r2 = b();\n        super(r2, r1);\n"),
+            None
+        );
+        // A literal may move.
+        assert_eq!(
+            f("        r1 = 4;\n        r2 = b();\n        super(r2, r1);\n"),
+            Some(("        super(b(), 4);\n".into(), "r1,r2".into()))
+        );
+        // Read again past the call, read twice, another statement, a condition.
+        assert_eq!(
+            f("        r1 = a();\n        super(r1);\n        r1.x();\n"),
+            None
+        );
+        assert_eq!(f("        r1 = a();\n        super(r1, r1);\n"), None);
+        assert_eq!(f("        this.x = v1;\n        super();\n"), None);
+        assert_eq!(f("        r1 = c ? a() : b();\n        super(r1);\n"), None);
+        // Not a variable of the typed pass; a name in a string.
+        assert_eq!(f("        x = a();\n        super(x);\n"), None);
+        assert_eq!(
+            f("        r1 = a();\n        super(\"r1\", r1);\n"),
+            Some(("        super(\"r1\", a());\n".into(), "r1".into()))
+        );
+        // An outer instance's `super`.
+        assert_eq!(
+            f("        r2 = v1.get();\n        r2.super();\n"),
+            Some(("        v1.get().super();\n".into(), "r2".into()))
+        );
+        // A literal read twice; a member of the same name is not the variable.
+        assert_eq!(
+            f("        r1 = 4;
+        super(r1, r1);
+"),
+            None
+        );
+        assert_eq!(
+            f("        r1 = a();
+        super(v.r1, r1);
+"),
+            Some((
+                "        super(v.r1, a());
+"
+                .into(),
+                "r1".into()
+            ))
+        );
+        assert_eq!(ctor_call_split(""), None);
     }
 
     #[test]

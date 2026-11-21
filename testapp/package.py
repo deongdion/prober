@@ -560,6 +560,15 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
               "sources/t/nest/Nesting.java": [
                   "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",
               ]}})
+# A mapping file naming an enum constant's field unchanged: the field keeps its name.
+(out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n", encoding="utf-8")
+cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
+              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2"],
+              "args": ["-m", "simple", "--mappings-path", "{OUT}/enum-mapping.txt"], "skip_bodies": True,
+              "files": {"sources/t/smali/Obf.java": [
+                  "public static final t.smali.Obf za;",
+                  "public static final t.smali.Obf BLUE;",
+              ]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2"],
@@ -669,7 +678,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   ">class S {" + chr(10) + "" + chr(10) + "S() {",
                   "!static class S {",
                   # Read before super(...): through `Out.this`.
-                  "r2 = t.smali.Out.this.size();",
+                  # ...written in the call's arguments, its variable not declared.
+                  "super(t.smali.Out.this.size());",
+                  "!int r2;",
                   # Handed on to this(...), or to an inner superclass left as it is.
                   "D() {",
                   "this(4);",
@@ -711,6 +722,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged3.java": ["public void accept(java.lang.String v1) {", "~accept(java.lang.Object"],
               "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
               # Constants named as they are made, not as their fields.
+              # A name taken in a <clinit> with a branch: not.
+              "sources/t/smali/Obf3.java": ["public static final t.smali.Obf3 za;"],
+              # A generic bridge overriding a method of a supertype written raw: stays.
+              "sources/t/smali/Bridged5.java": ["/* synthetic bridge */ public void take(java.lang.Object v1) {"],
               "sources/t/smali/Obf2.java": ["public static final t.smali.Obf2 za;", "public static final t.smali.Obf2 zb;", "~RED_1"],
               "sources/t/smali/Obf.java": [">public enum Obf {" + chr(10) + "RED,", "BLUE;", "r0 = t.smali.Obf.RED;", "~za"],
               "sources/t/smali/Odd.java": [

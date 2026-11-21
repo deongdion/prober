@@ -61,8 +61,11 @@ impl Hints<'_> {
         {
             return Some(n.clone());
         }
+        // A mapping file naming the field (even unchanged) wins.
+        let key = (class.to_string(), f.name.to_string(), f.sig.to_string());
         if let Some(r) = self.enum_names
-            && let Some(n) = r.get(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
+            && !self.mapping.is_some_and(|m| m.fields.contains_key(&key))
+            && let Some(n) = r.get(&key)
             && *n != *f.name
         {
             return Some(n.clone());

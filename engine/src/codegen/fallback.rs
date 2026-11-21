@@ -1219,11 +1219,27 @@ pub fn write_class(
         }
     }
     // A supertype written with type arguments.
-    let generic_supers = class_sig.as_ref().is_some_and(|cs| {
-        std::iter::once(&cs.superclass)
-            .chain(&cs.interfaces)
-            .any(|t| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty())))
-    });
+    // Supertypes written with type arguments, by raw name.
+    let with_args = |t: &sig::Type| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty()));
+    let generic_supers: Vec<&str> = match &class_sig {
+        Some(cs) => {
+            let mut v = Vec::new();
+            if def.superclass != NO_INDEX && with_args(&cs.superclass) {
+                v.push(ctx.raw_ty(def.superclass));
+            }
+            for (k, &i) in interfaces.iter().enumerate() {
+                if iface_sig
+                    .get(k)
+                    .and_then(|&j| cs.interfaces.get(j))
+                    .is_some_and(with_args)
+                {
+                    v.push(ctx.raw_ty(i));
+                }
+            }
+            v
+        }
+        None => Vec::new(),
+    };
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1243,9 +1259,9 @@ pub fn write_class(
             continue;
         }
         let generic = |callee: u32| {
-            generic_supers
-                && data.virtual_methods.iter().any(|v| v.method == callee)
+            data.virtual_methods.iter().any(|v| v.method == callee)
                 && written_generic(ctx, &annotations, &scope, callee)
+                && bridges_generic(ctx, class.raw, m, &generic_supers)
         };
         if ctx.simple && plain_bridge(ctx, m, class.raw, &generic) {
             stats.bridges += 1;
@@ -1711,10 +1727,11 @@ fn default_value(ty: &str) -> &'static str {
 /// synthetic, flagged a bridge, its code only the call of a method of the same name in
 /// class `raw` (with moves, casts, the result and a return around it), taking the same
 /// parameter types (only the return type differs) or as many when `generic` accepts the
-/// method called: the class is declared with type arguments for a supertype, and the
-/// method is its own, written with the types its generic signature gives (if any). The
-/// bridge then stands for the supertype's generic method, which the declaration makes
-/// a compiler bridge again. Otherwise a bridge taking other parameter types stands for
+/// method called: the method is the class's own, written with the types its generic
+/// signature gives (if any), and the bridge overrides only methods of supertypes the
+/// class is declared with type arguments for (see `bridges_generic`). The bridge then
+/// stands for the supertype's generic method, which the declaration makes a compiler
+/// bridge again. Otherwise a bridge taking other parameter types stands for
 /// a generic signature the output does not have: it stays.
 fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: &dyn Fn(u32) -> bool) -> bool {
     // An instance method, not private (a bridge overrides), calling another method.
@@ -2481,6 +2498,37 @@ pub fn method_signature(
     let def = dex.class_def(owner_def).ok()?;
     let dir = dex.annotations_directory(def.annotations_off).ok()?;
     joined_signature(dex, types, dir.method(method_idx))
+}
+
+/// Whether bridge `m` of class `raw` overrides only methods of supertypes `generic` (written
+/// with type arguments) or of their supertypes, so that the declaration makes a compiler
+/// write it again; not when it overrides nothing known.
+fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) -> bool {
+    if generic.is_empty() {
+        return false;
+    }
+    let Some((key, ret)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, m.method) else {
+        return false;
+    };
+    let owners = ctx
+        .hierarchy
+        .overridden_in(raw, &key, &ret, m.access_flags)
+        .owners;
+    let below = |g: &str, o: &str| {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![g];
+        while let Some(c) = todo.pop() {
+            if c == o {
+                return true;
+            }
+            if seen.len() > 4096 || !seen.insert(c) {
+                continue;
+            }
+            todo.extend(ctx.hierarchy.parents(c).into_iter().flatten().map(|p| &**p));
+        }
+        false
+    };
+    !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
 }
 
 /// Whether method `idx` (annotations `annotations`, type variables of its class `scope`)
