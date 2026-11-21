@@ -10,6 +10,7 @@ use crate::signature as sig;
 
 mod enums;
 mod flow;
+pub(crate) mod outer;
 mod simple;
 mod typed;
 use crate::{
@@ -54,6 +55,9 @@ pub struct Ctx<'a> {
     /// Written as an enum constant's body: its members only, without its constructors
     /// (the enum uses it only when they just hand on to the enum's, see `enums`).
     pub constant_body: bool,
+    /// Inner classes written with their outer instance implicit (see `outer`), by raw
+    /// name.
+    pub outer_this: &'a std::collections::HashMap<Box<str>, outer::OuterThis>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -923,6 +927,9 @@ pub fn write_class(
     }
     let class_acc = if acc & F::INTERFACE != 0 {
         acc & !F::ABSTRACT
+    } else if ctx.simple && ctx.outer_this.contains_key(orig) {
+        // An inner class with its outer instance implicit (see `outer`).
+        acc & !F::STATIC
     } else if ctx.simple && acc & F::ENUM != 0 {
         // Java has no `final` or `abstract` for an enum class.
         acc & !(F::FINAL | F::ABSTRACT)
@@ -978,6 +985,11 @@ pub fn write_class(
     }
     out.push_str(" {\n");
     let header_end = out.len();
+    let outer_this = if ctx.simple {
+        ctx.outer_this.get(orig)
+    } else {
+        None
+    };
     // An enum's constants first, as Java lists them.
     let enum_plan = if ctx.simple {
         enums::plan(ctx, def, &data, inner)
@@ -1049,6 +1061,14 @@ pub fn write_class(
         }
         let fid = dex.field(f.field)?;
         let orig_name = dex.string(fid.name)?;
+        // The outer instance's field: Java's own.
+        if outer_this.is_some_and(|o| {
+            f.access_flags & F::STATIC == 0
+                && *o.field == *orig_name
+                && ctx.raw_ty(fid.type_) == &*o.outer
+        }) {
+            continue;
+        }
         let fname = ctx
             .members
             .field(ctx.raw_ty(def.class), &orig_name, ctx.raw_ty(fid.type_));
@@ -1200,6 +1220,7 @@ pub fn write_class(
         is_annotation: acc & F::ANNOTATION != 0,
         scope: &scope,
         enum_plan: enum_plan.as_ref(),
+        outer_this,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1581,6 +1602,8 @@ struct ClassInfo<'a> {
     scope: &'a ScopeVec,
     /// How an enum's constants are written, in simple mode.
     enum_plan: Option<&'a enums::EnumPlan>,
+    /// The outer instance left implicit, in simple mode.
+    outer_this: Option<&'a outer::OuterThis>,
 }
 
 /// Whether `m` is a bridge a compiler writes again from what the output declares:
@@ -1944,6 +1967,9 @@ fn write_method(
             .is_some_and(|p| p.ctors.contains_key(&m.method))
         {
             2
+        } else if class.outer_this.is_some() && name == "<init>" {
+            // An inner class's outer instance is Java's own.
+            1
         } else {
             0
         };
@@ -2056,8 +2082,12 @@ fn write_method(
             r += 1;
         }
         for (i, t) in params.iter().enumerate() {
-            let n = match param_names.get(i) {
-                Some(Some(n)) => n.clone(),
+            let n = match (param_names.get(i), class.outer_this) {
+                // An inner class's outer instance, its constructor's first parameter.
+                (_, Some(o)) if i == 0 && name == "<init>" => {
+                    format!("{}.this", ctx.names.display(&o.outer))
+                }
+                (Some(Some(n)), _) => n.clone(),
                 _ => format!("v{r}"),
             };
             names.push((r, n));
@@ -2081,11 +2111,22 @@ fn write_method(
                 Some(simple::Edit {
                     skip: p.skip.clone(),
                     values_at: p.values_at.clone(),
-                    drop_two: None,
+                    ..Default::default()
                 })
             } else {
                 None
             }
+        });
+        // Uses of an inner class's outer instance.
+        let edit = edit.or_else(|| {
+            class.outer_this.map(|o| simple::Edit {
+                outer: Some((
+                    o.field.clone(),
+                    ctx.names.display(&o.outer).into_owned(),
+                    o.passes_to.is_some(),
+                )),
+                ..Default::default()
+            })
         });
         let (count, failed) = simple::write_body(
             ctx,

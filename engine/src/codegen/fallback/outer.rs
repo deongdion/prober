@@ -1,0 +1,261 @@
+//! The outer instance of an inner class, for simple mode: a Java compiler keeps it in a
+//! synthetic field (`this$0`) its constructors store from their first parameter before
+//! calling `super(...)`, and a Java source names neither. An inner class whose field,
+//! constructors and uses are all of that shape is written without the field and the
+//! parameter, reads of the field as `Outer.this`, and its creations as
+//! `outer.new Inner(...)` (`outer.super(...)` from a subclass). Anything else leaves
+//! the class as it is.
+
+use std::collections::{HashMap, HashSet};
+
+use super::simple::args;
+use crate::codegen::flags as F;
+use crate::dex::DexFile;
+use crate::dex::insn::{Insn, Item};
+
+/// An inner class written with its outer instance implicit.
+#[derive(Debug, Clone)]
+pub struct OuterThis {
+    /// Raw name of the outer class.
+    pub outer: Box<str>,
+    /// Name of the field holding it.
+    pub field: Box<str>,
+    /// The class has type parameters of its own (its creations then take `<>`: a
+    /// qualified creation may not use a raw type).
+    pub generic: bool,
+    /// The superclass its constructors also hand the outer instance to, as the first
+    /// argument of `super(...)`: an inner class of the same outer class. When that is
+    /// written so too, Java hands it on by itself; otherwise it is passed as
+    /// `Outer.this`.
+    pub passes_to: Option<Box<str>>,
+}
+
+fn ty(types: &[Box<str>], idx: u32) -> &str {
+    types.get(idx as usize).map_or("", |s| s)
+}
+
+/// Decoded instructions of the code at `code_off`, with the register count and the
+/// parameter register count; None when unreadable or absent.
+fn insns(dex: &DexFile, code_off: u32) -> Option<(Vec<Insn>, u32, u32)> {
+    if code_off == 0 {
+        return None;
+    }
+    let code = dex.code_item(code_off).ok()?;
+    let mut v = Vec::new();
+    for item in code.insns.iter() {
+        match item {
+            Ok(Item::Insn(i)) => v.push(i),
+            Ok(Item::Payload(..)) => {}
+            Err(_) => return None,
+        }
+    }
+    Some((v, u32::from(code.registers), u32::from(code.ins)))
+}
+
+/// Whether an instruction writes its first register.
+fn writes_first(op: u8) -> bool {
+    matches!(
+        op,
+        0x01..=0x0d
+            | 0x12..=0x1c
+            | 0x1f..=0x23
+            | 0x2d..=0x31
+            | 0x44..=0x4a
+            | 0x52..=0x58
+            | 0x60..=0x66
+            | 0x7b..=0xe2
+    )
+}
+
+/// A field reference's class, name and type.
+fn field_ref(dex: &DexFile, types: &[Box<str>], idx: u32) -> Option<(String, String, String)> {
+    let f = dex.field(idx).ok()?;
+    Some((
+        ty(types, f.class).to_string(),
+        dex.string(f.name).ok()?.into_owned(),
+        ty(types, f.type_).to_string(),
+    ))
+}
+
+/// Method `idx`'s name, class and parameter types.
+fn method_ref(
+    dex: &DexFile,
+    types: &[Box<str>],
+    idx: u32,
+) -> Option<(String, String, Vec<String>)> {
+    let m = dex.method(idx).ok()?;
+    let p = dex.proto(m.proto).ok()?;
+    let l = dex.type_list(p.parameters_off).ok()?;
+    Some((
+        dex.string(m.name).ok()?.into_owned(),
+        ty(types, m.class).to_string(),
+        l.iter().map(|t| ty(types, *t).to_string()).collect(),
+    ))
+}
+
+/// Class `def_idx` (raw name `raw`, written nested in `outer`) when its outer instance
+/// can be left implicit: a class in a class (written without `static` then: a compiler
+/// may mark one static that keeps its outer instance all the same), with one
+/// synthetic instance field of the outer type, which every constructor stores from its
+/// first parameter (of that type, not written before) before its first call, or hands on
+/// as the first argument of `this(...)`; and which its methods only read from `this`.
+/// Other reads of the parameter are written `Outer.this`.
+pub fn candidate(
+    dex: &DexFile,
+    types: &[Box<str>],
+    def_idx: u32,
+    raw: &str,
+    outer: &str,
+    outer_flags: u32,
+) -> Option<OuterThis> {
+    let def = dex.class_def(def_idx).ok()?;
+    let kinds = F::INTERFACE | F::ANNOTATION | F::ENUM;
+    if outer_flags & kinds != 0 || def.access_flags & kinds != 0 || ty(types, def.class) != raw {
+        return None;
+    }
+    let data = dex.class_data(def.class_data_off).ok()?;
+    let mut fields = data.instance_fields.iter().filter(|f| {
+        f.access_flags & F::SYNTHETIC != 0
+            && dex
+                .field(f.field)
+                .is_ok_and(|x| ty(types, x.type_) == outer)
+    });
+    let field = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let fname = dex
+        .string(dex.field(field.field).ok()?.name)
+        .ok()?
+        .into_owned();
+    let is_field =
+        |idx: u32| field_ref(dex, types, idx).is_some_and(|(c, n, _)| c == raw && n == fname);
+    let mut ctors = 0;
+    let sup = ty(types, def.superclass).to_string();
+    let mut passes_to = None;
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        let (name, _, params) = method_ref(dex, types, m.method)?;
+        let is_static = m.access_flags & F::STATIC != 0;
+        let Some((ins, regs, ins_n)) = insns(dex, m.code_off) else {
+            if name == "<init>" {
+                return None;
+            }
+            continue;
+        };
+        let this = regs.checked_sub(ins_n)?;
+        // `this` is never overwritten, so a use of it is one of the object.
+        if !is_static
+            && ins
+                .iter()
+                .any(|i| writes_first(i.opcode) && i.regs().first() == Some(&this))
+        {
+            return None;
+        }
+        let uses = |i: &Insn| matches!(i.opcode, 0x52..=0x5f) && is_field(i.index);
+        if name == "<init>" {
+            ctors += 1;
+            if params.first().map(String::as_str) != Some(outer) {
+                return None;
+            }
+            let p = this + 1;
+            let first_call = ins.iter().position(|i| matches!(i.opcode, 0x70 | 0x76))?;
+            let call = ins.get(first_call)?;
+            let delegates = method_ref(dex, types, call.index)
+                .is_some_and(|(n, c, _)| n == "<init>" && c == raw)
+                && args(call).first() == Some(&this);
+            let stores: Vec<usize> = ins
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| uses(i))
+                .map(|(k, _)| k)
+                .collect();
+            // The parameter's other reads of the outer instance are written `Outer.this`
+            // (Java allows it before `super(...)` too); the register may be used again
+            // after the store and the first call (each value is a variable of its own).
+            let first_write = ins
+                .iter()
+                .position(|i| writes_first(i.opcode) && i.regs().first() == Some(&p));
+            let ca = args(call);
+            if delegates {
+                // `this(outer, ...)`: handed on first, which Java does by itself.
+                if !stores.is_empty()
+                    || ca.get(1) != Some(&p)
+                    || first_write.is_some_and(|w| w < first_call)
+                {
+                    return None;
+                }
+            } else {
+                // One store of the parameter, before the first call.
+                let [at] = stores.as_slice() else {
+                    return None;
+                };
+                let st = ins.get(*at)?;
+                if st.opcode != 0x5b
+                    || st.regs() != [p, this]
+                    || *at > first_call
+                    || first_write.is_some_and(|w| w < *at)
+                {
+                    return None;
+                }
+                // Handed first to `super(...)` of an inner class of the same outer class.
+                let to_super = method_ref(dex, types, call.index).is_some_and(|(n, c, ps)| {
+                    n == "<init>" && c == sup && ps.first().map(String::as_str) == Some(outer)
+                });
+                if to_super && ca.get(1) == Some(&p) {
+                    passes_to = Some(sup.clone().into_boxed_str());
+                }
+            }
+        } else {
+            // Reads of the field from `this` only.
+            if ins.iter().any(|i| {
+                uses(i) && (i.opcode != 0x54 || is_static || i.regs().get(1) != Some(&this))
+            }) {
+                return None;
+            }
+        }
+    }
+    (ctors > 0).then(|| OuterThis {
+        outer: outer.into(),
+        field: fname.into(),
+        generic: false,
+        passes_to,
+    })
+}
+
+/// Classes of `found` (raw name to candidate) whose outer instance field class `def_idx`
+/// reads or writes from outside them.
+pub fn used_elsewhere<'a>(
+    found: &HashMap<&'a str, OuterThis>,
+    dex: &DexFile,
+    types: &[Box<str>],
+    def_idx: u32,
+) -> HashSet<&'a str> {
+    let mut bad = HashSet::new();
+    let Ok(def) = dex.class_def(def_idx) else {
+        return bad;
+    };
+    let me = ty(types, def.class);
+    let Ok(data) = dex.class_data(def.class_data_off) else {
+        return bad;
+    };
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        let Some((ins, ..)) = insns(dex, m.code_off) else {
+            continue;
+        };
+        for i in &ins {
+            if !matches!(i.opcode, 0x52..=0x5f) {
+                continue;
+            }
+            let Some((c, n, _)) = field_ref(dex, types, i.index) else {
+                continue;
+            };
+            if let Some((&k, o)) = found.get_key_value(c.as_str())
+                && c != me
+                && *o.field == *n
+            {
+                bad.insert(k);
+            }
+        }
+    }
+    bad
+}

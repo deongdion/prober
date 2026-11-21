@@ -636,6 +636,44 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "public static final t.smali.Leak ONE;",
                   "LAST = r1;",
               ],
+              "sources/t/smali/Out.java": [
+                  # Inner classes with their outer instance implicit: no field, no
+                  # parameter, `Out.this` for its reads, `x.new A()` for creations.
+                  ">class A {" + chr(10) + "" + chr(10) + "A() {",
+                  "r0 = t.smali.Out.this;",
+                  ">class B extends t.smali.Out.A {" + chr(10) + "" + chr(10) + "B() {",
+                  ">class G<T> {" + chr(10) + "" + chr(10) + "G() {",
+                  "r0 = this.new A();",
+                  "r0_1 = this.new G<>();",
+                  "r0_2 = ((t.smali.Out) null).new A();",
+                  # Marked static yet keeping its outer instance: written as inner.
+                  ">class S {" + chr(10) + "" + chr(10) + "S() {",
+                  "!static class S {",
+                  # Read before super(...): through `Out.this`.
+                  "r2 = t.smali.Out.this.size();",
+                  # Handed on to this(...), or to an inner superclass left as it is.
+                  "D() {",
+                  "this(4);",
+                  "D(int v2) {",
+                  "P() {",
+                  "super(t.smali.Out.this);",
+                  # Stored after super(), read by the outer class or by a static
+                  # method: left as they are.
+                  # ...and so are two such fields, `this` written, a first parameter of
+                  # another type, the parameter written before its store or hand-on,
+                  # and the field read in a constructor.
+                  "9*/* synthetic */ final t.smali.Out this$0;",
+                  "this.this$0 = null;",
+                  "r1 = this.this$0;",
+                  # The outer instance handed on to super(...) by Java itself.
+                  "~Out.this.super(",
+                  "L(t.smali.Out v1) {",
+                  "X(t.smali.Out v1) {",
+                  "M(t.smali.Out v1) {",
+                  "r0 = v1.this$0;",
+              ],
+              # A class in an interface: left as it is.
+              "sources/t/smali/OutI.java": ["/* synthetic */ final t.smali.OutI this$0;"],
               "sources/t/smali/Odd.java": [
                   # Float and double arguments.
                   ">public enum Odd {" + chr(10) + "ONE(1.0f, 2.0d);",

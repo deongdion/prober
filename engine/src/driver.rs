@@ -507,6 +507,55 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 (!ms.params.is_empty()).then_some((raw, ms.params))
             })
             .collect();
+        // Inner classes written with their outer instance implicit (simple mode): those of
+        // the shape `outer::candidate` takes whose field no other class uses.
+        let outer_this: HashMap<Box<str>, fallback::outer::OuterThis> = if opts.simple {
+            let found: HashMap<&str, fallback::outer::OuterThis> = first_list
+                .par_iter()
+                .filter_map(|&(raw, di, d)| {
+                    let o = names.outer.get(raw)?;
+                    let &(odi, odef) = first.get(&**o)?;
+                    let oflags = dexes.get(odi)?.class_def(odef).ok()?.access_flags;
+                    fallback::outer::candidate(
+                        dexes.get(di)?,
+                        orig_types.get(di)?,
+                        d,
+                        raw,
+                        o,
+                        oflags,
+                    )
+                    .map(|c| (raw, c))
+                })
+                .collect();
+            let bad: std::collections::HashSet<&str> = if found.is_empty() {
+                Default::default()
+            } else {
+                first_list
+                    .par_iter()
+                    .filter_map(|&(_, di, d)| {
+                        Some(fallback::outer::used_elsewhere(
+                            &found,
+                            dexes.get(di)?,
+                            orig_types.get(di)?,
+                            d,
+                        ))
+                    })
+                    .reduce(Default::default, |mut a, b| {
+                        a.extend(b);
+                        a
+                    })
+            };
+            found
+                .into_iter()
+                .filter(|(k, _)| !bad.contains(k))
+                .map(|(k, mut v)| {
+                    v.generic = class_tparams.contains_key(k);
+                    (k.into(), v)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         report.renamed_fields = members.renamed_fields;
         report.renamed_methods = members.renamed_methods;
         let types: Vec<Vec<Box<str>>> = orig_types
@@ -778,6 +827,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             res_names: res_names.as_deref(),
             simple: opts.simple,
             mapping: opts.mapping.as_ref(),
+            outer_this: &outer_this,
         };
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
@@ -1035,6 +1085,8 @@ struct Program<'a> {
     res_names: Option<&'a crate::res::Names>,
     simple: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
+    /// Inner classes written with their outer instance implicit.
+    outer_this: &'a HashMap<Box<str>, fallback::outer::OuterThis>,
     /// Text of the run's classes, and of each dex's.
     dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
@@ -1272,6 +1324,7 @@ impl Program<'_> {
             simple: self.simple,
             mapping: self.mapping,
             constant_body: false,
+            outer_this: self.outer_this,
         }
     }
 }

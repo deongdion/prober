@@ -869,6 +869,11 @@ pub struct Edit {
     pub skip: std::collections::HashSet<u32>,
     pub values_at: std::collections::HashSet<u32>,
     pub drop_two: Option<u32>,
+    /// An inner class's outer instance left implicit (see `outer`): the field holding
+    /// it, stored by constructors (left out) and read as `Outer.this`, and the outer
+    /// class as written; `this(...)` is written without it, and so is `super(...)` when
+    /// the class hands it on (see `OuterThis::passes_to`), the last item.
+    pub outer: Option<(Box<str>, String, bool)>,
 }
 
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
@@ -922,6 +927,21 @@ pub fn write_body(
         {
             Some(n) => n,
             None => format!("v{reg}"),
+        }
+    };
+    // The outer class as written when field `idx` holds this inner class's outer
+    // instance (see `Edit::outer`).
+    let outer_field = |idx: u32| -> Option<&str> {
+        let (name, outer, _) = edit.and_then(|e| e.outer.as_ref())?;
+        let f = ctx.dex.field(idx).ok()?;
+        (ctx.raw_ty(f.class) == class_raw && ctx.dex.string(f.name).ok()?.as_ref() == &**name)
+            .then_some(outer.as_str())
+    };
+    // An outer instance for `outer.new` or `outer.super`: a null one cast to its class.
+    let outer_arg = |first: Option<&String>, o: &super::outer::OuterThis| -> String {
+        match first.map(String::as_str) {
+            Some("null") | None => format!("(({}) null)", ctx.names.display(&o.outer)),
+            Some(x) => x.to_string(),
         }
     };
     // Declared types of the parameters by their names (`this` not among them).
@@ -1202,6 +1222,13 @@ pub fn write_body(
         let array_before = array_new.take();
         match insn.opcode {
             _ if edit.is_some_and(|e| e.skip.contains(&insn.offset)) => {}
+            // An inner class's outer instance: stored by Java, read as `Outer.this`.
+            0x5b if outer_field(insn.index).is_some() => {}
+            0x54 if outer_field(insn.index).is_some() => {
+                if let Some(o) = outer_field(insn.index) {
+                    let _ = write!(s, "{} = {o}.this;", d(0));
+                }
+            }
             // The array of an enum's constants: `values()`, Java's own.
             0x62 if edit.is_some_and(|e| e.values_at.contains(&insn.offset)) => {
                 let owner = ctx
@@ -1580,14 +1607,60 @@ pub fn write_body(
                                     l.stmt = (s0, s1 - gone.len());
                                 }
                             }
-                            let _ = write!(
-                                s,
-                                "{} = new {t}({call_args});",
-                                var(insn.offset, rc, false)
-                            );
+                            match ctx.outer_this.get(raw_owner.as_str()) {
+                                // An inner class made for its outer instance.
+                                Some(o) => {
+                                    let simple_name = t.rsplit('.').next().unwrap_or(&t);
+                                    let diamond = if o.generic { "<>" } else { "" };
+                                    let _ = write!(
+                                        s,
+                                        "{} = {}.new {simple_name}{diamond}({});",
+                                        var(insn.offset, rc, false),
+                                        outer_arg(a.first(), o),
+                                        a.get(1..).unwrap_or_default().join(", ")
+                                    );
+                                }
+                                None => {
+                                    let _ = write!(
+                                        s,
+                                        "{} = new {t}({call_args});",
+                                        var(insn.offset, rc, false)
+                                    );
+                                }
+                            }
                         } else if is_this(rc) && Some(raw_owner.as_str()) == super_raw {
-                            let _ = write!(s, "super({call_args});");
+                            match ctx.outer_this.get(raw_owner.as_str()) {
+                                // Its own outer instance, handed on by Java (see
+                                // `OuterThis::passes_to`).
+                                Some(_)
+                                    if edit.and_then(|e| e.outer.as_ref()).is_some_and(|o| o.2) =>
+                                {
+                                    let _ = write!(
+                                        s,
+                                        "super({});",
+                                        a.get(1..).unwrap_or_default().join(", ")
+                                    );
+                                }
+                                // The superclass's outer instance, Java's way.
+                                Some(o) => {
+                                    let _ = write!(
+                                        s,
+                                        "{}.super({});",
+                                        outer_arg(a.first(), o),
+                                        a.get(1..).unwrap_or_default().join(", ")
+                                    );
+                                }
+                                None => {
+                                    let _ = write!(s, "super({call_args});");
+                                }
+                            }
                         } else if is_this(rc) && raw_owner == class_raw {
+                            // Its own outer instance is handed on by Java.
+                            let call_args = if edit.is_some_and(|e| e.outer.is_some()) {
+                                a.get(1..).unwrap_or_default().join(", ")
+                            } else {
+                                call_args
+                            };
                             let _ = write!(s, "this({call_args});");
                         } else {
                             let _ = write!(
