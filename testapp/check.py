@@ -301,8 +301,14 @@ def check_case(case, failures):
             # An XML attribute line may end its element: `a="b">` or `a="b"/>`.
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
             # Each expected line: "line" must appear, "!line" must not, "N*line" exactly N
-            # times (lines compared stripped); "=line" must appear with its indentation.
+            # times (lines compared stripped); "=line" must appear with its indentation;
+            # "~text" must not be in any line.
             for want_line in lines:
+                if want_line.startswith("~"):
+                    hit = next((l for l in all_lines if want_line[1:] in l), None)
+                    if hit is not None:
+                        failures.append(f"{name}: {rel}: unexpected text {want_line[1:]!r} in: {hit}")
+                    continue
                 if want_line.startswith("="):
                     if want_line[1:] not in indented:
                         failures.append(f"{name}: {rel}: missing indented line: {want_line[1:]!r}")

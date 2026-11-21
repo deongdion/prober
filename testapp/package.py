@@ -492,7 +492,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "switch (v) {",
                   "case 0: {",
                   "return 10 /* 0xa */;",
-                  "!goto",
+                  "~goto ",
                   "// line 96",
                   "long r0;",
                   "r0 = r0 + r3_4;",
@@ -516,22 +516,50 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "=" + " " * 16 + "return r0_2;",
                   "r2_1 = r2_1 - 1;",
                   "r3_1 = c / 3.0f;",
-                  "r6_3 = cmpl(r4_4, 0.0d);",
+                  "r6_3 = r4_4 > 0.0d ? 1 : r4_4 == 0.0d ? 0 : -1;",
+                  # A field of this class set by its name (a `final` one may be set no
+                  # other way); no last `return;` (an initializer may not have one).
+                  "=" + " " * 12 + "RED = r0;",
+                  "!t.code.Control.Color.RED = r0;",
+                  "!return;",
+                  # A `new` array filled right after: one array creation.
+                  "r0 = new int[]{5, 4, 3, 2, 1, 0, -1, 100000 /* 0x186a0 */};",
+                  "~fill_array_data",
+              ],
+              "sources/t/consts/Constants.java": [
+                  "r0_1 = new long[]{1L, -1L, 9223372036854775807L};",
+                  "r0_2 = new double[]{0.5d, -1.25d, Double.NaN};",
+                  "r0_3 = new char[]{'a', 'b', '\\n'};",
+              ],
+              # Bridges only calling the method they stand for go (a compiler writes
+              # them again); one doing more stays.
+              "sources/t/over/b/Derived.java": [
+                  "public java.lang.String covariant() {",
+                  "~covariant_1(",
+                  "~get_1(",
+                  "~compareTo(java.lang.Object",
+              ],
+              "sources/t/nest/Nesting.java": [
+                  "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",
               ]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/ThisMoved.java": [
                   "super();",
-                  "!.<init>(",
+                  "~.<init>(",
                   "r0 = r1.toString();",
-                  "!super.toString()",
+                  "~super.toString()",
               ],
               "sources/t/smali/Flow.java": [
+                  "=" + " " * 8 + "count = 0;",
+                  "t.smali.Flow.count = count;",
+                  "r0 = new byte[]{1, -1, 127};",
+                  "r0 = new boolean[]{false, true};",
+                  "/* synthetic bridge */ public java.lang.Object name_1() {",
                   "if (v0 == 0) goto L0004;",
                   "if (v0 != 0) goto L0002;",
                   "L0002:",
-                  "!while (true)",
                   "case 1: break L0005;",
                   "case 2: break L0005;",
                   "1*return 1;",

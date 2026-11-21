@@ -48,6 +48,8 @@ pub struct Typed {
     shared: Vec<bool>,
     /// Declarations, one statement each.
     pub decls: Vec<String>,
+    /// Per variable, its declared type (empty if not declared).
+    types: Vec<String>,
     /// Copies before and after the statement at an offset, and before the first one.
     pub before: HashMap<u32, Vec<String>>,
     pub after: HashMap<u32, Vec<String>>,
@@ -102,6 +104,21 @@ impl Typed {
             None => ops.iter().position(|&v| in_reg(v))?,
         };
         Some((i, j as u32, *ops.get(j)?))
+    }
+
+    /// The declared type of register `reg` as instruction `offset` reads it.
+    pub fn type_at(&self, offset: u32, reg: u32) -> Option<&str> {
+        let (_, _, v) = self.value(offset, reg, false, None)?;
+        let var = *self.vars.of.get(v as usize)?;
+        self.types
+            .get(var as usize)
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Whether a variable of the body is named `name`.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
     }
 
     /// The text of register `reg` as instruction `offset` reads it (`def` false) or
@@ -445,6 +462,7 @@ pub fn build(
         shared: size.iter().map(|&s| s > 1).collect(),
         var_kind,
         decls: Vec::new(),
+        types: vec![String::new(); ty.len()],
         before: HashMap::new(),
         after: HashMap::new(),
         entry: Vec::new(),
@@ -468,6 +486,9 @@ pub fn build(
             typed.objects += 1;
         }
         typed.decls.push(format!("{t} {};", typed.names[xi]));
+        if let Some(slot) = typed.types.get_mut(xi) {
+            *slot = t;
+        }
     }
     if let Some(x) = this_copy
         && let Some(name) = typed.names.get(x as usize)

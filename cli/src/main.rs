@@ -443,6 +443,9 @@ fn run() -> anyhow::Result<i32> {
         if s.flow_mismatches > 0 {
             eprintln!("  plans failing the edge check: {}", s.flow_mismatches);
         }
+        if s.bridges > 0 {
+            eprintln!("  bridge methods left out: {}", s.bridges);
+        }
     }
     let shown = if args.verbose { usize::MAX } else { 10 };
     for f in report.failures.iter().take(shown) {
@@ -551,6 +554,7 @@ fn run() -> anyhow::Result<i32> {
             "structured_methods": s.structured_methods,
             "goto_methods": s.goto_methods,
             "flow_mismatches": s.flow_mismatches,
+            "bridges": s.bridges,
             "phi_copies": s.copies,
             "object_vars": s.object_vars,
             "load_ms": t.load_ms,

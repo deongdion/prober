@@ -2,6 +2,8 @@
 .super Ljava/lang/Object;
 .source ""
 
+.field static count:I
+
 # A loop entered at two places (irreducible): no blocks and loops, so labels and goto.
 
 .method public static twoHeads(I)I
@@ -127,4 +129,62 @@
     :top
     add-int/lit8 p0, p0, 1
     goto :top
+.end method
+
+# A field of this class set by its name; by its class where a parameter hides it.
+.method static reset()V
+    .registers 1
+    const/4 v0, 0x0
+    sput v0, Lt/smali/Flow;->count:I
+    return-void
+.end method
+
+.method static setCount(I)V
+    .registers 1
+    .param p0, "count"
+    sput p0, Lt/smali/Flow;->count:I
+    return-void
+.end method
+
+# Arrays of one-byte items, filled right after their `new`.
+.method static bytes()[B
+    .registers 1
+    const/4 v0, 0x3
+    new-array v0, v0, [B
+    fill-array-data v0, :data
+    return-object v0
+    :data
+    .array-data 1
+        0x1t
+        -0x1t
+        0x7ft
+    .end array-data
+.end method
+
+.method static flags()[Z
+    .registers 1
+    const/4 v0, 0x2
+    new-array v0, v0, [Z
+    fill-array-data v0, :data
+    return-object v0
+    :data
+    .array-data 1
+        0x0t
+        0x1t
+    .end array-data
+.end method
+
+# A bridge doing more than the one call it stands for stays.
+.method public name()Ljava/lang/String;
+    .registers 2
+    const-string v0, "n"
+    return-object v0
+.end method
+
+.method public synthetic bridge name()Ljava/lang/Object;
+    .registers 2
+    invoke-virtual {p0}, Lt/smali/Flow;->name()Ljava/lang/String;
+    invoke-virtual {p0}, Lt/smali/Flow;->name()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
 .end method

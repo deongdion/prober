@@ -129,6 +129,9 @@ pub struct Stats {
     pub goto_methods: u64,
     /// Plans failing the check that every edge is written (left with `goto`).
     pub flow_mismatches: u64,
+    /// `simple` mode: bridge methods left out (each only calls the method it stands
+    /// for, which a compiler writes again).
+    pub bridges: u64,
 }
 
 impl Stats {
@@ -145,6 +148,7 @@ impl Stats {
         self.structured_methods += o.structured_methods;
         self.goto_methods += o.goto_methods;
         self.flow_mismatches += o.flow_mismatches;
+        self.bridges += o.bridges;
         self.copies += o.copies;
         self.object_vars += o.object_vars;
     }
@@ -1086,6 +1090,10 @@ pub fn write_class(
         scope: &scope,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        if ctx.simple && plain_bridge(ctx, m, class.raw) {
+            stats.bridges += 1;
+            continue;
+        }
         out.push('\n');
         write_method(ctx, m, &class, &annotations, out, stats)?;
         if out.len() > ctx.limit {
@@ -1436,6 +1444,40 @@ struct ClassInfo<'a> {
     is_annotation: bool,
     /// Type variables in scope in the class body.
     scope: &'a ScopeVec,
+}
+
+/// Whether `m` is a bridge a compiler writes: synthetic, flagged a bridge, and its code
+/// only the call of a method of the same name in class `raw`, with moves, casts, the
+/// result and a return around it.
+fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
+    if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC || m.code_off == 0 {
+        return false;
+    }
+    let (Ok(own), Ok(code)) = (ctx.dex.method(m.method), ctx.dex.code_item(m.code_off)) else {
+        return false;
+    };
+    let mut calls = 0;
+    for item in code.insns.iter() {
+        let insn = match item {
+            Ok(crate::dex::insn::Item::Insn(i)) => i,
+            Ok(crate::dex::insn::Item::Payload(..)) => continue,
+            Err(_) => return false,
+        };
+        match insn.opcode {
+            0x01..=0x0c | 0x0e..=0x11 | 0x1f => {}
+            0x6e..=0x72 | 0x74..=0x78 => {
+                let Ok(callee) = ctx.dex.method(insn.index) else {
+                    return false;
+                };
+                if callee.name != own.name || ctx.raw_ty(callee.class) != raw {
+                    return false;
+                }
+                calls += 1;
+            }
+            _ => return false,
+        }
+    }
+    calls == 1
 }
 
 fn write_method(

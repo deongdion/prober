@@ -30,6 +30,73 @@ struct Line {
     stmt: (usize, usize),
 }
 
+/// The items of a `fill-array-data` payload as literals of element type `elem`; `None`
+/// if the type has another width or a value it cannot hold.
+fn array_items(ctx: &Ctx, elem: &str, width: u16, data: &[u8]) -> Option<String> {
+    let w = match elem {
+        "boolean" | "byte" => 1,
+        "short" | "char" => 2,
+        "int" | "float" => 4,
+        "long" | "double" => 8,
+        _ => return None,
+    };
+    if usize::from(width) != w || !data.len().is_multiple_of(w) {
+        return None;
+    }
+    let mut out = String::new();
+    for (k, chunk) in data.chunks(w).enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        let x = chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
+        match elem {
+            "boolean" => out.push_str(match x {
+                0 => "false",
+                1 => "true",
+                _ => return None,
+            }),
+            "byte" => {
+                let _ = write!(out, "{}", x as u8 as i8);
+            }
+            "short" => {
+                let _ = write!(out, "{}", x as u16 as i16);
+            }
+            "char" => super::escape_char(&mut out, x as u16),
+            "int" => out.push_str(&int_literal(ctx, x as u32 as i32)),
+            "float" => super::float_lit(&mut out, f64::from(f32::from_bits(x as u32)), true),
+            "long" => {
+                let _ = write!(out, "{}L", x as i64);
+            }
+            _ => super::float_lit(&mut out, f64::from_bits(x), false),
+        }
+    }
+    Some(out)
+}
+
+/// A body's text without a last statement `return;` right in it (comments after it
+/// stay): the end returns anyway, and an initializer may not have one.
+fn without_last_return(mut text: String) -> String {
+    const RET: &str = "        return;\n";
+    let mut at = 0;
+    let spans: Vec<(usize, usize)> = text
+        .split_inclusive('\n')
+        .map(|l| {
+            at += l.len();
+            (at - l.len(), at)
+        })
+        .collect();
+    let last = spans.iter().rev().find(|&&(s, e)| {
+        let line = text.get(s..e).unwrap_or_default();
+        !(line.trim_start().starts_with("//") || line.trim().is_empty())
+    });
+    if let Some(&(s, e)) = last
+        && text.get(s..e) == Some(RET)
+    {
+        text.replace_range(s..e, "");
+    }
+    text
+}
+
 /// A loop's text `code` (`{ind}[{l}: ]while (true) {`, its body, `{ind}}`) with:
 /// with `exit` (`break L;` out of a block holding just the loop, and the tests written
 /// `if (test) break L;`), each such `break` made `break {l};`, and a first statement
@@ -795,6 +862,8 @@ pub fn write_body(
     // Register -> index of the line holding its pending `new T`.
     let mut pending_new: std::collections::HashMap<u32, (usize, String)> = Default::default();
     let mut skip_next = false;
+    // The last `new` array: register, line, statement, type and size text.
+    let mut array_new: Option<(u32, usize, String, String, String)> = None;
     let mut next_event = 0;
     let mut line_no: Option<u32> = None;
     // Try ranges whose start and end comments were written.
@@ -979,6 +1048,8 @@ pub fn write_body(
         };
         // Registers written by this instruction end `new` folding for them.
         let mut fold_line: Option<usize> = None;
+        // A `new` array just before, for a `fill-array-data` to fold into.
+        let array_before = array_new.take();
         match insn.opcode {
             0x00 => {}
             // A literal moved or loaded: written where it is read, or assigned to the
@@ -1051,6 +1122,7 @@ pub fn write_body(
                 let dims = (t.len() - base.len()) / 2;
                 let rest = "[]".repeat(dims.saturating_sub(1));
                 let _ = write!(s, "{} = new {base}[{}]{rest};", d(0), u(1));
+                array_new = Some((reg(0), lines.len(), s.clone(), t.to_string(), u(1)));
             }
             0x24 | 0x25 => {
                 let t = ctx.ty(insn.index);
@@ -1066,22 +1138,80 @@ pub fn write_body(
                 let _ = write!(s, "new {t}{{{}}};", a.join(", "));
             }
             0x26 => {
-                let _ = write!(s, "fill_array_data({}, ", u(0));
-                match code.insns.payload(insn.target_offset()) {
+                let payload = code.insns.payload(insn.target_offset());
+                // The array's type: from its `new` just before, else its variable.
+                let new_before = array_before.filter(|a| a.0 == reg(0));
+                let ty = match &new_before {
+                    Some(a) => Some(a.3.clone()),
+                    None => typed
+                        .as_ref()
+                        .and_then(|t| t.type_at(insn.offset, reg(0)))
+                        .map(str::to_string),
+                };
+                let items = match &payload {
                     Ok(Payload::FillArrayData {
                         element_width,
                         data,
                         ..
-                    }) => {
-                        s.push('{');
-                        for (k, chunk) in data.chunks(element_width.max(1) as usize).enumerate() {
-                            let x = chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
-                            let _ = write!(s, "{}{x:#x}", if k > 0 { ", " } else { "" });
+                    }) => ty.as_deref().and_then(|t| {
+                        let e = t.strip_suffix("[]")?;
+                        let n = data.len() / usize::from((*element_width).max(1));
+                        Some((array_items(ctx, e, *element_width, data)?, n))
+                    }),
+                    _ => None,
+                };
+                match (items, ty) {
+                    (Some((items, n)), Some(t)) => {
+                        // Right after `x = new T[n];` (n the item count, nothing joining
+                        // in between): `x = new T[]{...};`.
+                        let mut done = false;
+                        if let Some((_, at_line, old, _, size)) = &new_before
+                            && *size == n.to_string()
+                            && !targets.contains(&insn.offset)
+                            && let Some(eq) = old.find(" = new ")
+                            && let Some(l) = lines.get_mut(*at_line)
+                            && let Some(at) = l.text.find(old.as_str())
+                        {
+                            let new = format!("{} = new {t}{{{items}}};", &old[..eq]);
+                            l.text.replace_range(at..at + old.len(), &new);
+                            let (s0, s1) = l.stmt;
+                            if at >= s0 && at + old.len() <= s1 {
+                                l.stmt = (s0, s1 + new.len() - old.len());
+                            }
+                            folded.insert(insn.offset);
+                            done = true;
                         }
-                        s.push_str("});");
+                        if !done {
+                            let e = t.strip_suffix("[]").unwrap_or(&t);
+                            let _ = write!(
+                                s,
+                                "java.lang.System.arraycopy(new {e}[]{{{items}}}, 0, {}, 0, {n});",
+                                u(0)
+                            );
+                        }
                     }
                     _ => {
-                        let _ = write!(s, "{});", Note::BadPayload(None));
+                        let _ = write!(s, "fill_array_data({}, ", u(0));
+                        match payload {
+                            Ok(Payload::FillArrayData {
+                                element_width,
+                                data,
+                                ..
+                            }) => {
+                                s.push('{');
+                                for (k, chunk) in
+                                    data.chunks(element_width.max(1) as usize).enumerate()
+                                {
+                                    let x =
+                                        chunk.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
+                                    let _ = write!(s, "{}{x:#x}", if k > 0 { ", " } else { "" });
+                                }
+                                s.push_str("});");
+                            }
+                            _ => {
+                                let _ = write!(s, "{});", Note::BadPayload(None));
+                            }
+                        }
                     }
                 }
             }
@@ -1127,8 +1257,13 @@ pub fn write_body(
                 jump = Some(JumpKind::Switch(head, cases));
             }
             0x2d..=0x31 => {
-                let f = ["cmpl", "cmpg", "cmpl", "cmpg", "cmp"][(insn.opcode - 0x2d) as usize];
-                let _ = write!(s, "{} = {f}({}, {});", d(0), u(1), u(2));
+                // Exactly the instruction's result: a NaN gives -1 (cmpl) or 1 (cmpg).
+                let (a, b) = (u(1), u(2));
+                let _ = match insn.opcode {
+                    0x31 => write!(s, "{} = java.lang.Long.compare({a}, {b});", d(0)),
+                    0x2d | 0x2f => write!(s, "{} = {a} > {b} ? 1 : {a} == {b} ? 0 : -1;", d(0)),
+                    _ => write!(s, "{} = {a} < {b} ? -1 : {a} == {b} ? 0 : 1;", d(0)),
+                };
             }
             0x32..=0x37 => {
                 let k = (insn.opcode - 0x32) as usize;
@@ -1169,7 +1304,30 @@ pub fn write_body(
                 let _ = write!(s, "{} = {};", d(0), static_field(ctx, insn.index));
             }
             0x67..=0x6d => {
-                let _ = write!(s, "{} = {};", static_field(ctx, insn.index), u(0));
+                // A field of this class by its name (a `final` one may be set no other
+                // way), unless a variable or parameter hides it.
+                let field = match ctx.dex.field(insn.index) {
+                    Ok(f) if ctx.raw_ty(f.class) == class_raw => {
+                        let name = field_name(ctx, insn.index);
+                        let hidden = params.iter().any(|(_, p)| *p == name)
+                            || typed.as_ref().map_or_else(
+                                // Registers are named `v<n>`.
+                                || {
+                                    name.strip_prefix('v').is_some_and(|d| {
+                                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                },
+                                |t| t.has_name(&name),
+                            );
+                        if hidden {
+                            static_field(ctx, insn.index)
+                        } else {
+                            name
+                        }
+                    }
+                    _ => static_field(ctx, insn.index),
+                };
+                let _ = write!(s, "{field} = {};", u(0));
             }
             0x6e..=0x72 | 0x74..=0x78 => {
                 let kind = if insn.opcode >= 0x74 {
@@ -1405,7 +1563,7 @@ pub fn write_body(
                 plain: false,
                 guards: HashMap::new(),
             };
-            r.nodes(nodes, 0).map(|()| r.out)
+            r.nodes(nodes, 0).map(|()| without_last_return(r.out))
         }
         _ => None,
     };
@@ -1507,7 +1665,25 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{rewhile, unguard};
+    use super::{rewhile, unguard, without_last_return};
+
+    #[test]
+    fn a_last_return_goes() {
+        let ret = |s: &str| without_last_return(s.to_string());
+        assert_eq!(ret("        x();\n        return;\n"), "        x();\n");
+        // Comments after it stay.
+        assert_eq!(
+            ret("        return;\n        // end local v1\n\n"),
+            "        // end local v1\n\n"
+        );
+        // Not last, or not right in the body: it stays.
+        let mid = "        return;\n        x();\n";
+        assert_eq!(ret(mid), mid);
+        let inner = "        if (a) {\n            return;\n        }\n";
+        assert_eq!(ret(inner), inner);
+        let value = "        return r0;\n";
+        assert_eq!(ret(value), value);
+    }
 
     #[test]
     fn a_loop_left_by_its_first_test_tests_it_itself() {
