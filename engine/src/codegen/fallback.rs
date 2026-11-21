@@ -964,6 +964,12 @@ pub fn write_class(
         Vec::new()
     };
 
+    // Static fields `<clinit>` may assign; None when it cannot be read.
+    let clinit_puts = if ctx.simple {
+        static_puts(ctx, &data.direct_methods)
+    } else {
+        None
+    };
     for (i, f) in data
         .static_fields
         .iter()
@@ -1009,6 +1015,13 @@ pub fn write_class(
         {
             out.push_str(" = ");
             ctx.value(out, v);
+        } else if i < data.static_fields.len()
+            && f.access_flags & F::FINAL != 0
+            && clinit_puts.as_ref().is_some_and(|p| !p.contains(&f.field))
+        {
+            // A final static the class never assigns holds its default value, which
+            // Java wants written.
+            let _ = write!(out, " = {}", default_value(raw_fty));
         }
         out.push_str(";\n");
         stats.fields += 1;
@@ -1463,6 +1476,40 @@ struct ClassInfo<'a> {
 /// the same parameter types in class `raw` (with moves, casts, the result and a return
 /// around it), so only the return type differs. A bridge taking other parameter types
 /// stands for a generic signature the output may not have: it stays.
+/// The field indexes `<clinit>` among `methods` stores to with `sput*` (empty without
+/// one); None when its code cannot be read.
+fn static_puts(ctx: &Ctx, methods: &[EncodedMethod]) -> Option<std::collections::HashSet<u32>> {
+    let mut puts = std::collections::HashSet::new();
+    for m in methods {
+        let mid = ctx.dex.method(m.method).ok()?;
+        if ctx.dex.string(mid.name).ok()? != "<clinit>" || m.code_off == 0 {
+            continue;
+        }
+        for item in ctx.dex.code_item(m.code_off).ok()?.insns.iter() {
+            match item {
+                Ok(crate::dex::insn::Item::Insn(i)) if (0x67..=0x6d).contains(&i.opcode) => {
+                    puts.insert(i.index);
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(puts)
+}
+
+/// Java text of the default value of raw type `ty`.
+fn default_value(ty: &str) -> &'static str {
+    match ty {
+        "boolean" => "false",
+        "long" => "0L",
+        "float" => "0.0f",
+        "double" => "0.0d",
+        "byte" | "short" | "char" | "int" => "0",
+        _ => "null",
+    }
+}
+
 fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
     // An instance method, not private (a bridge overrides), calling another method.
     if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC
