@@ -33,3 +33,10 @@
     add-int/lit8 v0, p0, 0x0
     return v0
 .end method
+
+# The literal-first and negative forms too.
+.method public static rsub(Z)I
+    .registers 2
+    rsub-int/lit8 v0, p0, 0x5
+    return v0
+.end method

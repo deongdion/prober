@@ -1592,14 +1592,14 @@ pub fn write_body(
                     ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"]
                         [(insn.opcode - 0xd8) as usize]
                 };
+                let res = ty_of(insn.offset, reg(0), &d(0), true);
+                let x = bool_operand(u(1), ty_of(insn.offset, reg(1), &u(1), false), &res, op);
                 if op == "-" {
                     // rsub: literal minus register.
-                    let _ = write!(s, "{} = {lit} - {};", d(0), u(1));
+                    let _ = write!(s, "{} = {lit} - {x};", d(0));
                 } else if op == "+" && lit < 0 {
-                    let _ = write!(s, "{} = {} - {};", d(0), u(1), lit.unsigned_abs());
+                    let _ = write!(s, "{} = {x} - {};", d(0), lit.unsigned_abs());
                 } else {
-                    let res = ty_of(insn.offset, reg(0), &d(0), true);
-                    let x = bool_operand(u(1), ty_of(insn.offset, reg(1), &u(1), false), &res, op);
                     let y = bool_operand(lit.to_string(), None, &res, op);
                     let _ = write!(s, "{} = {x} {op} {y};", d(0));
                 }

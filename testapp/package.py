@@ -560,6 +560,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "r0 = v1 ^ true;",
                   "r1 = v2 ^ true;",
                   "r0 = (v1 ? 1 : 0) + 0;",
+                  "r0 = 5 - (v1 ? 1 : 0);",
               ],
               "sources/t/smali/Narrow.java": [
                   "v4[0] = (byte) v3;",
