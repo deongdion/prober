@@ -240,3 +240,50 @@
         0x7
     .end array-data
 .end method
+
+# Not bridges a compiler writes: they stay. Private; calling itself; calling a private
+# method; static.
+.method public label()Ljava/lang/String;
+    .registers 2
+    const-string v0, "l"
+    return-object v0
+.end method
+
+.method private synthetic bridge label()Ljava/lang/Object;
+    .registers 2
+    invoke-virtual {p0}, Lt/smali/Flow;->label()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public synthetic bridge again()V
+    .registers 1
+    invoke-virtual {p0}, Lt/smali/Flow;->again()V
+    return-void
+.end method
+
+.method private hid()Ljava/lang/String;
+    .registers 2
+    const-string v0, "h"
+    return-object v0
+.end method
+
+.method public synthetic bridge hid()Ljava/lang/Object;
+    .registers 2
+    invoke-direct {p0}, Lt/smali/Flow;->hid()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public static pick()Ljava/lang/String;
+    .registers 1
+    const-string v0, "p"
+    return-object v0
+.end method
+
+.method public static synthetic bridge pick()Ljava/lang/Object;
+    .registers 1
+    invoke-static {}, Lt/smali/Flow;->pick()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method

@@ -526,6 +526,10 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "r0 = new int[]{5, 4, 3, 2, 1, 0, -1, 100000 /* 0x186a0 */};",
                   "~fill_array_data",
               ],
+              # A constructor's declarations come after its first statement `super(...)`.
+              "sources/t/decl/Kinds.java": [
+                  ">super();" + chr(10) + "java.lang.IllegalArgumentException r0;",
+              ],
               "sources/t/consts/Constants.java": [
                   "r0_1 = new long[]{1L, -1L, 9223372036854775807L};",
                   "r0_2 = new double[]{0.5d, -1.25d, Double.NaN};",
@@ -559,6 +563,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "r0 = new boolean[]{false, true};",
                   "/* synthetic bridge */ public java.lang.Object name_1() {",
                   "/* synthetic bridge */ public void take(java.lang.Object v1) {",
+                  "/* synthetic bridge */ private java.lang.Object label_1() {",
+                  "/* synthetic bridge */ public void again() {",
+                  "/* synthetic bridge */ public java.lang.Object hid_1() {",
+                  "/* synthetic bridge */ public static java.lang.Object pick_1() {",
                   "return java.lang.Float.intBitsToFloat(0x7fc00001);",
                   "r0 = new float[]{java.lang.Float.intBitsToFloat(0x7fc00001)};",
                   "r0 = new int[1];",

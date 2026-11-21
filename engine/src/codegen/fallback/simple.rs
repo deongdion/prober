@@ -87,6 +87,24 @@ fn array_items(ctx: &Ctx, elem: &str, width: u16, data: &[u8]) -> Option<String>
     Some(out)
 }
 
+/// Where the line ends of a body's first statement, if it is a `super(...)` or
+/// `this(...)` call right in the body (comments and blank lines may come before it).
+fn ctor_call_end(text: &str) -> Option<usize> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        let call = line.strip_prefix("        ").is_some_and(|l| {
+            !l.starts_with(' ') && (l.starts_with("super(") || l.starts_with("this("))
+        });
+        return call.then_some(at);
+    }
+    None
+}
+
 /// A body's text without a last statement `return;` right in it (comments after it
 /// stay): the end returns anyway, and an initializer may not have one.
 fn without_last_return(mut text: String) -> String {
@@ -1520,7 +1538,6 @@ pub fn write_body(
             stmt,
         });
     }
-    out.push_str(&head);
     // A name for caught exceptions that no parameter has.
     let exn = (0..)
         .map(|k| {
@@ -1584,18 +1601,36 @@ pub fn write_body(
         }
         _ => None,
     };
-    match written {
+    let body = match written {
         Some(text) => {
             stats.structured_methods += 1;
-            out.push_str(&text);
+            text
         }
         None => {
             if typed.is_some() {
                 stats.goto_methods += 1;
             }
-            for l in &lines {
-                out.push_str(&l.text);
-            }
+            lines.iter().map(|l| l.text.as_str()).collect()
+        }
+    };
+    // A constructor's `super(...)` or `this(...)` must come first: the declarations go
+    // after it when it is the first statement.
+    let is_ctor = this_reg.is_some()
+        && ctx
+            .dex
+            .method(method)
+            .ok()
+            .and_then(|m| ctx.dex.string(m.name).ok())
+            .is_some_and(|n| n == "<init>");
+    match ctor_call_end(&body).filter(|_| is_ctor && !head.is_empty()) {
+        Some(at) => {
+            out.push_str(body.get(..at).unwrap_or_default());
+            out.push_str(&head);
+            out.push_str(body.get(at..).unwrap_or_default());
+        }
+        None => {
+            out.push_str(&head);
+            out.push_str(&body);
         }
     }
     // Ranges that do not start or end on a written instruction: listed as in fallback mode.
@@ -1682,7 +1717,26 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{rewhile, unguard, without_last_return};
+    use super::{ctor_call_end, rewhile, unguard, without_last_return};
+
+    #[test]
+    fn a_first_constructor_call_is_found() {
+        let text = "        // line 3\n\n        super(v1);\n        x();\n";
+        assert_eq!(
+            ctor_call_end(text),
+            Some(text.find("        x()").unwrap_or(0))
+        );
+        assert_eq!(ctor_call_end("        this(0);\n"), Some(17));
+        // Not first, not right in the body, or not a call to one.
+        assert_eq!(ctor_call_end("        x();\n        super();\n"), None);
+        assert_eq!(
+            ctor_call_end("        L0001: {\n            super();\n"),
+            None
+        );
+        assert_eq!(ctor_call_end("        super.f();\n"), None);
+        assert_eq!(ctor_call_end("        superb();\n"), None);
+        assert_eq!(ctor_call_end(""), None);
+    }
 
     #[test]
     fn a_last_return_goes() {

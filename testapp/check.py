@@ -302,8 +302,13 @@ def check_case(case, failures):
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
             # Each expected line: "line" must appear, "!line" must not, "N*line" exactly N
             # times (lines compared stripped); "=line" must appear with its indentation;
-            # "~text" must not be in any line.
+            # "~text" must not be in any line; ">a<newline>b": lines a and b follow each other.
             for want_line in lines:
+                if want_line.startswith(">"):
+                    seq = want_line[1:].split(chr(10))
+                    if not any(all_lines[i:i + len(seq)] == seq for i in range(len(all_lines))):
+                        failures.append(f"{name}: {rel}: missing lines in a row: {seq!r}")
+                    continue
                 if want_line.startswith("~"):
                     hit = next((l for l in all_lines if want_line[1:] in l), None)
                     if hit is not None:

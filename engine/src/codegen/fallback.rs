@@ -316,8 +316,20 @@ impl Ctx<'_> {
             EncodedValue::Long(x) => {
                 let _ = write!(out, "{x}L");
             }
-            EncodedValue::Float(x) => float_lit(out, *x as f64, true),
-            EncodedValue::Double(x) => float_lit(out, *x, false),
+            // A constant has no way to write other NaN bits than Java's own: those go
+            // in a note.
+            EncodedValue::Float(x) => {
+                float_lit(out, *x as f64, true);
+                if x.is_nan() && x.to_bits() != f32::NAN.to_bits() {
+                    let _ = write!(out, " {}", Note::NanBits(&x.to_bits()));
+                }
+            }
+            EncodedValue::Double(x) => {
+                float_lit(out, *x, false);
+                if x.is_nan() && x.to_bits() != f64::NAN.to_bits() {
+                    let _ = write!(out, " {}", Note::NanBits(&x.to_bits()));
+                }
+            }
             EncodedValue::String(i) => self.string_lit(out, *i),
             EncodedValue::Type(i) => {
                 let _ = write!(out, "{}.class", self.ty(*i));
@@ -1452,7 +1464,11 @@ struct ClassInfo<'a> {
 /// around it), so only the return type differs. A bridge taking other parameter types
 /// stands for a generic signature the output may not have: it stays.
 fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
-    if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC || m.code_off == 0 {
+    // An instance method, not private (a bridge overrides), calling another method.
+    if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC
+        || m.access_flags & (F::STATIC | F::PRIVATE) != 0
+        || m.code_off == 0
+    {
         return false;
     }
     let (Ok(own), Ok(code)) = (ctx.dex.method(m.method), ctx.dex.code_item(m.code_off)) else {
@@ -1467,11 +1483,15 @@ fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str) -> bool {
         };
         match insn.opcode {
             0x01..=0x0c | 0x0e..=0x11 | 0x1f => {}
-            0x6e..=0x72 | 0x74..=0x78 => {
+            // invoke-virtual or -interface (the method it stands for is overridable).
+            0x6e | 0x72 | 0x74 | 0x78 => {
                 let Ok(callee) = ctx.dex.method(insn.index) else {
                     return false;
                 };
-                if callee.name != own.name || ctx.raw_ty(callee.class) != raw {
+                if insn.index == m.method
+                    || callee.name != own.name
+                    || ctx.raw_ty(callee.class) != raw
+                {
                     return false;
                 }
                 let params = |proto: u32| {

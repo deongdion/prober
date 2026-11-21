@@ -58,6 +58,8 @@ pub(crate) enum Note<'a> {
     Catch(&'a str),
     /// A throw to the handler at a code offset that no `catch` is written for.
     Uncaught(&'a dyn fmt::LowerHex),
+    /// The bits of a NaN that a constant can only write as Java's own NaN.
+    NanBits(&'a dyn fmt::LowerHex),
     CatchRange {
         ty: &'a str,
         start: &'a dyn fmt::LowerHex,
@@ -143,6 +145,7 @@ impl Display for Note<'_> {
                 Hex(*start),
                 Hex(*end)
             ),
+            Note::NanBits(bits) => write!(f, "/* NaN bits {bits:#x} */"),
             Note::Uncaught(at) => write!(
                 f,
                 "// a throw here goes to the handler at {:#x} (no catch written)",
