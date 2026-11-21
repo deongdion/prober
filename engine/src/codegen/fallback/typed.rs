@@ -108,7 +108,13 @@ impl Typed {
 
     /// The declared type of register `reg` as instruction `offset` reads it.
     pub fn type_at(&self, offset: u32, reg: u32) -> Option<&str> {
-        let (_, _, v) = self.value(offset, reg, false, None)?;
+        self.type_of(offset, reg, false)
+    }
+
+    /// The declared type of register `reg` as instruction `offset` reads it (`def`
+    /// false) or writes it.
+    pub fn type_of(&self, offset: u32, reg: u32, def: bool) -> Option<&str> {
+        let (_, _, v) = self.value(offset, reg, def, None)?;
         let var = *self.vars.of.get(v as usize)?;
         self.types
             .get(var as usize)

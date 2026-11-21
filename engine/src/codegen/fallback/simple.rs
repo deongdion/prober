@@ -944,6 +944,15 @@ pub fn write_body(
             text
         }
     };
+    // The declared type of an operand or result (`text` names a parameter when the body
+    // has no variable for it).
+    let ty_of = |offset: u32, reg: u32, text: &str, def: bool| -> Option<String> {
+        typed
+            .as_ref()
+            .and_then(|t| t.type_of(offset, reg, def))
+            .or_else(|| param_ty.get(text).map(String::as_str))
+            .map(str::to_string)
+    };
     let ret_raw = ctx
         .dex
         .method(method)
@@ -1567,11 +1576,13 @@ pub fn write_body(
                 let op = UNOPS[(insn.opcode - 0x7b) as usize];
                 let _ = write!(s, "{} = {op}{};", d(0), u(1));
             }
-            0x90..=0xaf => {
-                let _ = write!(s, "{} = {} {} {};", d(0), u(1), binop(insn.opcode), u(2));
-            }
-            0xb0..=0xcf => {
-                let _ = write!(s, "{} = {} {} {};", d(0), u(0), binop(insn.opcode), u(1));
+            0x90..=0xcf => {
+                let op = binop(insn.opcode);
+                let (a, b) = if insn.opcode >= 0xb0 { (0, 1) } else { (1, 2) };
+                let res = ty_of(insn.offset, reg(0), &d(0), true);
+                let x = bool_operand(u(a), ty_of(insn.offset, reg(a), &u(a), false), &res, op);
+                let y = bool_operand(u(b), ty_of(insn.offset, reg(b), &u(b), false), &res, op);
+                let _ = write!(s, "{} = {x} {op} {y};", d(0));
             }
             0xd0..=0xe2 => {
                 let lit = insn.literal;
@@ -1587,7 +1598,10 @@ pub fn write_body(
                 } else if op == "+" && lit < 0 {
                     let _ = write!(s, "{} = {} - {};", d(0), u(1), lit.unsigned_abs());
                 } else {
-                    let _ = write!(s, "{} = {} {op} {lit};", d(0), u(1));
+                    let res = ty_of(insn.offset, reg(0), &d(0), true);
+                    let x = bool_operand(u(1), ty_of(insn.offset, reg(1), &u(1), false), &res, op);
+                    let y = bool_operand(lit.to_string(), None, &res, op);
+                    let _ = write!(s, "{} = {x} {op} {y};", d(0));
                 }
             }
             _ => {
@@ -1794,8 +1808,21 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
     }
 }
 
-/// Output name, (raw owner, display owner) and parameter display types of a method ref.
-/// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
+/// Operand `text` (declared `have`) of operator `op` whose result is declared `res`,
+/// where boolean and int meet: in a boolean `&`, `|` or `^` a literal 0 or 1 is
+/// `false` or `true`; in an int result a boolean is 1 or 0. Otherwise unchanged.
+fn bool_operand(text: String, have: Option<String>, res: &Option<String>, op: &str) -> String {
+    let logical = matches!(op, "&" | "|" | "^");
+    match (res.as_deref(), have.as_deref()) {
+        (Some("boolean"), _) if logical && text == "0" => "false".to_string(),
+        (Some("boolean"), _) if logical && text == "1" => "true".to_string(),
+        (Some("int" | "long" | "short" | "byte" | "char"), Some("boolean")) => {
+            format!("({text} ? 1 : 0)")
+        }
+        _ => text,
+    }
+}
+
 /// Whether integer literal `text` (decimal or `0x` hex, maybe negative, maybe with a
 /// comment after it) is in the range of `want` (byte, short or char); false when it
 /// cannot be read.
@@ -1840,6 +1867,7 @@ fn field_raw(ctx: &Ctx, idx: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
 fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
     let Ok(m) = ctx.dex.method(idx) else {
         return (

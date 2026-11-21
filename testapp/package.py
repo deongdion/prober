@@ -554,7 +554,14 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
-              "files": {"sources/t/smali/Narrow.java": [
+              "files": {"sources/t/smali/Bools.java": [
+                  "r0 = v1 | v2;",
+                  "r0 = v2 + (v1 ? 1 : 0);",
+                  "r0 = v1 ^ true;",
+                  "r1 = v2 ^ true;",
+                  "r0 = (v1 ? 1 : 0) + 0;",
+              ],
+              "sources/t/smali/Narrow.java": [
                   "v4[0] = (byte) v3;",
                   "v4[0] = 5;",
                   "v4[0] = (byte) 200 /* 0xc8 */;",
