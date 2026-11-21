@@ -619,7 +619,10 @@ def harvest(root, out):
             body_at = body_brace(text)
             head = text[:body_at] if body_at >= 0 else text
             code_head = re.sub(r"/\*.*?\*/|//[^\n]*", "", head, flags=re.S)
-            mn = None if "=" in re.sub(r"\([^()]*\)", "", code_head) else re.search(
+            flat = code_head
+            while re.search(r"\([^()]*\)", flat):
+                flat = re.sub(r"\([^()]*\)", "", flat)
+            mn = None if "=" in flat else re.search(
                 r"[\w>\]?]\s+(\w+)\s*\((?:[^()]|\([^()]*\))*\)\s*(throws\s[\w.,\s]+)?$", code_head.strip())
             if mn and body_at >= 0:
                 methods.append((mn.group(1), text[body_at:], bool(re.search(r"@(Test|TestWithProfiles)\b", code_head)),

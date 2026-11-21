@@ -550,7 +550,12 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
-              "files": {"sources/t/smali/Defaults.java": [
+              "files": {"sources/t/smali/Lab.java": [
+                  # super() taken out of the labeled block it starts.
+                  ">super();" + chr(10) + "L000b: {",
+                  "=" + " " * 8 + "super();",
+              ],
+              "sources/t/smali/Defaults.java": [
                   # Final statics never assigned get their default; one <clinit> assigns does not.
                   "public static final boolean FLAG = false;",
                   "public static final int COUNT = 0;",
@@ -560,6 +565,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   "public static final int SET;",
                   "public static int open;",
                   "public static final int KID;",
+                  "public static final int FREE = 0;",
               ],
               "sources/t/smali/ThisMoved.java": [
                   "super();",

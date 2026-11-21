@@ -9,7 +9,9 @@
 .field public static final NAME:Ljava/lang/String;
 .field public static final SET:I
 .field public static open:I
-# Assigned through a reference naming a subclass.
+# Not its own: a field of an unrelated class of that name and type is assigned.
+.field public static final FREE:I
+# Assigned through a reference naming a class not known (it may be a subclass).
 .field public static final KID:I
 
 .method static constructor <clinit>()V
@@ -17,5 +19,6 @@
     const/4 v0, 0x5
     sput v0, Lt/smali/Defaults;->SET:I
     sput v0, Lt/smali/DefaultsKid;->KID:I
+    sput v0, Lt/smali/Flow;->FREE:I
     return-void
 .end method

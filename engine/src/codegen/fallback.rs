@@ -966,7 +966,7 @@ pub fn write_class(
 
     // Static fields `<clinit>` may assign; None when it cannot be read.
     let clinit_puts = if ctx.simple {
-        static_puts(ctx, &data.direct_methods)
+        static_puts(ctx, &data.direct_methods, ctx.raw_ty(def.class))
     } else {
         None
     };
@@ -1478,12 +1478,14 @@ struct ClassInfo<'a> {
 /// the same parameter types in class `raw` (with moves, casts, the result and a return
 /// around it), so only the return type differs. A bridge taking other parameter types
 /// stands for a generic signature the output may not have: it stays.
-/// The fields (name and type index; a reference may name another class) `<clinit>`
-/// among `methods` stores to with `sput*` (empty without one); None when its code
-/// cannot be read.
+/// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
+/// to with `sput*` (empty without one); None when its code cannot be read. A reference
+/// naming a subclass, or a class whose superclasses are not known, may mean a field of
+/// `raw`: it counts.
 fn static_puts(
     ctx: &Ctx,
     methods: &[EncodedMethod],
+    raw: &str,
 ) -> Option<std::collections::HashSet<(u32, u32)>> {
     let mut puts = std::collections::HashSet::new();
     for m in methods {
@@ -1495,7 +1497,9 @@ fn static_puts(
             match item {
                 Ok(crate::dex::insn::Item::Insn(i)) if (0x67..=0x6d).contains(&i.opcode) => {
                     let field = ctx.dex.field(i.index).ok()?;
-                    puts.insert((field.name, field.type_));
+                    if may_extend(ctx, ctx.raw_ty(field.class), raw) {
+                        puts.insert((field.name, field.type_));
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => return None,
@@ -1503,6 +1507,30 @@ fn static_puts(
         }
     }
     Some(puts)
+}
+
+/// Whether class `sub` is `sup` or has it among its supertypes (a static field of an
+/// interface may be named through an implementing class), or has supertypes not known.
+fn may_extend(ctx: &Ctx, sub: &str, sup: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![sub];
+    while let Some(cur) = todo.pop() {
+        if cur == sup {
+            return true;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        if seen.len() > 4096 {
+            return true;
+        }
+        match ctx.hierarchy.parents(cur) {
+            None if cur != "java.lang.Object" => return true,
+            None => {}
+            Some(p) => todo.extend(p.iter().map(|x| &**x)),
+        }
+    }
+    false
 }
 
 /// Java text of the default value of raw type `ty`.

@@ -87,22 +87,54 @@ fn array_items(ctx: &Ctx, elem: &str, width: u16, data: &[u8]) -> Option<String>
     Some(out)
 }
 
-/// Where the line ends of a body's first statement, if it is a `super(...)` or
-/// `this(...)` call right in the body (comments and blank lines may come before it).
-fn ctor_call_end(text: &str) -> Option<usize> {
+/// A body split before and after its first statement when that is a one-line
+/// `super(...)` or `this(...)` call: the text up to and with the call, right in the
+/// body, and the rest. Comments and blank lines may come before it; so may openings of
+/// labeled blocks (`L0010: {`, each one level deeper), out of which the call is taken:
+/// nothing runs between their opening and it, and only breaks leave them.
+fn ctor_call_split(text: &str) -> Option<(String, String)> {
     let mut at = 0;
+    let mut labels_at = None;
+    let mut depth = 0;
     for line in text.split_inclusive('\n') {
+        let start = at;
         at += line.len();
         let t = line.trim();
         if t.is_empty() || t.starts_with("//") {
             continue;
         }
-        let call = line.strip_prefix("        ").is_some_and(|l| {
-            !l.starts_with(' ') && (l.starts_with("super(") || l.starts_with("this("))
+        let indent = 8 + 4 * depth;
+        let body = line
+            .get(indent..)
+            .filter(|_| {
+                line.get(..indent)
+                    .is_some_and(|s| s.bytes().all(|b| b == b' '))
+            })
+            .filter(|l| !l.starts_with(' '))?;
+        if is_label_open(t) {
+            labels_at.get_or_insert(start);
+            depth += 1;
+            continue;
+        }
+        if !((body.starts_with("super(") || body.starts_with("this(")) && t.ends_with(");")) {
+            return None;
+        }
+        return Some(match labels_at {
+            None => (text.get(..at)?.to_string(), text.get(at..)?.to_string()),
+            Some(l) => (
+                format!("{}        {t}\n", text.get(..l)?),
+                format!("{}{}", text.get(l..start)?, text.get(at..)?),
+            ),
         });
-        return call.then_some(at);
     }
     None
+}
+
+/// Whether trimmed line `t` opens a labeled block `L<hex>: {`.
+fn is_label_open(t: &str) -> bool {
+    t.strip_prefix('L')
+        .and_then(|r| r.strip_suffix(": {"))
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A body's text without a last statement `return;` right in it (comments after it
@@ -1622,11 +1654,11 @@ pub fn write_body(
             .ok()
             .and_then(|m| ctx.dex.string(m.name).ok())
             .is_some_and(|n| n == "<init>");
-    match ctor_call_end(&body).filter(|_| is_ctor && !head.is_empty()) {
-        Some(at) => {
-            out.push_str(body.get(..at).unwrap_or_default());
+    match ctor_call_split(&body).filter(|_| is_ctor) {
+        Some((call, rest)) => {
+            out.push_str(&call);
             out.push_str(&head);
-            out.push_str(body.get(at..).unwrap_or_default());
+            out.push_str(&rest);
         }
         None => {
             out.push_str(&head);
@@ -1717,25 +1749,45 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ctor_call_end, rewhile, unguard, without_last_return};
+    use super::{ctor_call_split, rewhile, unguard, without_last_return};
 
     #[test]
     fn a_first_constructor_call_is_found() {
-        let text = "        // line 3\n\n        super(v1);\n        x();\n";
+        let split = |t: &str| ctor_call_split(t);
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
         assert_eq!(
-            ctor_call_end(text),
-            Some(text.find("        x()").unwrap_or(0))
+            split("        // line 3\n\n        super(v1);\n        x();\n"),
+            pair(
+                "        // line 3\n\n        super(v1);\n",
+                "        x();\n"
+            )
         );
-        assert_eq!(ctor_call_end("        this(0);\n"), Some(17));
-        // Not first, not right in the body, or not a call to one.
-        assert_eq!(ctor_call_end("        x();\n        super();\n"), None);
+        assert_eq!(split("        this(0);\n"), pair("        this(0);\n", ""));
+        // Taken out of labeled blocks it opens.
         assert_eq!(
-            ctor_call_end("        L0001: {\n            super();\n"),
+            split(
+                "        // a\n        L0001: {\n            L0a: {\n                // b\n                super();\n                x();\n            }\n        }\n"
+            ),
+            pair(
+                "        // a\n        super();\n",
+                "        L0001: {\n            L0a: {\n                // b\n                x();\n            }\n        }\n"
+            )
+        );
+        // Not first, not right in the body or its labeled blocks, not a call to one,
+        // or not on one line.
+        assert_eq!(split("        x();\n        super();\n"), None);
+        assert_eq!(split("        L0001: {\n        super();\n"), None);
+        assert_eq!(
+            split("        C0001: while (true) {\n            super();\n"),
             None
         );
-        assert_eq!(ctor_call_end("        super.f();\n"), None);
-        assert_eq!(ctor_call_end("        superb();\n"), None);
-        assert_eq!(ctor_call_end(""), None);
+        assert_eq!(split("        try {\n            super();\n"), None);
+        assert_eq!(split("        Lxyz: {\n            super();\n"), None);
+        assert_eq!(split("        L: {\n            super();\n"), None);
+        assert_eq!(split("        super.f();\n"), None);
+        assert_eq!(split("        superb();\n"), None);
+        assert_eq!(split("        super(a,\n            b);\n"), None);
+        assert_eq!(split(""), None);
     }
 
     #[test]
