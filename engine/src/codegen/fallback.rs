@@ -1003,7 +1003,11 @@ pub fn write_class(
         stats.enums += 1;
         for (k, (field, args)) in p.constants.iter().enumerate() {
             let fid = dex.field(*field)?;
-            let name = dex.string(fid.name)?;
+            let orig = dex.string(fid.name)?;
+            // As the output names the field (the name it is made with, see `enums`).
+            let name = ctx
+                .members
+                .field(ctx.raw_ty(def.class), &orig, ctx.raw_ty(fid.type_));
             ctx.annotations(out, annotations.field(*field), "    ", &[]);
             let _ = write!(out, "    {name}");
             if !args.is_empty() {
@@ -1238,7 +1242,12 @@ pub fn write_class(
         {
             continue;
         }
-        if ctx.simple && plain_bridge(ctx, m, class.raw, generic_supers) {
+        let generic = |callee: u32| {
+            generic_supers
+                && data.virtual_methods.iter().any(|v| v.method == callee)
+                && written_generic(ctx, &annotations, &scope, callee)
+        };
+        if ctx.simple && plain_bridge(ctx, m, class.raw, &generic) {
             stats.bridges += 1;
             continue;
         }
@@ -1701,12 +1710,13 @@ fn default_value(ty: &str) -> &'static str {
 /// Whether `m` is a bridge a compiler writes again from what the output declares:
 /// synthetic, flagged a bridge, its code only the call of a method of the same name in
 /// class `raw` (with moves, casts, the result and a return around it), taking the same
-/// parameter types (only the return type differs) or, when the class is declared with
-/// type arguments for a supertype (`generic`), as many: the bridge then stands for the
-/// supertype's generic method, which the declaration makes a compiler bridge again.
-/// Otherwise a bridge taking other parameter types stands for a generic signature the
-/// output does not have: it stays.
-fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: bool) -> bool {
+/// parameter types (only the return type differs) or as many when `generic` accepts the
+/// method called: the class is declared with type arguments for a supertype, and the
+/// method is its own, written with the types its generic signature gives (if any). The
+/// bridge then stands for the supertype's generic method, which the declaration makes
+/// a compiler bridge again. Otherwise a bridge taking other parameter types stands for
+/// a generic signature the output does not have: it stays.
+fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: &dyn Fn(u32) -> bool) -> bool {
     // An instance method, not private (a bridge overrides), calling another method.
     if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC
         || m.access_flags & (F::STATIC | F::PRIVATE) != 0
@@ -1744,7 +1754,8 @@ fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: bool) -> bool 
                         .ok()
                 };
                 match (params(own.proto), params(callee.proto)) {
-                    (Some(a), Some(b)) if a == b || (generic && a.len() == b.len()) => {}
+                    (Some(a), Some(b)) if a == b || (a.len() == b.len() && generic(insn.index)) => {
+                    }
                     _ => return false,
                 }
                 calls += 1;
@@ -2470,6 +2481,43 @@ pub fn method_signature(
     let def = dex.class_def(owner_def).ok()?;
     let dir = dex.annotations_directory(def.annotations_off).ok()?;
     joined_signature(dex, types, dir.method(method_idx))
+}
+
+/// Whether method `idx` (annotations `annotations`, type variables of its class `scope`)
+/// is written with the parameter and return types its generic signature gives, or has
+/// none (its descriptor types are written).
+fn written_generic(
+    ctx: &Ctx,
+    annotations: &AnnotationsDirectory,
+    scope: &ScopeVec,
+    idx: u32,
+) -> bool {
+    let Some(s) = joined_signature(ctx.dex, ctx.orig_types, annotations.method(idx)) else {
+        return true;
+    };
+    let Ok(ms) = sig::parse_method(&s) else {
+        return false;
+    };
+    let Ok(mid) = ctx.dex.method(idx) else {
+        return false;
+    };
+    let mut sc = scope.clone();
+    let Ok(proto) = ctx.dex.proto(mid.proto) else {
+        return false;
+    };
+    let Ok(params) = ctx.dex.type_list(proto.parameters_off) else {
+        return false;
+    };
+    push_type_params(&mut sc, &ms.params);
+    let r = scope_refs(&sc);
+    type_params_in_scope(&ms.params, &r)
+        && ms.args.len() == params.len()
+        && checked(ctx, &ms.ret, ctx.raw_ty(proto.return_type), &r).is_some()
+        && ms
+            .args
+            .iter()
+            .zip(params.iter())
+            .all(|(t, p)| checked(ctx, t, ctx.raw_ty(*p), &r).is_some())
 }
 
 fn joined_signature(dex: &DexFile, types: &[Box<str>], anns: &[Annotation]) -> Option<String> {

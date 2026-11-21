@@ -48,7 +48,7 @@ pub(super) fn insns(dex: &DexFile, code_off: u32) -> Option<(Vec<Insn>, u32, u32
 }
 
 /// Whether an instruction writes its first register.
-fn writes_first(op: u8) -> bool {
+pub(super) fn writes_first(op: u8) -> bool {
     matches!(
         op,
         0x01..=0x0d
@@ -212,14 +212,15 @@ pub fn candidate(
 /// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written
 /// so: it reads or writes the outer instance field from outside them, or through
 /// another class's name (`supers` maps a class to its superclass; `declares` gives the
-/// instance fields a class declares among the candidates' field names, and the field
-/// meant is the one of the first class from the named one up that declares it), or
+/// instance fields (name and type) a class declares among the candidates' field names,
+/// and the field meant is the one of the first class from the named one up that
+/// declares it), or
 /// makes one (or a subclass calls its constructor) with a literal null outer instance
 /// (through moves and casts), which `outer.new Inner()` could not pass on.
 pub fn used_elsewhere<'a>(
     found: &HashMap<&'a str, OuterThis>,
     supers: &HashMap<&str, &str>,
-    declares: &HashMap<&str, Vec<String>>,
+    declares: &HashMap<&str, Vec<(String, String)>>,
     dex: &DexFile,
     types: &[Box<str>],
     def_idx: u32,
@@ -290,14 +291,18 @@ pub fn used_elsewhere<'a>(
             if !matches!(i.opcode, 0x52..=0x5f) {
                 continue;
             }
-            let Some((c, n, _)) = field_ref(dex, types, i.index) else {
+            let Some((c, n, t)) = field_ref(dex, types, i.index) else {
                 continue;
             };
-            // The first class from the one named up declaring a field of that name.
+            // The first class from the one named up declaring a field of that name and
+            // type.
             let mut at = c.as_str();
             let mut steps = 0;
             let hit = loop {
-                if declares.get(at).is_some_and(|v| v.contains(&n)) {
+                if declares
+                    .get(at)
+                    .is_some_and(|v| v.iter().any(|(dn, dt)| *dn == n && *dt == t))
+                {
                     break found
                         .get_key_value(at)
                         .filter(|(_, o)| *o.field == *n)

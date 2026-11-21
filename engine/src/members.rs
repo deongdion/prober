@@ -46,6 +46,9 @@ pub struct Hints<'a> {
     /// Field names recovered from code (Kotlin data-class `toString`), keyed like
     /// `Mapping::fields`; used only for short or invalid names.
     pub recovered_fields: Option<&'a HashMap<(String, String, String), String>>,
+    /// Names enum constants are made with where their fields are named otherwise, keyed
+    /// like `Mapping::fields` (an obfuscated build renames fields, not the strings).
+    pub enum_names: Option<&'a HashMap<(String, String, String), String>>,
 }
 
 impl Hints<'_> {
@@ -54,6 +57,12 @@ impl Hints<'_> {
             && let Some(n) =
                 m.fields
                     .get(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
+            && *n != *f.name
+        {
+            return Some(n.clone());
+        }
+        if let Some(r) = self.enum_names
+            && let Some(n) = r.get(&(class.to_string(), f.name.to_string(), f.sig.to_string()))
             && *n != *f.name
         {
             return Some(n.clone());
@@ -104,7 +113,11 @@ impl Hints<'_> {
     }
 
     fn any(&self, class: &str, c: &ClassMembers) -> bool {
-        if self.mapping.is_none() && self.deobf.is_none() && self.recovered_fields.is_none() {
+        if self.mapping.is_none()
+            && self.deobf.is_none()
+            && self.recovered_fields.is_none()
+            && self.enum_names.is_none()
+        {
             return false;
         }
         let special = |m: &Member| &*m.name == "<init>" || &*m.name == "<clinit>";

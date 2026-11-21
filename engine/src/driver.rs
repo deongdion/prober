@@ -440,11 +440,30 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             } else {
                 (HashMap::new(), HashMap::new())
             };
+        // Simple mode names an obfuscated enum's constants as they are made, so that they
+        // can be written as its constant list.
+        let enum_names: HashMap<FieldKey, String> = if opts.simple {
+            first_list
+                .par_iter()
+                .flat_map_iter(|&(raw, di, d)| {
+                    let found = match (dexes.get(di), orig_types.get(di)) {
+                        (Some(dex), Some(types)) => fallback::enums::constant_names(dex, types, d),
+                        _ => Vec::new(),
+                    };
+                    found
+                        .into_iter()
+                        .map(move |(n, t, alias)| ((raw.to_string(), n, t), alias))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let hints = crate::members::Hints {
             mapping: opts.mapping.as_ref(),
             deobf: opts.deobf,
             library: Some(&clsp),
             recovered_fields: (!kotlin_fields.is_empty()).then_some(&kotlin_fields),
+            enum_names: (!enum_names.is_empty()).then_some(&enum_names),
         };
         let ((hierarchy, hierarchy_ms), members) = rayon::join(
             || {
@@ -587,17 +606,22 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             // Instance fields of each class named as some candidate's field is.
             let field_names: std::collections::HashSet<&str> =
                 found.values().map(|o| &*o.field).collect();
-            let declares: HashMap<&str, Vec<String>> = first_list
+            let declares: HashMap<&str, Vec<(String, String)>> = first_list
                 .iter()
                 .filter_map(|&(raw, di, d)| {
                     let dex = dexes.get(di)?;
                     let data = dex.class_data(dex.class_def(d).ok()?.class_data_off).ok()?;
-                    let v: Vec<String> = data
+                    let types = orig_types.get(di)?;
+                    let v: Vec<(String, String)> = data
                         .instance_fields
                         .iter()
                         .filter_map(|f| {
-                            let n = dex.string(dex.field(f.field).ok()?.name).ok()?;
-                            field_names.contains(&*n).then(|| n.into_owned())
+                            let fid = dex.field(f.field).ok()?;
+                            let n = dex.string(fid.name).ok()?;
+                            let t = types.get(fid.type_ as usize)?;
+                            field_names
+                                .contains(&*n)
+                                .then(|| (n.into_owned(), t.to_string()))
                         })
                         .collect();
                     (!v.is_empty()).then_some((raw, v))

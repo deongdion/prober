@@ -356,6 +356,110 @@ fn array_items(
     None
 }
 
+/// The names enum class `def_idx` makes its constants with, where they differ from
+/// their fields' names (an obfuscated build renames the fields, not the strings): field
+/// name, field type and the name, for each constant field `<clinit>` stores a
+/// `new E(name, ...)` (or a subclass's) to, its name a valid identifier made once.
+pub fn constant_names(
+    dex: &DexFile,
+    types: &[Box<str>],
+    def_idx: u32,
+) -> Vec<(String, String, String)> {
+    use super::outer::{insns, ty, writes_first};
+    let mut out = Vec::new();
+    let Ok(def) = dex.class_def(def_idx) else {
+        return out;
+    };
+    let raw = ty(types, def.class);
+    if def.access_flags & F::ENUM == 0 || ty(types, def.superclass) != "java.lang.Enum" {
+        return out;
+    }
+    let Ok(data) = dex.class_data(def.class_data_off) else {
+        return out;
+    };
+    // The constant fields, by index.
+    let consts: HashSet<u32> = data
+        .static_fields
+        .iter()
+        .filter(|f| f.access_flags & F::ENUM != 0)
+        .map(|f| f.field)
+        .collect();
+    let clinit = data.direct_methods.iter().find(|m| {
+        dex.method(m.method)
+            .is_ok_and(|x| dex.string(x.name).is_ok_and(|n| n == "<clinit>"))
+    });
+    let Some((ins, ..)) = clinit.and_then(|m| insns(dex, m.code_off)) else {
+        return out;
+    };
+    // Registers holding a string, and objects made with a name.
+    let mut strings: HashMap<u32, String> = HashMap::new();
+    let mut named: HashMap<u32, String> = HashMap::new();
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for i in &ins {
+        match i.opcode {
+            0x1a | 0x1b => {
+                if let (Some(&r), Ok(s)) = (i.regs().first(), dex.string(i.index)) {
+                    named.remove(&r);
+                    strings.insert(r, s.into_owned());
+                }
+                continue;
+            }
+            0x70 | 0x76 => {
+                let a = args(i);
+                let is_ctor = dex
+                    .method(i.index)
+                    .is_ok_and(|m| dex.string(m.name).is_ok_and(|n| n == "<init>"));
+                if is_ctor
+                    && let (Some(&obj), Some(s)) =
+                        (a.first(), a.get(1).and_then(|r| strings.get(r)))
+                {
+                    named.insert(obj, s.clone());
+                }
+                continue;
+            }
+            0x69 if consts.contains(&i.index) => {
+                if let Some(s) = i.regs().first().and_then(|r| named.get(r)) {
+                    found.push((i.index, s.clone()));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if writes_first(i.opcode)
+            && let Some(r) = i.regs().first()
+        {
+            strings.remove(r);
+            named.remove(r);
+        }
+    }
+    // Each constant stored once, each name used once.
+    let mut per_field: HashMap<u32, usize> = HashMap::new();
+    let mut per_name: HashMap<&str, usize> = HashMap::new();
+    for (f, s) in &found {
+        *per_field.entry(*f).or_default() += 1;
+        *per_name.entry(s.as_str()).or_default() += 1;
+    }
+    for (f, s) in &found {
+        if per_field.get(f) != Some(&1)
+            || per_name.get(s.as_str()) != Some(&1)
+            || !crate::rename::is_valid_identifier(s)
+        {
+            continue;
+        }
+        let Ok(fid) = dex.field(*f) else {
+            continue;
+        };
+        let Ok(name) = dex.string(fid.name) else {
+            continue;
+        };
+        let fty = ty(types, fid.type_);
+        if fty == raw && *name != **s {
+            out.push((name.into_owned(), fty.to_string(), s.clone()));
+        }
+    }
+    out
+}
+
 /// Enums a class other than them and their constants' bodies relies on in a way their
 /// constant list would break, found in class `def_idx`: one naming a body's class
 /// (`bodies` maps a candidate body's raw name to its enum's) other than the body itself
@@ -487,6 +591,20 @@ pub fn shared(
                                 }
                             }
                             EncodedValue::Type(t) => mark(ty(types, t), &mut found),
+                            EncodedValue::Field(f) | EncodedValue::Enum(f) => {
+                                if let Ok(x) = dex.field(f) {
+                                    mark(ty(types, x.class), &mut found);
+                                    mark(ty(types, x.type_), &mut found);
+                                }
+                            }
+                            EncodedValue::Method(m) => {
+                                if let Ok(x) = dex.method(m) {
+                                    mark(ty(types, x.class), &mut found);
+                                    for t in proto(x.proto) {
+                                        mark(t, &mut found);
+                                    }
+                                }
+                            }
                             EncodedValue::Array(a) => todo.extend(a),
                             _ => {}
                         }
@@ -526,11 +644,12 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         let fid = ctx.dex.field(f.field).ok()?;
         let name = ctx.dex.string(fid.name).ok()?;
         let ty = ctx.raw_ty(fid.type_);
-        // The constant's name in the output must be the name it is made with.
-        if ty != raw || ctx.members.field(raw, &name, ty) != name {
+        if ty != raw {
             return None;
         }
-        consts.insert(f.field, name.into_owned());
+        // The constant's name in the output, which must be the name it is made with
+        // (checked below).
+        consts.insert(f.field, ctx.members.field(raw, &name, ty).to_string());
     }
     if consts.is_empty() {
         return None;

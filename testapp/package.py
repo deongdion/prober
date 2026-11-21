@@ -681,7 +681,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                   # ...and so are two such fields, `this` written, a first parameter of
                   # another type, the parameter written before its store or hand-on,
                   # and the field read in a constructor.
-                  "13*/* synthetic */ final t.smali.Out this$0;",
+                  "14*/* synthetic */ final t.smali.Out this$0;",
                   "this.this$0 = null;",
                   "r1 = this.this$0;",
                   # The outer instance handed on to super(...) by Java itself.
@@ -704,6 +704,15 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged.java": [
                   "/* synthetic bridge */ public int compareTo(java.lang.Object v1) {",
               ],
+              # With type arguments: a method not written with its signature's types, or
+              # one the class does not declare, keeps its bridge; one without a
+              # signature of its own does not.
+              "sources/t/smali/Bridged2.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
+              "sources/t/smali/Bridged3.java": ["public void accept(java.lang.String v1) {", "~accept(java.lang.Object"],
+              "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
+              # Constants named as they are made, not as their fields.
+              "sources/t/smali/Obf2.java": ["public static final t.smali.Obf2 za;", "public static final t.smali.Obf2 zb;", "~RED_1"],
+              "sources/t/smali/Obf.java": [">public enum Obf {" + chr(10) + "RED,", "BLUE;", "r0 = t.smali.Obf.RED;", "~za"],
               "sources/t/smali/Odd.java": [
                   # Float and double arguments.
                   ">public enum Odd {" + chr(10) + "ONE(1.0f, 2.0d);",
