@@ -153,13 +153,46 @@ fn is_temp(name: &str) -> bool {
 }
 
 /// Byte offsets in `text` of variable `name` read as a whole word (not a member
-/// `x.name`, nor inside a string or character literal).
+/// `x.name`, nor inside a string or character literal; a name in a comment counts).
 fn reads_of(text: &str, name: &str) -> Vec<usize> {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut quoted = vec![false; text.len() + 1];
     let mut q: Option<char> = None;
     let mut escaped = false;
+    // In a `//` comment (to the line's end) or a `/* */` one: quotes there open nothing.
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let mut prev = '\0';
     for (i, c) in text.char_indices() {
+        let next = text.get(i + c.len_utf8()..).and_then(|t| t.chars().next());
+        if c == '\n' {
+            q = None;
+            escaped = false;
+            line_comment = false;
+            prev = c;
+            continue;
+        }
+        if line_comment {
+            continue;
+        }
+        if block_comment {
+            if prev == '*' && c == '/' {
+                block_comment = false;
+                prev = '\0';
+            } else {
+                prev = c;
+            }
+            continue;
+        }
+        if q.is_none() && c == '/' && next == Some('/') {
+            line_comment = true;
+            continue;
+        }
+        if q.is_none() && c == '/' && next == Some('*') {
+            block_comment = true;
+            prev = '\0';
+            continue;
+        }
         if let Some(open) = q {
             if let Some(slot) = quoted.get_mut(i) {
                 *slot = true;
@@ -188,6 +221,163 @@ fn reads_of(text: &str, name: &str) -> Vec<usize> {
                 && !quoted.get(at).copied().unwrap_or(true)
         })
         .collect()
+}
+
+/// Whether the start `pre` of an expression, up to a value read in it, computes nothing
+/// before that value that could see or change what its computation does. Allowed: local
+/// variables and literals; calls opened and not closed (`f(`, `v.f(`, `super(`, `this(`,
+/// `v.super(`: Java runs a call after its arguments); casts, unary and binary operators
+/// (applied after their operands); brackets. Not: a call made (closed), a field read,
+/// an array element, `new` (it may initialize a class), `++`/`--`/`=`, or a condition
+/// (`?:`, `&&`, `||`: the value would be computed only sometimes).
+fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
+    let local = |w: &str| {
+        w == "this"
+            || is_temp(w)
+            || w.strip_prefix('v')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let chars: Vec<char> = pre.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    // Open brackets: true for a call's.
+    let mut open: Vec<bool> = Vec::new();
+    // Depths of casts and operators that may throw (`/`, `%`) not applied yet: their
+    // operand must not end before the value (string `+` is never written; calls are).
+    let mut pending: Vec<usize> = Vec::new();
+    // An operand ending at depth `d` applies what is pending there or deeper.
+    let ends = |pending: &[usize], d: usize| pending.iter().any(|&t| t >= d);
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        match c {
+            ' ' => i += 1,
+            ',' => {
+                if ends(&pending, open.len()) {
+                    return false;
+                }
+                i += 1;
+            }
+            '"' | '\'' => {
+                if ends(&pending, open.len()) {
+                    return false;
+                }
+                // A literal without escapes.
+                let close = chars
+                    .get(i + 1..)
+                    .and_then(|r| r.iter().position(|&x| x == c || x == '\\'));
+                match close {
+                    Some(n) if at(i + 1 + n) == Some(c) => i += n + 2,
+                    _ => return false,
+                }
+            }
+            '(' => {
+                // A cast: a type name alone in brackets, then a space.
+                let name_end = (i + 1..chars.len()).find(|&k| {
+                    !at(k).is_some_and(|x| word_char(x) || x == '.' || x == '[' || x == ']')
+                });
+                let cast = name_end.is_some_and(|e| {
+                    e > i + 1
+                        && at(e) == Some(')')
+                        && at(e + 1) == Some(' ')
+                        && !chars.get(i + 1..e).is_some_and(|n| {
+                            local(&n.iter().take_while(|&&x| x != '.').collect::<String>())
+                        })
+                });
+                match name_end {
+                    Some(e) if cast => {
+                        pending.push(open.len());
+                        i = e + 1;
+                    }
+                    _ => {
+                        open.push(false);
+                        i += 1;
+                    }
+                }
+            }
+            ')' => {
+                if open.pop() != Some(false) || ends(&pending, open.len()) {
+                    return false;
+                }
+                i += 1;
+            }
+            '+' | '-' if at(i + 1) == Some(c) => return false,
+            '&' | '|' if at(i + 1) == Some(c) => return false,
+            '=' => {
+                let prev = i.checked_sub(1).and_then(at);
+                if !(at(i + 1) == Some('=') || matches!(prev, Some('=' | '!' | '<' | '>'))) {
+                    return false;
+                }
+                i += 1;
+            }
+            '/' if at(i + 1) == Some('*') => {
+                // A comment (`/* 0x10 */`): nothing computed.
+                let close =
+                    (i + 2..chars.len()).find(|&k| at(k) == Some('*') && at(k + 1) == Some('/'));
+                match close {
+                    Some(k) => i = k + 2,
+                    None => return false,
+                }
+            }
+            '/' | '%' => {
+                pending.push(open.len());
+                i += 1;
+            }
+            '+' | '-' | '*' | '<' | '>' | '!' | '~' | '&' | '|' | '^' => i += 1,
+            c if word_char(c) => {
+                let start = i;
+                while at(i).is_some_and(|x| word_char(x) || x == '.') {
+                    i += 1;
+                }
+                let w: String = chars.get(start..i).unwrap_or_default().iter().collect();
+                if w == "new" {
+                    // A constructor call opened: Java runs it after its arguments (the
+                    // class is initialized before them, as `new A(new B())` compiles).
+                    while at(i) == Some(' ') {
+                        i += 1;
+                    }
+                    let ty = i;
+                    while at(i).is_some_and(|x| word_char(x) || x == '.') {
+                        i += 1;
+                    }
+                    if i == ty || at(i) != Some('(') || ends(&pending, open.len()) {
+                        return false;
+                    }
+                    open.push(true);
+                    i += 1;
+                    continue;
+                }
+                if w == "instanceof" {
+                    return false;
+                }
+                let parts: Vec<&str> = w.split('.').collect();
+                if at(i) != Some('(') && ends(&pending, open.len()) {
+                    return false;
+                }
+                // A number (`1.5f`) is a literal.
+                if w.starts_with(|d: char| d.is_ascii_digit()) {
+                    continue;
+                }
+                if at(i) == Some('(') {
+                    // A method of a local, or a static one of a class (not of a field).
+                    let ok = match parts.as_slice() {
+                        [_] => true,
+                        [recv, _] if local(recv) => true,
+                        [.., _] => w.rsplit_once('.').is_some_and(|(cls, _)| is_class(cls)),
+                        [] => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    open.push(true);
+                    i += 1;
+                } else if parts.len() != 1 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether expression `e` has a space outside brackets and literals (it is not one
@@ -225,7 +415,10 @@ fn spaced(e: &str) -> bool {
 /// (its arguments may be computed). Only when that keeps the order the values were
 /// computed in (a literal or a name alone may move), and no value is computed under a
 /// condition (`?:`, `&&`, `||`). The new body and the variables gone; None otherwise.
-fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
+fn inline_ctor_prefix(
+    body: &str,
+    is_class: &dyn Fn(&str) -> bool,
+) -> Option<(String, Vec<String>)> {
     struct Def {
         name: String,
         expr: String,
@@ -263,6 +456,7 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
             || expr.contains(" ? ")
             || expr.contains("&&")
             || expr.contains("||")
+            || expr.contains("->")
         {
             return None;
         }
@@ -272,7 +466,7 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
         });
     }
     let (mut call_text, end) = call?;
-    if defs.is_empty() {
+    if defs.is_empty() || call_text.contains("->") {
         return None;
     }
     let rest = body.get(end..)?;
@@ -304,8 +498,31 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
     // The order the values are computed in once written in place: a reader computes
     // what it reads (left to right) before itself.
     let pure = |e: &str| {
-        e.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        let name = |t: &str| {
+            !t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.')
+        };
+        // A number, a class literal, an array made of a literal size (nothing to throw,
+        // no class initialized).
+        let number = |t: &str| t.starts_with(|d: char| d.is_ascii_digit()) && name(t);
+        let array = |t: &str| {
+            t.strip_prefix("new ")
+                .and_then(|r| r.split_once('['))
+                .is_some_and(|(ty, rest)| {
+                    name(ty)
+                        && rest.split_once(']').is_some_and(|(n, more)| {
+                            !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                                && more.split("[]").all(str::is_empty)
+                        })
+                })
+        };
+        number(e.strip_prefix('-').unwrap_or(e))
+            || e.strip_suffix(".class").is_some_and(name)
+            || array(e)
+            || e.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
             || e.strip_prefix('-')
                 .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
             || (e.len() >= 2
@@ -356,6 +573,22 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
     if seq != effects {
         return None;
     }
+    // Nothing a reader computes before where a value goes in may come after it now
+    // (another value aside, whose order is seen to above).
+    for (k, d) in flat.iter().enumerate() {
+        if d.2 {
+            continue;
+        }
+        let j = reader.get(k).copied()?;
+        let text = match flat.get(j) {
+            Some((_, e, _)) => e.as_str(),
+            None => call_text.as_str(),
+        };
+        let p = *reads_of(text, &d.0).first()?;
+        if !inert_before(text.get(..p)?, is_class) {
+            return None;
+        }
+    }
     // Written in place, first first (a value read by a later statement goes into it
     // before that is written into its own reader).
     let mut exprs: Vec<String> = defs.iter().map(|d| d.expr.clone()).collect();
@@ -369,7 +602,8 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
         let before = target.get(..p)?.trim_end().chars().next_back();
         let after = target.get(p + name.len()..)?.trim_start().chars().next();
         let whole = matches!(before, Some('(' | ',')) && matches!(after, Some(')' | ','));
-        let text = if spaced(&e) && !whole {
+        let unary = e.starts_with(['-', '+', '!', '~']);
+        let text = if (spaced(&e) || unary) && !whole {
             format!("({e})")
         } else {
             e
@@ -378,6 +612,143 @@ fn inline_ctor_prefix(body: &str) -> Option<(String, Vec<String>)> {
     }
     let gone = defs.into_iter().map(|d| d.name).collect();
     Some((format!("{kept}        {call_text}\n{rest}"), gone))
+}
+
+/// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a
+/// `break` or `continue` of another label, and that one `catch (T x) { v = x; break L; }` leaves, followed by statements to the
+/// end of the enclosing block ending in `throw v;` (`v` read nowhere else, `x` not
+/// named there), written with those statements in the catch in place of the two, ending
+/// in `throw x;`: rethrowing the caught exception itself, a compiler sees it throws only
+/// what the `try` may (not any `Throwable`). The text and `v`; None when there is none.
+fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let ind = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let quiet = |l: &str| {
+        let t = l.trim();
+        t.is_empty()
+            || t.starts_with("//")
+            || (t.starts_with("/*")
+                && t.ends_with("*/")
+                && t.find("*/").is_some_and(|e| e + 2 == t.len()))
+    };
+    let line = |k: usize| lines.get(k).copied().unwrap_or("");
+    for (i, open) in lines.iter().enumerate() {
+        let t = open.trim();
+        if !is_label_open(t) {
+            continue;
+        }
+        let (Some(label), base) = (t.strip_suffix(": {"), ind(open)) else {
+            continue;
+        };
+        // Its closing brace: the first line after it not deeper.
+        let Some(j) =
+            (i + 1..lines.len()).find(|&k| !line(k).trim().is_empty() && ind(line(k)) <= base)
+        else {
+            continue;
+        };
+        if line(j).trim_end() != format!("{}}}", " ".repeat(base)) {
+            continue;
+        }
+        // Its last statement, right in it, returns or throws.
+        let last = (i + 1..j).rev().map(line).find(|l| !quiet(l)).unwrap_or("");
+        let lt = last.trim();
+        if ind(last) != base + 4
+            || !(lt == "return;"
+                || lt.starts_with("return ")
+                || lt.starts_with("throw ")
+                || ((lt.starts_with("break ") || lt.starts_with("continue "))
+                    && lt.rsplit(' ').next() != Some(&format!("{label};"))))
+        {
+            continue;
+        }
+        // One `break L;`, a line of its own.
+        let brk = format!("break {label};");
+        let inner: String = (i + 1..j).map(line).collect();
+        if inner.matches(&brk).count() != 1 {
+            continue;
+        }
+        let Some(k) = (i + 1..j).find(|&k| line(k).trim() == brk) else {
+            continue;
+        };
+        let Some(c) = ind(line(k)).checked_sub(4) else {
+            continue;
+        };
+        let (Some(set), Some(catch)) = (k.checked_sub(1).map(line), k.checked_sub(2).map(line))
+        else {
+            continue;
+        };
+        let after = line(k + 1);
+        if ind(catch) != c || ind(set) != c + 4 || ind(after) != c || !after.trim().starts_with('}')
+        {
+            continue;
+        }
+        let Some(x) = catch
+            .trim()
+            .strip_prefix("} catch (")
+            .and_then(|r| r.strip_suffix(") {"))
+            .and_then(|r| r.rsplit(' ').next())
+        else {
+            continue;
+        };
+        let Some((v, rhs)) = set.trim().split_once(" = ") else {
+            continue;
+        };
+        if rhs != format!("{x};") || !is_temp(v) {
+            continue;
+        }
+        // The statements after it, to the end of the enclosing block.
+        let end = (j + 1..lines.len())
+            .find(|&k| !line(k).trim().is_empty() && ind(line(k)) < base)
+            .unwrap_or(lines.len());
+        let tail: Vec<&str> = (j + 1..end).map(line).collect();
+        let Some(throw_at) = tail.iter().rposition(|l| !quiet(l)) else {
+            continue;
+        };
+        let tail_text: String = tail.concat();
+        if tail.get(throw_at).map(|l| l.trim_end())
+            != Some(&format!("{}throw {v};", " ".repeat(base)))
+            || reads_of(text, v).len() != 2
+            || !reads_of(&tail_text, x).is_empty()
+        {
+            continue;
+        }
+        let pad = " ".repeat(c + 4 - base.min(c + 4));
+        let mut out = String::with_capacity(text.len() + tail_text.len());
+        out.extend((0..k - 1).map(line));
+        for (n, l) in tail.iter().enumerate() {
+            if l.trim().is_empty() {
+                out.push_str(l);
+            } else if n == throw_at {
+                out.push_str(&format!("{}{pad}throw {x};\n", " ".repeat(base)));
+            } else {
+                out.push_str(&pad);
+                out.push_str(l);
+            }
+        }
+        out.extend((k + 1..=j).map(line));
+        out.extend((end..lines.len()).map(line));
+        return Some((out, v.to_string()));
+    }
+    None
+}
+
+/// Head text `head` without the declarations (`T v;`) and entry copies (`v = x;`) of
+/// variables `gone`.
+fn without_vars(head: &str, gone: &[String]) -> String {
+    head.lines()
+        .filter(|l| {
+            let name = match l.split_once(" = ") {
+                Some((lhs, _)) => lhs.trim(),
+                None => l
+                    .trim_end()
+                    .strip_suffix(';')
+                    .and_then(|d| d.rsplit(' ').next())
+                    .unwrap_or(""),
+            };
+            !gone.iter().any(|g| g == name)
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// Whether trimmed line `t` opens a labeled block `L<hex>: {`.
@@ -2101,6 +2472,17 @@ pub fn write_body(
             lines.iter().map(|l| l.text.as_str()).collect()
         }
     };
+    // A caught exception rethrown through a variable: rethrown itself, in its catch.
+    let mut copies: Vec<String> = Vec::new();
+    while copies.len() < 256
+        && let Some((b, v)) = rethrow_in_catch(&body)
+    {
+        body = b;
+        copies.push(v);
+    }
+    if !copies.is_empty() {
+        head = without_vars(&head, &copies);
+    }
     // With instructions left out, variables only they used are not declared (a type
     // they name may not be written at all).
     if edit.is_some() {
@@ -2131,19 +2513,24 @@ pub fn write_body(
             .and_then(|m| ctx.dex.string(m.name).ok())
             .is_some_and(|n| n == "<init>");
     // Values computed for the call's arguments written in them.
-    if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body) {
+    // A class by its name as written (a nested one's `.` maybe a `$`).
+    let is_class = |name: &str| {
+        let mut n = name.to_string();
+        loop {
+            if ctx.hierarchy.parents(&n).is_some() {
+                return true;
+            }
+            match n.rfind('.') {
+                Some(k) if n.get(..k).is_some_and(|h| h.contains('.')) => {
+                    n.replace_range(k..=k, "$")
+                }
+                _ => return false,
+            }
+        }
+    };
+    if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body, &is_class) {
         body = b;
-        head = head
-            .lines()
-            .filter(|l| {
-                let decl = l
-                    .trim_end()
-                    .strip_suffix(';')
-                    .and_then(|d| d.rsplit(' ').next());
-                !decl.is_some_and(|n| gone.iter().any(|g| g == n))
-            })
-            .map(|l| format!("{l}\n"))
-            .collect();
+        head = without_vars(&head, &gone);
     }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
@@ -2299,7 +2686,8 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ctor_call_split, inline_ctor_prefix, literal_fits, rewhile, unguard, without_last_return,
+        ctor_call_split, inert_before, inline_ctor_prefix, literal_fits, rethrow_in_catch, rewhile,
+        unguard, without_last_return, without_vars,
     };
 
     #[test]
@@ -2363,7 +2751,9 @@ mod tests {
 
     #[test]
     fn inline_ctor_prefix_cases() {
-        let f = |s: &str| inline_ctor_prefix(s).map(|(b, g)| (b, g.join(",")));
+        let f = |s: &str| {
+            inline_ctor_prefix(s, &|n| n.starts_with("t.")).map(|(b, g)| (b, g.join(",")))
+        };
         // A value read by the call.
         assert_eq!(
             f("        // line 3\n        r1 = v1.size();\n        super(r1);\n        x();\n"),
@@ -2428,16 +2818,161 @@ mod tests {
         );
         assert_eq!(
             f("        r1 = a();
-        super(v.r1, r1);
+        super(v1.r1(r1));
 "),
             Some((
-                "        super(v.r1, a());
+                "        super(v1.r1(a()));
 "
                 .into(),
                 "r1".into()
             ))
         );
         assert_eq!(ctor_call_split(""), None);
+        // Computed before the value in its reader: a call made, a field read, a cast;
+        // not a call opened on a local.
+        assert_eq!(f("        r1 = a();\n        super(b(), r1);\n"), None);
+        assert_eq!(f("        r1 = a();\n        super(Foo.s.m(r1));\n"), None);
+        assert_eq!(
+            f("        r1 = a();\n        super((java.lang.String) v1, r1);\n"),
+            None
+        );
+        assert_eq!(
+            f("        r1 = a();\n        super(new Foo(r1));\n"),
+            Some(("        super(new Foo(a()));\n".into(), "r1".into()))
+        );
+        // An array of a literal size may go into a constructor call.
+        assert_eq!(
+            f("        r1 = new t.A[0];\n        r2 = new t.B(r1);\n        this(r2);\n"),
+            Some((
+                "        this(new t.B(new t.A[0]));\n".into(),
+                "r1,r2".into()
+            ))
+        );
+        assert_eq!(
+            f("        r1 = a();\n        super(v2.m(v3, \"s\", r1));\n"),
+            Some(("        super(v2.m(v3, \"s\", a()));\n".into(), "r1".into()))
+        );
+        // A literal before is nothing computed; a literal value may go after a call.
+        assert_eq!(
+            f("        r1 = 5;\n        super(b(), r1);\n"),
+            Some(("        super(b(), 5);\n".into(), "r1".into()))
+        );
+        // A unary value in an operand: bracketed.
+        assert_eq!(
+            f("        r1 = -5;\n        r2 = -r1;\n        super(r2);\n"),
+            Some(("        super(-(-5));\n".into(), "r1,r2".into()))
+        );
+        // A lambda.
+        assert_eq!(
+            f("        r1 = a();\n        r2 = () -> r1.x();\n        super(r2);\n"),
+            None
+        );
+        // A read in a comment after a quote there counts too (it opens nothing).
+        assert_eq!(
+            f("        r1 = a();
+        super(r1);
+        x(); // it's r1
+"),
+            None
+        );
+        // An array of a literal size may move after a call.
+        assert_eq!(
+            f("        r1 = new t.A[0];
+        r2 = b();
+        super(r2, r1);
+"),
+            Some((
+                "        super(b(), new t.A[0]);
+"
+                .into(),
+                "r1,r2".into()
+            ))
+        );
+        // A quote in a comment past the call opens nothing: the read there is seen.
+        assert_eq!(
+            f("        r1 = a();\n        super(r1);\n        // it's\n        r1.x();\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn inert_starts() {
+        let inert = |p: &str| inert_before(p, &|n| n == "t.C");
+        // A static method of a class; of a field of one, not; a constructor call.
+        assert!(inert("super(t.C.m("));
+        assert!(inert("this(288 /* 0x120 */, "));
+        assert!(!inert("this(288 /* 0x120 "));
+        assert!(!inert("super(t.C.f.m("));
+        assert!(inert("super(new t.D(v1, "));
+        assert!(!inert("super(new t.D[2], "));
+        assert!(inert("super(v1, "));
+        assert!(inert("v2.super("));
+        assert!(!inert("super(this.x, "));
+        assert!(inert("super(v1 + "));
+        assert!(!inert("super(\"a\\\"\", "));
+        // A cast or an operator applies after; a call made, a condition, an element: not.
+        assert!(inert("this((java.lang.String) "));
+        assert!(inert("super(-"));
+        assert!(inert("super((v1 + 2) * "));
+        assert!(!inert("super(f(v1) + "));
+        assert!(!inert("super(v1 ? 1 : "));
+        assert!(!inert("super(c && "));
+        assert!(!inert("super(v1[0], "));
+        assert!(!inert("super((v1.f) "));
+        // What may throw is applied once its operand ends: before the value, not.
+        assert!(!inert("super((java.lang.String) v1, "));
+        assert!(!inert("super(v1 / v2 + "));
+        assert!(inert("super(v1 / ("));
+        assert!(inert("super(1.5f * "));
+    }
+
+    #[test]
+    fn vars_left_out_of_a_head() {
+        let head = "        int r1;\n        r1 = v1;\n        int r2;\n";
+        assert_eq!(without_vars(head, &["r1".to_string()]), "        int r2;\n");
+    }
+
+    #[test]
+    fn rethrow_in_catch_cases() {
+        let f = rethrow_in_catch;
+        let src = "        L001c: {\n            try {\n                r1 = a();\n            } catch (java.lang.Throwable e) {\n                r4_1 = e;\n                break L001c;\n            }\n            // line 197\n            r0.recycle();\n            return;\n        }\n        r0.recycle();\n        // line 198\n        throw r4_1;\n";
+        let want = "        L001c: {\n            try {\n                r1 = a();\n            } catch (java.lang.Throwable e) {\n                r0.recycle();\n                // line 198\n                throw e;\n            }\n            // line 197\n            r0.recycle();\n            return;\n        }\n";
+        assert_eq!(f(src), Some((want.to_string(), "r4_1".to_string())));
+        // The block may end normally; the variable read again; the caught name in the
+        // statements moved; another `break` of the label; not ending in its throw.
+        assert_eq!(f(&src.replace("            return;\n", "")), None);
+        // Leaving for another label ends it too; for its own, not.
+        assert!(f(&src.replace("            return;\n", "            break L0031;\n")).is_some());
+        assert_eq!(
+            f(&src.replace("            return;\n", "            break L001c;\n")),
+            None
+        );
+        assert_eq!(
+            f(&src.replace(
+                "r0.recycle();\n        // line 198",
+                "r4_1.x();\n        // line 198"
+            )),
+            None
+        );
+        assert_eq!(
+            f(&src.replace(
+                "r0.recycle();\n        // line 198",
+                "e();\n        // line 198"
+            )),
+            None
+        );
+        assert_eq!(f(&src.replace("r1 = a();", "if (c) break L001c;")), None);
+        assert_eq!(f(&src.replace("throw r4_1;", "throw r4;")), None);
+        // Inside an enclosing block: its statements to its end.
+        let nested = format!(
+            "        if (c) {{\n{}        }}\n        x();\n",
+            src.lines()
+                .map(|l| format!("    {l}\n"))
+                .collect::<String>()
+        );
+        let (b, _) = rethrow_in_catch(&nested).unwrap_or_default();
+        assert!(b.contains("                    r0.recycle();\n                    // line 198\n                    throw e;\n"));
+        assert!(b.ends_with("            }\n        }\n        x();\n"));
     }
 
     #[test]

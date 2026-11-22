@@ -2528,6 +2528,9 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
         }
         false
     };
+    // A type between written raw would leave the method its own erased type, but the
+    // hierarchy keeps no signatures to see that; requiring a method declared right in
+    // such a supertype instead loses the common case of one a shrinker left out there.
     !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
 }
 

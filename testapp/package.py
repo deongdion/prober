@@ -722,6 +722,12 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged3.java": ["public void accept(java.lang.String v1) {", "~accept(java.lang.Object"],
               "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
               # Constants named as they are made, not as their fields.
+              # A finally's exception rethrown itself in its catch; its copy not declared.
+              "sources/t/smali/Fin.java": [">} catch (java.lang.Throwable e) {" + chr(10) + "v2.close();" + chr(10) + "throw e;",
+                                           "~throw r1", "!java.lang.Throwable r1;"],
+              # Values computed in another order than super(...) reads them, or after a
+              # division read first: left before it.
+              "sources/t/smali/Ord.java": ["2*super(r1, r0);"],
               # A name taken in a <clinit> with a branch: not.
               "sources/t/smali/Obf3.java": ["public static final t.smali.Obf3 za;"],
               # A generic bridge overriding a method of a supertype written raw: stays.
