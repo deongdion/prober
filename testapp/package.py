@@ -722,6 +722,12 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged3.java": ["public void accept(java.lang.String v1) {", "~accept(java.lang.Object"],
               "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
               # Constants named as they are made, not as their fields.
+              # A lock held around statements: a synchronized block; what follows the release
+              # after it, a return of a value right after an early release in it.
+              "sources/t/smali/Sync.java": [">r0 = this.lock;" + chr(10) + "synchronized (r0) {",
+                                            ">this.n = r1_1;" + chr(10) + "}" + chr(10) + "this.notify();",
+                                            ">synchronized (this) {", ">if (r0 == 0) {" + chr(10) + "return -1;",
+                                            "~monitor_", "!java.lang.Throwable r2;"],
               # A finally's exception rethrown itself in its catch; its copy not declared.
               "sources/t/smali/Fin.java": [">} catch (java.lang.Throwable e) {" + chr(10) + "v2.close();" + chr(10) + "throw e;",
                                            "~throw r1", "!java.lang.Throwable r1;"],
