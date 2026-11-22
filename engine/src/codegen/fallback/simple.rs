@@ -243,7 +243,9 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
     // Open brackets: true for a call's.
     let mut open: Vec<bool> = Vec::new();
     // Depths of casts and operators that may throw (`/`, `%`) not applied yet: their
-    // operand must not end before the value (string `+` is never written; calls are).
+    // operand must not end before the value. The text this reads never has a string `+`
+    // (concatenation is written as the calls the code makes) nor unboxing an operator
+    // does by itself (written as its call), so other operators compute nothing to see.
     let mut pending: Vec<usize> = Vec::new();
     // An operand ending at depth `d` applies what is pending there or deeper.
     let ends = |pending: &[usize], d: usize| pending.iter().any(|&t| t >= d);
@@ -279,8 +281,21 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
                     e > i + 1
                         && at(e) == Some(')')
                         && at(e + 1) == Some(' ')
-                        && !chars.get(i + 1..e).is_some_and(|n| {
-                            local(&n.iter().take_while(|&&x| x != '.').collect::<String>())
+                        && chars.get(i + 1..e).is_some_and(|n| {
+                            // A primitive or a known class (not a field in brackets).
+                            let name: String = n.iter().collect();
+                            let base = name.trim_end_matches("[]");
+                            matches!(
+                                base,
+                                "boolean"
+                                    | "byte"
+                                    | "char"
+                                    | "short"
+                                    | "int"
+                                    | "long"
+                                    | "float"
+                                    | "double"
+                            ) || is_class(base)
                         })
                 });
                 match name_end {
@@ -304,7 +319,11 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
             '&' | '|' if at(i + 1) == Some(c) => return false,
             '=' => {
                 let prev = i.checked_sub(1).and_then(at);
-                if !(at(i + 1) == Some('=') || matches!(prev, Some('=' | '!' | '<' | '>'))) {
+                // A comparison (`==`, `!=`, `<=`, `>=`), not an assignment (`>>=`, `<<=`).
+                let shift =
+                    matches!(prev, Some('<' | '>')) && i.checked_sub(2).and_then(at) == prev;
+                if shift || !(at(i + 1) == Some('=') || matches!(prev, Some('=' | '!' | '<' | '>')))
+                {
                     return false;
                 }
                 i += 1;
@@ -470,6 +489,16 @@ fn inline_ctor_prefix(
         return None;
     }
     let rest = body.get(end..)?;
+    // Each variable set once, and not read by a statement before the one setting it.
+    for (k, d) in defs.iter().enumerate() {
+        if defs
+            .iter()
+            .take(k)
+            .any(|e| e.name == d.name || !reads_of(&e.expr, &d.name).is_empty())
+        {
+            return None;
+        }
+    }
     // Each variable read once, by a later statement or the call; none past the call.
     let mut reader: Vec<usize> = Vec::new();
     for (k, d) in defs.iter().enumerate() {
@@ -696,6 +725,18 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         if rhs != format!("{x};") || !is_temp(v) {
             continue;
         }
+        // Not inside another `try` in the block (it would catch what the statements moved
+        // throw): the opening line of each block holding the catch, between.
+        let inside_try = (base + 4..c).step_by(4).any(|d| {
+            (i + 1..k.saturating_sub(2))
+                .rev()
+                .map(line)
+                .find(|l| !l.trim().is_empty() && ind(l) == d)
+                .is_some_and(|l| l.trim() == "try {")
+        });
+        if inside_try {
+            continue;
+        }
         // The statements after it, to the end of the enclosing block.
         let end = (j + 1..lines.len())
             .find(|&k| !line(k).trim().is_empty() && ind(line(k)) < base)
@@ -709,6 +750,11 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
             != Some(&format!("{}throw {v};", " ".repeat(base)))
             || reads_of(text, v).len() != 2
             || !reads_of(&tail_text, x).is_empty()
+            // A `break` or `continue` without a label would leave a loop or `switch` there.
+            || tail.iter().any(|l| {
+                let t = l.trim();
+                t == "break;" || t == "continue;" || t.ends_with(" break;") || t.ends_with(" continue;")
+            })
         {
             continue;
         }
@@ -2828,6 +2874,15 @@ mod tests {
             ))
         );
         assert_eq!(ctor_call_split(""), None);
+        // A name read before it is set again; set twice.
+        assert_eq!(
+            f("        r1 = r2;\n        r2 = b();\n        super(r1, r2);\n"),
+            None
+        );
+        assert_eq!(
+            f("        r1 = a();\n        r1 = b();\n        super(r1);\n"),
+            None
+        );
         // Computed before the value in its reader: a call made, a field read, a cast;
         // not a call opened on a local.
         assert_eq!(f("        r1 = a();\n        super(b(), r1);\n"), None);
@@ -2900,6 +2955,13 @@ mod tests {
         let inert = |p: &str| inert_before(p, &|n| n == "t.C");
         // A static method of a class; of a field of one, not; a constructor call.
         assert!(inert("super(t.C.m("));
+        // A cast to a primitive or a class; a field in brackets is no cast.
+        assert!(inert("super((int) ("));
+        assert!(inert("super((t.C[]) ("));
+        assert!(!inert("super((t.Foo.f) * "));
+        // A shift assignment is no comparison.
+        assert!(!inert("super(v1 >>= "));
+        assert!(inert("super(v1 >= "));
         assert!(inert("this(288 /* 0x120 */, "));
         assert!(!inert("this(288 /* 0x120 "));
         assert!(!inert("super(t.C.f.m("));
@@ -2911,7 +2973,7 @@ mod tests {
         assert!(inert("super(v1 + "));
         assert!(!inert("super(\"a\\\"\", "));
         // A cast or an operator applies after; a call made, a condition, an element: not.
-        assert!(inert("this((java.lang.String) "));
+        assert!(inert("this((t.C) "));
         assert!(inert("super(-"));
         assert!(inert("super((v1 + 2) * "));
         assert!(!inert("super(f(v1) + "));
@@ -2941,6 +3003,48 @@ mod tests {
         // The block may end normally; the variable read again; the caught name in the
         // statements moved; another `break` of the label; not ending in its throw.
         assert_eq!(f(&src.replace("            return;\n", "")), None);
+        // Inside another try in the block: not; a bare `break` moved: not.
+        let wrapped = "        L001c: {
+            try {
+                try {
+                    r1 = a();
+                } catch (java.lang.Throwable e) {
+                    r4_1 = e;
+                    break L001c;
+                }
+            } catch (t.X e2) {
+                return;
+            }
+            r0.recycle();
+            return;
+        }
+        r0.recycle();
+        throw r4_1;
+";
+        assert!(
+            f(&wrapped
+                .replace(
+                    "            try {
+                try {",
+                    "            if (c) {
+                try {"
+                )
+                .replace(
+                    "            } catch (t.X e2) {
+                return;
+            }",
+                    "            }"
+                ))
+            .is_some()
+        );
+        assert_eq!(f(&wrapped), None);
+        assert_eq!(
+            f(&src.replace(
+                "r0.recycle();\n        // line 198",
+                "if (c) break;\n        // line 198"
+            )),
+            None
+        );
         // Leaving for another label ends it too; for its own, not.
         assert!(f(&src.replace("            return;\n", "            break L0031;\n")).is_some());
         assert_eq!(
