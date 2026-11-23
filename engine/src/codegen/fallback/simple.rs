@@ -1269,6 +1269,88 @@ pub fn cast_uses(
     changed.then_some(out)
 }
 
+/// The text of the static method `name` that throws its argument unchecked: Java infers
+/// a type variable only thrown as `RuntimeException`, and the object thrown is the same.
+pub fn sneaky_method(name: &str) -> String {
+    format!(
+        "    private static <X extends java.lang.Throwable> java.lang.RuntimeException \
+         {name}(java.lang.Throwable v0) throws X {{\n        throw (X) v0;\n    }}\n"
+    )
+}
+
+/// Body `body` (of a method with parameters `names` of declared types `types`) with each
+/// `throw x;` of a local or parameter declared once of a type `checked` takes, or `throw
+/// new T(...);` of one, outside any `try` body, written `throw name(x);`: the static
+/// method [`sneaky_method`] throwing it unchecked, as the language that wrote it (Kotlin)
+/// does not check exceptions. In a `try` body it is left: a `catch` of it would then
+/// catch nothing Java sees thrown. A catch parameter (not declared at the top) is left:
+/// Java lets it rethrow what its `try` throws. None when there is none.
+pub fn sneaky_throws(
+    body: &str,
+    names: &[String],
+    types: &[String],
+    checked: &dyn Fn(&str) -> bool,
+    name: &str,
+) -> Option<String> {
+    let mut decls: HashMap<String, Option<String>> = HashMap::new();
+    for l in body.lines() {
+        let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
+            continue;
+        };
+        if d.starts_with([' ', '/']) || d.contains(['=', '(']) {
+            continue;
+        }
+        if let Some((t, n)) = d.rsplit_once(' ')
+            && is_temp(n)
+            && !matches!(t, "return" | "throw" | "break" | "continue")
+        {
+            record_once(&mut decls, n.to_string(), t.to_string());
+        }
+    }
+    for (n, t) in names.iter().zip(types) {
+        record_once(&mut decls, n.clone(), t.clone());
+    }
+    // Indentations of the `try` bodies open at each line.
+    let mut tries: Vec<usize> = Vec::new();
+    let mut changed = false;
+    let mut out = String::with_capacity(body.len() + 32);
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let ind = l.len() - t.len();
+        let stmt = t.trim_end();
+        // A `try` body ends where its `catch`/`finally` (or brace) comes at its indentation.
+        if tries
+            .last()
+            .is_some_and(|&k| ind <= k && stmt.starts_with('}'))
+        {
+            tries.pop();
+        }
+        if stmt == "try {" {
+            tries.push(ind);
+        }
+        let x = stmt
+            .strip_prefix("throw ")
+            .and_then(|x| x.strip_suffix(';'));
+        let ty = x.and_then(|x| match x.strip_prefix("new ") {
+            Some(n) => n
+                .split_once('(')
+                .map(|(c, _)| c.to_string())
+                .filter(|c| !c.contains(['<', ' '])),
+            None => decls.get(x).cloned().flatten(),
+        });
+        match (x, ty) {
+            (Some(x), Some(ty)) if tries.is_empty() && checked(&ty) => {
+                out.push_str(l.get(..ind)?);
+                out.push_str(&format!("throw {name}({x});"));
+                out.push_str(l.get(ind + stmt.len()..)?);
+                changed = true;
+            }
+            _ => out.push_str(l),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Type `t` without its type arguments (`a.B<? super C>.D<E>` as `a.B.D`); None when
 /// they do not balance.
 fn raw_type(t: &str) -> Option<String> {
@@ -1468,8 +1550,9 @@ fn prologue_method(
 /// as `(C) Y`, `Y` grouped when not a name), each maybe with a copy `rC = vN;` somewhere
 /// before the call that the call reads instead, with each group (and copy) left out and
 /// its parameter read in the call as `(vM & K) != 0 ? X : vN`. Nothing else before the
-/// call or after it reads `vN`, `rT` or sets `vM`; `X` reads no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
-/// the call's argument instead of before it: only when every other argument is a plain
+/// call or after it reads `vN`, `rT` or sets `vM`; `X` reads no variable set anywhere.
+/// An `X` that computes (a call, an operator) is evaluated in the call's argument instead
+/// of before it: only when every other argument is a plain
 /// value and the groups' parameters come in their order, so what runs keeps its order.
 /// The text and the variables gone; None when there is no group. The `?:` takes the
 /// parameter's own type when `X` is of another (a primitive one unboxing a null `vN`):
@@ -4583,8 +4666,8 @@ mod tests {
         Prologue, VarSlots, cast_returns, cast_uses, ctor_call_split, declared_params,
         default_args, ends_abruptly, inert_before, inline_ctor_prefix, late_new, literal_fits,
         object_super_first, prologue_call, prologue_method, quiet_super_first, raw_receivers,
-        raw_type, record_once, rethrow_in_catch, rewhile, split_args, synchronized_block, unguard,
-        without_last_return, without_literals, without_vars,
+        raw_type, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args,
+        synchronized_block, unguard, without_last_return, without_literals, without_vars,
     };
 
     #[test]
@@ -5426,6 +5509,37 @@ mod tests {
         }
         let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n";
         assert_eq!(f(&twice, &[]), None);
+    }
+
+    #[test]
+    fn sneaky_throws_are_written() {
+        let checked = |t: &str| matches!(t, "java.lang.Throwable" | "java.io.IOException");
+        let names = vec!["v1".to_string()];
+        let types = vec!["java.io.IOException".to_string()];
+        let f = |b: &str| sneaky_throws(b, &names, &types, &checked, "$s");
+        let b = "        java.lang.Throwable r0;\n        java.lang.RuntimeException r1;\n        if (r0 == null) {\n            throw r0;\n        }\n        throw v1;\n        throw r1;\n        throw new java.io.IOException(r2);\n        throw new java.lang.IllegalStateException();\n        throw e;\n";
+        assert_eq!(
+            f(b).as_deref(),
+            Some(
+                "        java.lang.Throwable r0;\n        java.lang.RuntimeException r1;\n        if (r0 == null) {\n            throw $s(r0);\n        }\n        throw $s(v1);\n        throw r1;\n        throw $s(new java.io.IOException(r2));\n        throw new java.lang.IllegalStateException();\n        throw e;\n"
+            )
+        );
+        // In a `try` body: left; in its `catch` and after it: written.
+        let t = "        java.lang.Throwable r0;\n        try {\n            if (r0 == null) {\n                throw r0;\n            }\n        } catch (java.lang.Throwable e) {\n            throw r0;\n        }\n        throw r0;\n";
+        assert_eq!(
+            f(t).as_deref(),
+            Some(
+                "        java.lang.Throwable r0;\n        try {\n            if (r0 == null) {\n                throw r0;\n            }\n        } catch (java.lang.Throwable e) {\n            throw $s(r0);\n        }\n        throw $s(r0);\n"
+            )
+        );
+        // Nested `try` bodies; a local declared twice; nothing to write.
+        let n = "        java.lang.Throwable r0;\n        try {\n            try {\n                x();\n            } finally {\n                throw r0;\n            }\n        } catch (java.lang.Throwable e) {\n        }\n";
+        assert_eq!(f(n), None);
+        assert_eq!(
+            f("        java.lang.Throwable r0;\n        java.lang.String r0;\n        throw r0;\n"),
+            None
+        );
+        assert!(sneaky_method("$s").contains("<X extends java.lang.Throwable> java.lang.RuntimeException $s(java.lang.Throwable v0) throws X {"));
     }
 
     #[test]

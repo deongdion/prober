@@ -2309,6 +2309,37 @@ fn write_method(
             out.truncate(start);
             out.push_str(&b);
         }
+        // Checked exceptions thrown and not declared (a language not checking them wrote
+        // the method): thrown through a static method that leaves them unchecked.
+        const SNEAKY: &str = "$sneakyThrow";
+        if ctx.simple
+            && failed.is_none()
+            && !ctx.constant_body
+            && let Some((names, types, throws)) = out.get(..start).and_then(simple::declared_params)
+            && !ctx.hierarchy.has_method_named(class.raw, SNEAKY)
+        {
+            let declared: Vec<&str> = throws
+                .strip_prefix(" throws ")
+                .map(|t| t.split(", ").collect())
+                .unwrap_or_default();
+            let checked = |t: &str| {
+                ctx.hierarchy.is_checked(t) == Some(true)
+                    && !declared
+                        .iter()
+                        .any(|d| ctx.hierarchy.extends(t, d) != Some(false))
+            };
+            if let Some(b) = out
+                .get(start..)
+                .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, SNEAKY))
+            {
+                out.truncate(start);
+                out.push_str(&b);
+                let method = simple::sneaky_method(SNEAKY);
+                if !class.helpers.borrow().contains(&method) {
+                    class.helpers.borrow_mut().push(method);
+                }
+            }
+        }
         if let Some(e) = failed {
             body_failure(out, &e, stats);
         }

@@ -438,6 +438,35 @@ impl Hierarchy {
         None
     }
 
+    /// Whether class `class` is `sup` or extends it: None when a class on the way is unknown.
+    pub fn extends(&self, class: &str, sup: &str) -> Option<bool> {
+        let mut cur = class;
+        for _ in 0..256 {
+            if cur == sup {
+                return Some(true);
+            }
+            if cur == "java.lang.Object" {
+                return Some(false);
+            }
+            let parents = match self.app.get(cur) {
+                Some(c) => &c.parents[..],
+                None => &self.clsp.get(cur)?.parents[..],
+            };
+            cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
+        }
+        None
+    }
+
+    /// `Some(true)` if `class` is a checked exception (a `Throwable` that is no
+    /// `RuntimeException` or `Error`), None when a class on the way is unknown.
+    pub fn is_checked(&self, class: &str) -> Option<bool> {
+        Some(
+            self.extends(class, "java.lang.Throwable")?
+                && !self.extends(class, "java.lang.RuntimeException")?
+                && !self.extends(class, "java.lang.Error")?,
+        )
+    }
+
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
     pub fn overridden_in<'s>(
