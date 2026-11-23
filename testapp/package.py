@@ -619,6 +619,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Later.java": ["public static final t.smali.Later ONE;"],
               "sources/t/smali/Mood2.java": ["public static final t.smali.Mood2 ONE;"],
               "sources/t/smali/Mood3.java": ["public static final t.smali.Mood3 ONE;"],
+              # A `new` its call could not fold into: written at the call (also through a
+              # copy), no uninitialized `new` left.
+              "sources/t/smali/Late.java": [">}" + chr(10) + "r0 = new java.lang.StringBuilder(r1);" + chr(10) + "return r0;",
+                                            ">}" + chr(10) + "r2 = new java.lang.StringBuilder(r1);" + chr(10) + "return r2;",
+                                            "~not initialized", "~<init>"],
               "sources/t/smali/Held.java": ["=    ONE;", ">r0 = t.smali.Held.ONE;" + chr(10) + "r2 = t.smali.Held.values();" + chr(10) + "LAST = r0;"],
               "sources/t/smali/Reset.java": ["public static final t.smali.Reset ONE;"],
               "sources/t/smali/Again.java": ["public static final t.smali.Again ONE;"],

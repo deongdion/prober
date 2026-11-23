@@ -974,6 +974,115 @@ fn without_literals(t: &str) -> Option<String> {
     Some(out)
 }
 
+/// Body `body` with each `Y = new T(); /* not initialized */` whose constructor call
+/// comes later (a `new` the writer could not fold: control joins or a try boundary
+/// between), as `X.<init>(args); /* T */` with `made(call)` the expression a folded
+/// `new` is (`new T(args)`, `outer.new T(args)`), written as one `X = <made>;` at the
+/// call, the `new` gone: the object cannot be used before its constructor (only
+/// copied), and Java allocates before the arguments too. `X` is `Y` or a copy of it,
+/// `X = Y;` (the copy gone too; `Y` read nowhere else); one `new` and one call each,
+/// neither variable read between. None when there is none.
+fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut lines: Vec<String> = body.split_inclusive('\n').map(str::to_string).collect();
+    let note = Note::NotInitialized.to_string();
+    let reads = |lines: &[String], name: &str| -> usize {
+        lines.iter().map(|l| reads_of(l, name).len()).sum()
+    };
+    let mut changed = false;
+    for k in 0..lines.len() {
+        let Some(line) = lines.get(k) else {
+            continue;
+        };
+        let t = line.trim();
+        let Some(expr) = made(t) else {
+            continue;
+        };
+        let Some((x, rest)) = t.split_once(".<init>(") else {
+            continue;
+        };
+        let Some(ty) = rest
+            .rsplit_once("); /* ")
+            .and_then(|(_, ty)| ty.strip_suffix(" */"))
+        else {
+            continue;
+        };
+        if !word_name(x) {
+            continue;
+        }
+        let at = |want: &str| -> Vec<usize> {
+            (0..lines.len())
+                .filter(|&n| lines.get(n).is_some_and(|l| l.trim() == want))
+                .collect()
+        };
+        let calls = lines
+            .iter()
+            .filter(|l| l.trim().starts_with(&format!("{x}.<init>(")))
+            .count();
+        // The `new`, of `x` itself or of the one variable `x` copies.
+        let (n, copy) = match at(&format!("{x} = new {ty}(); {note}")).as_slice() {
+            [n] => (*n, None),
+            [] => {
+                let copies: Vec<usize> = (0..k)
+                    .filter(|&c| {
+                        lines.get(c).is_some_and(|l| {
+                            l.trim()
+                                .strip_prefix(x)
+                                .and_then(|r| r.strip_prefix(" = "))
+                                .and_then(|r| r.strip_suffix(';'))
+                                .is_some_and(word_name)
+                        })
+                    })
+                    .collect();
+                let [c] = copies.as_slice() else {
+                    continue;
+                };
+                let y = lines
+                    .get(*c)
+                    .and_then(|l| l.trim().split_once(" = "))
+                    .map(|(_, r)| r.trim_end_matches(';').to_string())
+                    .unwrap_or_default();
+                let made_y = at(&format!("{y} = new {ty}(); {note}"));
+                let [n] = made_y.as_slice() else {
+                    continue;
+                };
+                // `y` read by the copy alone; `x` set by it alone.
+                if reads(&lines, &y) != 2 {
+                    continue;
+                }
+                (*n, Some((*c, y)))
+            }
+            _ => continue,
+        };
+        let quiet = |from: usize, to: usize, name: &str| {
+            lines
+                .get(from..to)
+                .is_some_and(|between| between.iter().all(|l| reads_of(l, name).is_empty()))
+        };
+        // (An empty range when the `new` comes after the copy or the call: not quiet,
+        // refused.)
+        let ok = calls == 1
+            && match &copy {
+                None => quiet(n + 1, k, x),
+                Some((c, _)) => quiet(c + 1, k, x) && quiet(n + 1, *c, x),
+            };
+        if !ok {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let new_text = format!("{}{x} = {expr};\n", line.get(..indent).unwrap_or(""));
+        if let Some(l) = lines.get_mut(k) {
+            *l = new_text;
+        }
+        for gone in std::iter::once(n).chain(copy.map(|(c, _)| c)) {
+            if let Some(l) = lines.get_mut(gone) {
+                l.clear();
+            }
+        }
+        changed = true;
+    }
+    changed.then(|| lines.concat())
+}
+
 /// Whether `t` names a local or parameter (`vN`, `rN`, a debug name): a word, not
 /// `this` or a qualified name.
 fn word_name(t: &str) -> bool {
@@ -2924,6 +3033,9 @@ pub fn write_body(
     let items: Vec<_> = code.insns.iter().collect();
     // Register -> index of the line holding its pending `new T`.
     let mut pending_new: std::collections::HashMap<u32, (usize, String)> = Default::default();
+    // Constructor calls written on a variable (`X.<init>(...); /* T */`) and the
+    // expression a folded `new` would have been (`new T(...)`, `outer.new T(...)`).
+    let mut late_calls: std::collections::HashMap<String, String> = Default::default();
     let mut skip_next = false;
     // The last `new` array: register, line, statement, type and size text.
     let mut array_new: Option<(u32, usize, String, String, String)> = None;
@@ -3572,6 +3684,20 @@ pub fn write_body(
                                 var(insn.offset, rc, false),
                                 Note::Text(&super::comment_text(&owner.1))
                             );
+                            let made = match ctx.outer_this.get(raw_owner.as_str()) {
+                                Some(o) => {
+                                    let t = &owner.1;
+                                    let simple_name = t.rsplit('.').next().unwrap_or(t);
+                                    let diamond = if o.generic { "<>" } else { "" };
+                                    format!(
+                                        "{}.new {simple_name}{diamond}({})",
+                                        outer_arg(a.first(), o),
+                                        a.get(1..).unwrap_or_default().join(", ")
+                                    )
+                                }
+                                None => format!("new {}({call_args})", owner.1),
+                            };
+                            late_calls.insert(s.clone(), made);
                         }
                     }
                     // invoke-super: the superclass, or a default method of an interface.
@@ -3757,6 +3883,10 @@ pub fn write_body(
             lines.iter().map(|l| l.text.as_str()).collect()
         }
     };
+    // A `new` its constructor call could not be folded into: written at the call.
+    if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned()) {
+        body = b;
+    }
     // A lock taken and released around statements: a `synchronized` block.
     let mut copies: Vec<String> = Vec::new();
     while copies.len() < 256
@@ -4017,8 +4147,8 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 mod tests {
     use super::{
         Prologue, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
-        inline_ctor_prefix, literal_fits, object_super_first, prologue_call, prologue_method,
-        quiet_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
+        inline_ctor_prefix, late_new, literal_fits, object_super_first, prologue_call,
+        prologue_method, quiet_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
         without_last_return, without_literals, without_vars,
     };
 
@@ -4619,6 +4749,117 @@ mod tests {
                 vec!["java.util.Map<K, V>".to_string(), "int...".to_string()],
                 " throws t.X".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn late_constructor_calls() {
+        let made = |t: &str| {
+            t.split_once(".<init>(")
+                .and_then(|(_, r)| r.split_once("); /* "))
+                .map(|(a, _)| format!("new a.B({a})"))
+        };
+        let src = "        r0 = new a.B(); /* not initialized */\n        L0010: {\n            r1 = 2;\n        }\n        r0.<init>(r1, \"x\"); /* a.B */\n        return r0;\n";
+        assert_eq!(
+            late_new(src, &made).as_deref(),
+            Some(
+                "        L0010: {\n            r1 = 2;\n        }\n        r0 = new a.B(r1, \"x\");\n        return r0;\n"
+            )
+        );
+        // Not a call the writer could make a `new` of; read between; two `new`s; two
+        // calls; another type.
+        assert_eq!(late_new(src, &|_| None), None);
+        assert_eq!(late_new(&src.replace("r1 = 2;", "r1 = r0;"), &made), None);
+        assert_eq!(
+            late_new(
+                &src.replace(
+                    "        return r0;\n",
+                    "        r0 = new a.B(); /* not initialized */\n"
+                ),
+                &made
+            ),
+            None
+        );
+        assert_eq!(
+            late_new(
+                &src.replace("        return r0;\n", "        r0.<init>(); /* a.B */\n"),
+                &made
+            ),
+            None
+        );
+        assert_eq!(
+            late_new(
+                &src.replace("new a.B(); /* not", "new a.C(); /* not"),
+                &made
+            ),
+            None
+        );
+        // The call before the `new` (a loop's back edge).
+        assert_eq!(
+            late_new(
+                "        r0.<init>(); /* a.B */\n        r0 = new a.B(); /* not initialized */\n",
+                &made
+            ),
+            None
+        );
+        // Through a copy: both go; the copied one read again, or the copy set twice.
+        let copied = src
+            .replace(
+                "            r1 = 2;\n",
+                "            r1 = 2;\n            r5 = r0;\n",
+            )
+            .replace("r0.<init>", "r5.<init>")
+            .replace("return r0;", "return r5;");
+        assert_eq!(
+            late_new(&copied, &made).as_deref(),
+            Some(
+                "        L0010: {\n            r1 = 2;\n        }\n        r5 = new a.B(r1, \"x\");\n        return r5;\n"
+            )
+        );
+        assert_eq!(
+            late_new(&copied.replace("return r5;", "return r0;"), &made),
+            None
+        );
+        assert_eq!(
+            late_new(
+                &copied.replace("            r1 = 2;\n", "            r5 = r1;\n"),
+                &made
+            ),
+            None
+        );
+        assert_eq!(
+            late_new(&copied.replace("r1 = 2;", "r1 = r5;"), &made),
+            None
+        );
+        // The copy read between it and the call; the copy before the `new`; not a
+        // variable.
+        assert_eq!(
+            late_new(
+                &copied.replace(
+                    "        }
+        r5.<init>",
+                    "            r1 = r5;
+        }
+        r5.<init>"
+                ),
+                &made
+            ),
+            None
+        );
+        let before = "        r5 = r0;
+        r0 = new a.B(); /* not initialized */
+        r5.<init>(); /* a.B */
+        return r5;
+";
+        assert_eq!(late_new(before, &made), None);
+        assert_eq!(
+            late_new(
+                "        r0[1] = new a.B(); /* not initialized */
+        r0[1].<init>(); /* a.B */
+",
+                &made
+            ),
+            None
         );
     }
 
