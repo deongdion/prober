@@ -2316,21 +2316,54 @@ fn write_method(
             && failed.is_none()
             && !ctx.constant_body
             && let Some((names, types, throws)) = out.get(..start).and_then(simple::declared_params)
-            && !ctx.hierarchy.has_method_named(class.raw, SNEAKY)
+            && !named_up(ctx, class.raw, SNEAKY)
         {
-            let declared: Vec<&str> = throws
+            // The raw name of a class written `d` (nested at `$`, maybe renamed), as the
+            // hierarchy knows it.
+            let raw_of = |d: &str| -> Option<String> {
+                if let Some(r) = ctx.names.app_raw(d) {
+                    return Some(r.to_string());
+                }
+                let mut c = d.to_string();
+                for _ in 0..8 {
+                    if ctx.hierarchy.parents(&c).is_some() && ctx.names.display(&c) == d {
+                        return Some(c);
+                    }
+                    let at = c.rfind('.')?;
+                    c.replace_range(at..=at, "$");
+                }
+                None
+            };
+            // The classes declared thrown (a type variable, unqualified, covers none of
+            // what is thrown as a class).
+            let declared: Vec<Option<String>> = throws
                 .strip_prefix(" throws ")
-                .map(|t| t.split(", ").collect())
+                .map(|t| {
+                    t.split(", ")
+                        .filter(|d| d.contains('.'))
+                        .map(raw_of)
+                        .collect()
+                })
                 .unwrap_or_default();
+            // A checked exception none declared covers (an unknown one may).
             let checked = |t: &str| {
-                ctx.hierarchy.is_checked(t) == Some(true)
-                    && !declared
-                        .iter()
-                        .any(|d| ctx.hierarchy.extends(t, d) != Some(false))
+                raw_of(t).is_some_and(|t| {
+                    ctx.hierarchy.is_checked(&t) == Some(true)
+                        && !declared.iter().any(|d| {
+                            d.as_ref()
+                                .is_none_or(|d| ctx.hierarchy.extends(&t, d) != Some(false))
+                        })
+                })
+            };
+            // A type a `catch` may take whatever its `try` throws: an unchecked one,
+            // `Exception` or `Throwable`.
+            let free = |t: &str| {
+                matches!(t, "java.lang.Exception" | "java.lang.Throwable")
+                    || raw_of(t).is_some_and(|t| ctx.hierarchy.is_checked(&t) == Some(false))
             };
             if let Some(b) = out
                 .get(start..)
-                .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, SNEAKY))
+                .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, &free, SNEAKY))
             {
                 out.truncate(start);
                 out.push_str(&b);
@@ -2707,6 +2740,22 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
     // hierarchy keeps no signatures to see that; requiring a method declared right in
     // such a supertype instead loses the common case of one a shrinker left out there.
     !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
+}
+
+/// Whether class `raw` or a class on its superclass chain (of the app) declares a method
+/// called `name`.
+fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
+    let mut cur = raw.to_string();
+    for _ in 0..256 {
+        if ctx.hierarchy.has_method_named(&cur, name) {
+            return true;
+        }
+        match ctx.hierarchy.parents(&cur).and_then(|p| p.first()) {
+            Some(p) => cur = p.to_string(),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// The methods of class `raw` (`data`) by written name and number of parameters, each

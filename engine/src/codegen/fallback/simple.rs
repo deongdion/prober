@@ -1280,16 +1280,18 @@ pub fn sneaky_method(name: &str) -> String {
 
 /// Body `body` (of a method with parameters `names` of declared types `types`) with each
 /// `throw x;` of a local or parameter declared once of a type `checked` takes, or `throw
-/// new T(...);` of one, outside any `try` body, written `throw name(x);`: the static
-/// method [`sneaky_method`] throwing it unchecked, as the language that wrote it (Kotlin)
-/// does not check exceptions. In a `try` body it is left: a `catch` of it would then
-/// catch nothing Java sees thrown. A catch parameter (not declared at the top) is left:
-/// Java lets it rethrow what its `try` throws. None when there is none.
+/// new T(...);` of one, written `throw name(x);`: the static method [`sneaky_method`]
+/// throwing it unchecked, as the language that wrote it (Kotlin) does not check
+/// exceptions. In a `try` body only when each `catch` of it (and of the ones around it)
+/// takes types `free` takes (a `catch` of another checked type would then catch nothing
+/// Java sees thrown). A catch parameter (not declared at the top) is left: Java lets it
+/// rethrow what its `try` throws. None when there is none.
 pub fn sneaky_throws(
     body: &str,
     names: &[String],
     types: &[String],
     checked: &dyn Fn(&str) -> bool,
+    free: &dyn Fn(&str) -> bool,
     name: &str,
 ) -> Option<String> {
     let mut decls: HashMap<String, Option<String>> = HashMap::new();
@@ -1310,23 +1312,53 @@ pub fn sneaky_throws(
     for (n, t) in names.iter().zip(types) {
         record_once(&mut decls, n.clone(), t.clone());
     }
-    // Indentations of the `try` bodies open at each line.
-    let mut tries: Vec<usize> = Vec::new();
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    // Whether the `catch` clauses of the `try` opening at line `k` (indentation `ind`)
+    // all take types `free` takes.
+    let catches_free = |k: usize, ind: usize| {
+        let mut ok = true;
+        for l in lines.iter().skip(k + 1) {
+            let t = l.trim_start();
+            let i = l.len() - t.len();
+            if i < ind || (i == ind && !t.starts_with('}')) {
+                break;
+            }
+            if i > ind {
+                continue;
+            }
+            match t
+                .trim_end()
+                .strip_prefix("} catch (")
+                .and_then(|c| c.strip_suffix(") {"))
+            {
+                Some(c) => {
+                    let types = c.rsplit_once(' ').map_or(c, |(ts, _)| ts);
+                    ok &= types.split(" | ").all(free);
+                }
+                None if t.trim_end() == "} finally {" => {}
+                None => break,
+            }
+        }
+        ok
+    };
+    // Indentations of the `try` bodies open at each line, each with whether its catches
+    // are all free.
+    let mut tries: Vec<(usize, bool)> = Vec::new();
     let mut changed = false;
     let mut out = String::with_capacity(body.len() + 32);
-    for l in body.split_inclusive('\n') {
+    for (k, l) in lines.iter().enumerate() {
         let t = l.trim_start();
         let ind = l.len() - t.len();
         let stmt = t.trim_end();
         // A `try` body ends where its `catch`/`finally` (or brace) comes at its indentation.
         if tries
             .last()
-            .is_some_and(|&k| ind <= k && stmt.starts_with('}'))
+            .is_some_and(|&(i, _)| ind <= i && stmt.starts_with('}'))
         {
             tries.pop();
         }
         if stmt == "try {" {
-            tries.push(ind);
+            tries.push((ind, catches_free(k, ind)));
         }
         let x = stmt
             .strip_prefix("throw ")
@@ -1339,7 +1371,7 @@ pub fn sneaky_throws(
             None => decls.get(x).cloned().flatten(),
         });
         match (x, ty) {
-            (Some(x), Some(ty)) if tries.is_empty() && checked(&ty) => {
+            (Some(x), Some(ty)) if tries.iter().all(|&(_, f)| f) && checked(&ty) => {
                 out.push_str(l.get(..ind)?);
                 out.push_str(&format!("throw {name}({x});"));
                 out.push_str(l.get(ind + stmt.len()..)?);
@@ -5516,7 +5548,8 @@ mod tests {
         let checked = |t: &str| matches!(t, "java.lang.Throwable" | "java.io.IOException");
         let names = vec!["v1".to_string()];
         let types = vec!["java.io.IOException".to_string()];
-        let f = |b: &str| sneaky_throws(b, &names, &types, &checked, "$s");
+        let free = |t: &str| matches!(t, "java.lang.Exception" | "java.lang.RuntimeException");
+        let f = |b: &str| sneaky_throws(b, &names, &types, &checked, &free, "$s");
         let b = "        java.lang.Throwable r0;\n        java.lang.RuntimeException r1;\n        if (r0 == null) {\n            throw r0;\n        }\n        throw v1;\n        throw r1;\n        throw new java.io.IOException(r2);\n        throw new java.lang.IllegalStateException();\n        throw e;\n";
         assert_eq!(
             f(b).as_deref(),
@@ -5532,6 +5565,17 @@ mod tests {
                 "        java.lang.Throwable r0;\n        try {\n            if (r0 == null) {\n                throw r0;\n            }\n        } catch (java.lang.Throwable e) {\n            throw $s(r0);\n        }\n        throw $s(r0);\n"
             )
         );
+        // A `try` whose catches are all free: written in it; one of another type, and one
+        // around a free one: left. Two `try` statements one after the other.
+        let free_try = "        java.lang.Throwable r0;\n        try {\n            throw r0;\n        } catch (java.lang.Exception | java.lang.RuntimeException e) {\n        } finally {\n        }\n        try {\n            throw r0;\n        } catch (java.io.IOException e) {\n        } catch (java.lang.Exception e) {\n        }\n        try {\n            try {\n                throw r0;\n            } catch (java.lang.Exception e) {\n            }\n        } catch (java.io.IOException e) {\n        }\n";
+        assert_eq!(
+            f(free_try).as_deref(),
+            Some(
+                "        java.lang.Throwable r0;\n        try {\n            throw $s(r0);\n        } catch (java.lang.Exception | java.lang.RuntimeException e) {\n        } finally {\n        }\n        try {\n            throw r0;\n        } catch (java.io.IOException e) {\n        } catch (java.lang.Exception e) {\n        }\n        try {\n            try {\n                throw r0;\n            } catch (java.lang.Exception e) {\n            }\n        } catch (java.io.IOException e) {\n        }\n"
+            )
+        );
+        // A generic `new`: left.
+        assert_eq!(f("        throw new a.E<java.lang.String>(r1);\n"), None);
         // Nested `try` bodies; a local declared twice; nothing to write.
         let n = "        java.lang.Throwable r0;\n        try {\n            try {\n                x();\n            } finally {\n                throw r0;\n            }\n        } catch (java.lang.Throwable e) {\n        }\n";
         assert_eq!(f(n), None);

@@ -164,6 +164,8 @@ fn split_inner(name: &str) -> Option<(String, &str)> {
 pub struct ClassNames {
     /// Raw app class name -> display name, only where they differ.
     display: HashMap<Box<str>, Box<str>>,
+    /// Display name -> raw app class name, where they differ.
+    raw: HashMap<Box<str>, Box<str>>,
     /// Raw inner app class -> raw outer app class.
     pub outer: HashMap<Box<str>, Box<str>>,
     /// Raw app classes whose name was changed beyond `$` nesting.
@@ -375,6 +377,7 @@ impl ClassNames {
         }
         for (raw, disp) in p.memo {
             if raw != disp {
+                names.raw.insert(disp.clone().into(), raw.clone().into());
                 names
                     .display
                     .insert(raw.into_boxed_str(), disp.into_boxed_str());
@@ -480,6 +483,11 @@ impl ClassNames {
         };
         p.memo.insert(raw.to_string(), disp.clone());
         disp
+    }
+
+    /// The raw name of the app class displayed as `display`, where they differ.
+    pub fn app_raw(&self, display: &str) -> Option<&str> {
+        self.raw.get(display).map(|r| &**r)
     }
 
     /// True if `raw` is an app class nested in another app class.

@@ -421,24 +421,11 @@ impl Hierarchy {
     /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
     /// superclass chain is known and ends elsewhere, `None` if a class on the way is unknown.
     pub fn is_throwable(&self, class: &str) -> Option<bool> {
-        let mut cur = class;
-        for _ in 0..256 {
-            match cur {
-                "java.lang.Throwable" => return Some(true),
-                "java.lang.Object" => return Some(false),
-                _ => {}
-            }
-            let parents = match self.app.get(cur) {
-                Some(c) => &c.parents[..],
-                None => &self.clsp.get(cur)?.parents[..],
-            };
-            // Interfaces have no superclass entry here: they are never throwable.
-            cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
-        }
-        None
+        self.extends(class, "java.lang.Throwable")
     }
 
-    /// Whether class `class` is `sup` or extends it: None when a class on the way is unknown.
+    /// Whether class `class` is class `sup` or has it on its superclass chain (interfaces
+    /// not followed): None when a class on the way is unknown or the chain runs past 256.
     pub fn extends(&self, class: &str, sup: &str) -> Option<bool> {
         let mut cur = class;
         for _ in 0..256 {

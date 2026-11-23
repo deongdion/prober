@@ -633,8 +633,17 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                            "this.cmp(r0);", "this.num(r0);"],
               # Checked exceptions thrown and not declared: through a static method leaving
               # them unchecked; declared and unchecked ones as they are.
-              "sources/t/smali/Sneaky.java": ["throw $sneakyThrow(v0);", "throw v0;", "1*throw $sneakyThrow(r0);", "3*throw r0;",
-                                             "1*private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
+              # A nested class's name, a type variable declared, a `try` whose catch takes a
+              # checked type (left) or `Exception` (written), a catch parameter rethrown.
+              "sources/t/smali/Sneaky.java": ["3*throw $sneakyThrow(v0);", "throw v0;", "1*throw $sneakyThrow(r0);", "3*throw r0;",
+                                             "2*throw $sneakyThrow(v1);", "throw v1;", "throw e;",
+                                             "2*private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
+              # A superclass with a method of the helper's name: left; an unknown class
+              # declared thrown: may cover it, left; an app class written under another name.
+              "sources/t/smali/Sneaky3.java": ["throw v0;", "~throw $sneakyThrow("],
+              "sources/t/smali/Sneaky4.java": ["throw v0;", "1*throw $sneakyThrow(v0);"],
+              "sources/t/smali/SneakyI.java": ["throw $sneakyThrow(v0);",
+                                              "private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
               "sources/t/smali/Sneaky2.java": ["throw v0;", "~throw $sneakyThrow("],
               "sources/t/smali/Rawr.java": ["r0 = ((java.util.function.Function) v1).apply(v2);"],
               "sources/t/smali/Gsup.java": ["public class Gsup extends t.smali.GsupLambda<java.lang.String> implements t.smali.GsupF0<java.lang.String> {", "public java.lang.String get() {", "~java.lang.Object get()", "public void put(java.lang.String v1) {", "~put(java.lang.Object"],
