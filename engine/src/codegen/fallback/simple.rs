@@ -1076,9 +1076,14 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         };
         let in_loop = |q: usize, switch_too: bool| {
             holders(q).iter().any(|h| {
+                // Its label left out.
+                let h = h
+                    .split_once(": ")
+                    .filter(|(l, _)| !l.contains(' ') && !l.contains('('))
+                    .map_or(*h, |(_, r)| r);
                 h.contains("while (")
                     || h.starts_with("for (")
-                    || *h == "do {"
+                    || h == "do {"
                     || (switch_too && h.starts_with("switch ("))
             })
         };
@@ -1087,11 +1092,14 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 return false;
             }
             let t = line(q).trim();
-            // The jump of the statement, alone or after a one-line `if (...)`.
-            let jump = t
-                .rsplit_once(") ")
-                .filter(|_| t.starts_with("if ("))
-                .map_or(t, |(_, j)| j);
+            // The jump of the statement, alone or after a one-line `if (...)` or a `case`.
+            let jump = if t.starts_with("if (") {
+                t.rsplit_once(") ").map_or(t, |(_, j)| j)
+            } else if t.starts_with("case ") || t.starts_with("default:") {
+                t.rsplit_once(": ").map_or(t, |(_, j)| j)
+            } else {
+                t
+            };
             let conditional = jump.len() != t.len();
             let target = jump.split(' ').nth(1).and_then(|l| l.strip_suffix(';'));
             let out = jump == "return;"
@@ -1286,8 +1294,10 @@ fn ends_abruptly_at(
 }
 
 /// Constructor body `body` whose one `super();` right in it (a call of `Object`'s
-/// constructor, which does nothing) comes after other statements, with it first:
-/// nothing can see the difference, and a compiler wants it first. None otherwise.
+/// constructor, which does nothing) comes after other statements, with it first, for
+/// a class whose objects have no `finalize()` (some machines register an object for it
+/// when that call returns, and the statements before it may throw): nothing can see
+/// the difference, and a compiler wants it first. None otherwise.
 fn object_super_first(body: &str) -> Option<String> {
     const CALL: &str = "        super();\n";
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
@@ -1303,14 +1313,88 @@ fn object_super_first(body: &str) -> Option<String> {
     };
     if lines.get(*at) != Some(&CALL)
         || (0..*at).all(|k| lines.get(k).is_none_or(|l| quiet(l)))
-        || lines
-            .iter()
-            .any(|l| l.contains("this(") && l.trim().starts_with("this("))
+        || lines.iter().any(|l| l.trim().starts_with("this("))
     {
         return None;
     }
     let mut out = String::with_capacity(body.len());
     out.push_str(CALL);
+    for (k, l) in lines.iter().enumerate() {
+        if k != *at {
+            out.push_str(l);
+        }
+    }
+    Some(out)
+}
+
+/// Whether `e` is a plain local name or a number, `true`, `false` or `null`: read by
+/// a `super(...)` moved before field writes, it stays the same.
+fn plain_value(e: &str) -> bool {
+    let digits = e.strip_prefix('-').unwrap_or(e);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.');
+    let name = e.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && e.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    number || (name && e != "this" && e != "super")
+}
+
+/// Constructor body `body` whose one `super(...)` or `this(...)` call, right in it and
+/// of plain values only, comes after statements that only set fields of `this` to plain
+/// values, with it first. The caller knows the called constructor never lets `this` be
+/// seen, so nothing can read those fields before they are set. None otherwise.
+fn quiet_super_first(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let calls: Vec<usize> = (0..lines.len())
+        .filter(|&k| {
+            lines.get(k).is_some_and(|l| {
+                let t = l.trim_start();
+                t.starts_with("super(") || t.starts_with("this(")
+            })
+        })
+        .collect();
+    let [at] = calls.as_slice() else {
+        return None;
+    };
+    let call = lines.get(*at)?;
+    let inner = call
+        .strip_prefix("        ")
+        .filter(|t| !t.starts_with(' '))?
+        .trim_end()
+        .strip_prefix("super(")
+        .or_else(|| call.trim().strip_prefix("this("))?
+        .strip_suffix(");")?;
+    if !inner.is_empty() && !inner.split(", ").all(plain_value) {
+        return None;
+    }
+    let quiet = |t: &str| t.is_empty() || t.starts_with("//") || t.starts_with("/*");
+    let mut sets = 0usize;
+    for k in 0..*at {
+        let l = lines.get(k)?;
+        let t = l.trim();
+        if quiet(t) {
+            continue;
+        }
+        let (field, value) = t
+            .strip_prefix("this.")
+            .and_then(|r| r.strip_suffix(';'))
+            .and_then(|r| r.split_once(" = "))?;
+        let field_ok = !field.is_empty()
+            && field
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        if !l.starts_with("        this.") || !field_ok || !plain_value(value) {
+            return None;
+        }
+        sets += 1;
+    }
+    if sets == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    out.push_str(call);
     for (k, l) in lines.iter().enumerate() {
         if k != *at {
             out.push_str(l);
@@ -3095,10 +3179,19 @@ pub fn write_body(
         body = b;
         head = without_vars(&head, &gone);
     }
-    // `Object`'s constructor does nothing: its call goes first.
+    // `Object`'s constructor does nothing: its call goes first. So does a call of one
+    // that, up to `Object`'s, never lets `this` be seen, before the class's own fields
+    // set: nothing can read them before.
     if is_ctor
         && super_raw == Some("java.lang.Object")
+        && !ctx.hierarchy.may_finalize(class_raw)
         && let Some(b) = object_super_first(&body)
+    {
+        body = b;
+    } else if is_ctor
+        && let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
+        && ctx.hierarchy.quiet_super_call(class_raw, &key)
+        && let Some(b) = quiet_super_first(&body)
     {
         body = b;
     }
@@ -3257,8 +3350,8 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 mod tests {
     use super::{
         ctor_call_split, ends_abruptly, inert_before, inline_ctor_prefix, literal_fits,
-        object_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
-        without_last_return, without_vars,
+        object_super_first, quiet_super_first, rethrow_in_catch, rewhile, synchronized_block,
+        unguard, without_last_return, without_vars,
     };
 
     #[test]
@@ -3540,6 +3633,38 @@ mod tests {
     }
 
     #[test]
+    fn quiet_constructor_first() {
+        let f = quiet_super_first;
+        assert_eq!(
+            f("        this.$a = v1;\n        // line 3\n        this.b = 0;\n        super(4, v6);\n        x();\n").as_deref(),
+            Some("        super(4, v6);\n        this.$a = v1;\n        // line 3\n        this.b = 0;\n        x();\n")
+        );
+        assert_eq!(
+            f("        this.a = v1;\n        this(v2, null);\n").as_deref(),
+            Some("        this(v2, null);\n        this.a = v1;\n")
+        );
+        // Nothing before; something else before; a value not plain; `this` handed over;
+        // nested; two calls.
+        assert_eq!(f("        super(1);\n        this.a = v1;\n"), None);
+        assert_eq!(
+            f("        r0 = v1;\n        this.a = v1;\n        super(r0);\n"),
+            None
+        );
+        assert_eq!(f("        this.a = v1.b;\n        super(1);\n"), None);
+        assert_eq!(f("        this.a = v1;\n        super(x());\n"), None);
+        assert_eq!(f("        this.a = v1;\n        super(this);\n"), None);
+        assert_eq!(
+            f("        this.a = v1;\n        if (c) {\n            super(1);\n        }\n"),
+            None
+        );
+        assert_eq!(
+            f("        this.a = v1;\n        super(1);\n        super(2);\n"),
+            None
+        );
+        assert_eq!(f("        this.a = v1;\n        super(\"a, b\");\n"), None);
+    }
+
+    #[test]
     fn statements_ending_abruptly() {
         let lines = |s: &'static str| s.split_inclusive('\n').collect::<Vec<_>>();
         let ab = |s: &'static str| {
@@ -3804,6 +3929,10 @@ mod tests {
             f(&c.replace("            if (r0 == false) {\n                monitor_exit(this);\n                return null;\n            }\n", "            L0020: {\n                if (r0 == false) {\n                    monitor_exit(this);\n                    break L0020;\n                }\n            }\n")),
             None
         );
+        // A one-line `case` jumping out, not released.
+        assert_eq!(f(&c.replace("                r1 = this.get();\n", "                r1 = this.get();\n                switch (r1.k) {\n                    case 3: break L0099;\n                }\n")), None);
+        // An unlabeled `break` of a labeled loop in the body: it stays in.
+        assert!(f(&c.replace("                r1 = this.get();\n", "                r1 = this.get();\n                L0050: for (;;) {\n                    break;\n                }\n")).is_some());
         // An unlabeled `break` out of a loop around the block, not released.
         assert_eq!(f(&c.replace("                r1 = this.get();\n", "                r1 = this.get();\n                if (r1 == null) {\n                    break;\n                }\n")), None);
         // Released again after its last release, then leaving.

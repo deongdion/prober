@@ -723,6 +723,12 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
               # A field set before Object's constructor runs: the call first.
               "sources/t/smali/Pre.java": [">super();" + chr(10) + "this.o = v1;"],
+              # Fields set before a superclass constructor that never lets `this` be seen:
+              # the call first; one that calls a method on it, or a class with finalize():
+              # not moved.
+              "sources/t/smali/Q.java": [">super(v2);" + chr(10) + "this.o = v1;"],
+              "sources/t/smali/L.java": [">this.o = v1;" + chr(10) + "super(v2);"],
+              "sources/t/smali/Fz.java": [">this.o = v1;" + chr(10) + "super();"],
               # A lock held around statements: a synchronized block; what follows the release
               # after it, a return of a value right after an early release in it.
               "sources/t/smali/Sync.java": [">r0 = this.lock;" + chr(10) + "synchronized (r0) {",

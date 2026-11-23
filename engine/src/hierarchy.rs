@@ -38,8 +38,19 @@ impl RetKind {
     }
 }
 
+/// One constructor: the hash of its key, the constructor it calls on `this` (its class
+/// and key hash) when it calls one only once, and whether nothing else it does lets
+/// `this` be seen (it only reads and writes fields of it).
+struct AppCtor {
+    key: u128,
+    call: Option<(Box<str>, u128)>,
+    quiet: bool,
+}
+
 struct AppClass {
     parents: Box<[Box<str>]>,
+    /// Sorted by key.
+    ctors: Box<[AppCtor]>,
     /// Sorted by key.
     methods: Box<[AppMethod]>,
     /// Sorted 128-bit hashes of the method names.
@@ -53,6 +64,110 @@ impl AppClass {
             .ok()
             .map(|i| &self.methods[i])
     }
+}
+
+/// Whether an instruction writes a register pair starting at its first register.
+fn writes_wide(op: u8) -> bool {
+    matches!(
+        op,
+        0x04..=0x06
+            | 0x0b
+            | 0x16..=0x19
+            | 0x45
+            | 0x53
+            | 0x61
+            | 0x7d
+            | 0x7e
+            | 0x80
+            | 0x81
+            | 0x83
+            | 0x86
+            | 0x88
+            | 0x89
+            | 0x8b
+            | 0x9b..=0xa5
+            | 0xab..=0xaf
+            | 0xbb..=0xc5
+            | 0xcb..=0xcf
+    )
+}
+
+/// Constructor of class `class` (superclass `sup`) with code at `code_off`: the
+/// constructor it calls on `this` and whether it is quiet (see [`AppCtor`]). The call
+/// is None unless there is exactly one.
+fn ctor_calls(
+    dex: &DexFile,
+    types: &[Box<str>],
+    class: &str,
+    sup: Option<&str>,
+    code_off: u32,
+) -> (Option<(Box<str>, u128)>, bool) {
+    use crate::dex::insn::Item;
+    let none = (None, false);
+    let Ok(code) = dex.code_item(code_off) else {
+        return none;
+    };
+    let Some(this) = u32::from(code.registers).checked_sub(u32::from(code.ins)) else {
+        return none;
+    };
+    let ty = |i: u32| types.get(i as usize).map(|s| &**s).unwrap_or("?");
+    let mut call = None;
+    let mut calls = 0usize;
+    let mut quiet = true;
+    for item in code.insns.iter() {
+        let i = match item {
+            Ok(Item::Insn(i)) => i,
+            Ok(Item::Payload(..)) => continue,
+            Err(_) => return none,
+        };
+        // Optimized forms: not judged.
+        if (0xe3..=0xf9).contains(&i.opcode) {
+            return none;
+        }
+        let regs = i.regs();
+        let first = regs.first().copied();
+        let in_range = i
+            .range
+            .is_some_and(|(r, n)| r <= this && this < r + u32::from(n));
+        let mentions = regs.contains(&this) || in_range;
+        // A pair over `this`, written or (a wide field write) read.
+        if (writes_wide(i.opcode) || i.opcode == 0x5a) && first.is_some_and(|r| r + 1 == this) {
+            quiet = false;
+        }
+        if !mentions {
+            continue;
+        }
+        let init = |idx: u32| {
+            let m = dex.method(idx).ok()?;
+            let owner = ty(m.class);
+            let (key, _) = method_key(dex, types, idx)?;
+            (key.starts_with("<init>(") && (owner == class || Some(owner) == sup))
+                .then(|| (Box::<str>::from(owner), hash128(&key)))
+        };
+        match i.opcode {
+            // A field of it read or written.
+            0x52..=0x5f if regs.get(1) == Some(&this) && first != Some(this) => {}
+            // A constructor of its class or superclass called on it.
+            0x70 if first == Some(this) && !regs.get(1..).is_some_and(|r| r.contains(&this)) => {
+                match init(i.index) {
+                    Some(c) => {
+                        call = Some(c);
+                        calls += 1;
+                    }
+                    None => quiet = false,
+                }
+            }
+            0x76 if i.range.is_some_and(|(r, _)| r == this) => match init(i.index) {
+                Some(c) => {
+                    call = Some(c);
+                    calls += 1;
+                }
+                None => quiet = false,
+            },
+            _ => quiet = false,
+        }
+    }
+    (call.filter(|_| calls == 1), quiet)
 }
 
 /// Deterministic 128-bit hash: two SipHash-1-3 runs with different prefixes.
@@ -69,6 +184,8 @@ fn hash128(s: &str) -> u128 {
 
 pub struct Hierarchy {
     app: HashMap<Box<str>, AppClass>,
+    /// App classes declaring `finalize()`.
+    finalizers: Box<[Box<str>]>,
     clsp: std::sync::Arc<Classpath>,
 }
 
@@ -122,6 +239,27 @@ impl Hierarchy {
                         }
                         parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
                         let data = dex.class_data(def.class_data_off).ok()?;
+                        let mut ctors: Vec<AppCtor> = Vec::new();
+                        for m in &data.direct_methods {
+                            if m.access_flags & F::CONSTRUCTOR == 0
+                                || m.access_flags & F::STATIC != 0
+                                || m.code_off == 0
+                            {
+                                continue;
+                            }
+                            if let Some((key, _)) = method_key(dex, types, m.method) {
+                                let sup = parents.first().filter(|_| def.superclass != NO_INDEX);
+                                let (call, quiet) =
+                                    ctor_calls(dex, types, &name, sup.map(|s| &**s), m.code_off);
+                                ctors.push(AppCtor {
+                                    key: hash128(&key),
+                                    call,
+                                    quiet,
+                                });
+                            }
+                        }
+                        ctors.sort_by_key(|c| c.key);
+                        ctors.dedup_by_key(|c| c.key);
                         let mut methods: Vec<AppMethod> = Vec::new();
                         let mut method_names: Vec<u128> = Vec::new();
                         for m in data.direct_methods.iter().chain(&data.virtual_methods) {
@@ -144,6 +282,7 @@ impl Hierarchy {
                             name,
                             AppClass {
                                 parents: parents.into(),
+                                ctors: ctors.into(),
                                 methods: methods.into(),
                                 method_names: method_names.into(),
                             },
@@ -158,7 +297,69 @@ impl Hierarchy {
                 app.entry(name).or_insert(cls);
             }
         }
-        Hierarchy { app, clsp }
+        let finalize = hash128("finalize()");
+        let mut finalizers: Vec<Box<str>> = app
+            .iter()
+            .filter(|(_, c)| c.method(finalize).is_some())
+            .map(|(n, _)| n.clone())
+            .collect();
+        finalizers.sort_unstable();
+        Hierarchy {
+            app,
+            finalizers: finalizers.into(),
+            clsp,
+        }
+    }
+
+    /// Whether constructor `key` (`<init>(params)`) of app class `class` calls one
+    /// constructor on `this` whose run, through every constructor it calls in turn up to
+    /// `Object`'s, never lets `this` be seen: what the class stores in its own fields
+    /// before that call cannot be told from after it.
+    pub fn quiet_super_call(&self, class: &str, key: &str) -> bool {
+        let ctor = |cls: &str, k: u128| {
+            let c = self.app.get(cls)?;
+            let at = c.ctors.binary_search_by(|x| x.key.cmp(&k)).ok()?;
+            c.ctors.get(at)
+        };
+        let object = hash128("<init>()");
+        let Some(mut next) = ctor(class, hash128(key)).and_then(|c| c.call.clone()) else {
+            return false;
+        };
+        for _ in 0..64 {
+            let (cls, k) = &next;
+            if &**cls == "java.lang.Object" {
+                return *k == object;
+            }
+            let Some(c) = ctor(cls, *k) else {
+                return false;
+            };
+            if !c.quiet {
+                return false;
+            }
+            let Some(n) = c.call.clone() else {
+                return false;
+            };
+            next = n;
+        }
+        false
+    }
+
+    /// Whether an object made by a constructor of app class `class` may have a
+    /// `finalize()` of the app: the class or an app class below it declares one.
+    pub fn may_finalize(&self, class: &str) -> bool {
+        self.finalizers.iter().any(|f| {
+            let mut cur: &str = f;
+            for _ in 0..256 {
+                if cur == class {
+                    return true;
+                }
+                match self.app.get(cur).and_then(|c| c.parents.first()) {
+                    Some(p) => cur = p,
+                    None => return false,
+                }
+            }
+            false
+        })
     }
 
     /// Direct supertypes of `class` (superclass first), from the app or the platform;
