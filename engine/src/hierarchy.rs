@@ -45,6 +45,8 @@ struct AppCtor {
     key: u128,
     call: Option<(Box<str>, u128)>,
     quiet: bool,
+    /// Every field of `this` it writes before that call is one its own class declares.
+    own_sets: bool,
 }
 
 struct AppClass {
@@ -93,7 +95,8 @@ fn writes_wide(op: u8) -> bool {
 }
 
 /// Constructor of class `class` (superclass `sup`) with code at `code_off`: the
-/// constructor it calls on `this` and whether it is quiet (see [`AppCtor`]). The call
+/// constructor it calls on `this`, whether it is quiet and whether it writes only its
+/// class's own fields before the call (see [`AppCtor`]). The call
 /// is None unless there is exactly one.
 fn ctor_calls(
     dex: &DexFile,
@@ -101,9 +104,9 @@ fn ctor_calls(
     class: &str,
     sup: Option<&str>,
     code_off: u32,
-) -> (Option<(Box<str>, u128)>, bool) {
+) -> (Option<(Box<str>, u128)>, bool, bool) {
     use crate::dex::insn::Item;
-    let none = (None, false);
+    let none = (None, false, false);
     let Ok(code) = dex.code_item(code_off) else {
         return none;
     };
@@ -114,6 +117,7 @@ fn ctor_calls(
     let mut call = None;
     let mut calls = 0usize;
     let mut quiet = true;
+    let mut own_sets = true;
     for item in code.insns.iter() {
         let i = match item {
             Ok(Item::Insn(i)) => i,
@@ -145,8 +149,16 @@ fn ctor_calls(
                 .then(|| (Box::<str>::from(owner), hash128(&key)))
         };
         match i.opcode {
-            // A field of it read or written.
-            0x52..=0x5f if regs.get(1) == Some(&this) && first != Some(this) => {}
+            // A field of it read or written; one written before the call, its class's own.
+            0x52..=0x5f if regs.get(1) == Some(&this) && first != Some(this) => {
+                let own = dex
+                    .field(i.index)
+                    .ok()
+                    .is_some_and(|f| ty(f.class) == class);
+                if i.opcode >= 0x59 && calls == 0 && !own {
+                    own_sets = false;
+                }
+            }
             // A constructor of its class or superclass called on it.
             0x70 if first == Some(this) && !regs.get(1..).is_some_and(|r| r.contains(&this)) => {
                 match init(i.index) {
@@ -167,7 +179,7 @@ fn ctor_calls(
             _ => quiet = false,
         }
     }
-    (call.filter(|_| calls == 1), quiet)
+    (call.filter(|_| calls == 1), quiet, own_sets)
 }
 
 /// Deterministic 128-bit hash: two SipHash-1-3 runs with different prefixes.
@@ -252,12 +264,13 @@ impl Hierarchy {
                             }
                             if let Some((key, _)) = method_key(dex, types, m.method) {
                                 let sup = parents.first().filter(|_| def.superclass != NO_INDEX);
-                                let (call, quiet) =
+                                let (call, quiet, own_sets) =
                                     ctor_calls(dex, types, &name, sup.map(|s| &**s), m.code_off);
                                 ctor_list.push(AppCtor {
                                     key: hash128(&key),
                                     call,
                                     quiet,
+                                    own_sets,
                                 });
                             }
                         }
@@ -325,7 +338,12 @@ impl Hierarchy {
             c.ctors.get(at)
         };
         let object = hash128("<init>()");
-        let Some(mut next) = ctor(class, hash128(key)).and_then(|c| c.call.clone()) else {
+        // Its own writes before the call only of its class's fields (a superclass's
+        // constructor may read or set one it declares).
+        let Some(mut next) = ctor(class, hash128(key))
+            .filter(|c| c.own_sets)
+            .and_then(|c| c.call.clone())
+        else {
             return false;
         };
         for _ in 0..64 {

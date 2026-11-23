@@ -732,6 +732,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Dl.java": [">this.a = v1;" + chr(10) + "this();"],
               "sources/t/smali/Fq.java": [">this.o = v1;" + chr(10) + "super(v2);"],
               "sources/t/smali/Fs.java": [">this.o = v1;" + chr(10) + "super(v2);"],
+              "sources/t/smali/Inh.java": [">this.n = v1;" + chr(10) + "super(v2);"],
+              # A check before a platform superclass's constructor: run by a static method
+              # called from in the call, first.
+              "sources/t/smali/Pro.java": ["super($prologue$0(v2));",
+                                           ">private static java.lang.String $prologue$0(java.lang.String v2) {" + chr(10) + "java.util.Objects.requireNonNull(v2, \"message\");" + chr(10) + "return v2;"],
               # A default argument chosen in the call; a copy of `this` left out.
               "sources/t/smali/Dfa.java": ["this((v3 & 1) != 0 ? 7 : v2);", "~= this;"],
               # A lock held around statements: a synchronized block; what follows the release

@@ -1240,6 +1240,7 @@ pub fn write_class(
         }
         None => Vec::new(),
     };
+    let helpers = std::cell::RefCell::new(Vec::new());
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1250,6 +1251,7 @@ pub fn write_class(
         scope: &scope,
         enum_plan: enum_plan.as_ref(),
         outer_this,
+        helpers: &helpers,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1289,6 +1291,10 @@ pub fn write_class(
             out.push_str(members.trim_start_matches('\n'));
         }
         return Ok(());
+    }
+    for m in helpers.borrow().iter() {
+        out.push('\n');
+        out.push_str(m);
     }
     out.push_str("}\n");
     stats.classes += 1;
@@ -1638,6 +1644,8 @@ struct ClassInfo<'a> {
     enum_plan: Option<&'a enums::EnumPlan>,
     /// The outer instance left implicit, in simple mode.
     outer_this: Option<&'a outer::OuterThis>,
+    /// Methods the class's bodies need written with it (simple mode).
+    helpers: &'a std::cell::RefCell<Vec<String>>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -2178,6 +2186,7 @@ fn write_method(
             class.super_raw,
             events,
             edit.as_ref(),
+            (!ctx.constant_body).then_some(class.helpers),
             out,
             stats,
         );
