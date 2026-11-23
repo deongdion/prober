@@ -1953,8 +1953,17 @@ fn write_method(
                     None
                 };
                 if let Some(skip) = skip {
+                    let own = ctx.raw_ty(mid.class);
                     for (k, t) in ms.args.iter().enumerate() {
-                        gen_params[skip + k] = checked(ctx, t, ctx.raw_ty(params[skip + k]), &r);
+                        // A constructor's parameter of a type bounded by its own class
+                        // (`C<? super Self>`), as a compiler writes for one handed on to a
+                        // superclass taking `C<Object>`: the descriptor's type, which both
+                        // the call and the callers can pass.
+                        gen_params[skip + k] = if name == "<init>" && wildcard_of(t, own) {
+                            None
+                        } else {
+                            checked(ctx, t, ctx.raw_ty(params[skip + k]), &r)
+                        };
                     }
                 }
                 if !ms.throws.is_empty() && ms.throws.len() == sys.throws_raw.len() {
@@ -2498,6 +2507,21 @@ pub fn enclosing_method(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Opti
     }
 }
 
+/// Whether class type `t` has a wildcard argument bounded by class `raw` (`C<? super
+/// raw>`, `C<? extends raw>`), at any depth.
+fn wildcard_of(t: &sig::Type, raw: &str) -> bool {
+    let sig::Type::Class { parts, .. } = t else {
+        return false;
+    };
+    parts.iter().flat_map(|(_, args)| args).any(|a| match a {
+        sig::Arg::Super(b) | sig::Arg::Extends(b) => {
+            b.raw_class().as_deref() == Some(raw) || wildcard_of(b, raw)
+        }
+        sig::Arg::Exact(b) => wildcard_of(b, raw),
+        sig::Arg::Any => false,
+    })
+}
+
 /// Joined signature of method `method_idx` declared by class `owner_def` of the same dex.
 pub fn method_signature(
     dex: &DexFile,
@@ -2932,5 +2956,29 @@ mod fast_fmt_tests {
             super::push_dec(&mut s, v);
             assert_eq!(s, v.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::wildcard_of;
+
+    #[test]
+    fn wildcards_of_a_class() {
+        let t = |s: &str| crate::signature::parse_method(s).unwrap().args.remove(0);
+        assert!(wildcard_of(&t("(Ljava/util/List<-La/B;>;)V"), "a.B"));
+        assert!(wildcard_of(&t("(Ljava/util/List<+La/B;>;)V"), "a.B"));
+        assert!(wildcard_of(
+            &t("(Ljava/util/Map<La/C;Ljava/util/List<-La/B;>;>;)V"),
+            "a.B"
+        ));
+        assert!(wildcard_of(
+            &t("(Ljava/util/List<-Ljava/util/List<-La/B;>;>;)V"),
+            "a.B"
+        ));
+        assert!(!wildcard_of(&t("(Ljava/util/List<La/B;>;)V"), "a.B"));
+        assert!(!wildcard_of(&t("(Ljava/util/List<-La/C;>;)V"), "a.B"));
+        assert!(!wildcard_of(&t("(Ljava/util/List<*>;)V"), "a.B"));
+        assert!(!wildcard_of(&t("(TT;)V"), "a.B"));
     }
 }
