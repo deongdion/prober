@@ -348,8 +348,19 @@ impl Hierarchy {
     }
 
     /// Whether an object made by a constructor of app class `class` may have a
-    /// `finalize()` of the app: the class or an app class below it declares one.
+    /// `finalize()` of the app: the class, an app class above it or one below it
+    /// declares one.
     pub fn may_finalize(&self, class: &str) -> bool {
+        let mut cur: &str = class;
+        for _ in 0..256 {
+            if self.finalizers.binary_search_by(|f| (**f).cmp(cur)).is_ok() {
+                return true;
+            }
+            match self.app.get(cur).and_then(|c| c.parents.first()) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
         self.finalizers.iter().any(|f| {
             let mut cur: &str = f;
             for _ in 0..256 {

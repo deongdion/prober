@@ -714,11 +714,31 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
                 .get(1..t.len() - 1)
                 .is_some_and(|m| m.contains(['"', '\\']))
     };
+    // Statements setting `name`: `name = `, `name += ` and the like, `name++`, `--name`.
     let sets = |name: &str| {
-        let head = format!("{name} = ");
         lines
             .iter()
-            .filter(|l| l.trim_start().starts_with(&head))
+            .filter(|l| {
+                let t = l.trim_start();
+                let after = |r: &str| {
+                    r.starts_with("++")
+                        || r.starts_with("--")
+                        || r.strip_prefix(' ').is_some_and(|r| {
+                            let op = r.split(' ').next().unwrap_or("");
+                            op.ends_with('=') && !matches!(op, "==" | "!=" | "<=" | ">=")
+                        })
+                };
+                t.strip_prefix(name).is_some_and(after)
+                    || t.strip_prefix("++")
+                        .or_else(|| t.strip_prefix("--"))
+                        .is_some_and(|r| {
+                            r.strip_prefix(name).is_some_and(|r| {
+                                !r.starts_with(|c: char| {
+                                    c.is_alphanumeric() || c == '_' || c == '$'
+                                })
+                            })
+                        })
+            })
             .count()
     };
     let mut gone_lines: Vec<usize> = Vec::new();
@@ -734,7 +754,8 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
                 .strip_suffix(';')?
                 .split_once(" = ")?;
             let (m, bit) = mask.split_once(" & ")?;
-            let bit_ok = !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_hexdigit() || b == b'x');
+            let bit_ok = bit.starts_with(|c: char| c.is_ascii_digit())
+                && bit.bytes().all(|b| b.is_ascii_hexdigit() || b == b'x');
             if !is_temp(t) || !word(m) || !bit_ok {
                 return None;
             }
@@ -750,7 +771,8 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
             if lines.get(k + 3)?.trim_end() != "        }" || !word(n) || n == m || is_temp(n) {
                 return None;
             }
-            if !(plain_value(x) || string(x)) {
+            // A name is read at the call: set nowhere (nor by another group).
+            if !(plain_value(x) || string(x)) || (word(x) && sets(x) != 0) {
                 return None;
             }
             Some((
@@ -807,7 +829,7 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a
-/// `break` or `continue` of another label, and that one `catch (T x) { v = x; break L; }` leaves, followed by statements to the
+/// `break` or `continue` of another label, and that only catches `catch (T x) { v = x; break L; }` leave (up to 8, the same `v`; the statements copied into each), followed by statements to the
 /// end of the enclosing block ending in `throw v;` (`v` read nowhere else, `x` not
 /// named there), written with those statements in the catch in place of the two, ending
 /// in `throw x;`: rethrowing the caught exception itself, a compiler sees it throws only
@@ -845,58 +867,69 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         if !ends_abruptly(&lines, i + 1, j, base + 4, &[label]) {
             continue;
         }
-        // One `break L;`, a line of its own.
+        // Its `break L;`s, each a line of its own, each the end of a
+        // `catch (T x) { v = x; break L; }` setting the same `v`.
         let brk = format!("break {label};");
         let inner: String = (i + 1..j).map(line).collect();
-        if inner.matches(&brk).count() != 1 {
+        let ks: Vec<usize> = (i + 1..j).filter(|&k| line(k).trim() == brk).collect();
+        if ks.is_empty() || ks.len() > 8 || inner.matches(&brk).count() != ks.len() {
             continue;
         }
-        let Some(k) = (i + 1..j).find(|&k| line(k).trim() == brk) else {
-            continue;
-        };
-        let Some(c) = ind(line(k)).checked_sub(4) else {
-            continue;
-        };
-        let (Some(set), Some(catch)) = (k.checked_sub(1).map(line), k.checked_sub(2).map(line))
-        else {
-            continue;
-        };
-        let after = line(k + 1);
-        if ind(catch) != c || ind(set) != c + 4 || ind(after) != c || !after.trim().starts_with('}')
-        {
-            continue;
+        let mut catches: Vec<(usize, usize, &str)> = Vec::new();
+        let mut var: Option<&str> = None;
+        let mut ok = true;
+        for &k in &ks {
+            let found = (|| {
+                let c = ind(line(k)).checked_sub(4)?;
+                let set = line(k.checked_sub(1)?);
+                let catch = line(k.checked_sub(2)?);
+                let after = line(k + 1);
+                if ind(catch) != c
+                    || ind(set) != c + 4
+                    || ind(after) != c
+                    || !after.trim().starts_with('}')
+                {
+                    return None;
+                }
+                let x = catch
+                    .trim()
+                    .strip_prefix("} catch (")
+                    .and_then(|r| r.strip_suffix(") {"))
+                    .and_then(|r| r.rsplit(' ').next())?;
+                let (v, rhs) = set.trim().split_once(" = ")?;
+                if rhs != format!("{x};") || !is_temp(v) {
+                    return None;
+                }
+                // Not inside another `try` or a `synchronized` block in the block (it
+                // would catch what the statements moved throw, or hold its lock while
+                // they run): the opening line of each block holding the catch, between.
+                let inside_try = (base + 4..c).step_by(4).any(|d| {
+                    (i + 1..k.saturating_sub(2))
+                        .rev()
+                        .map(line)
+                        .find(|l| !l.trim().is_empty() && ind(l) == d)
+                        .is_some_and(|l| {
+                            let t = l.trim();
+                            // A lock held there would be held by them too.
+                            t == "try {" || t.starts_with("synchronized (")
+                        })
+                });
+                (!inside_try).then_some((c, x, v))
+            })();
+            match found {
+                Some((c, x, v)) if var.is_none_or(|w| w == v) => {
+                    var = Some(v);
+                    catches.push((k, c, x));
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
         }
-        let Some(x) = catch
-            .trim()
-            .strip_prefix("} catch (")
-            .and_then(|r| r.strip_suffix(") {"))
-            .and_then(|r| r.rsplit(' ').next())
-        else {
+        let Some(v) = var.filter(|_| ok) else {
             continue;
         };
-        let Some((v, rhs)) = set.trim().split_once(" = ") else {
-            continue;
-        };
-        if rhs != format!("{x};") || !is_temp(v) {
-            continue;
-        }
-        // Not inside another `try` or a `synchronized` block in the block (it would catch
-        // what the statements moved throw, or hold its lock while they run): the opening
-        // line of each block holding the catch, between.
-        let inside_try = (base + 4..c).step_by(4).any(|d| {
-            (i + 1..k.saturating_sub(2))
-                .rev()
-                .map(line)
-                .find(|l| !l.trim().is_empty() && ind(l) == d)
-                .is_some_and(|l| {
-                    let t = l.trim();
-                    // A lock held there would be held by them too.
-                    t == "try {" || t.starts_with("synchronized (")
-                })
-        });
-        if inside_try {
-            continue;
-        }
         // The statements after it, to the end of the enclosing block.
         let end = (j + 1..lines.len())
             .find(|&k| !line(k).trim().is_empty() && ind(line(k)) < base)
@@ -906,10 +939,14 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
             continue;
         };
         let tail_text: String = tail.concat();
+        // Copied into each catch: not too much of it.
+        if catches.len() > 1 && tail.iter().filter(|l| !quiet(l)).count() > 40 {
+            continue;
+        }
         if tail.get(throw_at).map(|l| l.trim_end())
             != Some(&format!("{}throw {v};", " ".repeat(base)))
-            || reads_of(text, v).len() != 2
-            || !reads_of(&tail_text, x).is_empty()
+            || reads_of(text, v).len() != catches.len() + 1
+            || catches.iter().any(|&(_, _, x)| !reads_of(&tail_text, x).is_empty())
             // A `break` or `continue` without a label would leave a loop or `switch` there.
             || tail.iter().any(|l| {
                 let t = l.trim();
@@ -921,20 +958,24 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         {
             continue;
         }
-        let pad = " ".repeat(c + 4 - base.min(c + 4));
-        let mut out = String::with_capacity(text.len() + tail_text.len());
-        out.extend((0..k - 1).map(line));
-        for (n, l) in tail.iter().enumerate() {
-            if l.trim().is_empty() {
-                out.push_str(l);
-            } else if n == throw_at {
-                out.push_str(&format!("{}{pad}throw {x};\n", " ".repeat(base)));
-            } else {
-                out.push_str(&pad);
-                out.push_str(l);
+        let mut out = String::with_capacity(text.len() + tail_text.len() * catches.len());
+        let mut at = 0;
+        for &(k, c, x) in &catches {
+            out.extend((at..k - 1).map(line));
+            let pad = " ".repeat(c + 4 - base.min(c + 4));
+            for (n, l) in tail.iter().enumerate() {
+                if l.trim().is_empty() {
+                    out.push_str(l);
+                } else if n == throw_at {
+                    out.push_str(&format!("{}{pad}throw {x};\n", " ".repeat(base)));
+                } else {
+                    out.push_str(&pad);
+                    out.push_str(l);
+                }
             }
+            at = k + 1;
         }
-        out.extend((k + 1..=j).map(line));
+        out.extend((at..=j).map(line));
         out.extend((end..lines.len()).map(line));
         return Some((out, v.to_string()));
     }
@@ -3857,6 +3898,32 @@ mod tests {
             None
         );
         assert_eq!(f("        this(v1);\n"), None);
+        // A name as the value, set by another group, or set elsewhere; the mask set
+        // another way; a bit not a number.
+        assert_eq!(
+            f(&src.replace("v1 = 0;", "v1 = v4;")).map(|(t, _)| t.contains("? v4 :")),
+            Some(false)
+        );
+        assert!(
+            f(&src
+                .replace("v1 = 0;", "v1 = v5;")
+                .replace("        // line 63\n", "        v5 = a();\n"))
+            .is_some_and(|(t, _)| t.contains("            v1 = v5;\n"))
+        );
+        assert_eq!(
+            f(&src.replace("        // line 63\n", "        v2 >>= 1;\n")),
+            None
+        );
+        assert_eq!(
+            f(&src.replace("        // line 63\n", "        v2++;\n")),
+            None
+        );
+        assert_eq!(
+            f(&src.replace("r3 = v3 & 0x2;", "r3 = v3 & face;"))
+                .map(|(t, _)| t.contains("(v3 & face)")),
+            Some(false)
+        );
+        assert!(f(&src.replace("v1 = 0;", "v1 = v9;")).is_some_and(|(t, _)| t.contains("? v9 :")));
     }
 
     #[test]
@@ -4194,6 +4261,33 @@ mod tests {
         // The block may end normally; the variable read again; the caught name in the
         // statements moved; another `break` of the label; not ending in its throw.
         assert_eq!(f(&src.replace("            return;\n", "")), None);
+        // Two catches leaving it: the statements in each.
+        let two = "        L001c: {\n            try {\n                a();\n            } catch (java.lang.Throwable e) {\n                r4_1 = e;\n                break L001c;\n            }\n            try {\n                b();\n            } catch (java.lang.Throwable e) {\n                r4_1 = e;\n                break L001c;\n            }\n            return;\n        }\n        r0.recycle();\n        throw r4_1;\n";
+        assert_eq!(
+            f(two),
+            Some((
+                "        L001c: {\n            try {\n                a();\n            } catch (java.lang.Throwable e) {\n                r0.recycle();\n                throw e;\n            }\n            try {\n                b();\n            } catch (java.lang.Throwable e) {\n                r0.recycle();\n                throw e;\n            }\n            return;\n        }\n".to_string(),
+                "r4_1".to_string()
+            ))
+        );
+        // Another variable in one of them; one a one-line jump.
+        assert_eq!(f(&two.replacen("r4_1 = e;", "r4_2 = e;", 1)), None);
+        // The same, its variable read once more so the count fits.
+        assert_eq!(
+            f(&two.replacen("r4_1 = e;", "r4_2 = e;", 1).replace(
+                "            return;\n",
+                "            c(r4_1);\n            return;\n"
+            )),
+            None
+        );
+        assert_eq!(
+            f(&two.replacen(
+                "            return;\n",
+                "            if (c) break L001c;\n            return;\n",
+                1
+            )),
+            None
+        );
         // Inside another try in the block: not; a bare `break` moved: not.
         let wrapped = "        L001c: {\n            try {\n                try {\n                    r1 = a();\n                } catch (java.lang.Throwable e) {\n                    r4_1 = e;\n                    break L001c;\n                }\n            } catch (t.X e2) {\n                return;\n            }\n            r0.recycle();\n            return;\n        }\n        r0.recycle();\n        throw r4_1;\n";
         // Inside a synchronized block in the block: not.

@@ -731,6 +731,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Fz.java": [">this.o = v1;" + chr(10) + "super();"],
               "sources/t/smali/Dl.java": [">this.a = v1;" + chr(10) + "this();"],
               "sources/t/smali/Fq.java": [">this.o = v1;" + chr(10) + "super(v2);"],
+              "sources/t/smali/Fs.java": [">this.o = v1;" + chr(10) + "super(v2);"],
               # A default argument chosen in the call; a copy of `this` left out.
               "sources/t/smali/Dfa.java": ["this((v3 & 1) != 0 ? 7 : v2);", "~= this;"],
               # A lock held around statements: a synchronized block; what follows the release
