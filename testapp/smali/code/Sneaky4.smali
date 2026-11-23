@@ -1,3 +1,5 @@
+# An unknown class declared thrown: may cover it, left; an app exception class written
+# under another name (`do`): found by its raw name.
 .class public Lt/smali/Sneaky4;
 .super Ljava/lang/Object;
 .method public static unknown(Ljava/lang/Throwable;)V

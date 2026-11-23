@@ -1312,34 +1312,40 @@ pub fn sneaky_throws(
     for (n, t) in names.iter().zip(types) {
         record_once(&mut decls, n.clone(), t.clone());
     }
+    if !body.contains("throw ") {
+        return None;
+    }
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     // Whether the `catch` clauses of the `try` opening at line `k` (indentation `ind`)
-    // all take types `free` takes.
+    // all take types `free` takes: false unless its clauses are read to the brace closing
+    // them.
     let catches_free = |k: usize, ind: usize| {
         let mut ok = true;
+        let mut clauses = false;
         for l in lines.iter().skip(k + 1) {
             let t = l.trim_start();
             let i = l.len() - t.len();
-            if i < ind || (i == ind && !t.starts_with('}')) {
-                break;
-            }
-            if i > ind {
+            if t.trim_end().is_empty() || i > ind {
                 continue;
             }
+            if i < ind {
+                return false;
+            }
+            let t = t.trim_end();
             match t
-                .trim_end()
                 .strip_prefix("} catch (")
                 .and_then(|c| c.strip_suffix(") {"))
             {
                 Some(c) => {
                     let types = c.rsplit_once(' ').map_or(c, |(ts, _)| ts);
                     ok &= types.split(" | ").all(free);
+                    clauses = true;
                 }
-                None if t.trim_end() == "} finally {" => {}
-                None => break,
+                None if t == "} finally {" => clauses = true,
+                None => return ok && clauses && t == "}",
             }
         }
-        ok
+        false
     };
     // Indentations of the `try` bodies open at each line, each with whether its catches
     // are all free.
@@ -5574,6 +5580,14 @@ mod tests {
                 "        java.lang.Throwable r0;\n        try {\n            throw $s(r0);\n        } catch (java.lang.Exception | java.lang.RuntimeException e) {\n        } finally {\n        }\n        try {\n            throw r0;\n        } catch (java.io.IOException e) {\n        } catch (java.lang.Exception e) {\n        }\n        try {\n            try {\n                throw r0;\n            } catch (java.lang.Exception e) {\n            }\n        } catch (java.io.IOException e) {\n        }\n"
             )
         );
+        // A blank line in a `try` body; a `try` whose clauses are not read to their end.
+        let blank = "        java.lang.Throwable r0;\n        try {\n\n            throw r0;\n        } catch (java.lang.Exception e) {\n        }\n";
+        assert!(f(blank).is_some_and(|t| t.contains("throw $s(r0);")));
+        let open = "        java.lang.Throwable r0;\n        try {\n            throw r0;\n";
+        assert_eq!(f(open), None);
+        let bare =
+            "        java.lang.Throwable r0;\n        try {\n            throw r0;\n        }\n";
+        assert_eq!(f(bare), None);
         // A generic `new`: left.
         assert_eq!(f("        throw new a.E<java.lang.String>(r1);\n"), None);
         // Nested `try` bodies; a local declared twice; nothing to write.

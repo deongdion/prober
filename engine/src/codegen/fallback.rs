@@ -2742,20 +2742,23 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
     !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
 }
 
-/// Whether class `raw` or a class on its superclass chain (of the app) declares a method
-/// called `name`.
+/// Whether class `raw` or one of its supertypes (of the app: superclasses and interfaces)
+/// declares a method called `name`; true past 4096 classes.
 fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
-    let mut cur = raw.to_string();
-    for _ in 0..256 {
-        if ctx.hierarchy.has_method_named(&cur, name) {
+    let mut queue: Vec<String> = vec![raw.to_string()];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        if seen.len() > 4096 || ctx.hierarchy.has_method_named(&cur, name) {
             return true;
         }
-        match ctx.hierarchy.parents(&cur).and_then(|p| p.first()) {
-            Some(p) => cur = p.to_string(),
-            None => return false,
+        if let Some(ps) = ctx.hierarchy.parents(&cur) {
+            queue.extend(ps.iter().map(|p| p.to_string()));
         }
     }
-    true
+    false
 }
 
 /// The methods of class `raw` (`data`) by written name and number of parameters, each

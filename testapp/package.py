@@ -563,7 +563,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 # A mapping file naming an enum constant's field unchanged: the field keeps its name.
 (out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n", encoding="utf-8")
 cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
-              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2"],
+              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
               "args": ["-m", "simple", "--mappings-path", "{OUT}/enum-mapping.txt"], "skip_bodies": True,
               "files": {"sources/t/smali/Obf.java": [
                   "public static final t.smali.Obf za;",
@@ -571,7 +571,7 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
               ]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
-              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2"],
+              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
@@ -641,7 +641,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A superclass with a method of the helper's name: left; an unknown class
               # declared thrown: may cover it, left; an app class written under another name.
               "sources/t/smali/Sneaky3.java": ["throw v0;", "~throw $sneakyThrow("],
+              "sources/t/smali/Sneaky5.java": ["throw v0;", "~throw $sneakyThrow("],
               "sources/t/smali/Sneaky4.java": ["throw v0;", "1*throw $sneakyThrow(v0);"],
+              # An enum constant's body: left, it cannot hold the helper.
+              "sources/t/smali/SnE.java": ["throw v1;", "~$sneakyThrow"],
               "sources/t/smali/SneakyI.java": ["throw $sneakyThrow(v0);",
                                               "private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
               "sources/t/smali/Sneaky2.java": ["throw v0;", "~throw $sneakyThrow("],
