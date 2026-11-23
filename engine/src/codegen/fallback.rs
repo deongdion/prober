@@ -1266,7 +1266,30 @@ pub fn write_class(
         }
     }
     let (var_slots, var_fields) = if ctx.simple {
-        var_uses(ctx, &data, &annotations, &scope, ctx.raw_ty(def.class))
+        // The class's own type variables bounded by `Object` alone: a cast to one chooses
+        // the methods a cast to `Object` would.
+        let plain: Vec<&str> = class_sig
+            .as_ref()
+            .map(|cs| {
+                cs.params
+                    .iter()
+                    .filter(|p| {
+                        p.bounds
+                            .iter()
+                            .all(|b| b.raw_class().as_deref() == Some("java.lang.Object"))
+                    })
+                    .map(|p| p.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        var_uses(
+            ctx,
+            &data,
+            &annotations,
+            &scope,
+            &plain,
+            ctx.raw_ty(def.class),
+        )
     } else {
         Default::default()
     };
@@ -2656,16 +2679,17 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
 }
 
 /// The methods of class `raw` (`data`) by written name and number of parameters, each
-/// with the type variable of the class (`scope`) each parameter of type `Object` takes in
-/// its signature, when the method is written with it (two methods of a name and number:
-/// None); and its instance fields written of a class type variable, by written name. A parameter
-/// of another erasure is left alone: a cast to its variable could choose another method
-/// of the name inherited; a static method is not called on `this`.
+/// with the type variable of the class each parameter takes in its signature when that is
+/// one of `plain` (its own, bounded by `Object` alone: a cast to another could choose
+/// another method of the name, inherited), when the method is written with it; two
+/// methods of a name and number, static ones too (a call on `this` may choose either):
+/// None. And its instance fields written of a class type variable, by written name.
 fn var_uses(
     ctx: &Ctx,
     data: &crate::dex::ClassData,
     annotations: &AnnotationsDirectory,
     scope: &ScopeVec,
+    plain: &[&str],
     raw: &str,
 ) -> (
     simple::VarSlots,
@@ -2693,11 +2717,10 @@ fn var_uses(
                 Some(
                     ms.args
                         .iter()
-                        .zip(params.iter())
-                        .map(|(t, p)| match t {
+                        .map(|t| match t {
                             sig::Type::Var(v)
                                 if !ms.params.iter().any(|q| q.name == *v)
-                                    && ctx.raw_ty(*p) == "java.lang.Object" =>
+                                    && plain.contains(&v.as_str()) =>
                             {
                                 Some(v.clone())
                             }

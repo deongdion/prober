@@ -10,6 +10,9 @@
         "Ljava/lang/Object;",
         "N:",
         "Ljava/lang/Number;",
+        "C:",
+        "Ljava/lang/Object;",
+        ":Ljava/lang/Comparable;",
         ">",
         "Ljava/lang/Object;"
     }
@@ -35,15 +38,6 @@
     .end annotation
     return-void
 .end method
-.method public num(Ljava/lang/Number;)V
-    .registers 2
-    .annotation system Ldalvik/annotation/Signature;
-        value = {
-            "(TN;)V"
-        }
-    .end annotation
-    return-void
-.end method
 .field public lost:Ljava/lang/Object;
     .annotation system Ldalvik/annotation/Signature;
         value = {
@@ -51,6 +45,15 @@
         }
     .end annotation
 .end field
+.method public cmp(Ljava/lang/Object;)V
+    .registers 2
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(TC;)V"
+        }
+    .end annotation
+    return-void
+.end method
 .method public own(Ljava/lang/Object;)V
     .registers 2
     .annotation system Ldalvik/annotation/Signature;
@@ -85,6 +88,7 @@
     iput-object v0, p0, Lt/smali/Guse;->lost:Ljava/lang/Object;
     invoke-virtual {p0, v0}, Lt/smali/Guse;->own(Ljava/lang/Object;)V
     invoke-virtual {p0, v0}, Lt/smali/Guse;->two(Ljava/lang/Object;)V
+    invoke-virtual {p0, v0}, Lt/smali/Guse;->cmp(Ljava/lang/Object;)V
     return-void
 .end method
 .method public hidden([Ljava/lang/Object;)V
