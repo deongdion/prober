@@ -976,12 +976,16 @@ fn without_literals(t: &str) -> Option<String> {
 
 /// Body `body` with each `Y = new T(); /* not initialized */` whose constructor call
 /// comes later (a `new` the writer could not fold: control joins or a try boundary
-/// between), as `X.<init>(args); /* T */` with `made(call)` the expression a folded
-/// `new` is (`new T(args)`, `outer.new T(args)`), written as one `X = <made>;` at the
-/// call, the `new` gone: the object cannot be used before its constructor (only
-/// copied), and Java allocates before the arguments too. `X` is `Y` or a copy of it,
-/// `X = Y;` (the copy gone too; `Y` read nowhere else); one `new` and one call each,
-/// neither variable read between. None when there is none.
+/// between), as
+/// `X.<init>(args); /* T */` with `made(call)` the expression a folded `new` is (`new
+/// T(args)`, `outer.new T(args)`), written as one `X = <made>;` at the call, the `new`
+/// gone: the object cannot be used before its constructor, only copied. The allocation
+/// (and the class's initialization it may start) comes after the statements between
+/// then, as jadx writes it too, across a `try` boundary as well (an error the
+/// allocation itself throws, out of memory or the class failing to initialize, may then
+/// meet another handler: refusing it loses classes that otherwise compile). `X` is `Y` or a copy of a copy of it (`X = W;`,
+/// `W = Y;`, up to four, each read by the next alone; the copies gone too); one `new`
+/// and one call, `X` read nowhere between. None when there is none.
 fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let mut lines: Vec<String> = body.split_inclusive('\n').map(str::to_string).collect();
     let note = Note::NotInitialized.to_string();
@@ -1018,52 +1022,59 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
             .iter()
             .filter(|l| l.trim().starts_with(&format!("{x}.<init>(")))
             .count();
-        // The `new`, of `x` itself or of the one variable `x` copies.
-        let (n, copy) = match at(&format!("{x} = new {ty}(); {note}")).as_slice() {
-            [n] => (*n, None),
-            [] => {
-                let copies: Vec<usize> = (0..k)
-                    .filter(|&c| {
-                        lines.get(c).is_some_and(|l| {
-                            l.trim()
-                                .strip_prefix(x)
-                                .and_then(|r| r.strip_prefix(" = "))
-                                .and_then(|r| r.strip_suffix(';'))
-                                .is_some_and(word_name)
-                        })
-                    })
-                    .collect();
-                let [c] = copies.as_slice() else {
-                    continue;
-                };
-                let y = lines
-                    .get(*c)
-                    .and_then(|l| l.trim().split_once(" = "))
-                    .map(|(_, r)| r.trim_end_matches(';').to_string())
-                    .unwrap_or_default();
-                let made_y = at(&format!("{y} = new {ty}(); {note}"));
-                let [n] = made_y.as_slice() else {
-                    continue;
-                };
-                // `y` read by the copy alone; `x` set by it alone.
-                if reads(&lines, &y) != 2 {
-                    continue;
-                }
-                (*n, Some((*c, y)))
+        // The `new`, of `x` itself or of what `x` copies, through copies (latest first).
+        let mut copies: Vec<usize> = Vec::new();
+        let mut cur = x.to_string();
+        let n = loop {
+            match at(&format!("{cur} = new {ty}(); {note}")).as_slice() {
+                [n] => break Some(*n),
+                [] => {}
+                _ => break None,
             }
-            _ => continue,
+            let froms: Vec<usize> = (0..k)
+                .filter(|&c| {
+                    lines.get(c).is_some_and(|l| {
+                        l.trim()
+                            .strip_prefix(cur.as_str())
+                            .and_then(|r| r.strip_prefix(" = "))
+                            .and_then(|r| r.strip_suffix(';'))
+                            .is_some_and(word_name)
+                    })
+                })
+                .collect();
+            let ([c], true) = (froms.as_slice(), copies.len() < 4) else {
+                break None;
+            };
+            let y = lines
+                .get(*c)
+                .and_then(|l| l.trim().split_once(" = "))
+                .map(|(_, r)| r.trim_end_matches(';').to_string())
+                .unwrap_or_default();
+            // `y` set once and read by this copy alone.
+            if reads(&lines, &y) != 2 {
+                break None;
+            }
+            copies.push(*c);
+            cur = y;
         };
+        let Some(n) = n else {
+            continue;
+        };
+        // In order: the `new`, the copies, the call.
+        let mut order: Vec<usize> = vec![n];
+        order.extend(copies.iter().rev());
+        order.push(k);
         let quiet = |from: usize, to: usize, name: &str| {
             lines
                 .get(from..to)
                 .is_some_and(|between| between.iter().all(|l| reads_of(l, name).is_empty()))
         };
-        // (An empty range when the `new` comes after the copy or the call: not quiet,
-        // refused.)
+        let first_copy = copies.first().copied();
         let ok = calls == 1
-            && match &copy {
+            && order.windows(2).all(|w| w.first() < w.get(1))
+            && match first_copy {
                 None => quiet(n + 1, k, x),
-                Some((c, _)) => quiet(c + 1, k, x) && quiet(n + 1, *c, x),
+                Some(c) => quiet(c + 1, k, x) && quiet(n + 1, c, x),
             };
         if !ok {
             continue;
@@ -1073,7 +1084,7 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
         if let Some(l) = lines.get_mut(k) {
             *l = new_text;
         }
-        for gone in std::iter::once(n).chain(copy.map(|(c, _)| c)) {
+        for gone in std::iter::once(n).chain(copies) {
             if let Some(l) = lines.get_mut(gone) {
                 l.clear();
             }
@@ -1081,6 +1092,18 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
         changed = true;
     }
     changed.then(|| lines.concat())
+}
+
+/// Records `value` for `key` in `map`, or nothing for it when `key` comes twice (the
+/// same text from two places: which one a later pass keeps is not known).
+fn record_once(
+    map: &mut std::collections::HashMap<String, Option<String>>,
+    key: String,
+    value: String,
+) {
+    map.entry(key)
+        .and_modify(|e| *e = None)
+        .or_insert(Some(value));
 }
 
 /// Whether `t` names a local or parameter (`vN`, `rN`, a debug name): a word, not
@@ -3035,7 +3058,7 @@ pub fn write_body(
     let mut pending_new: std::collections::HashMap<u32, (usize, String)> = Default::default();
     // Constructor calls written on a variable (`X.<init>(...); /* T */`) and the
     // expression a folded `new` would have been (`new T(...)`, `outer.new T(...)`).
-    let mut late_calls: std::collections::HashMap<String, String> = Default::default();
+    let mut late_calls: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut skip_next = false;
     // The last `new` array: register, line, statement, type and size text.
     let mut array_new: Option<(u32, usize, String, String, String)> = None;
@@ -3596,6 +3619,20 @@ pub fn write_body(
                 match (kind, recv) {
                     // invoke-direct <init>: a constructor call.
                     (2, Some(rc)) if name == "<init>" => {
+                        // The `new` expression of type `t` this call makes: an inner class
+                        // made for its outer instance written Java's way.
+                        let made = |t: &str| match ctx.outer_this.get(raw_owner.as_str()) {
+                            Some(o) => {
+                                let simple_name = t.rsplit('.').next().unwrap_or(t);
+                                let diamond = if o.generic { "<>" } else { "" };
+                                format!(
+                                    "{}.new {simple_name}{diamond}({})",
+                                    outer_arg(a.first(), o),
+                                    a.get(1..).unwrap_or_default().join(", ")
+                                )
+                            }
+                            None => format!("new {t}({call_args})"),
+                        };
                         if let Some((line, t)) = pending_new.remove(&rc) {
                             // Fold into the `new` of the same register when nothing joins
                             // between them.
@@ -3616,27 +3653,7 @@ pub fn write_body(
                                     l.stmt = (s0, s1 - gone.len());
                                 }
                             }
-                            match ctx.outer_this.get(raw_owner.as_str()) {
-                                // An inner class made for its outer instance.
-                                Some(o) => {
-                                    let simple_name = t.rsplit('.').next().unwrap_or(&t);
-                                    let diamond = if o.generic { "<>" } else { "" };
-                                    let _ = write!(
-                                        s,
-                                        "{} = {}.new {simple_name}{diamond}({});",
-                                        var(insn.offset, rc, false),
-                                        outer_arg(a.first(), o),
-                                        a.get(1..).unwrap_or_default().join(", ")
-                                    );
-                                }
-                                None => {
-                                    let _ = write!(
-                                        s,
-                                        "{} = new {t}({call_args});",
-                                        var(insn.offset, rc, false)
-                                    );
-                                }
-                            }
+                            let _ = write!(s, "{} = {};", var(insn.offset, rc, false), made(&t));
                         } else if is_this(rc) && Some(raw_owner.as_str()) == super_raw {
                             match ctx.outer_this.get(raw_owner.as_str()) {
                                 // Its own outer instance handed to an inner class of the
@@ -3684,20 +3701,7 @@ pub fn write_body(
                                 var(insn.offset, rc, false),
                                 Note::Text(&super::comment_text(&owner.1))
                             );
-                            let made = match ctx.outer_this.get(raw_owner.as_str()) {
-                                Some(o) => {
-                                    let t = &owner.1;
-                                    let simple_name = t.rsplit('.').next().unwrap_or(t);
-                                    let diamond = if o.generic { "<>" } else { "" };
-                                    format!(
-                                        "{}.new {simple_name}{diamond}({})",
-                                        outer_arg(a.first(), o),
-                                        a.get(1..).unwrap_or_default().join(", ")
-                                    )
-                                }
-                                None => format!("new {}({call_args})", owner.1),
-                            };
-                            late_calls.insert(s.clone(), made);
+                            record_once(&mut late_calls, s.clone(), made(&owner.1));
                         }
                     }
                     // invoke-super: the superclass, or a default method of an interface.
@@ -3884,7 +3888,7 @@ pub fn write_body(
         }
     };
     // A `new` its constructor call could not be folded into: written at the call.
-    if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned()) {
+    if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned().flatten()) {
         body = b;
     }
     // A lock taken and released around statements: a `synchronized` block.
@@ -4148,8 +4152,8 @@ mod tests {
     use super::{
         Prologue, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
         inline_ctor_prefix, late_new, literal_fits, object_super_first, prologue_call,
-        prologue_method, quiet_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
-        without_last_return, without_literals, without_vars,
+        prologue_method, quiet_super_first, record_once, rethrow_in_catch, rewhile,
+        synchronized_block, unguard, without_last_return, without_literals, without_vars,
     };
 
     #[test]
@@ -4294,22 +4298,10 @@ mod tests {
             Some(("        v1.get().super();\n".into(), "r2".into()))
         );
         // A literal read twice; a member of the same name is not the variable.
+        assert_eq!(f("        r1 = 4;\n        super(r1, r1);\n"), None);
         assert_eq!(
-            f("        r1 = 4;
-        super(r1, r1);
-"),
-            None
-        );
-        assert_eq!(
-            f("        r1 = a();
-        super(v1.r1(r1));
-"),
-            Some((
-                "        super(v1.r1(a()));
-"
-                .into(),
-                "r1".into()
-            ))
+            f("        r1 = a();\n        super(v1.r1(r1));\n"),
+            Some(("        super(v1.r1(a()));\n".into(), "r1".into()))
         );
         assert_eq!(ctor_call_split(""), None);
         // A name read before it is set again; set twice.
@@ -4362,24 +4354,13 @@ mod tests {
         );
         // A read in a comment after a quote there counts too (it opens nothing).
         assert_eq!(
-            f("        r1 = a();
-        super(r1);
-        x(); // it's r1
-"),
+            f("        r1 = a();\n        super(r1);\n        x(); // it's r1\n"),
             None
         );
         // An array of a literal size may move after a call.
         assert_eq!(
-            f("        r1 = new t.A[0];
-        r2 = b();
-        super(r2, r1);
-"),
-            Some((
-                "        super(b(), new t.A[0]);
-"
-                .into(),
-                "r1,r2".into()
-            ))
+            f("        r1 = new t.A[0];\n        r2 = b();\n        super(r2, r1);\n"),
+            Some(("        super(b(), new t.A[0]);\n".into(), "r1,r2".into()))
         );
         // A quote in a comment past the call opens nothing: the read there is seen.
         assert_eq!(
@@ -4528,11 +4509,8 @@ mod tests {
             )
             .map(|r| r.body),
             Some(
-                "        // line 53
-        super((t.C) p(v2), v3);
-        return;
-"
-                .to_string()
+                "        // line 53\n        super((t.C) p(v2), v3);\n        return;\n"
+                    .to_string()
             )
         );
         // An open static call before the parameter: still.
@@ -4546,11 +4524,8 @@ mod tests {
             )
             .map(|r| r.body),
             Some(
-                "        // line 53
-        super(t.C.m(p(v2)), v3);
-        return;
-"
-                .to_string()
+                "        // line 53\n        super(t.C.m(p(v2)), v3);\n        return;\n"
+                    .to_string()
             )
         );
         assert!(
@@ -4740,9 +4715,7 @@ mod tests {
         assert_eq!(prologue_method("p", &texts, &generic, &args, ret, ""), None);
         assert_eq!(
             declared_params(
-                "    public Foo(java.util.Map<K, V> v2, int... v3) throws t.X {
-        /* registers: 4 */
-"
+                "    public Foo(java.util.Map<K, V> v2, int... v3) throws t.X {\n        /* registers: 4 */\n"
             ),
             Some((
                 vec!["v2".to_string(), "v3".to_string()],
@@ -4831,32 +4804,77 @@ mod tests {
             late_new(&copied.replace("r1 = 2;", "r1 = r5;"), &made),
             None
         );
-        // The copy read between it and the call; the copy before the `new`; not a
-        // variable.
+        // Five copies: too many.
+        let five = src
+            .replace(
+                "            r1 = 2;\n",
+                "            r1 = 2;\n            r4 = r0;\n            r5 = r4;\n            r6 = r5;\n            r7 = r6;\n            r8 = r7;\n",
+            )
+            .replace("r0.<init>", "r8.<init>")
+            .replace("return r0;", "return r8;");
+        assert_eq!(late_new(&five, &made), None);
+        assert!(
+            late_new(
+                &five
+                    .replace("            r8 = r7;\n", "")
+                    .replace("r8.<init>", "r7.<init>")
+                    .replace("return r8;", "return r7;"),
+                &made
+            )
+            .is_some()
+        );
+        // A text recorded twice: neither.
+        let mut map = std::collections::HashMap::new();
+        record_once(&mut map, "a".to_string(), "1".to_string());
+        record_once(&mut map, "b".to_string(), "2".to_string());
+        record_once(&mut map, "a".to_string(), "3".to_string());
+        assert_eq!(map.get("a"), Some(&None));
+        assert_eq!(map.get("b"), Some(&Some("2".to_string())));
+        // Two copies; out of order.
+        let twice = src
+            .replace(
+                "            r1 = 2;\n",
+                "            r1 = 2;\n            r4 = r0;\n            r5 = r4;\n",
+            )
+            .replace("r0.<init>", "r5.<init>")
+            .replace("return r0;", "return r5;");
+        assert_eq!(
+            late_new(&twice, &made).as_deref(),
+            Some(
+                "        L0010: {\n            r1 = 2;\n        }\n        r5 = new a.B(r1, \"x\");\n        return r5;\n"
+            )
+        );
         assert_eq!(
             late_new(
-                &copied.replace(
-                    "        }
-        r5.<init>",
-                    "            r1 = r5;
-        }
-        r5.<init>"
+                &twice.replace(
+                    "r4 = r0;\n            r5 = r4;",
+                    "r5 = r4;\n            r4 = r0;"
                 ),
                 &made
             ),
             None
         );
-        let before = "        r5 = r0;
-        r0 = new a.B(); /* not initialized */
-        r5.<init>(); /* a.B */
-        return r5;
-";
+        // Two `new`s of the variable called on (after the call), and a copy into it:
+        // neither.
+        let two = twice.replace("        return r5;\n", "        return r5;\n        r5 = new a.B(); /* not initialized */\n        r5 = new a.B(); /* not initialized */\n");
+        assert_eq!(late_new(&two, &made), None);
+        // The copy read between it and the call; the copy before the `new`; not a
+        // variable.
+        assert_eq!(
+            late_new(
+                &copied.replace(
+                    "        }\n        r5.<init>",
+                    "            r1 = r5;\n        }\n        r5.<init>"
+                ),
+                &made
+            ),
+            None
+        );
+        let before = "        r5 = r0;\n        r0 = new a.B(); /* not initialized */\n        r5.<init>(); /* a.B */\n        return r5;\n";
         assert_eq!(late_new(before, &made), None);
         assert_eq!(
             late_new(
-                "        r0[1] = new a.B(); /* not initialized */
-        r0[1].<init>(); /* a.B */
-",
+                "        r0[1] = new a.B(); /* not initialized */\n        r0[1].<init>(); /* a.B */\n",
                 &made
             ),
             None
@@ -4880,11 +4898,9 @@ mod tests {
         // Read after the call; read before it; the mask set.
         // A value that computes: its group stays.
         assert!(
-            f(&src.replace("v1 = 0;", "v1 = a();")).is_some_and(|(t, _)| t.contains(
-                "            v1 = a();
-"
-            ) && t
-                .contains("this(v1, "))
+            f(&src.replace("v1 = 0;", "v1 = a();")).is_some_and(|(t, _)| t
+                .contains("            v1 = a();\n")
+                && t.contains("this(v1, "))
         );
         assert_eq!(
             f(&src.replace("        return;\n", "        b(v1);\n")),
@@ -4974,33 +4990,22 @@ mod tests {
             let l = lines(s);
             ends_abruptly(&l, 0, l.len(), 8, &[])
         };
-        assert!(ab("        x();
-        return;
-"));
-        assert!(!ab("        x();
-"));
+        assert!(ab("        x();\n        return;\n"));
+        assert!(!ab("        x();\n"));
         // A chain ending in an `else`, each branch leaving; started otherwise, not.
-        assert!(ab("        if (c) {
-            return;
-        } else {
-            throw x;
-        }
-"));
-        assert!(!ab("        synchronized (c) {
-            return;
-        } else {
-            return;
-        }
-"));
+        assert!(ab(
+            "        if (c) {\n            return;\n        } else {\n            throw x;\n        }\n"
+        ));
+        assert!(!ab(
+            "        synchronized (c) {\n            return;\n        } else {\n            return;\n        }\n"
+        ));
         // A label's own `break` leaves only it.
-        assert!(!ab("        L0001: {
-            break L0001;
-        }
-"));
-        assert!(ab("        L0001: {
-            break L0002;
-        }
-"));
+        assert!(!ab(
+            "        L0001: {\n            break L0001;\n        }\n"
+        ));
+        assert!(ab(
+            "        L0001: {\n            break L0002;\n        }\n"
+        ));
     }
 
     #[test]
@@ -5057,41 +5062,21 @@ mod tests {
         // A catch after others: only it goes.
         let multi = a
             .replace(
-                "            } catch (java.lang.Throwable e) {
-                r1_2 = e;
-                break L0016;
-            }
-            b(r1);",
-                "            } catch (t.X e2) {
-                r1 = null;
-            } catch (java.lang.Throwable e) {
-                r1_2 = e;
-                break L0016;
-            }
-            b(r1);",
+                "            } catch (java.lang.Throwable e) {\n                r1_2 = e;\n                break L0016;\n            }\n            b(r1);",
+                "            } catch (t.X e2) {\n                r1 = null;\n            } catch (java.lang.Throwable e) {\n                r1_2 = e;\n                break L0016;\n            }\n            b(r1);",
             )
             .replace(
-                "                monitor_exit(r0_1);
-            } catch (t.X",
+                "                monitor_exit(r0_1);\n            } catch (t.X",
                 "            } catch (t.X",
             )
             .replace(
                 "            b(r1);",
-                "            monitor_exit(r0_1);
-            b(r1);",
+                "            monitor_exit(r0_1);\n            b(r1);",
             );
         let (b, _) = f(&multi).unwrap_or_default();
         assert!(
             b.contains(
-                "        synchronized (r0_1) {
-            try {
-                r1 = a();
-            } catch (t.X e2) {
-                r1 = null;
-            }
-        }
-        b(r1);
-"
+                "        synchronized (r0_1) {\n            try {\n                r1 = a();\n            } catch (t.X e2) {\n                r1 = null;\n            }\n        }\n        b(r1);\n"
             ),
             "{b}"
         );
@@ -5104,40 +5089,13 @@ mod tests {
             None
         );
         // Released only in branches, each then leaving: the block holds the whole body.
-        let branches = "        L0010: {
-            monitor_enter(this);
-            try {
-                r0 = this.ok();
-            } catch (java.lang.Throwable e) {
-                r2 = e;
-                break L0010;
-            }
-            if (r0 == false) {
-                monitor_exit(this);
-                return null;
-            } else {
-                monitor_exit(this);
-                return r0;
-            }
-        }
-        monitor_exit(this);
-        throw r2;
-";
-        let want = "        synchronized (this) {
-            r0 = this.ok();
-            if (r0 == false) {
-                return null;
-            } else {
-                return r0;
-            }
-        }
-";
+        let branches = "        L0010: {\n            monitor_enter(this);\n            try {\n                r0 = this.ok();\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            if (r0 == false) {\n                monitor_exit(this);\n                return null;\n            } else {\n                monitor_exit(this);\n                return r0;\n            }\n        }\n        monitor_exit(this);\n        throw r2;\n";
+        let want = "        synchronized (this) {\n            r0 = this.ok();\n            if (r0 == false) {\n                return null;\n            } else {\n                return r0;\n            }\n        }\n";
         assert_eq!(f(branches), Some((want.to_string(), "r2".to_string())));
         // Leaving without releasing: not.
         assert_eq!(
             f(&branches.replacen(
-                "                monitor_exit(this);
-                return null;",
+                "                monitor_exit(this);\n                return null;",
                 "                return null;",
                 1
             )),
@@ -5145,11 +5103,8 @@ mod tests {
         );
         assert_eq!(
             f(&c.replace(
-                "            if (r0 == false) {
-                monitor_exit(this);
-",
-                "            if (r0 == false) {
-"
+                "            if (r0 == false) {\n                monitor_exit(this);\n",
+                "            if (r0 == false) {\n"
             )),
             None
         );
@@ -5157,45 +5112,29 @@ mod tests {
         // release of another lock; the block completing normally.
         assert_eq!(
             f(&c.replace(
-                "        monitor_exit(this);
-        throw r2;
-",
-                "        throw r2;
-"
+                "        monitor_exit(this);\n        throw r2;\n",
+                "        throw r2;\n"
             )),
             None
         );
         assert_eq!(
             f(&a.replace(
-                "            b(r1);
-",
-                "            try {
-                b(r1);
-            } catch (java.lang.Throwable e) {
-                r1_2 = e;
-                break L0016;
-            }
-"
+                "            b(r1);\n",
+                "            try {\n                b(r1);\n            } catch (java.lang.Throwable e) {\n                r1_2 = e;\n                break L0016;\n            }\n"
             )),
             None
         );
         assert_eq!(
             f(&c.replace(
-                "                r1 = this.get();
-",
-                "                r1 = this.get();
-                monitor_exit(v9);
-"
+                "                r1 = this.get();\n",
+                "                r1 = this.get();\n                monitor_exit(v9);\n"
             )),
             None
         );
         assert_eq!(
             f(&a.replace(
-                "            b(r1);
-            return;
-",
-                "            b(r1);
-"
+                "            b(r1);\n            return;\n",
+                "            b(r1);\n"
             )),
             None
         );
@@ -5241,14 +5180,8 @@ mod tests {
         // Released again after its last release, then leaving.
         assert_eq!(
             f(&a.replace(
-                "            b(r1);
-",
-                "            if (c) {
-                monitor_exit(r0_1);
-                return;
-            }
-            b(r1);
-"
+                "            b(r1);\n",
+                "            if (c) {\n                monitor_exit(r0_1);\n                return;\n            }\n            b(r1);\n"
             )),
             None
         );
@@ -5334,57 +5267,30 @@ mod tests {
         );
         // An `if` whose branches all leave, a loop never left: it cannot complete normally.
         let branches = src.replace(
-            "            return;
-        }
-        r0.recycle();",
-            "            if (c) {
-                return;
-            } else if (d) {
-                throw x;
-            } else {
-                return;
-            }
-        }
-        r0.recycle();",
+            "            return;\n        }\n        r0.recycle();",
+            "            if (c) {\n                return;\n            } else if (d) {\n                throw x;\n            } else {\n                return;\n            }\n        }\n        r0.recycle();",
         );
         assert!(f(&branches).is_some());
         assert_eq!(
             f(&branches.replace(
-                "            } else {
-                return;
-            }
-",
-                "            }
-"
+                "            } else {\n                return;\n            }\n",
+                "            }\n"
             )),
             None
         );
         assert_eq!(
-            f(&branches.replace(
-                "                throw x;
-",
-                "                x();
-"
-            )),
+            f(&branches.replace("                throw x;\n", "                x();\n")),
             None
         );
         let looped = src.replace(
-            "            return;
-        }
-        r0.recycle();",
-            "            C0001: while (true) {
-                x();
-            }
-        }
-        r0.recycle();",
+            "            return;\n        }\n        r0.recycle();",
+            "            C0001: while (true) {\n                x();\n            }\n        }\n        r0.recycle();",
         );
         assert!(f(&looped).is_some());
         assert_eq!(
             f(&looped.replace(
-                "                x();
-",
-                "                if (c) break C0001;
-"
+                "                x();\n",
+                "                if (c) break C0001;\n"
             )),
             None
         );
@@ -5443,56 +5349,23 @@ mod tests {
     #[test]
     fn a_loop_left_by_its_first_test_tests_it_itself() {
         let g = guards();
-        let code = "C: while (true) {
-    // line 1
-    if (a == 0) break L;
-    x();
-    if (b == 0) break L;
-    continue C;
-}
-";
-        let want = "// line 1
-C: while (a != 0) {
-    x();
-    if (b == 0) break C;
-}
-";
+        let code = "C: while (true) {\n    // line 1\n    if (a == 0) break L;\n    x();\n    if (b == 0) break L;\n    continue C;\n}\n";
+        let want = "// line 1\nC: while (a != 0) {\n    x();\n    if (b == 0) break C;\n}\n";
         assert_eq!(
             rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
             Some(want)
         );
         // Nothing names it any more: no label.
-        let code = "C: while (true) {
-    if (a == 0) break L;
-    x();
-    continue C;
-}
-";
+        let code = "C: while (true) {\n    if (a == 0) break L;\n    x();\n    continue C;\n}\n";
         assert_eq!(
             rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
-            Some(
-                "while (a != 0) {
-    x();
-}
-"
-            )
+            Some("while (a != 0) {\n    x();\n}\n")
         );
         // A statement before the test: it stays where it is.
-        let code = "C: while (true) {
-    x();
-    if (a == 0) break L;
-    continue C;
-}
-";
+        let code = "C: while (true) {\n    x();\n    if (a == 0) break L;\n    continue C;\n}\n";
         assert_eq!(
             rewhile(code, "C", "", Some(("break L;", Some(&g)))).as_deref(),
-            Some(
-                "C: while (true) {
-    x();
-    if (a == 0) break C;
-}
-"
-            )
+            Some("C: while (true) {\n    x();\n    if (a == 0) break C;\n}\n")
         );
         // Text in a literal names nothing: no label.
         let code = "C: while (true) {\n    x(\"continue C;\");\n    continue C;\n}\n";
@@ -5501,20 +5374,10 @@ C: while (a != 0) {
             Some("while (true) {\n    x(\"continue C;\");\n}\n")
         );
         // A `continue` not last stays, with the label.
-        let code = "C: while (true) {
-    if (a == 0) continue C;
-    x();
-}
-";
+        let code = "C: while (true) {\n    if (a == 0) continue C;\n    x();\n}\n";
         assert_eq!(rewhile(code, "C", "", None).as_deref(), Some(code));
         // Not a loop's text.
-        assert_eq!(
-            rewhile(
-                "x();
-", "C", "", None
-            ),
-            None
-        );
+        assert_eq!(rewhile("x();\n", "C", "", None), None);
     }
 
     fn guards() -> std::collections::HashMap<String, String> {
