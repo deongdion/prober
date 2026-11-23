@@ -1108,15 +1108,25 @@ fn record_once(
 /// The arguments of argument list `t` (inside the parentheses), split at commas outside
 /// parentheses, brackets, braces and literals; None when they do not balance.
 fn split_args(t: &str) -> Option<Vec<String>> {
-    let bare = without_literals(t)?;
-    if bare.len() != t.len() {
-        return None;
-    }
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut from = 0;
-    for (i, c) in bare.char_indices() {
+    // The quote of the literal inside, and whether the last character escapes.
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in t.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
         match c {
+            '"' | '\'' => quote = Some(c),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ',' if depth == 0 => {
@@ -1129,7 +1139,7 @@ fn split_args(t: &str) -> Option<Vec<String>> {
             return None;
         }
     }
-    if depth != 0 {
+    if depth != 0 || quote.is_some() {
         return None;
     }
     if !t.trim().is_empty() {
@@ -1226,7 +1236,9 @@ fn prologue_method(
 /// no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
 /// the call's argument instead of before it: only when every other argument is a plain
 /// value and the groups' parameters come in their order, so what runs keeps its order.
-/// The text and the variables gone; None when there is no group.
+/// The text and the variables gone; None when there is no group. The `?:` takes the
+/// parameter's own type when `X` is of another (a primitive one unboxing a null `vN`):
+/// the compiler writing these boxes both sides of such a choice the same.
 fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> {
     defaults_with(body, params, true).or_else(|| defaults_with(body, params, false))
 }
@@ -1316,7 +1328,18 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                     .filter(|w| word(w))
                     .all(|w| w != "this" && w != "super" && (!register(w) || sets(w) == 0))
             });
-            if !names_ok || x.contains("->") || x.contains(" = ") {
+            // No assignment inside it (`=`, `op=`, `++`, `--`).
+            let assigns = without_literals(x).is_none_or(|bare| {
+                bare.contains("++")
+                    || bare.contains("--")
+                    || bare
+                        .replace("==", "")
+                        .replace("!=", "")
+                        .replace("<=", "")
+                        .replace(">=", "")
+                        .contains('=')
+            });
+            if !names_ok || x.contains("->") || assigns {
                 return None;
             }
             Some((
@@ -1373,7 +1396,15 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
     // A value that computes runs in the call's argument: every other argument plain and
     // the groups' parameters in their order (each read once, a whole argument).
     if computes {
-        // Nothing runs between the first group and the call but copies and comments.
+        // A register or a literal: reading it is the same before and after the value.
+        let still_value = |b: &str| {
+            register(b)
+                || string(b)
+                || matches!(b, "null" | "true" | "false" | "this")
+                || (plain_value(b) && !word(b))
+        };
+        // Nothing runs between the first group and the call but copies of those into
+        // registers, and comments.
         let first = gone_lines.iter().min().copied().unwrap_or(call_at);
         let still = (first..call_at)
             .filter(|j| !gone_lines.contains(j))
@@ -1384,7 +1415,7 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                     || t.starts_with("//")
                     || t.strip_suffix(';')
                         .and_then(|e| e.split_once(" = "))
-                        .is_some_and(|(a, b)| word(a) && (plain_value(b) || b == "this"))
+                        .is_some_and(|(a, b)| register(a) && still_value(b))
             });
         if !still {
             return None;
@@ -1399,7 +1430,7 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                     return None;
                 }
                 next = i + 1;
-            } else if !(plain_value(a) || string(a) || matches!(a, "null" | "true" | "false")) {
+            } else if !still_value(a) {
                 return None;
             }
         }
@@ -5102,6 +5133,31 @@ mod tests {
                 .replace("        r3 = v3", "        r7 = v1;\n        r3 = v3")
                 .replace("this(v1, v4 + 1)", "this(r7, v1)")),
             None
+        );
+        // A field read or a static set between, a field as another argument, an
+        // assignment in the value: it stays.
+        for other in [
+            plain.replace("        // line 63\n", "        COUNT = 0;\n"),
+            plain.replace("        // line 63\n", "        r5 = COUNT;\n"),
+            plain.replace("this(v1, v4)", "this(COUNT, v1, v4)"),
+        ] {
+            assert!(
+                f(&other.replace("v1 = 0;", "v1 = a();"))
+                    .is_some_and(|(t, _)| t.contains("            v1 = a();\n"))
+            );
+        }
+        for x in ["a(r9 = 1)", "a(v5++)", "a(--v5)", "a(v5 += 2)"] {
+            assert!(
+                f(&plain.replace("v1 = 0;", &format!("v1 = {x};")))
+                    .is_some_and(|(t, _)| t.contains(&format!("            v1 = {x};\n")))
+            );
+        }
+        // Comparisons, literals with a comma, a parenthesis and an escape: read in the call.
+        assert!(
+            f(&plain
+                .replace("v1 = 0;", "v1 = a(v5 <= 2, v5 == 3, \"=,\\\"\");")
+                .replace("this(v1, v4)", "this(v1, v4, \"a,b(\")"))
+            .is_some_and(|(t, _)| t.contains("? a(v5 <= 2, v5 == 3, \"=,\\\"\") : v1"))
         );
         // A field as the value or the mask: not.
         assert_eq!(
