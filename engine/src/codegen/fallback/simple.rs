@@ -1105,6 +1105,60 @@ fn record_once(
         .or_insert(Some(value));
 }
 
+/// Body `body` of a method whose return type is `ret`, a type variable (or an array of
+/// one), with each `return x;` of a local `x` declared of another reference type (its
+/// erasure, as the instructions know it) written `return (ret) x;`: the unchecked
+/// cast a compiler leaves out. None when there is none.
+pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
+    let primitive = |t: &str| {
+        matches!(
+            t,
+            "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double"
+        )
+    };
+    // The locals declared at the top of the body, by name.
+    let mut decls: HashMap<String, Option<String>> = HashMap::new();
+    for l in body.lines() {
+        let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
+            continue;
+        };
+        if d.starts_with(' ') || d.contains(['=', '(']) {
+            continue;
+        }
+        if let Some((t, n)) = d.rsplit_once(' ')
+            && is_temp(n)
+            && !matches!(t, "return" | "throw" | "break" | "continue")
+        {
+            record_once(&mut decls, n.to_string(), t.to_string());
+        }
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(body.len() + 16);
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let x = t
+            .trim_end()
+            .strip_prefix("return ")
+            .and_then(|x| x.strip_suffix(';'));
+        let cast = x.filter(|x| {
+            decls
+                .get(*x)
+                .and_then(Option::as_deref)
+                .is_some_and(|d| d != ret && !primitive(d))
+        });
+        match cast {
+            Some(x) => {
+                let ind = l.len() - t.len();
+                out.push_str(l.get(..ind)?);
+                out.push_str(&format!("return ({ret}) {x};\n"));
+                changed = true;
+            }
+            None => out.push_str(l),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// The arguments of argument list `t` (inside the parentheses), split at commas outside
 /// parentheses, brackets, braces and literals; None when they do not balance.
 fn split_args(t: &str) -> Option<Vec<String>> {
@@ -1332,6 +1386,8 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
             let assigns = without_literals(x).is_none_or(|bare| {
                 bare.contains("++")
                     || bare.contains("--")
+                    || bare.contains("<<=")
+                    || bare.contains(">>=")
                     || bare
                         .replace("==", "")
                         .replace("!=", "")
@@ -1401,7 +1457,9 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
             register(b)
                 || string(b)
                 || matches!(b, "null" | "true" | "false" | "this")
-                || (plain_value(b) && !word(b))
+                || (plain_value(b)
+                    && b.trim_start_matches('-')
+                        .starts_with(|c: char| c.is_ascii_digit()))
         };
         // Nothing runs between the first group and the call but copies of those into
         // registers, and comments.
@@ -4294,10 +4352,11 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Prologue, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
-        inline_ctor_prefix, late_new, literal_fits, object_super_first, prologue_call,
-        prologue_method, quiet_super_first, record_once, rethrow_in_catch, rewhile,
-        synchronized_block, unguard, without_last_return, without_literals, without_vars,
+        Prologue, cast_returns, ctor_call_split, declared_params, default_args, ends_abruptly,
+        inert_before, inline_ctor_prefix, late_new, literal_fits, object_super_first,
+        prologue_call, prologue_method, quiet_super_first, record_once, rethrow_in_catch, rewhile,
+        split_args, synchronized_block, unguard, without_last_return, without_literals,
+        without_vars,
     };
 
     #[test]
@@ -5032,6 +5091,63 @@ mod tests {
     }
 
     #[test]
+    fn argument_lists() {
+        let v = |t: &str| {
+            split_args(t).map(|a| a.iter().map(|x| x.trim().to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            v("a, \"x,\\\"(\", ',','\\\'', f(b, c), d[1, 2]"),
+            Some(vec![
+                "a".to_string(),
+                "\"x,\\\"(\"".to_string(),
+                "','".to_string(),
+                "'\\\''".to_string(),
+                "f(b, c)".to_string(),
+                "d[1, 2]".to_string(),
+            ])
+        );
+        assert_eq!(v(""), Some(vec![]));
+        assert_eq!(v("a, \"b"), None);
+        assert_eq!(v("a), b("), None);
+        assert_eq!(v("f(a, b"), None);
+    }
+
+    #[test]
+    fn returns_cast() {
+        let body = "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return r1;\n        }\n        return r3;\n";
+        assert_eq!(
+            cast_returns(body, "T").as_deref(),
+            Some(
+                "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) r1;\n        }\n        return r3;\n"
+            )
+        );
+        // A primitive, the type itself, a parameter, an expression, declared twice.
+        assert_eq!(
+            cast_returns(&body.replace("return r1;", "return r2;"), "T"),
+            None
+        );
+        assert_eq!(
+            cast_returns(&body.replace("return r1;", "return v1;"), "T"),
+            None
+        );
+        assert_eq!(
+            cast_returns(&body.replace("return r1;", "return r1.a;"), "T"),
+            None
+        );
+        assert_eq!(
+            cast_returns(
+                &body.replace("        int r2;\n", "        int r1;\n        int r2;\n"),
+                "T"
+            ),
+            None
+        );
+        assert!(
+            cast_returns(body, "T[]")
+                .is_some_and(|b| b.contains("return (T[]) r1;") && b.contains("return (T[]) r3;"))
+        );
+    }
+
+    #[test]
     fn default_arguments() {
         let names: Vec<String> = ["v1", "v2", "v3", "v4", "v5", "v9"]
             .map(String::from)
@@ -5140,19 +5256,30 @@ mod tests {
             plain.replace("        // line 63\n", "        COUNT = 0;\n"),
             plain.replace("        // line 63\n", "        r5 = COUNT;\n"),
             plain.replace("this(v1, v4)", "this(COUNT, v1, v4)"),
+            plain.replace("this(v1, v4)", "this($F, v1, v4)"),
+            plain.replace("        // line 63\n", "        r5 = $F;\n"),
         ] {
             assert!(
                 f(&other.replace("v1 = 0;", "v1 = a();"))
                     .is_some_and(|(t, _)| t.contains("            v1 = a();\n"))
             );
         }
-        for x in ["a(r9 = 1)", "a(v5++)", "a(--v5)", "a(v5 += 2)"] {
+        for x in [
+            "a(r9 = 1)",
+            "a(v5++)",
+            "a(--v5)",
+            "a(v5 += 2)",
+            "a(v5 <<= 1)",
+            "a(v5 >>>= 1)",
+            "a(v5 >>= 1)",
+        ] {
             assert!(
                 f(&plain.replace("v1 = 0;", &format!("v1 = {x};")))
                     .is_some_and(|(t, _)| t.contains(&format!("            v1 = {x};\n")))
             );
         }
-        // Comparisons, literals with a comma, a parenthesis and an escape: read in the call.
+        // Comparisons and an escape in the value, a literal with a comma and a parenthesis
+        // beside it: read in the call.
         assert!(
             f(&plain
                 .replace("v1 = 0;", "v1 = a(v5 <= 2, v5 == 3, \"=,\\\"\");")

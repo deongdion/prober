@@ -1945,6 +1945,8 @@ fn write_method(
     // keep their descriptor type and the raw signature is left as a comment.
     let mut type_params = String::new();
     let mut gen_ret: Option<String> = None;
+    // The generic return type is a type variable (or an array of one).
+    let mut ret_var = false;
     let mut gen_params: Vec<Option<String>> = vec![None; params.len()];
     let mut gen_throws: Option<Vec<String>> = None;
     if let Some(s) = sys.signature.as_deref() {
@@ -1959,6 +1961,11 @@ fn write_method(
                     type_params.push(' ');
                 }
                 gen_ret = checked(ctx, &ms.ret, ctx.raw_ty(proto.return_type), &r);
+                let mut base = &ms.ret;
+                while let sig::Type::Array(e) = base {
+                    base = e;
+                }
+                ret_var = matches!(base, sig::Type::Var(_));
                 // Leading synthetic parameters (outer instance, enum name and ordinal) have
                 // no generic counterpart: align from the end for constructors.
                 let n = params.len();
@@ -2207,6 +2214,7 @@ fn write_method(
                 ..Default::default()
             })
         });
+        let start = out.len();
         let (count, failed) = simple::write_body(
             ctx,
             &code,
@@ -2223,6 +2231,13 @@ fn write_method(
         );
         if cut_by_class(&failed) {
             return Err(crate::Error::OutputLimit);
+        }
+        // A local of the erased type returned as a type variable: cast to it.
+        if let Some(rt) = gen_ret.as_deref().filter(|_| ret_var && failed.is_none())
+            && let Some(b) = out.get(start..).and_then(|b| simple::cast_returns(b, rt))
+        {
+            out.truncate(start);
+            out.push_str(&b);
         }
         if let Some(e) = failed {
             body_failure(out, &e, stats);
