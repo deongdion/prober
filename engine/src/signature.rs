@@ -540,6 +540,14 @@ pub fn generic_super(cs: &ClassSig, sig_of: &dyn Fn(&str) -> Option<ClassSig>) -
         return None;
     }
     let raw = cs.superclass.raw_class()?;
+    // A member class of a generic class: its outer type would need arguments too.
+    let mut outer = raw.as_str();
+    while let Some((o, _)) = outer.rsplit_once('$') {
+        if sig_of(o).is_some_and(|s| !s.params.is_empty()) {
+            return None;
+        }
+        outer = o;
+    }
     let sup = sig_of(&raw)?;
     let unbounded = |p: &TypeParam| {
         p.bounds
@@ -625,6 +633,8 @@ mod tests {
                     "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TR;>;Lk/Other<TR;>;"
                 }
                 "k.Other" => "<R:Ljava/lang/Object;>Ljava/lang/Object;",
+                "k.Out" => "<T:Ljava/lang/Object;>Ljava/lang/Object;",
+                "k.Out$In" => "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TR;>;",
                 "k.Two" => {
                     "<A:Ljava/lang/Object;B:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TA;>;"
                 }
@@ -651,6 +661,8 @@ mod tests {
         assert_eq!(g("Lk/Lambda;Lk/Function0<La/X;>;Lk/Function<La/Y;>;"), None);
         assert_eq!(g("Lk/Lambda;Lk/Function0<+La/X;>;"), None);
         assert_eq!(g("Lk/Lambda;Lk/Function<+La/X;>;"), None);
+        // A member class of a generic class.
+        assert_eq!(g("Lk/Out$In;Lk/Function0<La/X;>;"), None);
         // One parameter found twice, the same or not.
         assert_eq!(
             g("Lk/Pair;Lk/Function0<La/X;>;Lk/Other<La/X;>;").as_deref(),

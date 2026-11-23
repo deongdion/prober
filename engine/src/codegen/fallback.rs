@@ -867,25 +867,28 @@ pub fn write_class(
     let interfaces = dex.type_list(def.interfaces_off)?;
     // Generic declaration, used only when it agrees with the descriptor types.
     let mut scope: ScopeVec = ctx.outer_scope.to_vec();
-    let class_sig = sys
+    let fits = |cs: &sig::ClassSig| {
+        let mut sc = scope.clone();
+        push_type_params(&mut sc, &cs.params);
+        let r = scope_refs(&sc);
+        let sup_ok = def.superclass == NO_INDEX
+            || checked(ctx, &cs.superclass, ctx.raw_ty(def.superclass), &r).is_some();
+        let ifs_ok = interface_order(ctx, cs, &interfaces, &r).is_some();
+        sup_ok && ifs_ok && type_params_in_scope(&cs.params, &r)
+    };
+    let written_sig = sys
         .signature
         .as_deref()
         .and_then(|s| sig::parse_class(s).ok())
-        .map(|mut cs| {
-            if let Some(t) = ctx.generic_supers.get(orig) {
-                cs.superclass = t.clone();
-            }
-            cs
-        })
-        .filter(|cs| {
-            let mut sc = scope.clone();
-            push_type_params(&mut sc, &cs.params);
-            let r = scope_refs(&sc);
-            let sup_ok = def.superclass == NO_INDEX
-                || checked(ctx, &cs.superclass, ctx.raw_ty(def.superclass), &r).is_some();
-            let ifs_ok = interface_order(ctx, cs, &interfaces, &r).is_some();
-            sup_ok && ifs_ok && type_params_in_scope(&cs.params, &r)
+        .filter(|cs| fits(cs));
+    // The superclass with the type arguments it needs, when that fits as well.
+    let class_sig = written_sig.map(|cs| {
+        let given = ctx.generic_supers.get(orig).map(|t| sig::ClassSig {
+            superclass: t.clone(),
+            ..cs.clone()
         });
+        given.filter(|g| fits(g)).unwrap_or(cs)
+    });
     // Signature interface for each descriptor interface (shrinkers may reorder the list).
     let iface_sig: Vec<usize> = class_sig
         .as_ref()

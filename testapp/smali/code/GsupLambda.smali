@@ -16,3 +16,17 @@
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
     return-void
 .end method
+.method public abstract get()Ljava/lang/Object;
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "()TR;"
+        }
+    .end annotation
+.end method
+.method public abstract put(Ljava/lang/Object;)V
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(TR;)V"
+        }
+    .end annotation
+.end method
