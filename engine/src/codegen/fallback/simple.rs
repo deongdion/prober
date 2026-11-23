@@ -1347,9 +1347,9 @@ pub fn sneaky_throws(
         }
         false
     };
-    // Indentations of the `try` bodies open at each line, each with whether its catches
-    // are all free.
-    let mut tries: Vec<(usize, bool)> = Vec::new();
+    // The `try` bodies open at each line: indentation, line, and whether its catches are
+    // all free (judged when needed).
+    let mut tries: Vec<(usize, usize, Option<bool>)> = Vec::new();
     let mut changed = false;
     let mut out = String::with_capacity(body.len() + 32);
     for (k, l) in lines.iter().enumerate() {
@@ -1359,12 +1359,12 @@ pub fn sneaky_throws(
         // A `try` body ends where its `catch`/`finally` (or brace) comes at its indentation.
         if tries
             .last()
-            .is_some_and(|&(i, _)| ind <= i && stmt.starts_with('}'))
+            .is_some_and(|&(i, _, _)| ind <= i && stmt.starts_with('}'))
         {
             tries.pop();
         }
         if stmt == "try {" {
-            tries.push((ind, catches_free(k, ind)));
+            tries.push((ind, k, None));
         }
         let x = stmt
             .strip_prefix("throw ")
@@ -1377,7 +1377,13 @@ pub fn sneaky_throws(
             None => decls.get(x).cloned().flatten(),
         });
         match (x, ty) {
-            (Some(x), Some(ty)) if tries.iter().all(|&(_, f)| f) && checked(&ty) => {
+            // The catches judged when a throw in their `try` would be written, once.
+            (Some(x), Some(ty))
+                if checked(&ty)
+                    && tries
+                        .iter_mut()
+                        .all(|(i, at, f)| *f.get_or_insert_with(|| catches_free(*at, *i))) =>
+            {
                 out.push_str(l.get(..ind)?);
                 out.push_str(&format!("throw {name}({x});"));
                 out.push_str(l.get(ind + stmt.len()..)?);

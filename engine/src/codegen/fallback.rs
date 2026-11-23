@@ -2316,7 +2316,6 @@ fn write_method(
             && failed.is_none()
             && !ctx.constant_body
             && let Some((names, types, throws)) = out.get(..start).and_then(simple::declared_params)
-            && !named_up(ctx, class.raw, SNEAKY)
         {
             // The raw name of a class written `d` (nested at `$`, maybe renamed), as the
             // hierarchy knows it.
@@ -2364,6 +2363,8 @@ fn write_method(
             if let Some(b) = out
                 .get(start..)
                 .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, &free, SNEAKY))
+                // Only where a method of the class or its supertypes is not named so.
+                && !named_up(ctx, class.raw, SNEAKY)
             {
                 out.truncate(start);
                 out.push_str(&b);

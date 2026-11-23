@@ -641,6 +641,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A superclass with a method of the helper's name: left; an unknown class
               # declared thrown: may cover it, left; an app class written under another name.
               "sources/t/smali/Sneaky3.java": ["throw v0;", "~throw $sneakyThrow("],
+              # A supertype interface with a method of the helper's name: left.
               "sources/t/smali/Sneaky5.java": ["throw v0;", "~throw $sneakyThrow("],
               "sources/t/smali/Sneaky4.java": ["throw v0;", "1*throw $sneakyThrow(v0);"],
               # An enum constant's body: left, it cannot hold the helper.
