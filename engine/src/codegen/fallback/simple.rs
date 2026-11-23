@@ -1355,9 +1355,10 @@ fn prologue_method(
 /// Constructor body `body` whose `super(...)` or `this(...)` call, right in it, follows
 /// groups `rT = vM & K;` `if (rT != 0) { vN = X; }` (a parameter given a value `X` when
 /// bit `K` of `vM` is set, as Kotlin writes default arguments; comments in the `if`
-/// dropped), each maybe followed by a copy `rC = vN;` the call reads instead, with each
-/// group (and copy) left out and its parameter read in the call as `(vM & K) != 0 ? X :
-/// vN`. Nothing else before the call or after it reads `vN`, `rT` or sets `vM`; `X` reads
+/// dropped; `X` maybe through a temporary read once and a cast, `rU = Y; vN = (C) rU;`,
+/// as `(C) Y`, `Y` grouped when not a name), each maybe with a copy `rC = vN;` somewhere
+/// before the call that the call reads instead, with each group (and copy) left out and
+/// its parameter read in the call as `(vM & K) != 0 ? X : vN`. Nothing else before the call or after it reads `vN`, `rT` or sets `vM`; `X` reads
 /// no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
 /// the call's argument instead of before it: only when every other argument is a plain
 /// value and the groups' parameters come in their order, so what runs keeps its order.
@@ -1455,7 +1456,16 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                     .filter(|c| !c.get(1..).is_some_and(|i| i.contains('(')));
                 if let Some(c) = cast {
                     through = Some(n.to_string());
-                    value = format!("{c}{x}");
+                    // A cast binds tighter than an operator: a value not a name is
+                    // grouped.
+                    let name = x
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '.'));
+                    value = if c.is_empty() || name {
+                        format!("{c}{x}")
+                    } else {
+                        format!("{c}({x})")
+                    };
                     (n, x) = (n2, x);
                     at += 1;
                 }
@@ -5455,6 +5465,27 @@ mod tests {
         assert!(
             f(&cast.replace("(a.D) r6", "r6")).is_some_and(|(t, _)| t.contains("? a.B.C : v1"))
         );
+        // A value with an operator: grouped under a cast, a primitive one too.
+        assert!(
+            f(&cast
+                .replace("r6 = a.B.C;", "r6 = v5 / 2;")
+                .replace("(a.D) r6", "(double) r6"))
+            .is_some_and(|(t, _)| t.contains("? (double) (v5 / 2) : v1"))
+        );
+        assert!(
+            f(&cast.replace("r6 = a.B.C;", "r6 = a.b(v5);"))
+                .is_some_and(|(t, _)| t.contains("? (a.D) (a.b(v5)) : v1"))
+        );
+        assert!(
+            f(&cast.replace("r6 = a.B.C;", "r6 = v5 + 1;"))
+                .is_some_and(|(t, _)| t.contains("? (a.D) (v5 + 1) : v1"))
+        );
+        assert!(
+            f(&cast
+                .replace("r6 = a.B.C;", "r6 = v5 + 1;")
+                .replace("(a.D) r6", "r6"))
+            .is_some_and(|(t, _)| t.contains("? v5 + 1 : v1"))
+        );
         // Read again; a cast that calls; not the value of the parameter.
         assert!(
             f(&cast.replace("        return;\n", "        x(r6);\n"))
@@ -5493,6 +5524,14 @@ mod tests {
                 vec!["r2".to_string(), "r7".to_string(), "r3".to_string()]
             ))
         );
+        // A line between reading the copy or the parameter.
+        for read in ["x(r7);", "x(v1);"] {
+            let between = far.replace(
+                "        r0 = this;\n",
+                &format!("        r0 = this;\n        {read}\n"),
+            );
+            assert!(f(&between).is_none_or(|(t, _)| t.contains("v1 = 0;")));
+        }
         // A field as the value or the mask: not.
         assert_eq!(
             f(&src.replace("v1 = 0;", "v1 = FLAG;")).map(|(t, _)| t.contains("? FLAG :")),
