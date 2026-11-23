@@ -1001,7 +1001,6 @@ fn prologue_method(
     args: &[usize],
     ret: usize,
     throws: &str,
-    is_class: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let typed = |i: usize| -> Option<(String, String)> {
         let (n, t) = params.get(i)?;
@@ -1034,7 +1033,7 @@ fn prologue_method(
     let thrown_ok = !throws.contains("/*")
         && throws
             .strip_prefix(" throws ")
-            .is_none_or(|l| l.split(", ").all(|t| t.contains('.') || is_class(t)));
+            .is_none_or(|l| l.split(", ").all(|t| t.contains('.')));
     if !thrown_ok {
         return None;
     }
@@ -3839,9 +3838,7 @@ pub fn write_body(
         let name = format!("$prologue${}", helpers.borrow().len());
         if !ctx.hierarchy.has_method_named(class_raw, &name)
             && let Some(p) = prologue_call(&body, &declared, &hidden, &name, &is_class)
-            && let Some(m) = prologue_method(
-                &name, &p.texts, &declared, &p.args, p.ret, &throws, &is_class,
-            )
+            && let Some(m) = prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
         {
             body = p.body;
             head = without_vars(&head, &p.gone);
@@ -4361,8 +4358,7 @@ mod tests {
                 &params,
                 &args,
                 ret,
-                " throws java.io.IOException",
-                &|_| false
+                " throws java.io.IOException"
             )
             .as_deref(),
             Some(
@@ -4511,21 +4507,13 @@ mod tests {
             None
         );
         assert_eq!(
-            prologue_method(
-                "p",
-                &texts,
-                &params,
-                &args,
-                ret,
-                " throws t.X /* note */",
-                &|_| true
-            ),
+            prologue_method("p", &texts, &params, &args, ret, " throws t.X /* note */"),
             None
         );
-        assert!(
-            prologue_method("p", &texts, &params, &args, ret, " throws Fail", &|n| n
-                == "Fail")
-            .is_some()
+        // A name of no package: maybe a type variable, refused.
+        assert_eq!(
+            prologue_method("p", &texts, &params, &args, ret, " throws Fail"),
+            None
         );
         // Literals' insides, escapes read; one not closed.
         assert_eq!(
@@ -4535,7 +4523,7 @@ mod tests {
         assert_eq!(without_literals("g(\"a"), None);
         // A `throws` naming a type variable.
         assert_eq!(
-            prologue_method("p", &texts, &params, &args, ret, " throws E", &|_| false),
+            prologue_method("p", &texts, &params, &args, ret, " throws E"),
             None
         );
         // The literal read again after the act.
@@ -4619,10 +4607,7 @@ mod tests {
             ("v2".to_string(), "T".to_string()),
             ("v3".to_string(), "int".to_string()),
         ];
-        assert_eq!(
-            prologue_method("p", &texts, &generic, &args, ret, "", &|_| false),
-            None
-        );
+        assert_eq!(prologue_method("p", &texts, &generic, &args, ret, ""), None);
         assert_eq!(
             declared_params(
                 "    public Foo(java.util.Map<K, V> v2, int... v3) throws t.X {

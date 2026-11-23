@@ -786,8 +786,10 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
     let mut holds: HashMap<u32, u32> = HashMap::new();
     // Synthetic constructors left out with the bodies that reach them.
     let mut markers: HashSet<u32> = HashSet::new();
-    // The constants' `new` instructions (by offset) and their fields.
+    // The constants' `new` instructions (by offset) and their fields; and the registers
+    // a constant with a body is made in (a variable of its class's type, not written).
     let mut made_at: HashMap<u32, u32> = HashMap::new();
+    let mut body_regs: HashSet<u32> = HashSet::new();
     let mut k = 0;
     let at = |k: usize| ins.get(k);
     while let Some(i) = at(k) {
@@ -880,10 +882,11 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             return None;
         }
         plan.constants.push((put.index, cargs));
-        made_at.insert(i.offset, put.index);
         if let Some(j) = body {
             plan.bodies.insert(put.index, j);
+            body_regs.insert(inst);
         }
+        made_at.insert(i.offset, put.index);
         plan.skip.extend(pending.drain(..));
         plan.skip.extend(loads);
         plan.skip.extend([i.offset, call.offset, put.offset]);
@@ -944,7 +947,12 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         if writes_first(i.opcode) || reads_and_writes_first(i.opcode) {
             let wide = writes_wide(i.opcode);
             if plan.skip.contains(&i.offset) && !plan.values_at.contains(&i.offset) {
-                let constant = made_at.get(&i.offset).map(|&f| (i.offset, f));
+                // One variable may hold what the register held before: none of a
+                // body's class.
+                let constant = made_at
+                    .get(&i.offset)
+                    .filter(|_| !body_regs.contains(&r))
+                    .map(|&f| (i.offset, f));
                 dirty.insert(r, constant);
                 if wide {
                     dirty.insert(r + 1, None);
