@@ -1,4 +1,4 @@
-# The body of Mood.ONE.
+# The body of Mood3.ONE.
 .class final enum Lt/smali/Mood3$1;
 .super Lt/smali/Mood3;
 

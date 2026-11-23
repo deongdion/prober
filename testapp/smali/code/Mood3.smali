@@ -1,5 +1,6 @@
 # A register a constant with a body was made in, then a plain one, read after the
-# constants: left as it is (one variable could hold both).
+# constants: left as it is (a register a body's constant is made in is not read as a
+# constant at all).
 .class public abstract enum Lt/smali/Mood3;
 .super Ljava/lang/Enum;
 

@@ -947,8 +947,8 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         if writes_first(i.opcode) || reads_and_writes_first(i.opcode) {
             let wide = writes_wide(i.opcode);
             if plan.skip.contains(&i.offset) && !plan.values_at.contains(&i.offset) {
-                // One variable may hold what the register held before: none of a
-                // body's class.
+                // None in a register a body's constant is made in (its variable is of
+                // the body's class; kept to the register, which is stricter than needed).
                 let constant = made_at
                     .get(&i.offset)
                     .filter(|_| !body_regs.contains(&r))
