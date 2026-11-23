@@ -1433,21 +1433,43 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
             {
                 at += 1;
             }
-            let (n, x) = lines
-                .get(at)?
-                .strip_prefix("            ")?
-                .trim_end()
-                .strip_suffix(';')?
-                .split_once(" = ")?;
+            let set = |i: usize| {
+                lines
+                    .get(i)?
+                    .strip_prefix("            ")?
+                    .trim_end()
+                    .strip_suffix(';')?
+                    .split_once(" = ")
+            };
+            let (mut n, mut x) = set(at)?;
+            // The value through a temporary read once, maybe cast: `rU = Y; vN = (C) rU;`.
+            let mut through: Option<String> = None;
+            let mut value: String = x.to_string();
+            if is_temp(n)
+                && let Some((n2, x2)) = set(at + 1)
+                && reads_of(body, n).len() == 2
+            {
+                let cast = x2
+                    .strip_suffix(n)
+                    .filter(|c| c.is_empty() || (c.starts_with('(') && c.ends_with(") ")))
+                    .filter(|c| !c.get(1..).is_some_and(|i| i.contains('(')));
+                if let Some(c) = cast {
+                    through = Some(n.to_string());
+                    value = format!("{c}{x}");
+                    (n, x) = (n2, x);
+                    at += 1;
+                }
+            }
             if lines.get(at + 1)?.trim_end() != "        }" || !word(n) || n == m || is_temp(n) {
                 return None;
             }
             // What it reads: set nowhere (nor by another group), no temporary, no
             // `this`; a plain value or one that computes.
             // A field read is plain only where nothing runs between.
-            let plain = (plain_value(x)
-                && (!word(x) || register(x) || matches!(x, "true" | "false" | "null")))
-                || string(x);
+            let plain = through.is_none()
+                && ((plain_value(x)
+                    && (!word(x) || register(x) || matches!(x, "true" | "false" | "null")))
+                    || string(x));
             let names_ok = without_literals(x).is_some_and(|bare| {
                 bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
                     .filter(|w| word(w))
@@ -1474,29 +1496,34 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                 m.to_string(),
                 bit.to_string(),
                 n.to_string(),
-                x.to_string(),
+                value,
                 !plain,
                 at + 2,
+                through,
             ))
         })();
-        let Some((t, m, bit, n, x, computed_x, end)) = group.filter(|g| computed || !g.5) else {
+        let Some((t, m, bit, n, x, computed_x, end, through)) = group.filter(|g| computed || !g.5)
+        else {
             k += 1;
             continue;
         };
-        // A copy of the parameter right after it, the call reading that instead.
-        let copy = lines.get(end).and_then(|l| {
-            let (c, v) = l
+        // A copy of the parameter before the call, the call reading that instead.
+        let copy = (end..call_at).find_map(|j| {
+            let (c, v) = lines
+                .get(j)?
                 .strip_prefix("        ")?
                 .trim_end()
                 .strip_suffix(';')?
                 .split_once(" = ")?;
             (v == n && is_temp(c) && reads_of(body, c).len() == 2 && !reads_of(call, c).is_empty())
-                .then(|| c.to_string())
+                .then(|| (j, c.to_string()))
         });
-        let end = end + usize::from(copy.is_some());
         // `rT` read only by its `if`, `vN` set only here and read only by the call (or
         // its copy), `vM` never set.
-        let between = text_of(end, call_at);
+        let between: String = (end..call_at)
+            .filter(|j| copy.as_ref().is_none_or(|(c, _)| c != j))
+            .filter_map(|j| lines.get(j).copied())
+            .collect();
         if reads_of(body, &t).len() != 2
             || sets(&n) != 1
             || sets(&m) != 0
@@ -1510,8 +1537,10 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
         computes |= computed_x;
         gone_lines.extend(k..end);
         gone.push(t);
-        let read = copy.clone().unwrap_or_else(|| n.clone());
-        if let Some(c) = copy {
+        gone.extend(through);
+        let read = copy.as_ref().map_or_else(|| n.clone(), |(_, c)| c.clone());
+        if let Some((j, c)) = copy {
+            gone_lines.push(j);
             gone.push(c);
         }
         swaps.push((read, format!("({m} & {bit}) != 0 ? {x} : {n}")));
@@ -5410,6 +5439,59 @@ mod tests {
                 .replace("v1 = 0;", "v1 = a(v5 <= 2, v5 == 3, \"=,\\\"\");")
                 .replace("this(v1, v4)", "this(v1, v4, \"a,b(\")"))
             .is_some_and(|(t, _)| t.contains("? a(v5 <= 2, v5 == 3, \"=,\\\"\") : v1"))
+        );
+        // The value through a temporary and a cast; the copy further down.
+        let cast = plain.replace(
+            "            v1 = 0;\n",
+            "            r6 = a.B.C;\n            v1 = (a.D) r6;\n",
+        );
+        assert_eq!(
+            f(&cast).map(|(t, g)| (t.contains("? (a.D) a.B.C : v1"), g)),
+            Some((
+                true,
+                vec!["r2".to_string(), "r6".to_string(), "r3".to_string()]
+            ))
+        );
+        assert!(
+            f(&cast.replace("(a.D) r6", "r6")).is_some_and(|(t, _)| t.contains("? a.B.C : v1"))
+        );
+        // Read again; a cast that calls; not the value of the parameter.
+        assert!(
+            f(&cast.replace("        return;\n", "        x(r6);\n"))
+                .is_none_or(|(t, _)| t.contains("r6 = a.B.C;"))
+        );
+        assert!(
+            f(&cast.replace("(a.D) r6", "(a.D) f(r6)"))
+                .is_none_or(|(t, _)| t.contains("r6 = a.B.C;"))
+        );
+        assert!(
+            f(&cast.replace("(a.D) r6", "5 - r6")).is_none_or(|(t, _)| t.contains("r6 = a.B.C;"))
+        );
+        assert!(
+            f(&cast.replace("(a.D) r6", "(a.D) (a.E) r6"))
+                .is_none_or(|(t, _)| t.contains("r6 = a.B.C;"))
+        );
+        // Through a temporary it computes (a cast): beside an argument that is not plain,
+        // it stays.
+        assert!(
+            f(&src.replace(
+                "            v1 = 0;\n",
+                "            r6 = 0;\n            v1 = (a.D) r6;\n"
+            ))
+            .is_some_and(|(t, _)| t.contains("r6 = 0;"))
+        );
+        let far = plain
+            .replace(
+                "        // line 63\n",
+                "        r0 = this;\n        r7 = v1;\n        // line 63\n",
+            )
+            .replace("this(v1,", "this(r7,");
+        assert_eq!(
+            f(&far),
+            Some((
+                "        r0 = this;\n        // line 63\n        this((v2 & 1) != 0 ? 0 : v1, (v3 & 0x2) != 0 ? null : v4);\n        return;\n".to_string(),
+                vec!["r2".to_string(), "r7".to_string(), "r3".to_string()]
+            ))
         );
         // A field as the value or the mask: not.
         assert_eq!(
