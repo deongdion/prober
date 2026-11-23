@@ -54,6 +54,15 @@
     .end annotation
     return-void
 .end method
+.method public num(Ljava/lang/Number;)V
+    .registers 2
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(TN;)V"
+        }
+    .end annotation
+    return-void
+.end method
 .method public own(Ljava/lang/Object;)V
     .registers 2
     .annotation system Ldalvik/annotation/Signature;
@@ -89,6 +98,7 @@
     invoke-virtual {p0, v0}, Lt/smali/Guse;->own(Ljava/lang/Object;)V
     invoke-virtual {p0, v0}, Lt/smali/Guse;->two(Ljava/lang/Object;)V
     invoke-virtual {p0, v0}, Lt/smali/Guse;->cmp(Ljava/lang/Object;)V
+    invoke-virtual {p0, v0}, Lt/smali/Guse;->num(Ljava/lang/Number;)V
     return-void
 .end method
 .method public hidden([Ljava/lang/Object;)V

@@ -5404,7 +5404,6 @@ mod tests {
             cast_uses(b, &names, &types, &methods, &fields, &sh)
         };
         let src = "        java.lang.Object r1;\n        java.lang.String r2;\n        int r3;\n        r1 = v2.get();\n            this.put(r1, v1);\n        r3 = this.put(r2, r1);\n        return this.put(v2, r1);\n        this.value = v1;\n        this.value = r2;\n        this.n = r1;\n";
-
         assert_eq!(
             f(&src, &[]).as_deref(),
             Some(

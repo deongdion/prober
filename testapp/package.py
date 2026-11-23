@@ -630,7 +630,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # variable: cast, unless the method's own type variable hides the name.
               "sources/t/smali/Guse.java": ["this.put((K) r0, (V) r0);", "this.value = (K) r0;", "this.put(r0, (V) r0);",
                                            "this.own(r0);", "this.two(r0);", "this.lost = r0;",
-                                           "this.cmp(r0);"],
+                                           "this.cmp(r0);", "this.num(r0);"],
               "sources/t/smali/Rawr.java": ["r0 = ((java.util.function.Function) v1).apply(v2);"],
               "sources/t/smali/Gsup.java": ["public class Gsup extends t.smali.GsupLambda<java.lang.String> implements t.smali.GsupF0<java.lang.String> {", "public java.lang.String get() {", "~java.lang.Object get()", "public void put(java.lang.String v1) {", "~put(java.lang.Object"],
               "sources/t/smali/Gsup2.java": ["public class Gsup2 extends t.smali.GsupLambda implements t.smali.GsupF1<java.lang.String> {"],
