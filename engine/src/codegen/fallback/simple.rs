@@ -975,17 +975,16 @@ fn without_literals(t: &str) -> Option<String> {
 }
 
 /// Body `body` with each `Y = new T(); /* not initialized */` whose constructor call
-/// comes later (a `new` the writer could not fold: control joins or a try boundary
-/// between), as
-/// `X.<init>(args); /* T */` with `made(call)` the expression a folded `new` is (`new
-/// T(args)`, `outer.new T(args)`), written as one `X = <made>;` at the call, the `new`
-/// gone: the object cannot be used before its constructor, only copied. The allocation
-/// (and the class's initialization it may start) comes after the statements between
-/// then, as jadx writes it too, across a `try` boundary as well (an error the
-/// allocation itself throws, out of memory or the class failing to initialize, may then
-/// meet another handler: refusing it loses classes that otherwise compile). `X` is `Y` or a copy of a copy of it (`X = W;`,
-/// `W = Y;`, up to four, each read by the next alone; the copies gone too); one `new`
-/// and one call, `X` read nowhere between. None when there is none.
+/// comes later as `X.<init>(args); /* T */` (a `new` the writer could not fold: control
+/// joins or a try boundary between) written as one `X = <made>;` at the call, `made(call)`
+/// being the expression a folded `new` is (`new T(args)`, `outer.new T(args)`), and the
+/// `new` gone: before its constructor the object can only be copied. The allocation,
+/// and the class initialization it may start, then comes after the statements that were
+/// between, across a `try` boundary too: an error the allocation itself throws (out of
+/// memory, the class failing to initialize) may meet another handler; refusing that
+/// loses classes that otherwise compile. `X` is `Y` or the end of a chain of up to four
+/// copies from it (`W = Y;`, `X = W;`; each copy read by the next alone, all gone too).
+/// One `new` and one call, `X` read nowhere between. None when there is none.
 fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let mut lines: Vec<String> = body.split_inclusive('\n').map(str::to_string).collect();
     let note = Note::NotInitialized.to_string();
@@ -4849,6 +4848,20 @@ mod tests {
                 &twice.replace(
                     "r4 = r0;\n            r5 = r4;",
                     "r5 = r4;\n            r4 = r0;"
+                ),
+                &made
+            ),
+            None
+        );
+        // A copy in the middle of the chain read again.
+        assert_eq!(
+            late_new(
+                &twice.replace(
+                    "        return r5;
+",
+                    "        return r5;
+        x(r4);
+"
                 ),
                 &made
             ),
