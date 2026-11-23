@@ -714,6 +714,12 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
                 .get(1..t.len() - 1)
                 .is_some_and(|m| m.contains(['"', '\\']))
     };
+    // A parameter or local (`vN`, `rN`): not a field, which a call could change.
+    let register = |t: &str| {
+        is_temp(t)
+            || t.strip_prefix('v')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
     // Statements setting `name`: `name = `, `name += ` and the like, `name++`, `--name`.
     let sets = |name: &str| {
         lines
@@ -756,7 +762,7 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
             let (m, bit) = mask.split_once(" & ")?;
             let bit_ok = bit.starts_with(|c: char| c.is_ascii_digit())
                 && bit.bytes().all(|b| b.is_ascii_hexdigit() || b == b'x');
-            if !is_temp(t) || !word(m) || !bit_ok {
+            if !is_temp(t) || !register(m) || !bit_ok {
                 return None;
             }
             if lines.get(k + 1)?.trim_end() != format!("        if ({t} != 0) {{") {
@@ -772,7 +778,11 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
                 return None;
             }
             // A name is read at the call: set nowhere (nor by another group).
-            if !(plain_value(x) || string(x)) || (word(x) && sets(x) != 0) {
+            if !(plain_value(x) || string(x))
+                || (word(x)
+                    && !matches!(x, "true" | "false" | "null")
+                    && (!register(x) || sets(x) != 0))
+            {
                 return None;
             }
             Some((
@@ -3924,6 +3934,16 @@ mod tests {
             Some(false)
         );
         assert!(f(&src.replace("v1 = 0;", "v1 = v9;")).is_some_and(|(t, _)| t.contains("? v9 :")));
+        // A field as the value or the mask: not.
+        assert_eq!(
+            f(&src.replace("v1 = 0;", "v1 = FLAG;")).map(|(t, _)| t.contains("? FLAG :")),
+            Some(false)
+        );
+        assert_eq!(
+            f(&src.replace("r2 = v2 & 1;", "r2 = mask & 1;"))
+                .map(|(t, _)| t.contains("(mask & 1)")),
+            Some(false)
+        );
     }
 
     #[test]
