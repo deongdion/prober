@@ -626,6 +626,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                             "~not initialized", "~<init>"],
               "sources/t/smali/Wc2.java": ["public Wc2(java.util.List<? super t.smali.Wc2> v1) {"],
               "sources/t/smali/Gret.java": ["public static <T> T first(java.lang.Object[] v1) {", "return (T) r0;", "public static <T extends java.lang.Number> T num(java.lang.Number[] v1) {", "2*return (T) r0;", "return (T[]) r0;", "return r0_1;", "~(java.util.List<T>) r0_1"],
+              # A local of the erased type passed to a parameter or field of a class type
+              # variable: cast, unless the method's own type variable hides the name.
+              "sources/t/smali/Guse.java": ["this.put((K) r0, (V) r0);", "this.value = (K) r0;", "this.put(r0, (V) r0);",
+                                           "this.own(r0);", "this.two(r0);", "this.lost = r0;"],
               "sources/t/smali/Rawr.java": ["r0 = ((java.util.function.Function) v1).apply(v2);"],
               "sources/t/smali/Gsup.java": ["public class Gsup extends t.smali.GsupLambda<java.lang.String> implements t.smali.GsupF0<java.lang.String> {", "public java.lang.String get() {", "~java.lang.Object get()", "public void put(java.lang.String v1) {", "~put(java.lang.Object"],
               "sources/t/smali/Gsup2.java": ["public class Gsup2 extends t.smali.GsupLambda implements t.smali.GsupF1<java.lang.String> {"],

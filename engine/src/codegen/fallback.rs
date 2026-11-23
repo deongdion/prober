@@ -1265,6 +1265,11 @@ pub fn write_class(
             *ctor_arities.entry(a).or_insert(0usize) += 1;
         }
     }
+    let (var_slots, var_fields) = if ctx.simple {
+        var_uses(ctx, &data, &annotations, &scope, ctx.raw_ty(def.class))
+    } else {
+        Default::default()
+    };
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1277,6 +1282,8 @@ pub fn write_class(
         outer_this,
         helpers: &helpers,
         ctor_arities: &ctor_arities,
+        var_slots: &var_slots,
+        var_fields: &var_fields,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1673,6 +1680,11 @@ struct ClassInfo<'a> {
     helpers: &'a std::cell::RefCell<Vec<String>>,
     /// How many constructors take each number of parameters.
     ctor_arities: &'a std::collections::HashMap<usize, usize>,
+    /// The class's methods by name and number of parameters, with the parameters of a
+    /// class type variable erased to `Object` (simple mode).
+    var_slots: &'a simple::VarSlots,
+    /// The class's instance fields of a class type variable erased to `Object`, by name.
+    var_fields: &'a std::collections::HashMap<String, Option<String>>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -1959,9 +1971,13 @@ fn write_method(
     let mut ret_var = false;
     let mut gen_params: Vec<Option<String>> = vec![None; params.len()];
     let mut gen_throws: Option<Vec<String>> = None;
+    // The method's own type variables; None when its signature cannot be read.
+    let mut own_vars: Option<Vec<String>> = Some(Vec::new());
     if let Some(s) = sys.signature.as_deref() {
         let mut complete = false;
+        own_vars = None;
         if let Ok(ms) = sig::parse_method(s) {
+            own_vars = Some(ms.params.iter().map(|p| p.name.clone()).collect());
             let mut mscope = scope.clone();
             push_type_params(&mut mscope, &ms.params);
             let r = scope_refs(&mscope);
@@ -2245,6 +2261,27 @@ fn write_method(
         // A local of the erased type returned as a type variable: cast to it.
         if let Some(rt) = gen_ret.as_deref().filter(|_| ret_var && failed.is_none())
             && let Some(b) = out.get(start..).and_then(|b| simple::cast_returns(b, rt))
+        {
+            out.truncate(start);
+            out.push_str(&b);
+        }
+        // A local of the erased type passed to a parameter or field of a class type
+        // variable: cast to it.
+        if ctx.simple
+            && !is_static
+            && failed.is_none()
+            && let Some(shadowed) = own_vars.as_deref()
+            && let Some((names, types, _)) = out.get(..start).and_then(simple::declared_params)
+            && let Some(b) = out.get(start..).and_then(|b| {
+                simple::cast_uses(
+                    b,
+                    &names,
+                    &types,
+                    class.var_slots,
+                    class.var_fields,
+                    shadowed,
+                )
+            })
         {
             out.truncate(start);
             out.push_str(&b);
@@ -2616,6 +2653,91 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
     // hierarchy keeps no signatures to see that; requiring a method declared right in
     // such a supertype instead loses the common case of one a shrinker left out there.
     !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
+}
+
+/// The methods of class `raw` (`data`) by written name and number of parameters, each
+/// with the type variable of the class (`scope`) each parameter of type `Object` takes in
+/// its signature, when the method is written with it (two methods of a name and number:
+/// None); and its instance fields written of a class type variable, by written name. A parameter
+/// of another erasure is left alone: a cast to its variable could choose another method
+/// of the name inherited; a static method is not called on `this`.
+fn var_uses(
+    ctx: &Ctx,
+    data: &crate::dex::ClassData,
+    annotations: &AnnotationsDirectory,
+    scope: &ScopeVec,
+    raw: &str,
+) -> (
+    simple::VarSlots,
+    std::collections::HashMap<String, Option<String>>,
+) {
+    let dex = ctx.dex;
+    let mut methods: simple::VarSlots = std::collections::HashMap::new();
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        let Some((key, slots)) = (|| {
+            let mid = dex.method(m.method).ok()?;
+            let name = dex.string(mid.name).ok()?;
+            if name.starts_with('<') {
+                return None;
+            }
+            let proto = dex.proto(mid.proto).ok()?;
+            let params = dex.type_list(proto.parameters_off).ok()?;
+            let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method)?;
+            let written = ctx.members.method(raw, &name, &desc);
+            let slots = (|| {
+                if !written_generic(ctx, annotations, scope, m.method) {
+                    return None;
+                }
+                let s = joined_signature(dex, ctx.orig_types, annotations.method(m.method))?;
+                let ms = sig::parse_method(&s).ok()?;
+                Some(
+                    ms.args
+                        .iter()
+                        .zip(params.iter())
+                        .map(|(t, p)| match t {
+                            sig::Type::Var(v)
+                                if !ms.params.iter().any(|q| q.name == *v)
+                                    && ctx.raw_ty(*p) == "java.lang.Object" =>
+                            {
+                                Some(v.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })();
+            Some(((written.to_string(), params.len()), slots))
+        })() else {
+            continue;
+        };
+        methods
+            .entry(key)
+            .and_modify(|e| *e = None)
+            .or_insert(slots);
+    }
+    let mut fields: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for f in &data.instance_fields {
+        let Some((name, var)) = (|| {
+            let fid = dex.field(f.field).ok()?;
+            let orig = dex.string(fid.name).ok()?;
+            let raw_fty = ctx.raw_ty(fid.type_);
+            let written = ctx.members.field(raw, &orig, raw_fty).to_string();
+            let var = joined_signature(dex, ctx.orig_types, annotations.field(f.field))
+                .and_then(|s| sig::parse_field(&s).ok())
+                // Written with it: a variable in scope.
+                .filter(|t| checked(ctx, t, raw_fty, &scope_refs(scope)).is_some())
+                .and_then(|t| match t {
+                    sig::Type::Var(v) => Some(v),
+                    _ => None,
+                });
+            Some((written, var))
+        })() else {
+            continue;
+        };
+        fields.entry(name).and_modify(|e| *e = None).or_insert(var);
+    }
+    (methods, fields)
 }
 
 /// Whether method `idx` (annotations `annotations`, type variables of its class `scope`)

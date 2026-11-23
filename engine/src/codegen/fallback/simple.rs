@@ -1160,6 +1160,115 @@ pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Methods of a class by name and number of parameters (None when two share them), each
+/// with the class type variable erased to `Object` that each parameter takes, if any.
+pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
+
+/// Body `body` of an instance method (parameters `names` of declared types `types`) with
+/// each local declared `java.lang.Object` (the erasure of a type variable, as the
+/// instructions know it) passed whole to a parameter of a method of the class (`this.m(..)`
+/// as a statement, its value maybe set or returned; `methods`) or stored in a field of it
+/// (`this.f = x;`; `fields`, by name) whose type is a class type variable (for a
+/// parameter, one of type `Object`, so the method chosen stays) written `(T) x`: the
+/// unchecked cast a compiler leaves out, as jadx inserts at such a use. The method's own
+/// type variables `shadowed` name other types there: not cast to. None when there is none.
+pub fn cast_uses(
+    body: &str,
+    names: &[String],
+    types: &[String],
+    methods: &VarSlots,
+    fields: &HashMap<String, Option<String>>,
+    shadowed: &[String],
+) -> Option<String> {
+    const OBJECT: &str = "java.lang.Object";
+    // The locals declared at the top of the body and the parameters, by name.
+    let mut decls: HashMap<String, Option<String>> = HashMap::new();
+    for l in body.lines() {
+        let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
+            continue;
+        };
+        if d.starts_with([' ', '/']) || d.contains(['=', '(']) {
+            continue;
+        }
+        if let Some((t, n)) = d.rsplit_once(' ')
+            && is_temp(n)
+            && !matches!(t, "return" | "throw" | "break" | "continue")
+        {
+            record_once(&mut decls, n.to_string(), t.to_string());
+        }
+    }
+    for (n, t) in names.iter().zip(types) {
+        record_once(&mut decls, n.clone(), t.clone());
+    }
+    let erased = |x: &str| decls.get(x).and_then(Option::as_deref) == Some(OBJECT);
+    let usable = |v: &str| !shadowed.iter().any(|s| s == v);
+    let mut changed = false;
+    let mut out = String::with_capacity(body.len() + 16);
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let ind = l.len() - t.len();
+        let stmt = t.trim_end();
+        let line = (|| {
+            let e = stmt.strip_suffix(';')?;
+            // A field set: `this.f = x`.
+            if let Some((f, x)) = e.strip_prefix("this.").and_then(|r| r.split_once(" = "))
+                && word_name(f)
+            {
+                let v = fields.get(f)?.as_deref().filter(|v| usable(v))?;
+                return erased(x).then(|| format!("this.{f} = ({v}) {x};"));
+            }
+            // A call, alone, set to a local or returned.
+            let (lead, call) = if let Some(c) = e.strip_prefix("return ") {
+                ("return ", c)
+            } else if let Some((n, c)) = e.split_once(" = ")
+                && word_name(n)
+            {
+                (e.get(..n.len() + 3)?, c)
+            } else {
+                ("", e)
+            };
+            let rest = call.strip_prefix("this.")?;
+            let (m, args) = rest.split_once('(')?;
+            let args = args.strip_suffix(')')?;
+            if !word_name(m) {
+                return None;
+            }
+            let args = if args.is_empty() {
+                Vec::new()
+            } else {
+                split_args(args)?
+            };
+            let slots = methods.get(&(m.to_string(), args.len()))?.as_ref()?;
+            let mut any = false;
+            let written: Vec<String> = args
+                .iter()
+                .zip(slots)
+                .map(|(a, v)| {
+                    let a = a.trim();
+                    match v.as_deref().filter(|v| usable(v) && erased(a)) {
+                        Some(v) => {
+                            any = true;
+                            format!("({v}) {a}")
+                        }
+                        None => a.to_string(),
+                    }
+                })
+                .collect();
+            any.then(|| format!("{lead}this.{m}({});", written.join(", ")))
+        })();
+        match line {
+            Some(n) => {
+                out.push_str(l.get(..ind)?);
+                out.push_str(&n);
+                out.push_str(l.get(ind + stmt.len()..)?);
+                changed = true;
+            }
+            None => out.push_str(l),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Type `t` without its type arguments (`a.B<? super C>.D<E>` as `a.B.D`); None when
 /// they do not balance.
 fn raw_type(t: &str) -> Option<String> {
@@ -2410,7 +2519,7 @@ fn quiet_super_first(body: &str) -> Option<String> {
 /// The parameters of the method whose header ends text `out` (`... name(T a, U b)
 /// throws X {`): their names, their types as written, and the `throws` clause (with its
 /// leading space, or empty). None when it cannot be read.
-fn declared_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> {
+pub fn declared_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> {
     // The last line opening a block, past comments written after it.
     let header = out
         .trim_end()
@@ -4468,12 +4577,14 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{
-        Prologue, cast_returns, ctor_call_split, declared_params, default_args, ends_abruptly,
-        inert_before, inline_ctor_prefix, late_new, literal_fits, object_super_first,
-        prologue_call, prologue_method, quiet_super_first, raw_receivers, raw_type, record_once,
-        rethrow_in_catch, rewhile, split_args, synchronized_block, unguard, without_last_return,
-        without_literals, without_vars,
+        Prologue, VarSlots, cast_returns, cast_uses, ctor_call_split, declared_params,
+        default_args, ends_abruptly, inert_before, inline_ctor_prefix, late_new, literal_fits,
+        object_super_first, prologue_call, prologue_method, quiet_super_first, raw_receivers,
+        raw_type, record_once, rethrow_in_catch, rewhile, split_args, synchronized_block, unguard,
+        without_last_return, without_literals, without_vars,
     };
 
     #[test]
@@ -5262,6 +5373,63 @@ mod tests {
         assert_eq!(v("a, \"b"), None);
         assert_eq!(v("a), b("), None);
         assert_eq!(v("f(a, b"), None);
+    }
+
+    #[test]
+    fn uses_cast() {
+        let methods: VarSlots = [
+            (
+                ("put".to_string(), 2),
+                Some(vec![Some("K".to_string()), Some("V".to_string())]),
+            ),
+            (("size".to_string(), 0), Some(vec![])),
+            (("at".to_string(), 1), Some(vec![None])),
+            (("two".to_string(), 1), None),
+        ]
+        .into_iter()
+        .collect();
+        let fields: HashMap<String, Option<String>> = [
+            ("value".to_string(), Some("T".to_string())),
+            ("n".to_string(), None),
+        ]
+        .into_iter()
+        .collect();
+        let names = vec!["v1".to_string(), "v2".to_string()];
+        let types = vec![
+            "java.lang.Object".to_string(),
+            "java.lang.String".to_string(),
+        ];
+        let f = |b: &str, shadowed: &[&str]| {
+            let sh: Vec<String> = shadowed.iter().map(|s| s.to_string()).collect();
+            cast_uses(b, &names, &types, &methods, &fields, &sh)
+        };
+        let src = "        java.lang.Object r1;\n        java.lang.String r2;\n        int r3;\n        r1 = v2.get();\n            this.put(r1, v1);\n        r3 = this.put(r2, r1);\n        return this.put(v2, r1);\n        this.value = v1;\n        this.value = r2;\n        this.n = r1;\n";
+        let src = src.replace("\n", "\n");
+        assert_eq!(
+            f(&src, &[]).as_deref(),
+            Some(
+                "        java.lang.Object r1;\n        java.lang.String r2;\n        int r3;\n        r1 = v2.get();\n            this.put((K) r1, (V) v1);\n        r3 = this.put(r2, (V) r1);\n        return this.put(v2, (V) r1);\n        this.value = (T) v1;\n        this.value = r2;\n        this.n = r1;\n"
+                    .replace("\n", "\n")
+                    .as_str()
+            )
+        );
+        // A type variable of the method itself; one method of two; a slot of no variable;
+        // a call not alone; another receiver; a local declared twice.
+        assert_eq!(f(&src, &["K", "V", "T"]), None);
+        for other in [
+            "        this.two(r1);\n",
+            "        this.at(r1);\n",
+            "        x(this.put(r1, r1));\n",
+            "        r3 = this.put(r1, r1) + 1;\n",
+            "        v2.put(r1, r1);\n",
+            "        this.put(r1.a(), v2);\n",
+        ] {
+            let b = format!("        java.lang.Object r1;\n{other}").replace("\n", "\n");
+            assert_eq!(f(&b, &[]), None, "{other}");
+        }
+        let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n"
+            .replace("\n", "\n");
+        assert_eq!(f(&twice, &[]), None);
     }
 
     #[test]
