@@ -1122,7 +1122,7 @@ pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
         let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
             continue;
         };
-        if d.starts_with(' ') || d.contains(['=', '(']) {
+        if d.starts_with([' ', '/']) || d.contains(['=', '(']) {
             continue;
         }
         if let Some((t, n)) = d.rsplit_once(' ')
@@ -1150,7 +1150,72 @@ pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
             Some(x) => {
                 let ind = l.len() - t.len();
                 out.push_str(l.get(..ind)?);
-                out.push_str(&format!("return ({ret}) {x};\n"));
+                out.push_str(&format!("return ({ret}) {x};"));
+                out.push_str(l.get(l.trim_end().len()..)?);
+                changed = true;
+            }
+            None => out.push_str(l),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Type `t` without its type arguments (`a.B<? super C>.D<E>` as `a.B.D`); None when
+/// they do not balance.
+fn raw_type(t: &str) -> Option<String> {
+    let mut out = String::with_capacity(t.len());
+    let mut depth = 0u32;
+    for c in t.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+/// Body `body` with each statement that calls a method on a parameter (names `names`,
+/// declared types `types`) whose type has a wildcard argument (`Function1<? super T,
+/// Unit>`), alone or with its value put in a temporary, making the call on its raw type:
+/// `rN = ((Function1) v1).invoke(r2);`. The body's locals have erased types, which a
+/// captured wildcard does not take, and the raw call is the one the instructions make;
+/// its value is erased too, which only a temporary (of an erased type) can take. None
+/// when there is none.
+fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<String> {
+    let wild: HashMap<&str, String> = names
+        .iter()
+        .zip(types)
+        .filter(|(_, t)| t.contains('?') && !t.ends_with(']'))
+        .filter_map(|(n, t)| Some((n.as_str(), raw_type(t)?)))
+        .collect();
+    if wild.is_empty() {
+        return None;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::with_capacity(body.len() + 32);
+    let mut changed = false;
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let ind = l.len() - t.len();
+        // Past `rN = `.
+        let at = t
+            .split_once(" = ")
+            .filter(|(v, _)| is_temp(v))
+            .map_or(0, |(v, _)| v.len() + 3);
+        let call = t.get(at..).and_then(|c| {
+            let end = c.find(|x: char| !ident(x))?;
+            let word = c.get(..end)?;
+            let rest = c.get(end..)?.strip_prefix('.')?;
+            let m = rest.find(|x: char| !ident(x))?;
+            (m > 0 && rest.get(m..)?.starts_with('(')).then_some(word)
+        });
+        match call.and_then(|w| Some((w, wild.get(w)?))) {
+            Some((word, raw)) => {
+                out.push_str(l.get(..ind + at)?);
+                out.push_str(&format!("(({raw}) {word})"));
+                out.push_str(l.get(ind + at + word.len()..)?);
                 changed = true;
             }
             None => out.push_str(l),
@@ -4198,6 +4263,12 @@ pub fn write_body(
     {
         body = b;
     }
+    // Calls on a parameter declared with wildcard type arguments: on its raw type.
+    if let Some((names, types, _)) = declared_params(out)
+        && let Some(b) = raw_receivers(&body, &names, &types)
+    {
+        body = b;
+    }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
             out.push_str(&call);
@@ -4354,9 +4425,9 @@ mod tests {
     use super::{
         Prologue, cast_returns, ctor_call_split, declared_params, default_args, ends_abruptly,
         inert_before, inline_ctor_prefix, late_new, literal_fits, object_super_first,
-        prologue_call, prologue_method, quiet_super_first, record_once, rethrow_in_catch, rewhile,
-        split_args, synchronized_block, unguard, without_last_return, without_literals,
-        without_vars,
+        prologue_call, prologue_method, quiet_super_first, raw_receivers, raw_type, record_once,
+        rethrow_in_catch, rewhile, split_args, synchronized_block, unguard, without_last_return,
+        without_literals, without_vars,
     };
 
     #[test]
@@ -5091,6 +5162,25 @@ mod tests {
     }
 
     #[test]
+    fn raw_calls() {
+        let names = ["v1".to_string(), "v2".to_string(), "v3".to_string()];
+        let types = [
+            "kotlin.jvm.functions.Function1<? super T, kotlin.Unit>".to_string(),
+            "java.util.List<T>".to_string(),
+            "java.util.Map<?, ? extends a.B<?>>[]".to_string(),
+        ];
+        let f = |b: &str| raw_receivers(b, &names, &types);
+        assert_eq!(
+            f("        r2 = v1.invoke(r1);\n        v1.x = v1;\n        v1.b(r2, v1.c());\n        v5 = v1.d();\n        return v1.e();\n        a(v1.f());\n        v11.c();\n").as_deref(),
+            Some("        r2 = ((kotlin.jvm.functions.Function1) v1).invoke(r1);\n        v1.x = v1;\n        ((kotlin.jvm.functions.Function1) v1).b(r2, v1.c());\n        v5 = v1.d();\n        return v1.e();\n        a(v1.f());\n        v11.c();\n")
+        );
+        assert_eq!(f("        v2.e();\n        v3.clone();\n"), None);
+        assert_eq!(raw_type("a.B<? super C>.D<E<F>>").as_deref(), Some("a.B.D"));
+        assert_eq!(raw_type("a.B<C"), None);
+        assert_eq!(raw_type("a.B>"), None);
+    }
+
+    #[test]
     fn argument_lists() {
         let v = |t: &str| {
             split_args(t).map(|a| a.iter().map(|x| x.trim().to_string()).collect::<Vec<_>>())
@@ -5120,6 +5210,18 @@ mod tests {
             Some(
                 "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) r1;\n        }\n        return r3;\n"
             )
+        );
+        // A comment naming it; no newline at the end.
+        assert!(
+            cast_returns(
+                &body.replace("        T r3;\n", "        T r3;\n        // see r1;\n"),
+                "T"
+            )
+            .is_some_and(|b| b.contains("return (T) r1;"))
+        );
+        assert_eq!(
+            cast_returns("        java.lang.Object r1;\n        return r1;", "T").as_deref(),
+            Some("        java.lang.Object r1;\n        return (T) r1;")
         );
         // A primitive, the type itself, a parameter, an expression, declared twice.
         assert_eq!(
