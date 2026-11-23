@@ -36,6 +36,10 @@ pub struct EnumPlan {
     /// Constants with a body: the field and the nested class (index in the list given)
     /// written as it.
     pub bodies: HashMap<u32, usize>,
+    /// Constants' `new` instructions of `<clinit>` (by offset) whose register is read
+    /// after the constants: written as a read of the constant's field (by index), which
+    /// Java has set by then.
+    pub loads: HashMap<u32, u32>,
 }
 
 /// For class `def_idx` named `cls`, a subclass of enum `raw` (members `data`) whose
@@ -782,6 +786,8 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
     let mut holds: HashMap<u32, u32> = HashMap::new();
     // Synthetic constructors left out with the bodies that reach them.
     let mut markers: HashSet<u32> = HashSet::new();
+    // The constants' `new` instructions (by offset) and their fields.
+    let mut made_at: HashMap<u32, u32> = HashMap::new();
     let mut k = 0;
     let at = |k: usize| ins.get(k);
     while let Some(i) = at(k) {
@@ -874,6 +880,7 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             return None;
         }
         plan.constants.push((put.index, cargs));
+        made_at.insert(i.offset, put.index);
         if let Some(j) = body {
             plan.bodies.insert(put.index, j);
         }
@@ -928,7 +935,8 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
     // Registers last written by a skipped instruction may not be read after it (up to
     // the first jump: past it, any path could); a read of the array field is written as
     // `values()`.
-    let mut dirty: HashSet<u32> = HashSet::new();
+    // (A register a constant's `new` wrote: read as the constant, as Java does.)
+    let mut dirty: HashMap<u32, Option<(u32, u32)>> = HashMap::new();
     for i in ins.get(..=k)? {
         let Some(&r) = i.regs().first() else {
             continue;
@@ -936,9 +944,10 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         if writes_first(i.opcode) || reads_and_writes_first(i.opcode) {
             let wide = writes_wide(i.opcode);
             if plan.skip.contains(&i.offset) && !plan.values_at.contains(&i.offset) {
-                dirty.insert(r);
+                let constant = made_at.get(&i.offset).map(|&f| (i.offset, f));
+                dirty.insert(r, constant);
                 if wide {
-                    dirty.insert(r + 1);
+                    dirty.insert(r + 1, None);
                 }
             } else {
                 dirty.remove(&r);
@@ -961,11 +970,22 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             (None, &regs)
         };
         let wide = reads_wide(i.opcode);
-        if reads
-            .iter()
-            .any(|r| dirty.contains(r) || (wide && dirty.contains(&(r + 1))))
+        if wide
+            && reads
+                .iter()
+                .any(|r| dirty.contains_key(r) || dirty.contains_key(&(r + 1)))
         {
             return None;
+        }
+        for r in reads {
+            match dirty.get(r) {
+                Some(Some((at, f))) => {
+                    plan.loads.insert(*at, *f);
+                    dirty.remove(r);
+                }
+                Some(None) => return None,
+                None => {}
+            }
         }
         if let Some(w) = w {
             dirty.remove(&w);

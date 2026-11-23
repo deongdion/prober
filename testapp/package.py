@@ -617,6 +617,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Dup.java": ["public static final t.smali.Dup ONE;"],
               "sources/t/smali/Twice.java": ["public static final t.smali.Twice ONE;"],
               "sources/t/smali/Later.java": ["public static final t.smali.Later ONE;"],
+              "sources/t/smali/Held.java": ["=    ONE;", ">r0 = t.smali.Held.ONE;" + chr(10) + "r2 = t.smali.Held.values();" + chr(10) + "LAST = r0;"],
               "sources/t/smali/Reset.java": ["public static final t.smali.Reset ONE;"],
               "sources/t/smali/Again.java": ["public static final t.smali.Again ONE;"],
               # A wide pair written over a left-out register before it is read: restored.

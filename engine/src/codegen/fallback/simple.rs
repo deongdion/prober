@@ -727,6 +727,7 @@ struct Prologue {
 fn prologue_call(
     body: &str,
     params: &[(String, String)],
+    hidden: &[String],
     name: &str,
     is_class: &dyn Fn(&str) -> bool,
 ) -> Option<Prologue> {
@@ -850,7 +851,12 @@ fn prologue_call(
                 rest.replace_range(a..a + p.len(), "");
             }
         }
-        if rest.contains("this") || lines_temps(&rest) {
+        // `this`, a temporary, or a parameter the header does not show (an outer
+        // instance, an enum constant's name or ordinal).
+        if rest.contains("this")
+            || lines_temps(&rest)
+            || hidden.iter().any(|h| !reads_of(&rest, h).is_empty())
+        {
             return None;
         }
     }
@@ -887,14 +893,8 @@ fn prologue_call(
     // Before it only the call's opening, parameters, literals and operators: a field
     // read there would come before the statements.
     let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
-    // String literals' insides left out (`inert_before` takes only plain ones).
-    let unquoted: String = lead
-        .split('"')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 0)
-        .map(|(_, part)| part)
-        .collect::<Vec<_>>()
-        .join("\"\"");
+    // Literals' insides left out (`inert_before` judges them).
+    let unquoted = without_literals(lead)?;
     let mut words: Vec<(&str, bool)> = Vec::new();
     let mut rest = unquoted.as_str();
     while let Some(at) = rest.find(word_char) {
@@ -907,17 +907,20 @@ fn prologue_call(
         ));
         rest = after;
     }
+    let primitive = |w: &str| {
+        matches!(
+            w,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
+        )
+    };
     let words_ok = words.iter().all(|&(w, call)| {
-            // A call's head: [`inert_before`] judges it.
-            call
-            || w == "new"
-            || w == "super"
-                || w == "this"
-                || w.starts_with(|c: char| c.is_ascii_digit())
-                // A class named in a cast (a field read is refused below).
-                || is_class(w)
-                || matches!(w, "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double")
-        });
+        // A call's head: [`inert_before`] judges it.
+        call || matches!(w, "new" | "super" | "this" | "null" | "true" | "false")
+            || w.starts_with(|c: char| c.is_ascii_digit())
+            // A class named in a cast (a field read is refused above).
+            || is_class(w)
+            || primitive(w)
+    });
     if sets_of(&kept_lines, p) != 0 || !words_ok || !inert_before(lead, is_class) {
         return None;
     }
@@ -944,6 +947,31 @@ fn prologue_call(
         args,
         ret,
     })
+}
+
+/// Text `t` with the insides of its string and character literals left out (each
+/// written empty); None when one is not closed.
+fn without_literals(t: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = t.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' && c != '\'' {
+            out.push(c);
+            continue;
+        }
+        out.push(c);
+        loop {
+            match chars.next()? {
+                '\\' => {
+                    chars.next()?;
+                }
+                e if e == c => break,
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    Some(out)
 }
 
 /// Whether `t` names a local or parameter (`vN`, `rN`, a debug name): a word, not
@@ -973,6 +1001,7 @@ fn prologue_method(
     args: &[usize],
     ret: usize,
     throws: &str,
+    is_class: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let typed = |i: usize| -> Option<(String, String)> {
         let (n, t) = params.get(i)?;
@@ -1002,9 +1031,10 @@ fn prologue_method(
         ok.then(|| (n.clone(), t))
     };
     // A `throws` clause naming a type variable: not either.
-    let thrown_ok = throws
-        .strip_prefix(" throws ")
-        .is_none_or(|l| l.split(", ").all(|t| t.contains('.')));
+    let thrown_ok = !throws.contains("/*")
+        && throws
+            .strip_prefix(" throws ")
+            .is_none_or(|l| l.split(", ").all(|t| t.contains('.') || is_class(t)));
     if !thrown_ok {
         return None;
     }
@@ -2729,6 +2759,8 @@ fn mentions(text: &str, name: &str) -> bool {
 pub struct Edit {
     pub skip: std::collections::HashSet<u32>,
     pub values_at: std::collections::HashSet<u32>,
+    /// `new` instructions written as a read of a constant's field (by index).
+    pub loads: std::collections::HashMap<u32, u32>,
     pub drop_two: Option<u32>,
     /// An inner class's outer instance left implicit (see `outer`): the field holding
     /// it, stored by constructors (left out) and read as `Outer.this`, and the outer
@@ -3083,6 +3115,10 @@ pub fn write_body(
         // A `new` array just before, for a `fill-array-data` to fold into.
         let array_before = array_new.take();
         match insn.opcode {
+            // An enum constant made by Java: its register read as the constant.
+            0x22 if let Some(&f) = edit.and_then(|e| e.loads.get(&insn.offset)) => {
+                let _ = write!(s, "{} = {};", d(0), static_field(ctx, f));
+            }
             _ if edit.is_some_and(|e| e.skip.contains(&insn.offset)) => {}
             // An inner class's outer instance: stored by Java, read as `Outer.this`.
             0x5b if outer_field(insn.index).is_some() => {}
@@ -3793,12 +3829,19 @@ pub fn write_body(
         && let Some((names, types, throws)) = declared_params(out)
     {
         // The parameters as the header declares them (one an outer instance or an enum
-        // constant's name and ordinal fill is not among them).
+        // constant's name and ordinal fill is not among them), and the others.
+        let hidden: Vec<String> = params
+            .iter()
+            .map(|(_, n)| n.clone())
+            .filter(|n| !names.contains(n))
+            .collect();
         let declared: Vec<(String, String)> = names.into_iter().zip(types).collect();
         let name = format!("$prologue${}", helpers.borrow().len());
         if !ctx.hierarchy.has_method_named(class_raw, &name)
-            && let Some(p) = prologue_call(&body, &declared, &name, &is_class)
-            && let Some(m) = prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
+            && let Some(p) = prologue_call(&body, &declared, &hidden, &name, &is_class)
+            && let Some(m) = prologue_method(
+                &name, &p.texts, &declared, &p.args, p.ret, &throws, &is_class,
+            )
         {
             body = p.body;
             head = without_vars(&head, &p.gone);
@@ -3979,7 +4022,7 @@ mod tests {
         Prologue, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
         inline_ctor_prefix, literal_fits, object_super_first, prologue_call, prologue_method,
         quiet_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
-        without_last_return, without_vars,
+        without_last_return, without_literals, without_vars,
     };
 
     #[test]
@@ -4295,7 +4338,10 @@ mod tests {
             texts,
             args,
             ret,
-        } = prologue_call(src, &params, "$prologue$0", &|n| n.starts_with("kotlin.")).unwrap();
+        } = prologue_call(src, &params, &[], "$prologue$0", &|n| {
+            n.starts_with("kotlin.")
+        })
+        .unwrap();
         assert_eq!(
             body,
             "        // line 53\n        super($prologue$0(v2, v3), v2);\n        return;\n"
@@ -4315,7 +4361,8 @@ mod tests {
                 &params,
                 &args,
                 ret,
-                " throws java.io.IOException"
+                " throws java.io.IOException",
+                &|_| false
             )
             .as_deref(),
             Some(
@@ -4328,7 +4375,7 @@ mod tests {
             "        r1 = v2.trim();\n        super(v3, r1);",
         );
         assert_eq!(
-            prologue_call(&more, &params, "p", &|_| false).map(|r| r.body),
+            prologue_call(&more, &params, &[], "p", &|_| false).map(|r| r.body),
             Some("        super(p(v2, v3), v2.trim());\n        return;\n".to_string())
         );
         // A literal left for the call: set in it too.
@@ -4337,6 +4384,7 @@ mod tests {
                 &src.replace("        // line 53\n", "        r1 = 0;\n")
                     .replace("super(v3, v2);", "super(v3, r1);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             )
@@ -4348,6 +4396,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super((t.C) v2, v3);"),
                 &params,
+                &[],
                 "p",
                 &|n| n == "t.C"
             )
@@ -4365,6 +4414,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(t.C.m(v2), v3);"),
                 &params,
+                &[],
                 "p",
                 &|n| n == "t.C"
             )
@@ -4381,6 +4431,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(new t.C(v2), v3);"),
                 &params,
+                &[],
                 "p",
                 &|n| n == "t.C"
             )
@@ -4390,6 +4441,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(\"a, b\", v2);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             )
@@ -4399,6 +4451,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(\"a\" + COUNT, v2);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4409,6 +4462,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(COUNT, v3);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4418,14 +4472,70 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(v3, () -> v2);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
             None
         );
+        // A character literal holding a quote before a field read; a parameter the
+        // header does not show; a `throws` with a note after it; a class of no package.
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(g('\"', COUNT, v2), v3);"),
+                &params,
+                &[],
+                "p",
+                &|_| false
+            ),
+            None
+        );
+        assert!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(g('\"', null, v2), v3);"),
+                &params,
+                &[],
+                "p",
+                &|_| false
+            )
+            .is_some()
+        );
+        assert_eq!(
+            prologue_call(
+                &src.replace("(v2, r0)", "(v1, r0)"),
+                &params,
+                &["v1".to_string()],
+                "p",
+                &|_| false
+            ),
+            None
+        );
+        assert_eq!(
+            prologue_method(
+                "p",
+                &texts,
+                &params,
+                &args,
+                ret,
+                " throws t.X /* note */",
+                &|_| true
+            ),
+            None
+        );
+        assert!(
+            prologue_method("p", &texts, &params, &args, ret, " throws Fail", &|n| n
+                == "Fail")
+            .is_some()
+        );
+        // Literals' insides, escapes read; one not closed.
+        assert_eq!(
+            without_literals("g(\"a\\\"b(\", '\\'', c)").as_deref(),
+            Some("g(\"\", '', c)")
+        );
+        assert_eq!(without_literals("g(\"a"), None);
         // A `throws` naming a type variable.
         assert_eq!(
-            prologue_method("p", &texts, &params, &args, ret, " throws E"),
+            prologue_method("p", &texts, &params, &args, ret, " throws E", &|_| false),
             None
         );
         // The literal read again after the act.
@@ -4433,6 +4543,7 @@ mod tests {
             prologue_call(
                 &src.replace("        return;\n", "        g(r0);\n"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4444,6 +4555,7 @@ mod tests {
             prologue_call(
                 &src.replace("super(v3, v2);", "super(a(), v3);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4457,6 +4569,7 @@ mod tests {
                 )
                 .replace("super(v3, v2);", "super(v3, r5);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4466,6 +4579,7 @@ mod tests {
             prologue_call(
                 &more.replace("super(v3, r1);", "f(v2);\n        super(v3, r1);"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4475,21 +4589,27 @@ mod tests {
             prologue_call(
                 &src.replace("        return;\n", "        v2 = null;\n"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
             None
         );
         assert_eq!(
-            prologue_call(&src.replace("(v2, r0)", "(v2, r9)"), &params, "p", &|_| {
-                false
-            }),
+            prologue_call(
+                &src.replace("(v2, r0)", "(v2, r9)"),
+                &params,
+                &[],
+                "p",
+                &|_| { false }
+            ),
             None
         );
         assert_eq!(
             prologue_call(
                 &src.replace("(v2, r0)", "(this, r0)"),
                 &params,
+                &[],
                 "p",
                 &|_| false
             ),
@@ -4499,7 +4619,10 @@ mod tests {
             ("v2".to_string(), "T".to_string()),
             ("v3".to_string(), "int".to_string()),
         ];
-        assert_eq!(prologue_method("p", &texts, &generic, &args, ret, ""), None);
+        assert_eq!(
+            prologue_method("p", &texts, &generic, &args, ret, "", &|_| false),
+            None
+        );
         assert_eq!(
             declared_params(
                 "    public Foo(java.util.Map<K, V> v2, int... v3) throws t.X {

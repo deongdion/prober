@@ -2159,6 +2159,7 @@ fn write_method(
                 Some(simple::Edit {
                     skip: p.skip.clone(),
                     values_at: p.values_at.clone(),
+                    loads: p.loads.clone(),
                     ..Default::default()
                 })
             } else {
