@@ -103,6 +103,7 @@ fn ctor_calls(
     types: &[Box<str>],
     class: &str,
     sup: Option<&str>,
+    own_fields: &[u32],
     code_off: u32,
 ) -> (Option<(Box<str>, u128)>, bool, bool) {
     use crate::dex::insn::Item;
@@ -151,10 +152,9 @@ fn ctor_calls(
         match i.opcode {
             // A field of it read or written; one written before the call, its class's own.
             0x52..=0x5f if regs.get(1) == Some(&this) && first != Some(this) => {
-                let own = dex
-                    .field(i.index)
-                    .ok()
-                    .is_some_and(|f| ty(f.class) == class);
+                // Declared by the class: a reference names the class written to, which
+                // may be one a superclass declares the field of.
+                let own = own_fields.contains(&i.index);
                 if i.opcode >= 0x59 && calls == 0 && !own {
                     own_sets = false;
                 }
@@ -255,6 +255,8 @@ impl Hierarchy {
                         parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
                         let data = dex.class_data(def.class_data_off).ok()?;
                         let mut ctor_list: Vec<AppCtor> = Vec::new();
+                        let own_fields: Vec<u32> =
+                            data.instance_fields.iter().map(|f| f.field).collect();
                         for m in data.direct_methods.iter().filter(|_| ctors) {
                             if m.access_flags & F::CONSTRUCTOR == 0
                                 || m.access_flags & F::STATIC != 0
@@ -264,8 +266,14 @@ impl Hierarchy {
                             }
                             if let Some((key, _)) = method_key(dex, types, m.method) {
                                 let sup = parents.first().filter(|_| def.superclass != NO_INDEX);
-                                let (call, quiet, own_sets) =
-                                    ctor_calls(dex, types, &name, sup.map(|s| &**s), m.code_off);
+                                let (call, quiet, own_sets) = ctor_calls(
+                                    dex,
+                                    types,
+                                    &name,
+                                    sup.map(|s| &**s),
+                                    &own_fields,
+                                    m.code_off,
+                                );
                                 ctor_list.push(AppCtor {
                                     key: hash128(&key),
                                     call,

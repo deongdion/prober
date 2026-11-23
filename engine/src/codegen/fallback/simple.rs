@@ -803,7 +803,7 @@ fn prologue_call(
             }
         }
     }
-    if acts.is_empty() {
+    if acts.is_empty() || call.contains("->") {
         return None;
     }
     // The literals read by them written in place (read nowhere else).
@@ -861,7 +861,8 @@ fn prologue_call(
         .filter(|(k, _)| !gone_lines.contains(k))
         .map(|(_, l)| *l)
         .collect();
-    let (mut kept, more) = if defs_from.is_some() {
+    let left = literals.iter().any(|(_, v, _)| !gone.contains(v));
+    let (mut kept, more) = if defs_from.is_some() || left {
         inline_ctor_prefix(&kept, is_class)?
     } else {
         (kept, Vec::new())
@@ -883,7 +884,41 @@ fn prologue_call(
     let (pos, ret) = first;
     let (p, _) = params.get(ret)?;
     let lead = call_text.get(..pos)?.trim_start();
-    if sets_of(&kept_lines, p) != 0 || !inert_before(lead, is_class) {
+    // Before it only the call's opening, parameters, literals and operators: a field
+    // read there would come before the statements.
+    let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
+    // String literals' insides left out (`inert_before` takes only plain ones).
+    let unquoted: String = lead
+        .split('"')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, part)| part)
+        .collect::<Vec<_>>()
+        .join("\"\"");
+    let mut words: Vec<(&str, bool)> = Vec::new();
+    let mut rest = unquoted.as_str();
+    while let Some(at) = rest.find(word_char) {
+        let tail = rest.get(at..).unwrap_or("");
+        let len = tail.find(|c: char| !word_char(c)).unwrap_or(tail.len());
+        let after = tail.get(len..).unwrap_or("");
+        words.push((
+            tail.get(..len).unwrap_or(""),
+            after.trim_start().starts_with('('),
+        ));
+        rest = after;
+    }
+    let words_ok = words.iter().all(|&(w, call)| {
+            // A call's head: [`inert_before`] judges it.
+            call
+            || w == "new"
+            || w == "super"
+                || w == "this"
+                || w.starts_with(|c: char| c.is_ascii_digit())
+                // A class named in a cast (a field read is refused below).
+                || is_class(w)
+                || matches!(w, "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double")
+        });
+    if sets_of(&kept_lines, p) != 0 || !words_ok || !inert_before(lead, is_class) {
         return None;
     }
     let mut args = used.clone();
@@ -966,6 +1001,13 @@ fn prologue_method(
             });
         ok.then(|| (n.clone(), t))
     };
+    // A `throws` clause naming a type variable: not either.
+    let thrown_ok = throws
+        .strip_prefix(" throws ")
+        .is_none_or(|l| l.split(", ").all(|t| t.contains('.')));
+    if !thrown_ok {
+        return None;
+    }
     let (rn, rt) = typed(ret)?;
     let list: Vec<String> = args
         .iter()
@@ -988,7 +1030,7 @@ fn prologue_method(
 /// group left out and its parameter read in the call as `(vM & K) != 0 ? X : vN`: `X`
 /// computes nothing, and nothing else before the call or after it reads `vN`, `rT` or
 /// sets `vM`. The text and the variables gone; None when there is no group.
-fn default_args(body: &str) -> Option<(String, Vec<String>)> {
+fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let call_at = lines.iter().position(|l| {
         let t = l.trim_start();
@@ -1019,11 +1061,7 @@ fn default_args(body: &str) -> Option<(String, Vec<String>)> {
                 .is_some_and(|m| m.contains(['"', '\\']))
     };
     // A parameter or local (`vN`, `rN`): not a field, which a call could change.
-    let register = |t: &str| {
-        is_temp(t)
-            || t.strip_prefix('v')
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    };
+    let register = |t: &str| is_temp(t) || params.iter().any(|p| p == t);
     let sets = |name: &str| sets_of(&lines, name);
     let mut gone_lines: Vec<usize> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
@@ -3736,7 +3774,12 @@ pub fn write_body(
     // field of the outer class may have that name, and Java reads it as the field.
     let is_class = |name: &str| ctx.hierarchy.parents(name).is_some();
     // Kotlin's default arguments: chosen in the call.
-    if is_ctor && let Some((b, gone)) = default_args(&body) {
+    let param_names: Vec<String> = params
+        .iter()
+        .filter(|(r, _)| Some(*r) != this_reg)
+        .map(|(_, n)| n.clone())
+        .collect();
+    if is_ctor && let Some((b, gone)) = default_args(&body, &param_names) {
         body = b;
         head = without_vars(&head, &gone);
     }
@@ -3749,16 +3792,11 @@ pub fn write_body(
         && let Some(helpers) = helpers
         && let Some((names, types, throws)) = declared_params(out)
     {
-        let declared: Vec<(String, String)> = params
-            .iter()
-            .filter(|(r, _)| Some(*r) != this_reg)
-            .map(|(_, n)| n.clone())
-            .zip(types)
-            .filter(|(n, _)| names.contains(n))
-            .collect();
+        // The parameters as the header declares them (one an outer instance or an enum
+        // constant's name and ordinal fill is not among them).
+        let declared: Vec<(String, String)> = names.into_iter().zip(types).collect();
         let name = format!("$prologue${}", helpers.borrow().len());
-        if declared.len() == names.len()
-            && !ctx.hierarchy.has_method_named(class_raw, &name)
+        if !ctx.hierarchy.has_method_named(class_raw, &name)
             && let Some(p) = prologue_call(&body, &declared, &name, &is_class)
             && let Some(m) = prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
         {
@@ -4293,6 +4331,103 @@ mod tests {
             prologue_call(&more, &params, "p", &|_| false).map(|r| r.body),
             Some("        super(p(v2, v3), v2.trim());\n        return;\n".to_string())
         );
+        // A literal left for the call: set in it too.
+        assert_eq!(
+            prologue_call(
+                &src.replace("        // line 53\n", "        r1 = 0;\n")
+                    .replace("super(v3, v2);", "super(v3, r1);"),
+                &params,
+                "p",
+                &|_| false
+            )
+            .map(|r| r.body),
+            Some("        super(p(v2, v3), 0);\n        return;\n".to_string())
+        );
+        // A cast before the parameter: still.
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super((t.C) v2, v3);"),
+                &params,
+                "p",
+                &|n| n == "t.C"
+            )
+            .map(|r| r.body),
+            Some(
+                "        // line 53
+        super((t.C) p(v2), v3);
+        return;
+"
+                .to_string()
+            )
+        );
+        // An open static call before the parameter: still.
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(t.C.m(v2), v3);"),
+                &params,
+                "p",
+                &|n| n == "t.C"
+            )
+            .map(|r| r.body),
+            Some(
+                "        // line 53
+        super(t.C.m(p(v2)), v3);
+        return;
+"
+                .to_string()
+            )
+        );
+        assert!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(new t.C(v2), v3);"),
+                &params,
+                "p",
+                &|n| n == "t.C"
+            )
+            .is_some()
+        );
+        assert!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(\"a, b\", v2);"),
+                &params,
+                "p",
+                &|_| false
+            )
+            .is_some()
+        );
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(\"a\" + COUNT, v2);"),
+                &params,
+                "p",
+                &|_| false
+            ),
+            None
+        );
+        // A field read before the parameter; a lambda in the call.
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(COUNT, v3);"),
+                &params,
+                "p",
+                &|_| false
+            ),
+            None
+        );
+        assert_eq!(
+            prologue_call(
+                &src.replace("super(v3, v2);", "super(v3, () -> v2);"),
+                &params,
+                "p",
+                &|_| false
+            ),
+            None
+        );
+        // A `throws` naming a type variable.
+        assert_eq!(
+            prologue_method("p", &texts, &params, &args, ret, " throws E"),
+            None
+        );
         // The literal read again after the act.
         assert_eq!(
             prologue_call(
@@ -4381,7 +4516,10 @@ mod tests {
 
     #[test]
     fn default_arguments() {
-        let f = default_args;
+        let names: Vec<String> = ["v1", "v2", "v3", "v4", "v5", "v9"]
+            .map(String::from)
+            .to_vec();
+        let f = |b: &str| default_args(b, &names);
         let src = "        r2 = v2 & 1;\n        if (r2 != 0) {\n            v1 = 0;\n        }\n        r3 = v3 & 0x2;\n        if (r3 != 0) {\n            v4 = null;\n        }\n        // line 63\n        this(v1, v4 + 1);\n        return;\n";
         assert_eq!(
             f(src),

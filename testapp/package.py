@@ -733,6 +733,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Fq.java": [">this.o = v1;" + chr(10) + "super(v2);"],
               "sources/t/smali/Fs.java": [">this.o = v1;" + chr(10) + "super(v2);"],
               "sources/t/smali/Inh.java": [">this.n = v1;" + chr(10) + "super(v2);"],
+              "sources/t/smali/Inh2.java": [">this.n = v1;" + chr(10) + "super(v2);"],
               # A check before a platform superclass's constructor: run by a static method
               # called from in the call, first.
               "sources/t/smali/Pro.java": ["super($prologue$0(v2));",
