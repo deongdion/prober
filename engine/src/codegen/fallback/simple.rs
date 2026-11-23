@@ -499,6 +499,40 @@ fn inline_ctor_prefix(
             return None;
         }
     }
+    // A copy of `this` or of a name, read nowhere: left out (it does nothing, and Java
+    // does not let `this` be read before the call).
+    let dead: Vec<bool> = defs
+        .iter()
+        .enumerate()
+        .map(|(k, d)| {
+            // `this` among them.
+            let copy = d
+                .expr
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && d.expr
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            copy && reads_of(rest, &d.name).is_empty()
+                && reads_of(&call_text, &d.name).is_empty()
+                && defs
+                    .iter()
+                    .skip(k + 1)
+                    .all(|e| reads_of(&e.expr, &d.name).is_empty())
+        })
+        .collect();
+    let mut gone_copies: Vec<String> = Vec::new();
+    let mut live: Vec<Def> = Vec::new();
+    for (d, is_dead) in defs.into_iter().zip(dead) {
+        if is_dead {
+            gone_copies.push(d.name);
+        } else {
+            live.push(d);
+        }
+    }
+    let defs = live;
+    if defs.is_empty() {
+        return Some((format!("{kept}        {call_text}\n{rest}"), gone_copies));
+    }
     // Each variable read once, by a later statement or the call; none past the call.
     let mut reader: Vec<usize> = Vec::new();
     for (k, d) in defs.iter().enumerate() {
@@ -639,8 +673,137 @@ fn inline_ctor_prefix(
         };
         target.replace_range(p..p + name.len(), &text);
     }
-    let gone = defs.into_iter().map(|d| d.name).collect();
+    let mut gone: Vec<String> = defs.into_iter().map(|d| d.name).collect();
+    gone.extend(gone_copies);
     Some((format!("{kept}        {call_text}\n{rest}"), gone))
+}
+
+/// Constructor body `body` whose `super(...)` or `this(...)` call, right in it, follows
+/// groups `rT = vM & K;` `if (rT != 0) { vN = X; }` (a parameter given a plain value
+/// `X` when bit `K` of `vM` is set, as Kotlin writes default arguments), with each
+/// group left out and its parameter read in the call as `(vM & K) != 0 ? X : vN`: `X`
+/// computes nothing, and nothing else before the call or after it reads `vN`, `rT` or
+/// sets `vM`. The text and the variables gone; None when there is no group.
+fn default_args(body: &str) -> Option<(String, Vec<String>)> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let call_at = lines.iter().position(|l| {
+        let t = l.trim_start();
+        (t.starts_with("super(") || t.starts_with("this(")) && l.len() - t.len() == 8
+    })?;
+    let call = lines.get(call_at)?.trim();
+    if !call.ends_with(");") {
+        return None;
+    }
+    let text_of = |from: usize, to: usize| -> String {
+        lines
+            .get(from..to)
+            .map(|ls| ls.concat())
+            .unwrap_or_default()
+    };
+    let rest = text_of(call_at + 1, lines.len());
+    let word = |t: &str| {
+        t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    let string = |t: &str| {
+        t.len() >= 2
+            && t.starts_with('"')
+            && t.ends_with('"')
+            && !t
+                .get(1..t.len() - 1)
+                .is_some_and(|m| m.contains(['"', '\\']))
+    };
+    let sets = |name: &str| {
+        let head = format!("{name} = ");
+        lines
+            .iter()
+            .filter(|l| l.trim_start().starts_with(&head))
+            .count()
+    };
+    let mut gone_lines: Vec<usize> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    let mut swaps: Vec<(String, String)> = Vec::new();
+    let mut k = 0;
+    while k + 3 < call_at {
+        let l0 = lines.get(k).copied().unwrap_or("");
+        let group = (|| {
+            let (t, mask) = l0
+                .strip_prefix("        ")?
+                .trim_end()
+                .strip_suffix(';')?
+                .split_once(" = ")?;
+            let (m, bit) = mask.split_once(" & ")?;
+            let bit_ok = !bit.is_empty() && bit.bytes().all(|b| b.is_ascii_hexdigit() || b == b'x');
+            if !is_temp(t) || !word(m) || !bit_ok {
+                return None;
+            }
+            if lines.get(k + 1)?.trim_end() != format!("        if ({t} != 0) {{") {
+                return None;
+            }
+            let (n, x) = lines
+                .get(k + 2)?
+                .strip_prefix("            ")?
+                .trim_end()
+                .strip_suffix(';')?
+                .split_once(" = ")?;
+            if lines.get(k + 3)?.trim_end() != "        }" || !word(n) || n == m || is_temp(n) {
+                return None;
+            }
+            if !(plain_value(x) || string(x)) {
+                return None;
+            }
+            Some((
+                t.to_string(),
+                m.to_string(),
+                bit.to_string(),
+                n.to_string(),
+                x.to_string(),
+            ))
+        })();
+        let Some((t, m, bit, n, x)) = group else {
+            k += 1;
+            continue;
+        };
+        // `rT` read only by its `if`, `vN` set only here and read only by the call,
+        // `vM` never set.
+        let between = text_of(k + 4, call_at);
+        if reads_of(body, &t).len() != 2
+            || sets(&n) != 1
+            || sets(&m) != 0
+            || !reads_of(&between, &n).is_empty()
+            || !reads_of(&rest, &n).is_empty()
+            || swaps.iter().any(|(o, _)| *o == n || *o == m)
+        {
+            return None;
+        }
+        gone_lines.extend(k..k + 4);
+        gone.push(t);
+        swaps.push((n.clone(), format!("({m} & {bit}) != 0 ? {x} : {n}")));
+        k += 4;
+    }
+    if swaps.is_empty() {
+        return None;
+    }
+    let mut call_text = call.to_string();
+    for (n, e) in &swaps {
+        for p in reads_of(&call_text, n).into_iter().rev() {
+            let before = call_text.get(..p)?.trim_end().chars().next_back();
+            let after = call_text.get(p + n.len()..)?.trim_start().chars().next();
+            let whole = matches!(before, Some('(' | ',')) && matches!(after, Some(')' | ','));
+            let text = if whole { e.clone() } else { format!("({e})") };
+            call_text.replace_range(p..p + n.len(), &text);
+        }
+    }
+    let mut out = String::with_capacity(body.len() + 64);
+    for (j, l) in lines.iter().enumerate() {
+        if j == call_at {
+            out.push_str(&format!("        {call_text}\n"));
+        } else if !gone_lines.contains(&j) {
+            out.push_str(l);
+        }
+    }
+    Some((out, gone))
 }
 
 /// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a
@@ -1096,7 +1259,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             let jump = if t.starts_with("if (") {
                 t.rsplit_once(") ").map_or(t, |(_, j)| j)
             } else if t.starts_with("case ") || t.starts_with("default:") {
-                t.rsplit_once(": ").map_or(t, |(_, j)| j)
+                t.split_once(": ").map_or(t, |(_, j)| j)
             } else {
                 t
             };
@@ -1341,10 +1504,12 @@ fn plain_value(e: &str) -> bool {
     number || (name && e != "this" && e != "super")
 }
 
-/// Constructor body `body` whose one `super(...)` or `this(...)` call, right in it and
-/// of plain values only, comes after statements that only set fields of `this` to plain
-/// values, with it first. The caller knows the called constructor never lets `this` be
-/// seen, so nothing can read those fields before they are set. None otherwise.
+/// Constructor body `body` whose one `super(...)` call, right in it and of plain values
+/// only, comes after statements that only set fields of `this` to plain values, with it
+/// first. The caller knows the called constructor never lets `this` be seen, so nothing
+/// can read those fields before they are set (a superclass's constructor cannot name
+/// them). Not a `this(...)` call: a constructor of the same class may read or set them.
+/// None otherwise.
 fn quiet_super_first(body: &str) -> Option<String> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let calls: Vec<usize> = (0..lines.len())
@@ -1363,8 +1528,7 @@ fn quiet_super_first(body: &str) -> Option<String> {
         .strip_prefix("        ")
         .filter(|t| !t.starts_with(' '))?
         .trim_end()
-        .strip_prefix("super(")
-        .or_else(|| call.trim().strip_prefix("this("))?
+        .strip_prefix("super(")?
         .strip_suffix(");")?;
     if !inner.is_empty() && !inner.split(", ").all(plain_value) {
         return None;
@@ -3175,6 +3339,11 @@ pub fn write_body(
     // A class by its name as written. A nested class's name is not tried with `$`: a
     // field of the outer class may have that name, and Java reads it as the field.
     let is_class = |name: &str| ctx.hierarchy.parents(name).is_some();
+    // Kotlin's default arguments: chosen in the call.
+    if is_ctor && let Some((b, gone)) = default_args(&body) {
+        body = b;
+        head = without_vars(&head, &gone);
+    }
     if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body, &is_class) {
         body = b;
         head = without_vars(&head, &gone);
@@ -3189,6 +3358,7 @@ pub fn write_body(
     {
         body = b;
     } else if is_ctor
+        && !ctx.hierarchy.may_finalize(class_raw)
         && let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
         && ctx.hierarchy.quiet_super_call(class_raw, &key)
         && let Some(b) = quiet_super_first(&body)
@@ -3349,9 +3519,9 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ctor_call_split, ends_abruptly, inert_before, inline_ctor_prefix, literal_fits,
-        object_super_first, quiet_super_first, rethrow_in_catch, rewhile, synchronized_block,
-        unguard, without_last_return, without_vars,
+        ctor_call_split, default_args, ends_abruptly, inert_before, inline_ctor_prefix,
+        literal_fits, object_super_first, quiet_super_first, rethrow_in_catch, rewhile,
+        synchronized_block, unguard, without_last_return, without_vars,
     };
 
     #[test]
@@ -3415,6 +3585,28 @@ mod tests {
 
     #[test]
     fn inline_ctor_prefix_cases() {
+        // A copy of `this` read nowhere: left out; read after the call, or a value not a name: not.
+        assert_eq!(
+            inline_ctor_prefix(
+                "        r0 = this;\n        this(1);\n        r0.a();\n",
+                &|_| false
+            ),
+            None
+        );
+        assert_eq!(
+            inline_ctor_prefix("        r0 = a();\n        this(1);\n", &|_| false),
+            None
+        );
+        assert_eq!(
+            inline_ctor_prefix(
+                "        r0 = this;\n        r1 = v7;\n        this(r1, null);\n",
+                &|_| false
+            ),
+            Some((
+                "        this(v7, null);\n".to_string(),
+                vec!["r1".to_string(), "r0".to_string()]
+            ))
+        );
         let f = |s: &str| {
             inline_ctor_prefix(s, &|n| n.starts_with("t.")).map(|(b, g)| (b, g.join(",")))
         };
@@ -3633,16 +3825,49 @@ mod tests {
     }
 
     #[test]
+    fn default_arguments() {
+        let f = default_args;
+        let src = "        r2 = v2 & 1;\n        if (r2 != 0) {\n            v1 = 0;\n        }\n        r3 = v3 & 0x2;\n        if (r3 != 0) {\n            v4 = null;\n        }\n        // line 63\n        this(v1, v4 + 1);\n        return;\n";
+        assert_eq!(
+            f(src),
+            Some((
+                "        // line 63\n        this((v2 & 1) != 0 ? 0 : v1, ((v3 & 0x2) != 0 ? null : v4) + 1);\n        return;\n".to_string(),
+                vec!["r2".to_string(), "r3".to_string()]
+            ))
+        );
+        // Read after the call; read before it; the mask set.
+        // A value that computes: its group stays.
+        assert!(
+            f(&src.replace("v1 = 0;", "v1 = a();")).is_some_and(|(t, _)| t.contains(
+                "            v1 = a();
+"
+            ) && t
+                .contains("this(v1, "))
+        );
+        assert_eq!(
+            f(&src.replace("        return;\n", "        b(v1);\n")),
+            None
+        );
+        assert_eq!(
+            f(&src.replace("        // line 63\n", "        b(v4);\n")),
+            None
+        );
+        assert_eq!(
+            f(&src.replace("        // line 63\n", "        v2 = 5;\n")),
+            None
+        );
+        assert_eq!(f("        this(v1);\n"), None);
+    }
+
+    #[test]
     fn quiet_constructor_first() {
         let f = quiet_super_first;
         assert_eq!(
             f("        this.$a = v1;\n        // line 3\n        this.b = 0;\n        super(4, v6);\n        x();\n").as_deref(),
             Some("        super(4, v6);\n        this.$a = v1;\n        // line 3\n        this.b = 0;\n        x();\n")
         );
-        assert_eq!(
-            f("        this.a = v1;\n        this(v2, null);\n").as_deref(),
-            Some("        this(v2, null);\n        this.a = v1;\n")
-        );
+        // A constructor of the same class: it may set the same field.
+        assert_eq!(f("        this.a = v1;\n        this(v2, null);\n"), None);
         // Nothing before; something else before; a value not plain; `this` handed over;
         // nested; two calls.
         assert_eq!(f("        super(1);\n        this.a = v1;\n"), None);

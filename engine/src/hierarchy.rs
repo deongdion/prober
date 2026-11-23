@@ -218,11 +218,14 @@ pub fn method_key(
 }
 
 impl Hierarchy {
-    /// Builds the app hierarchy. The first definition of a class (dex load order) wins.
+    /// Builds the app hierarchy. The first definition of a class (dex load order) wins:
+    /// it is the one a machine loads. `ctors`: also read what constructors call on
+    /// `this` (for [`Self::quiet_super_call`]).
     pub fn build(
         dexes: &[DexFile],
         types: &[Vec<Box<str>>],
         clsp: std::sync::Arc<Classpath>,
+        ctors: bool,
     ) -> Self {
         let per_dex: Vec<Vec<(Box<str>, AppClass)>> = dexes
             .par_iter()
@@ -239,8 +242,8 @@ impl Hierarchy {
                         }
                         parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
                         let data = dex.class_data(def.class_data_off).ok()?;
-                        let mut ctors: Vec<AppCtor> = Vec::new();
-                        for m in &data.direct_methods {
+                        let mut ctor_list: Vec<AppCtor> = Vec::new();
+                        for m in data.direct_methods.iter().filter(|_| ctors) {
                             if m.access_flags & F::CONSTRUCTOR == 0
                                 || m.access_flags & F::STATIC != 0
                                 || m.code_off == 0
@@ -251,15 +254,15 @@ impl Hierarchy {
                                 let sup = parents.first().filter(|_| def.superclass != NO_INDEX);
                                 let (call, quiet) =
                                     ctor_calls(dex, types, &name, sup.map(|s| &**s), m.code_off);
-                                ctors.push(AppCtor {
+                                ctor_list.push(AppCtor {
                                     key: hash128(&key),
                                     call,
                                     quiet,
                                 });
                             }
                         }
-                        ctors.sort_by_key(|c| c.key);
-                        ctors.dedup_by_key(|c| c.key);
+                        ctor_list.sort_by_key(|c| c.key);
+                        ctor_list.dedup_by_key(|c| c.key);
                         let mut methods: Vec<AppMethod> = Vec::new();
                         let mut method_names: Vec<u128> = Vec::new();
                         for m in data.direct_methods.iter().chain(&data.virtual_methods) {
@@ -282,7 +285,7 @@ impl Hierarchy {
                             name,
                             AppClass {
                                 parents: parents.into(),
-                                ctors: ctors.into(),
+                                ctors: ctor_list.into(),
                                 methods: methods.into(),
                                 method_names: method_names.into(),
                             },

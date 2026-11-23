@@ -141,7 +141,7 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             })
             .collect();
         let clsp = std::sync::Arc::new(crate::clsp::Classpath::core()?);
-        crate::hierarchy::Hierarchy::build(&loaded.dexes, &types, clsp)
+        crate::hierarchy::Hierarchy::build(&loaded.dexes, &types, clsp, false)
     };
     let failures =
         std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new(), (0f64, String::new())));

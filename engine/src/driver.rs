@@ -467,7 +467,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         };
         let ((hierarchy, hierarchy_ms), members) = rayon::join(
             || {
-                let h = crate::hierarchy::Hierarchy::build(&dexes, &orig_types, clsp.clone());
+                let h = crate::hierarchy::Hierarchy::build(
+                    &dexes,
+                    &orig_types,
+                    clsp.clone(),
+                    opts.simple,
+                );
                 (h, th.elapsed().as_secs_f64() * 1000.0)
             },
             || crate::members::MemberNames::plan_with(&dexes, &orig_types, &first_list, hints),
