@@ -1229,7 +1229,6 @@ pub fn write_class(
             }
         }
     }
-    // A supertype written with type arguments.
     // Supertypes written with type arguments, by raw name.
     let with_args = |t: &sig::Type| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty()));
     let generic_supers: Vec<&str> = match &class_sig {
