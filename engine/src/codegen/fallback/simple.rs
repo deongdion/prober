@@ -1358,8 +1358,8 @@ fn prologue_method(
 /// dropped; `X` maybe through a temporary read once and a cast, `rU = Y; vN = (C) rU;`,
 /// as `(C) Y`, `Y` grouped when not a name), each maybe with a copy `rC = vN;` somewhere
 /// before the call that the call reads instead, with each group (and copy) left out and
-/// its parameter read in the call as `(vM & K) != 0 ? X : vN`. Nothing else before the call or after it reads `vN`, `rT` or sets `vM`; `X` reads
-/// no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
+/// its parameter read in the call as `(vM & K) != 0 ? X : vN`. Nothing else before the
+/// call or after it reads `vN`, `rT` or sets `vM`; `X` reads no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
 /// the call's argument instead of before it: only when every other argument is a plain
 /// value and the groups' parameters come in their order, so what runs keeps its order.
 /// The text and the variables gone; None when there is no group. The `?:` takes the
@@ -5525,12 +5525,12 @@ mod tests {
             ))
         );
         // A line between reading the copy or the parameter.
+        // Before the copy and after it.
         for read in ["x(r7);", "x(v1);"] {
-            let between = far.replace(
-                "        r0 = this;\n",
-                &format!("        r0 = this;\n        {read}\n"),
-            );
-            assert!(f(&between).is_none_or(|(t, _)| t.contains("v1 = 0;")));
+            for at in ["        r0 = this;\n", "        r7 = v1;\n"] {
+                let between = far.replace(at, &format!("{at}        {read}\n"));
+                assert!(f(&between).is_none_or(|(t, _)| t.contains("v1 = 0;")));
+            }
         }
         // A field as the value or the mask: not.
         assert_eq!(
