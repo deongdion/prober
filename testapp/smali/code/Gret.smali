@@ -48,3 +48,18 @@
     check-cast v0, Ljava/util/List;
     return-object v0
 .end method
+.method public static num([Ljava/lang/Number;)Ljava/lang/Number;
+    .registers 2
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "<T:",
+            "Ljava/lang/Number;",
+            ">([",
+            "Ljava/lang/Number;",
+            ")TT;"
+        }
+    .end annotation
+    const/4 v0, 0x0
+    aget-object v0, p0, v0
+    return-object v0
+.end method

@@ -1187,7 +1187,7 @@ fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<Strin
     let wild: HashMap<&str, String> = names
         .iter()
         .zip(types)
-        .filter(|(_, t)| t.contains('?') && !t.ends_with(']'))
+        .filter(|(_, t)| t.contains('?') && !t.ends_with(']') && !t.ends_with("..."))
         .filter_map(|(n, t)| Some((n.as_str(), raw_type(t)?)))
         .collect();
     if wild.is_empty() {
@@ -1209,7 +1209,13 @@ fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<Strin
             let word = c.get(..end)?;
             let rest = c.get(end..)?.strip_prefix('.')?;
             let m = rest.find(|x: char| !ident(x))?;
-            (m > 0 && rest.get(m..)?.starts_with('(')).then_some(word)
+            let args = rest
+                .get(m..)?
+                .trim_end()
+                .strip_prefix('(')?
+                .strip_suffix(");")?;
+            // Its parentheses close only at the end: not a call on its value.
+            (m > 0 && split_args(args).is_some()).then_some(word)
         });
         match call.and_then(|w| Some((w, wild.get(w)?))) {
             Some((word, raw)) => {
@@ -2372,7 +2378,8 @@ fn declared_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> {
         .rsplit('\n')
         .take(4)
         .map(str::trim)
-        .find(|l| l.ends_with('{') && l.contains('('))?;
+        .find(|l| l.ends_with('{'))
+        .filter(|l| l.contains('('))?;
     let body = header.strip_suffix('{')?.trim_end();
     let close = body.rfind(')')?;
     let throws = body.get(close + 1..)?.to_string();
@@ -4997,6 +5004,11 @@ mod tests {
                 " throws t.X".to_string()
             ))
         );
+        // A block after a method with an empty body: not its header.
+        assert_eq!(
+            declared_params("    void a(int v1) {\n    }\n\n    static {\n"),
+            None
+        );
     }
 
     #[test]
@@ -5175,6 +5187,17 @@ mod tests {
             Some("        r2 = ((kotlin.jvm.functions.Function1) v1).invoke(r1);\n        v1.x = v1;\n        ((kotlin.jvm.functions.Function1) v1).b(r2, v1.c());\n        v5 = v1.d();\n        return v1.e();\n        a(v1.f());\n        v11.c();\n")
         );
         assert_eq!(f("        v2.e();\n        v3.clone();\n"), None);
+        // A call on its value; a call in a literal; varargs.
+        assert_eq!(
+            f("        r2 = v1.get(r1).size();\n        v1.a(r1).b();\n"),
+            None
+        );
+        assert!(f("        v1.a(\"x);\", r1);\n").is_some());
+        let va = ["java.lang.Class<?>...".to_string()];
+        assert_eq!(
+            raw_receivers("        v1.clone();\n", &names[..1], &va),
+            None
+        );
         assert_eq!(raw_type("a.B<? super C>.D<E<F>>").as_deref(), Some("a.B.D"));
         assert_eq!(raw_type("a.B<C"), None);
         assert_eq!(raw_type("a.B>"), None);
