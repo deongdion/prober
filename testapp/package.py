@@ -721,7 +721,8 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Bridged2.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
               "sources/t/smali/Bridged3.java": ["public void accept(java.lang.String v1) {", "~accept(java.lang.Object"],
               "sources/t/smali/Bridged4.java": ["/* synthetic bridge */ public void accept(java.lang.Object v1) {"],
-              # Constants named as they are made, not as their fields.
+              # A field set before Object's constructor runs: the call first.
+              "sources/t/smali/Pre.java": [">super();" + chr(10) + "this.o = v1;"],
               # A lock held around statements: a synchronized block; what follows the release
               # after it, a return of a value right after an early release in it.
               "sources/t/smali/Sync.java": [">r0 = this.lock;" + chr(10) + "synchronized (r0) {",
@@ -739,6 +740,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A generic bridge overriding a method of a supertype written raw: stays.
               "sources/t/smali/Bridged5.java": ["/* synthetic bridge */ public void take(java.lang.Object v1) {"],
               "sources/t/smali/Obf2.java": ["public static final t.smali.Obf2 za;", "public static final t.smali.Obf2 zb;", "~RED_1"],
+              # Constants named as they are made, not as their fields.
               "sources/t/smali/Obf.java": [">public enum Obf {" + chr(10) + "RED,", "BLUE;", "r0 = t.smali.Obf.RED;", "~za"],
               "sources/t/smali/Odd.java": [
                   # Float and double arguments.

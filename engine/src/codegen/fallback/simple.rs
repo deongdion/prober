@@ -717,14 +717,19 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         if rhs != format!("{x};") || !is_temp(v) {
             continue;
         }
-        // Not inside another `try` in the block (it would catch what the statements moved
-        // throw): the opening line of each block holding the catch, between.
+        // Not inside another `try` or a `synchronized` block in the block (it would catch
+        // what the statements moved throw, or hold its lock while they run): the opening
+        // line of each block holding the catch, between.
         let inside_try = (base + 4..c).step_by(4).any(|d| {
             (i + 1..k.saturating_sub(2))
                 .rev()
                 .map(line)
                 .find(|l| !l.trim().is_empty() && ind(l) == d)
-                .is_some_and(|l| l.trim() == "try {")
+                .is_some_and(|l| {
+                    let t = l.trim();
+                    // A lock held there would be held by them too.
+                    t == "try {" || t.starts_with("synchronized (")
+                })
         });
         if inside_try {
             continue;
@@ -941,7 +946,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         }
         let mut dropped = vec![false; lines.len()];
         let mut shift = vec![0usize; lines.len()];
-        let mut wraps: Vec<(usize, usize)> = Vec::new();
+        let mut wraps: Vec<(usize, usize, usize)> = Vec::new();
         let mut ok = true;
         for &k in &breaks {
             let wrapped = (|| {
@@ -973,6 +978,29 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 ok = false;
                 break;
             };
+            // Its `try` and where its statements end (the first catch).
+            let opener = (|| {
+                let c = ind(line(k)).checked_sub(4)?;
+                let mut at_h = h;
+                for _ in 0..256 {
+                    let t = line(at_h).trim();
+                    if t == "try {" {
+                        let stop = (at_h + 1..k).find(|&q| !quiet(line(q)) && ind(line(q)) == c)?;
+                        return Some((at_h, stop));
+                    }
+                    if !t.starts_with("} catch (") {
+                        return None;
+                    }
+                    at_h = (m + 1..at_h)
+                        .rev()
+                        .find(|&q| !quiet(line(q)) && ind(line(q)) == c)?;
+                }
+                None
+            })();
+            let Some((try_at, body_end)) = opener else {
+                ok = false;
+                break;
+            };
             let gone = if alone {
                 vec![h, k.saturating_sub(2), k.saturating_sub(1), k, k + 1]
             } else {
@@ -992,7 +1020,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                     *s += 4;
                 }
             }
-            wraps.push((h, k));
+            wraps.push((try_at, body_end, k));
         }
         if !ok || reads_of(text, rt).len() != breaks.len() + 1 + usize::from(retried) {
             continue;
@@ -1023,14 +1051,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                     .map(|(x, _)| x)
             })
             .collect();
-        let loops = (m + 1..j).any(|k| {
-            let t = line(k).trim();
-            t.contains("while (")
-                || t.starts_with("switch (")
-                || t.starts_with("for (")
-                || t == "do {"
-        });
-        let in_catch = |q: usize| wraps.iter().any(|&(h, k)| h < q && q < k.saturating_sub(2));
+        let in_catch = |q: usize| wraps.iter().any(|&(h, e, _)| h < q && q < e);
         let released_before = |q: usize| {
             (m + 1..q)
                 .rev()
@@ -1040,22 +1061,53 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 })
                 .is_some_and(|p| line(p).trim() == exit)
         };
+        // The headers of the blocks holding line `q` in the body.
+        let holders = |q: usize| {
+            let d = ind(line(q));
+            (b + 4..d)
+                .step_by(4)
+                .filter_map(|lv| {
+                    (m + 1..q)
+                        .rev()
+                        .find(|&p| !quiet(line(p)) && ind(line(p)) == lv)
+                        .map(|p| line(p).trim())
+                })
+                .collect::<Vec<_>>()
+        };
+        let in_loop = |q: usize, switch_too: bool| {
+            holders(q).iter().any(|h| {
+                h.contains("while (")
+                    || h.starts_with("for (")
+                    || *h == "do {"
+                    || (switch_too && h.starts_with("switch ("))
+            })
+        };
         let unreleased = (m + 1..f).any(|q| {
+            if dropped.get(q).copied().unwrap_or(false) {
+                return false;
+            }
             let t = line(q).trim();
-            let target = t.split(' ').nth(1).and_then(|l| l.strip_suffix(';'));
-            let out = t == "return;"
-                || t.starts_with("return ")
-                || (t.starts_with("throw ") && !in_catch(q))
-                || ((t.starts_with("break ") || t.starts_with("continue "))
+            // The jump of the statement, alone or after a one-line `if (...)`.
+            let jump = t
+                .rsplit_once(") ")
+                .filter(|_| t.starts_with("if ("))
+                .map_or(t, |(_, j)| j);
+            let conditional = jump.len() != t.len();
+            let target = jump.split(' ').nth(1).and_then(|l| l.strip_suffix(';'));
+            let out = jump == "return;"
+                || jump.starts_with("return ")
+                || (jump.starts_with("throw ") && !in_catch(q))
+                || ((jump.starts_with("break ") || jump.starts_with("continue "))
                     && target.is_some_and(|l| !labels.contains(&l)))
-                || ((t == "break;" || t == "continue;") && !loops);
-            out && !dropped.get(q).copied().unwrap_or(false) && !released_before(q)
+                || (jump == "break;" && !in_loop(q, true))
+                || (jump == "continue;" && !in_loop(q, false));
+            out && (conditional || !released_before(q))
         });
         if unreleased {
             continue;
         }
         if exits.iter().any(|&k| k > f)
-            || wraps.iter().any(|&(h, k)| {
+            || wraps.iter().any(|&(h, _, k)| {
                 h > f || (h < f && (f + 1..k.saturating_sub(2)).any(|q| !quiet(line(q))))
             })
         {
@@ -1073,7 +1125,14 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                     && (s == "return;"
                         || returned.is_some_and(pure)
                         || thrown.is_some_and(name)
-                        || (returned.is_none() && thrown.is_none() && leaves(s, label)))
+                        || (returned.is_none()
+                            && thrown.is_none()
+                            && leaves(s, label)
+                            && !s
+                                .split(' ')
+                                .nth(1)
+                                .and_then(|l| l.strip_suffix(';'))
+                                .is_some_and(|l| labels.contains(&l))))
             })
         });
         if !early_ok {
@@ -1084,31 +1143,32 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 *slot = true;
             }
         }
-        let dedent = |l: &str, n: usize| -> String {
+        // Line `l` with `n` spaces less (a comment less deep put at `fallback`).
+        let dedent = |l: &str, n: usize, fallback: usize| -> String {
             if l.trim().is_empty() {
                 return l.to_string();
             }
             match l.strip_prefix(&" ".repeat(n)) {
                 Some(r) => r.to_string(),
-                None => format!("{}{}", " ".repeat(b), l.trim_start()),
+                None => format!("{}{}", " ".repeat(fallback), l.trim_start()),
             }
         };
         let pad = " ".repeat(b);
         let mut out = String::with_capacity(text.len());
         out.extend((0..i).map(line));
         for k in i + 1..m {
-            out.push_str(&dedent(line(k), 4));
+            out.push_str(&dedent(line(k), 4, b));
         }
         out.push_str(&format!("{pad}synchronized ({x}) {{\n"));
         for k in m + 1..f {
             if !dropped.get(k).copied().unwrap_or(false) {
-                out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0)));
+                out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0), b + 4));
             }
         }
         out.push_str(&format!("{pad}}}\n"));
         for k in f + 1..j {
             if !dropped.get(k).copied().unwrap_or(false) {
-                out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0) + 4));
+                out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0) + 4, b));
             }
         }
         out.extend((end..lines.len()).map(line));
@@ -1223,6 +1283,40 @@ fn ends_abruptly_at(
         return body(h, q, inner);
     }
     false
+}
+
+/// Constructor body `body` whose one `super();` right in it (a call of `Object`'s
+/// constructor, which does nothing) comes after other statements, with it first:
+/// nothing can see the difference, and a compiler wants it first. None otherwise.
+fn object_super_first(body: &str) -> Option<String> {
+    const CALL: &str = "        super();\n";
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let calls: Vec<usize> = (0..lines.len())
+        .filter(|&k| lines.get(k).is_some_and(|l| l.trim() == "super();"))
+        .collect();
+    let [at] = calls.as_slice() else {
+        return None;
+    };
+    let quiet = |l: &str| {
+        let t = l.trim();
+        t.is_empty() || t.starts_with("//") || t.starts_with("/*")
+    };
+    if lines.get(*at) != Some(&CALL)
+        || (0..*at).all(|k| lines.get(k).is_none_or(|l| quiet(l)))
+        || lines
+            .iter()
+            .any(|l| l.contains("this(") && l.trim().starts_with("this("))
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    out.push_str(CALL);
+    for (k, l) in lines.iter().enumerate() {
+        if k != *at {
+            out.push_str(l);
+        }
+    }
+    Some(out)
 }
 
 /// Whether trimmed line `t` opens a labeled block `L<hex>: {`.
@@ -3001,6 +3095,13 @@ pub fn write_body(
         body = b;
         head = without_vars(&head, &gone);
     }
+    // `Object`'s constructor does nothing: its call goes first.
+    if is_ctor
+        && super_raw == Some("java.lang.Object")
+        && let Some(b) = object_super_first(&body)
+    {
+        body = b;
+    }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
             out.push_str(&call);
@@ -3156,7 +3257,8 @@ fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
 mod tests {
     use super::{
         ctor_call_split, ends_abruptly, inert_before, inline_ctor_prefix, literal_fits,
-        rethrow_in_catch, rewhile, synchronized_block, unguard, without_last_return, without_vars,
+        object_super_first, rethrow_in_catch, rewhile, synchronized_block, unguard,
+        without_last_return, without_vars,
     };
 
     #[test]
@@ -3418,6 +3520,26 @@ mod tests {
     }
 
     #[test]
+    fn object_constructor_first() {
+        let f = object_super_first;
+        assert_eq!(
+            f("        this.this$0 = v1;\n        // line 3\n        super();\n        x();\n")
+                .as_deref(),
+            Some("        super();\n        this.this$0 = v1;\n        // line 3\n        x();\n")
+        );
+        // Already first; nested; twice.
+        assert_eq!(f("        // a\n        super();\n"), None);
+        assert_eq!(
+            f("        if (c) {\n            super();\n        }\n"),
+            None
+        );
+        assert_eq!(
+            f("        x();\n        super();\n        super();\n"),
+            None
+        );
+    }
+
+    #[test]
     fn statements_ending_abruptly() {
         let lines = |s: &'static str| s.split_inclusive('\n').collect::<Vec<_>>();
         let ab = |s: &'static str| {
@@ -3649,6 +3771,41 @@ mod tests {
             )),
             None
         );
+        // A throw in another catch's statements without a release; a one-line jump out;
+        // an unlabeled `break` with no loop in the body; an early release followed by a
+        // jump to a label in the body.
+        let other = c.replace(
+            "            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            if",
+            "            } catch (t.X e2) {\n                throw e2;\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            if",
+        );
+        assert_eq!(f(&other), None);
+        assert!(
+            f(&other.replace(
+                "                throw e2;",
+                "                monitor_exit(this);\n                throw e2;"
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            f(&c.replace(
+                "                r1 = this.get();\n",
+                "                r1 = this.get();\n                if (r1 == null) break L0099;\n"
+            )),
+            None
+        );
+        assert_eq!(
+            f(&c.replace(
+                "                monitor_exit(this);\n                return null;",
+                "                monitor_exit(this);\n                break;"
+            )),
+            None
+        );
+        assert_eq!(
+            f(&c.replace("            if (r0 == false) {\n                monitor_exit(this);\n                return null;\n            }\n", "            L0020: {\n                if (r0 == false) {\n                    monitor_exit(this);\n                    break L0020;\n                }\n            }\n")),
+            None
+        );
+        // An unlabeled `break` out of a loop around the block, not released.
+        assert_eq!(f(&c.replace("                r1 = this.get();\n", "                r1 = this.get();\n                if (r1 == null) {\n                    break;\n                }\n")), None);
         // Released again after its last release, then leaving.
         assert_eq!(
             f(&a.replace(
@@ -3685,6 +3842,17 @@ mod tests {
         assert_eq!(f(&src.replace("            return;\n", "")), None);
         // Inside another try in the block: not; a bare `break` moved: not.
         let wrapped = "        L001c: {\n            try {\n                try {\n                    r1 = a();\n                } catch (java.lang.Throwable e) {\n                    r4_1 = e;\n                    break L001c;\n                }\n            } catch (t.X e2) {\n                return;\n            }\n            r0.recycle();\n            return;\n        }\n        r0.recycle();\n        throw r4_1;\n";
+        // Inside a synchronized block in the block: not.
+        let locked = wrapped
+            .replace(
+                "            try {\n                try {",
+                "            synchronized (v1) {\n                try {",
+            )
+            .replace(
+                "            } catch (t.X e2) {\n                return;\n            }",
+                "            }",
+            );
+        assert_eq!(f(&locked), None);
         assert!(
             f(&wrapped
                 .replace(
