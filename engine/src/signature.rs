@@ -450,6 +450,158 @@ pub fn write_params(params: &[TypeParam], out: &mut String, display: &dyn Fn(&st
     out.push('>');
 }
 
+/// Type `t` with the type variables `map` names replaced.
+pub fn substitute(t: &Type, map: &std::collections::HashMap<&str, &Type>) -> Type {
+    match t {
+        Type::Var(v) => map
+            .get(v.as_str())
+            .map_or_else(|| t.clone(), |x| (*x).clone()),
+        Type::Array(e) => Type::Array(Box::new(substitute(e, map))),
+        Type::Primitive(_) => t.clone(),
+        Type::Class { package, parts } => Type::Class {
+            package: package.clone(),
+            parts: parts
+                .iter()
+                .map(|(n, args)| {
+                    let args = args
+                        .iter()
+                        .map(|a| match a {
+                            Arg::Any => Arg::Any,
+                            Arg::Exact(b) => Arg::Exact(substitute(b, map)),
+                            Arg::Extends(b) => Arg::Extends(substitute(b, map)),
+                            Arg::Super(b) => Arg::Super(substitute(b, map)),
+                        })
+                        .collect();
+                    (n.clone(), args)
+                })
+                .collect(),
+        },
+    }
+}
+
+/// The supertypes of class type `t` (itself among them), by raw name, with the type
+/// arguments `t`'s own give them, through the signatures `sig_of` knows (up to 8 levels,
+/// 64 types); a type reached with a wildcard argument is not followed further.
+fn supertypes(
+    t: &Type,
+    sig_of: &dyn Fn(&str) -> Option<ClassSig>,
+    out: &mut std::collections::HashMap<String, Vec<Arg>>,
+    depth: u32,
+) {
+    let Type::Class { parts, .. } = t else {
+        return;
+    };
+    let Some(raw) = t.raw_class() else {
+        return;
+    };
+    let args = parts.last().map(|(_, a)| a.clone()).unwrap_or_default();
+    if out.contains_key(&raw) || out.len() >= 64 {
+        return;
+    }
+    out.insert(raw.clone(), args.clone());
+    if depth >= 8 {
+        return;
+    }
+    let Some(cs) = sig_of(&raw) else {
+        return;
+    };
+    let exact: Option<Vec<&Type>> = args
+        .iter()
+        .map(|a| match a {
+            Arg::Exact(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    let Some(exact) = exact.filter(|e| e.len() == cs.params.len()) else {
+        return;
+    };
+    let map: std::collections::HashMap<&str, &Type> = cs
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .zip(exact)
+        .collect();
+    for s in std::iter::once(&cs.superclass).chain(&cs.interfaces) {
+        supertypes(&substitute(s, &map), sig_of, out, depth + 1);
+    }
+}
+
+/// The superclass of class signature `cs` with type arguments, when it is written without
+/// them though its class has type parameters (`Lambda` of `Lambda<R>`), each found from a
+/// supertype it shares with an interface `cs` lists with arguments (`Function<R>` through
+/// `FunctionBase<R>`, `Function<X>` through `Function0<X>`): a raw superclass beside it
+/// makes that supertype inherited with two arguments, which Java refuses. Only for type
+/// parameters without bounds, each found once the same; None otherwise.
+pub fn generic_super(cs: &ClassSig, sig_of: &dyn Fn(&str) -> Option<ClassSig>) -> Option<Type> {
+    let Type::Class { package, parts } = &cs.superclass else {
+        return None;
+    };
+    if parts.iter().any(|(_, a)| !a.is_empty()) {
+        return None;
+    }
+    let raw = cs.superclass.raw_class()?;
+    let sup = sig_of(&raw)?;
+    let unbounded = |p: &TypeParam| {
+        p.bounds
+            .iter()
+            .all(|b| b.raw_class().as_deref() == Some("java.lang.Object"))
+    };
+    if sup.params.is_empty() || !sup.params.iter().all(unbounded) {
+        return None;
+    }
+    // The superclass with its own type parameters as arguments, and what it reaches.
+    let mut own = parts.clone();
+    own.last_mut()?.1 = sup
+        .params
+        .iter()
+        .map(|p| Arg::Exact(Type::Var(p.name.clone())))
+        .collect();
+    let with_params = Type::Class {
+        package: package.clone(),
+        parts: own.clone(),
+    };
+    let mut from_sup = std::collections::HashMap::new();
+    supertypes(&with_params, sig_of, &mut from_sup, 0);
+    // What the interfaces reach, each with the same arguments however reached.
+    let mut from_ifaces: std::collections::HashMap<String, Vec<Arg>> =
+        std::collections::HashMap::new();
+    for i in &cs.interfaces {
+        let mut one = std::collections::HashMap::new();
+        supertypes(i, sig_of, &mut one, 0);
+        for (r, a) in one {
+            if from_ifaces.get(&r).is_some_and(|b| *b != a) {
+                return None;
+            }
+            from_ifaces.insert(r, a);
+        }
+    }
+    let mut found: std::collections::HashMap<&str, &Type> = std::collections::HashMap::new();
+    for (r, sa) in &from_sup {
+        let Some(ia) = from_ifaces.get(r).filter(|ia| ia.len() == sa.len()) else {
+            continue;
+        };
+        for (s, i) in sa.iter().zip(ia) {
+            let (Arg::Exact(Type::Var(v)), Arg::Exact(t)) = (s, i) else {
+                continue;
+            };
+            if found.get(v.as_str()).is_some_and(|f| *f != t) {
+                return None;
+            }
+            found.insert(v.as_str(), t);
+        }
+    }
+    let args: Option<Vec<Arg>> = sup
+        .params
+        .iter()
+        .map(|p| found.get(p.name.as_str()).map(|t| Arg::Exact((*t).clone())))
+        .collect();
+    own.last_mut()?.1 = args?;
+    Some(Type::Class {
+        package: package.clone(),
+        parts: own,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +610,53 @@ mod tests {
         let mut s = String::new();
         t.write(&mut s, &|r: &str| r.replace('$', "."));
         s
+    }
+
+    #[test]
+    fn generic_superclass() {
+        let sigs = |r: &str| {
+            let s = match r {
+                "k.Lambda" => "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/FunctionBase<TR;>;",
+                "k.FunctionBase" => "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TR;>;",
+                "k.Function0" => "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TR;>;",
+                "k.Function" => "<R:Ljava/lang/Object;>Ljava/lang/Object;",
+                "k.Num" => "<N:Ljava/lang/Number;>Ljava/lang/Object;Lk/Function<TN;>;",
+                "k.Pair" => {
+                    "<R:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TR;>;Lk/Other<TR;>;"
+                }
+                "k.Other" => "<R:Ljava/lang/Object;>Ljava/lang/Object;",
+                "k.Two" => {
+                    "<A:Ljava/lang/Object;B:Ljava/lang/Object;>Ljava/lang/Object;Lk/Function<TA;>;"
+                }
+                _ => return None,
+            };
+            parse_class(s).ok()
+        };
+        let g = |c: &str| generic_super(&parse_class(c).unwrap(), &sigs).map(|t| show(&t));
+        assert_eq!(
+            g("Lk/Lambda;Lk/Function0<La/X;>;").as_deref(),
+            Some("k.Lambda<a.X>")
+        );
+        assert_eq!(
+            g("<T:Ljava/lang/Object;>Lk/Lambda;Lk/Function0<Ljava/util/List<TT;>;>;").as_deref(),
+            Some("k.Lambda<java.util.List<T>>")
+        );
+        // Written with arguments; not generic; no shared supertype; a bound; a parameter
+        // not found; two different arguments; a wildcard.
+        assert_eq!(g("Lk/Lambda<La/X;>;Lk/Function0<La/X;>;"), None);
+        assert_eq!(g("Ljava/lang/Object;Lk/Function0<La/X;>;"), None);
+        assert_eq!(g("Lk/Lambda;Ljava/io/Serializable;"), None);
+        assert_eq!(g("Lk/Num;Lk/Function0<Ljava/lang/Integer;>;"), None);
+        assert_eq!(g("Lk/Two;Lk/Function0<La/X;>;"), None);
+        assert_eq!(g("Lk/Lambda;Lk/Function0<La/X;>;Lk/Function<La/Y;>;"), None);
+        assert_eq!(g("Lk/Lambda;Lk/Function0<+La/X;>;"), None);
+        assert_eq!(g("Lk/Lambda;Lk/Function<+La/X;>;"), None);
+        // One parameter found twice, the same or not.
+        assert_eq!(
+            g("Lk/Pair;Lk/Function0<La/X;>;Lk/Other<La/X;>;").as_deref(),
+            Some("k.Pair<a.X>")
+        );
+        assert_eq!(g("Lk/Pair;Lk/Function0<La/X;>;Lk/Other<La/Y;>;"), None);
     }
 
     #[test]

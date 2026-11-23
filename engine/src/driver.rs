@@ -531,6 +531,25 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 (!ms.params.is_empty()).then_some((raw, ms.params))
             })
             .collect();
+        // Superclasses written without the type arguments their interfaces need (simple
+        // mode, see `signature::generic_super`).
+        let generic_supers: HashMap<Box<str>, crate::signature::Type> = if opts.simple {
+            let sig_of = |r: &str| {
+                let &(di, d) = first.get(r)?;
+                let s = fallback::class_signature(dexes.get(di)?, orig_types.get(di)?, d)?;
+                crate::signature::parse_class(&s).ok()
+            };
+            first_list
+                .par_iter()
+                .filter_map(|&(raw, _, _)| {
+                    let cs = sig_of(raw)?;
+                    let t = crate::signature::generic_super(&cs, &sig_of)?;
+                    Some((Box::from(raw), t))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // Enums other classes rely on in a way their constant list would break (simple
         // mode, see `enums::shared`).
         let shared_enums: std::collections::HashSet<Box<str>> = if opts.simple {
@@ -936,6 +955,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             mapping: opts.mapping.as_ref(),
             outer_this: &outer_this,
             shared_enums: &shared_enums,
+            generic_supers: &generic_supers,
         };
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
@@ -1197,6 +1217,7 @@ struct Program<'a> {
     outer_this: &'a HashMap<Box<str>, fallback::outer::OuterThis>,
     /// Enums whose constant list other classes would break.
     shared_enums: &'a std::collections::HashSet<Box<str>>,
+    generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
     /// Text of the run's classes, and of each dex's.
     dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
@@ -1436,6 +1457,7 @@ impl Program<'_> {
             constant_body: false,
             outer_this: self.outer_this,
             shared_enums: self.shared_enums,
+            generic_supers: self.generic_supers,
         }
     }
 }

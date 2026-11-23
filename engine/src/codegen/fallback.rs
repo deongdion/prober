@@ -61,6 +61,8 @@ pub struct Ctx<'a> {
     /// Enums other classes rely on in a way their constant list would break (see
     /// `enums::shared`), by raw name.
     pub shared_enums: &'a std::collections::HashSet<Box<str>>,
+    /// Superclasses given the type arguments their class's interfaces need (simple mode).
+    pub generic_supers: &'a std::collections::HashMap<Box<str>, sig::Type>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -869,6 +871,12 @@ pub fn write_class(
         .signature
         .as_deref()
         .and_then(|s| sig::parse_class(s).ok())
+        .map(|mut cs| {
+            if let Some(t) = ctx.generic_supers.get(orig) {
+                cs.superclass = t.clone();
+            }
+            cs
+        })
         .filter(|cs| {
             let mut sc = scope.clone();
             push_type_params(&mut sc, &cs.params);
