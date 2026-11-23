@@ -1241,6 +1241,20 @@ pub fn write_class(
         None => Vec::new(),
     };
     let helpers = std::cell::RefCell::new(Vec::new());
+    let mut ctor_arities = std::collections::HashMap::new();
+    for m in &data.direct_methods {
+        let arity = (|| {
+            let mid = dex.method(m.method).ok()?;
+            if &*dex.string(mid.name).ok()? != "<init>" {
+                return None;
+            }
+            let proto = dex.proto(mid.proto).ok()?;
+            Some(dex.type_list(proto.parameters_off).ok()?.len())
+        })();
+        if let Some(a) = arity {
+            *ctor_arities.entry(a).or_insert(0usize) += 1;
+        }
+    }
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1252,6 +1266,7 @@ pub fn write_class(
         enum_plan: enum_plan.as_ref(),
         outer_this,
         helpers: &helpers,
+        ctor_arities: &ctor_arities,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1646,6 +1661,8 @@ struct ClassInfo<'a> {
     outer_this: Option<&'a outer::OuterThis>,
     /// Methods the class's bodies need written with it (simple mode).
     helpers: &'a std::cell::RefCell<Vec<String>>,
+    /// How many constructors take each number of parameters.
+    ctor_arities: &'a std::collections::HashMap<usize, usize>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -1958,8 +1975,12 @@ fn write_method(
                         // A constructor's parameter of a type bounded by its own class
                         // (`C<? super Self>`), as a compiler writes for one handed on to a
                         // superclass taking `C<Object>`: the descriptor's type, which both
-                        // the call and the callers can pass.
-                        gen_params[skip + k] = if name == "<init>" && wildcard_of(t, own) {
+                        // the call and the callers can pass. The shape stands for that
+                        // mismatch, which the class alone does not show. Only for the
+                        // one constructor of its number of parameters: a raw type could
+                        // make a call match two.
+                        let alone = class.ctor_arities.get(&n) == Some(&1);
+                        gen_params[skip + k] = if name == "<init>" && alone && wildcard_of(t, own) {
                             None
                         } else {
                             checked(ctx, t, ctx.raw_ty(params[skip + k]), &r)
@@ -2507,11 +2528,15 @@ pub fn enclosing_method(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Opti
     }
 }
 
-/// Whether class type `t` has a wildcard argument bounded by class `raw` (`C<? super
-/// raw>`, `C<? extends raw>`), at any depth.
+/// Whether type `t` has a wildcard argument bounded by class `raw` (`C<? super raw>`,
+/// `C<? extends raw>`), at any depth, arrays too. It stands for a parameter a
+/// superclass's constructor takes with another type argument; an exact `C<raw>` would
+/// mismatch the same way, but no compiler writes it so.
 fn wildcard_of(t: &sig::Type, raw: &str) -> bool {
-    let sig::Type::Class { parts, .. } = t else {
-        return false;
+    let parts = match t {
+        sig::Type::Class { parts, .. } => parts,
+        sig::Type::Array(e) => return wildcard_of(e, raw),
+        _ => return false,
     };
     parts.iter().flat_map(|(_, args)| args).any(|a| match a {
         sig::Arg::Super(b) | sig::Arg::Extends(b) => {
@@ -2974,6 +2999,12 @@ mod wildcard_tests {
         ));
         assert!(wildcard_of(
             &t("(Ljava/util/List<-Ljava/util/List<-La/B;>;>;)V"),
+            "a.B"
+        ));
+        assert!(wildcard_of(&t("(Lx/C<-La/B$c$1;>;)V"), "a.B$c$1"));
+        assert!(wildcard_of(&t("([Ljava/util/List<-La/B;>;)V"), "a.B"));
+        assert!(wildcard_of(
+            &t("(Ljava/util/List<[Ljava/util/List<+La/B;>;>;)V"),
             "a.B"
         ));
         assert!(!wildcard_of(&t("(Ljava/util/List<La/B;>;)V"), "a.B"));

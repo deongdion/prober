@@ -1105,6 +1105,39 @@ fn record_once(
         .or_insert(Some(value));
 }
 
+/// The arguments of argument list `t` (inside the parentheses), split at commas outside
+/// parentheses, brackets, braces and literals; None when they do not balance.
+fn split_args(t: &str) -> Option<Vec<String>> {
+    let bare = without_literals(t)?;
+    if bare.len() != t.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut from = 0;
+    for (i, c) in bare.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(t.get(from..i)?.to_string());
+                from = i + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if !t.trim().is_empty() {
+        out.push(t.get(from..)?.to_string());
+    }
+    Some(out)
+}
+
 /// Whether `t` names a local or parameter (`vN`, `rN`, a debug name): a word, not
 /// `this` or a qualified name.
 fn word_name(t: &str) -> bool {
@@ -1185,12 +1218,21 @@ fn prologue_method(
 }
 
 /// Constructor body `body` whose `super(...)` or `this(...)` call, right in it, follows
-/// groups `rT = vM & K;` `if (rT != 0) { vN = X; }` (a parameter given a plain value
-/// `X` when bit `K` of `vM` is set, as Kotlin writes default arguments), with each
-/// group left out and its parameter read in the call as `(vM & K) != 0 ? X : vN`: `X`
-/// computes nothing, and nothing else before the call or after it reads `vN`, `rT` or
-/// sets `vM`. The text and the variables gone; None when there is no group.
+/// groups `rT = vM & K;` `if (rT != 0) { vN = X; }` (a parameter given a value `X` when
+/// bit `K` of `vM` is set, as Kotlin writes default arguments; comments in the `if`
+/// dropped), each maybe followed by a copy `rC = vN;` the call reads instead, with each
+/// group (and copy) left out and its parameter read in the call as `(vM & K) != 0 ? X :
+/// vN`. Nothing else before the call or after it reads `vN`, `rT` or sets `vM`; `X` reads
+/// no variable set anywhere. An `X` that computes (a call, an operator) is evaluated in
+/// the call's argument instead of before it: only when every other argument is a plain
+/// value and the groups' parameters come in their order, so what runs keeps its order.
+/// The text and the variables gone; None when there is no group.
 fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> {
+    defaults_with(body, params, true).or_else(|| defaults_with(body, params, false))
+}
+
+/// [`default_args`], groups whose value computes taken only when `computed`.
+fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(String, Vec<String>)> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let call_at = lines.iter().position(|l| {
         let t = l.trim_start();
@@ -1226,6 +1268,8 @@ fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> 
     let mut gone_lines: Vec<usize> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut swaps: Vec<(String, String)> = Vec::new();
+    // A default value that computes: its order must hold.
+    let mut computes = false;
     let mut k = 0;
     while k + 3 < call_at {
         let l0 = lines.get(k).copied().unwrap_or("");
@@ -1244,21 +1288,35 @@ fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> 
             if lines.get(k + 1)?.trim_end() != format!("        if ({t} != 0) {{") {
                 return None;
             }
+            // Comments in it, then the value.
+            let mut at = k + 2;
+            while lines
+                .get(at)
+                .is_some_and(|l| l.starts_with("            //"))
+            {
+                at += 1;
+            }
             let (n, x) = lines
-                .get(k + 2)?
+                .get(at)?
                 .strip_prefix("            ")?
                 .trim_end()
                 .strip_suffix(';')?
                 .split_once(" = ")?;
-            if lines.get(k + 3)?.trim_end() != "        }" || !word(n) || n == m || is_temp(n) {
+            if lines.get(at + 1)?.trim_end() != "        }" || !word(n) || n == m || is_temp(n) {
                 return None;
             }
-            // A name is read at the call: set nowhere (nor by another group).
-            if !(plain_value(x) || string(x))
-                || (word(x)
-                    && !matches!(x, "true" | "false" | "null")
-                    && (!register(x) || sets(x) != 0))
-            {
+            // What it reads: set nowhere (nor by another group), no temporary, no
+            // `this`; a plain value or one that computes.
+            // A field read is plain only where nothing runs between.
+            let plain = (plain_value(x)
+                && (!word(x) || register(x) || matches!(x, "true" | "false" | "null")))
+                || string(x);
+            let names_ok = without_literals(x).is_some_and(|bare| {
+                bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                    .filter(|w| word(w))
+                    .all(|w| w != "this" && w != "super" && (!register(w) || sets(w) == 0))
+            });
+            if !names_ok || x.contains("->") || x.contains(" = ") {
                 return None;
             }
             Some((
@@ -1267,31 +1325,87 @@ fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> 
                 bit.to_string(),
                 n.to_string(),
                 x.to_string(),
+                !plain,
+                at + 2,
             ))
         })();
-        let Some((t, m, bit, n, x)) = group else {
+        let Some((t, m, bit, n, x, computed_x, end)) = group.filter(|g| computed || !g.5) else {
             k += 1;
             continue;
         };
-        // `rT` read only by its `if`, `vN` set only here and read only by the call,
-        // `vM` never set.
-        let between = text_of(k + 4, call_at);
+        // A copy of the parameter right after it, the call reading that instead.
+        let copy = lines.get(end).and_then(|l| {
+            let (c, v) = l
+                .strip_prefix("        ")?
+                .trim_end()
+                .strip_suffix(';')?
+                .split_once(" = ")?;
+            (v == n && is_temp(c) && reads_of(body, c).len() == 2 && !reads_of(call, c).is_empty())
+                .then(|| c.to_string())
+        });
+        let end = end + usize::from(copy.is_some());
+        // `rT` read only by its `if`, `vN` set only here and read only by the call (or
+        // its copy), `vM` never set.
+        let between = text_of(end, call_at);
         if reads_of(body, &t).len() != 2
             || sets(&n) != 1
             || sets(&m) != 0
             || !reads_of(&between, &n).is_empty()
             || !reads_of(&rest, &n).is_empty()
+            || (copy.is_some() && !reads_of(call, &n).is_empty())
             || swaps.iter().any(|(o, _)| *o == n || *o == m)
         {
             return None;
         }
-        gone_lines.extend(k..k + 4);
+        computes |= computed_x;
+        gone_lines.extend(k..end);
         gone.push(t);
-        swaps.push((n.clone(), format!("({m} & {bit}) != 0 ? {x} : {n}")));
-        k += 4;
+        let read = copy.clone().unwrap_or_else(|| n.clone());
+        if let Some(c) = copy {
+            gone.push(c);
+        }
+        swaps.push((read, format!("({m} & {bit}) != 0 ? {x} : {n}")));
+        k = end;
     }
     if swaps.is_empty() {
         return None;
+    }
+    // A value that computes runs in the call's argument: every other argument plain and
+    // the groups' parameters in their order (each read once, a whole argument).
+    if computes {
+        // Nothing runs between the first group and the call but copies and comments.
+        let first = gone_lines.iter().min().copied().unwrap_or(call_at);
+        let still = (first..call_at)
+            .filter(|j| !gone_lines.contains(j))
+            .filter_map(|j| lines.get(j))
+            .all(|l| {
+                let t = l.trim();
+                t.is_empty()
+                    || t.starts_with("//")
+                    || t.strip_suffix(';')
+                        .and_then(|e| e.split_once(" = "))
+                        .is_some_and(|(a, b)| word(a) && (plain_value(b) || b == "this"))
+            });
+        if !still {
+            return None;
+        }
+        let open = call.find('(')?;
+        let args = split_args(call.get(open + 1..call.len().checked_sub(2)?)?)?;
+        let mut next = 0;
+        for a in &args {
+            let a = a.trim();
+            if let Some(i) = swaps.iter().position(|(n, _)| n == a) {
+                if i < next {
+                    return None;
+                }
+                next = i + 1;
+            } else if !(plain_value(a) || string(a) || matches!(a, "null" | "true" | "false")) {
+                return None;
+            }
+        }
+        if swaps.iter().any(|(n, _)| reads_of(call, n).len() != 1) || next == 0 {
+            return None;
+        }
     }
     let mut call_text = call.to_string();
     for (n, e) in &swaps {
@@ -4854,19 +4968,11 @@ mod tests {
             None
         );
         // A copy in the middle of the chain read again.
-        assert_eq!(
-            late_new(
-                &twice.replace(
-                    "        return r5;
-",
-                    "        return r5;
-        x(r4);
-"
-                ),
-                &made
-            ),
-            None
+        let again = twice.replace(
+            "        return r5;\n",
+            "        x(r4);\n        return r5;\n",
         );
+        assert_eq!(late_new(&again, &made), None);
         // Two `new`s of the variable called on (after the call), and a copy into it:
         // neither.
         let two = twice.replace("        return r5;\n", "        return r5;\n        r5 = new a.B(); /* not initialized */\n        r5 = new a.B(); /* not initialized */\n");
@@ -4954,6 +5060,49 @@ mod tests {
             Some(false)
         );
         assert!(f(&src.replace("v1 = 0;", "v1 = v9;")).is_some_and(|(t, _)| t.contains("? v9 :")));
+        // A value that computes, read in the call: its order kept, nothing between.
+        let plain = src.replace("v4 + 1", "v4");
+        assert_eq!(
+            f(&plain.replace("v1 = 0;", "v1 = a();")).map(|(t, _)| t),
+            Some("        // line 63\n        this((v2 & 1) != 0 ? a() : v1, (v3 & 0x2) != 0 ? null : v4);\n        return;\n".to_string())
+        );
+        assert!(
+            f(&plain.replace("v1 = 0;", "v1 = FLAG;")).is_some_and(|(t, _)| t.contains("? FLAG :"))
+        );
+        for other in [
+            plain.replace("this(v1, v4)", "this(v4, v1)"),
+            plain.replace("this(v1, v4)", "this(v1, v4, c())"),
+            plain.replace("this(v1, v4)", "this(v1, v1)"),
+            plain.replace("this(v1, v4)", "this(0, v4)"),
+            plain.replace("        // line 63\n", "        b();\n"),
+        ] {
+            assert!(
+                f(&other.replace("v1 = 0;", "v1 = a();"))
+                    .is_some_and(|(t, _)| t.contains("            v1 = a();\n"))
+            );
+        }
+        // A comment in the `if`; a copy the call reads.
+        assert!(
+            f(&src.replace(
+                "            v1 = 0;",
+                "            // line 9\n            v1 = 0;"
+            ))
+            .is_some_and(|(t, _)| t.contains("? 0 : v1") && !t.contains("line 9"))
+        );
+        assert_eq!(
+            f(&src.replace("        r3 = v3", "        r7 = v1;\n        r3 = v3").replace("this(v1,", "this(r7,")),
+            Some((
+                "        // line 63\n        this((v2 & 1) != 0 ? 0 : v1, ((v3 & 0x2) != 0 ? null : v4) + 1);\n        return;\n".to_string(),
+                vec!["r2".to_string(), "r7".to_string(), "r3".to_string()]
+            ))
+        );
+        // The copy and the parameter both read by the call.
+        assert_eq!(
+            f(&src
+                .replace("        r3 = v3", "        r7 = v1;\n        r3 = v3")
+                .replace("this(v1, v4 + 1)", "this(r7, v1)")),
+            None
+        );
         // A field as the value or the mask: not.
         assert_eq!(
             f(&src.replace("v1 = 0;", "v1 = FLAG;")).map(|(t, _)| t.contains("? FLAG :")),
