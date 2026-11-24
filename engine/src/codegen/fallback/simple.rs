@@ -1465,6 +1465,102 @@ fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<Strin
     changed.then_some(out)
 }
 
+/// Body `body` with each parameter (names `names`, declared types `types`) whose type has
+/// a wildcard argument used whole where a value of another parameterization goes
+/// written on its raw type: stored in a field (`a.f = (Function0) v1;`), returned, or an
+/// argument of the last call of a statement that is that call, alone or with its value
+/// put in a temporary (`r0 = a.m((java.util.List) v2);`). A captured wildcard takes none
+/// of the types Kotlin's variance lets it pass; the raw value is the one the
+/// instructions pass, and goes where any parameterization of its class does. None when
+/// there is none.
+fn raw_uses(body: &str, names: &[String], types: &[String]) -> Option<String> {
+    let wild: HashMap<&str, String> = names
+        .iter()
+        .zip(types)
+        .filter(|(_, t)| t.contains('?') && !t.ends_with(']') && !t.ends_with("..."))
+        .filter_map(|(n, t)| Some((n.as_str(), raw_type(t)?)))
+        .collect();
+    if wild.is_empty() {
+        return None;
+    }
+    let raw = |w: &str| wild.get(w.trim()).map(|r| format!("({r}) {}", w.trim()));
+    let mut out = String::with_capacity(body.len() + 32);
+    let mut changed = false;
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let ind = l.len() - t.len();
+        let stmt = t.trim_end();
+        let line = (|| {
+            let e = stmt.strip_suffix(';')?;
+            if let Some(v) = e.strip_prefix("return ") {
+                return Some(format!("return {};", raw(v)?));
+            }
+            // A field set: `a.f = v`.
+            if let Some((lhs, v)) = e.split_once(" = ")
+                && lhs.contains('.')
+                && !lhs.contains(['(', '[', ' '])
+                && let Some(r) = raw(v)
+            {
+                return Some(format!("{lhs} = {r};"));
+            }
+            // A call, alone or set to a temporary: the arguments of its last call.
+            let at = e
+                .split_once(" = ")
+                .filter(|(v, _)| is_temp(v))
+                .map_or(0, |(v, _)| v.len() + 3);
+            let call = e.get(at..)?.strip_suffix(')')?;
+            let mut depth = 0i32;
+            let mut open = None;
+            for (i, c) in call.char_indices().rev() {
+                match c {
+                    ')' => depth += 1,
+                    '(' if depth == 0 => {
+                        open = Some(i);
+                        break;
+                    }
+                    '(' => depth -= 1,
+                    '"' | '\'' => return None,
+                    _ => {}
+                }
+            }
+            let open = open?;
+            let head = call.get(..open)?;
+            if !head.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+                return None;
+            }
+            let args = split_args(call.get(open + 1..)?)?;
+            let mut cast = 0;
+            let written: Vec<String> = args
+                .iter()
+                .map(|a| match raw(a) {
+                    Some(r) => {
+                        cast += 1;
+                        r
+                    }
+                    None => a.trim().to_string(),
+                })
+                .collect();
+            (cast == 1).then(|| {
+                format!(
+                    "{}{head}({});",
+                    e.get(..at).unwrap_or(""),
+                    written.join(", ")
+                )
+            })
+        })();
+        match line {
+            Some(n) => {
+                out.push_str(l.get(..ind)?);
+                out.push_str(&n);
+                out.push_str(l.get(ind + stmt.len()..)?);
+                changed = true;
+            }
+            None => out.push_str(l),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// The arguments of argument list `t` (inside the parentheses), split at commas outside
 /// parentheses, brackets, braces and literals; None when they do not balance.
 fn split_args(t: &str) -> Option<Vec<String>> {
@@ -4551,6 +4647,12 @@ pub fn write_body(
     {
         body = b;
     }
+    // Such a parameter stored, returned or passed: as its raw type.
+    if let Some((names, types, _)) = declared_params(out)
+        && let Some(b) = raw_uses(&body, &names, &types)
+    {
+        body = b;
+    }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
             out.push_str(&call);
@@ -4710,8 +4812,9 @@ mod tests {
         Prologue, VarSlots, cast_returns, cast_uses, ctor_call_split, declared_params,
         default_args, ends_abruptly, inert_before, inline_ctor_prefix, late_new, literal_fits,
         object_super_first, prologue_call, prologue_method, quiet_super_first, raw_receivers,
-        raw_type, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args,
-        synchronized_block, unguard, without_last_return, without_literals, without_vars,
+        raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
+        split_args, synchronized_block, unguard, without_last_return, without_literals,
+        without_vars,
     };
 
     #[test]
@@ -5604,6 +5707,29 @@ mod tests {
             None
         );
         assert!(sneaky_method("$s").contains("<X extends java.lang.Throwable> java.lang.RuntimeException $s(java.lang.Throwable v0) throws X {"));
+    }
+
+    #[test]
+    fn raw_uses_are_cast() {
+        let names = vec!["v1".to_string(), "v2".to_string(), "v3".to_string()];
+        let types = vec![
+            "a.F<? extends a.X>".to_string(),
+            "java.util.List<? super T>".to_string(),
+            "a.G<? extends T>[]".to_string(),
+        ];
+        let f = |b: &str| raw_uses(b, &names, &types);
+        let b = "        this.f = v1;\n        a.B.g = v2;\n        r0 = v1;\n        return v2;\n        x.m(v1, r0, v2);\n        r1 = ((a.F) v1).invoke(v2);\n        super(v1, 0);\n        r2 = new a.C(v1);\n        x.y(v1).z(r0);\n        return v3;\n        r3 = x.m(v1) + 1;\n        x.m(\"(\", v1);\n";
+        assert_eq!(
+            f(b).as_deref(),
+            Some(
+                "        this.f = (a.F) v1;\n        a.B.g = (java.util.List) v2;\n        r0 = v1;\n        return (java.util.List) v2;\n        x.m(v1, r0, v2);\n        r1 = ((a.F) v1).invoke((java.util.List) v2);\n        super((a.F) v1, 0);\n        r2 = new a.C((a.F) v1);\n        x.y(v1).z(r0);\n        return v3;\n        r3 = x.m(v1) + 1;\n        x.m(\"(\", v1);\n"
+            )
+        );
+        assert_eq!(f("        return r0;\n"), None);
+        assert_eq!(
+            raw_uses("        return v1;\n", &names[..1], &["a.F".to_string()]),
+            None
+        );
     }
 
     #[test]

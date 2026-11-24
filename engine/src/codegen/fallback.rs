@@ -2744,7 +2744,7 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
 }
 
 /// Whether class `raw` or one of its supertypes (of the app: superclasses and interfaces)
-/// declares a method called `name`; true past 4096 classes.
+/// declares a method called `name`; true past 4096 classes or at a class neither knows.
 fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
     let mut queue: Vec<String> = vec![raw.to_string()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2755,8 +2755,11 @@ fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
         if seen.len() > 4096 || ctx.hierarchy.has_method_named(&cur, name) {
             return true;
         }
-        if let Some(ps) = ctx.hierarchy.parents(&cur) {
-            queue.extend(ps.iter().map(|p| p.to_string()));
+        // A supertype neither the app nor the platform knows may have one.
+        match ctx.hierarchy.parents(&cur) {
+            Some(ps) => queue.extend(ps.iter().map(|p| p.to_string())),
+            None if cur != "java.lang.Object" => return true,
+            None => {}
         }
     }
     false
