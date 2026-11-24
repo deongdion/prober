@@ -1098,12 +1098,11 @@ const BLOCK_WORDS: &[&str] = &[
     "throw ",
 ];
 
-/// The return type of the method holding line `a` of `lines` (as written, with what
-/// comes before it on its line, such as `public static`), `None` when that is not
-/// found or a lambda lies between.
-fn return_type(lines: &[String], a: usize) -> Option<&str> {
+/// The line of the header of the method holding line `a` of `lines`, `None` when that
+/// is not found or a lambda lies between.
+fn method_head(lines: &[String], a: usize) -> Option<usize> {
     let mut k = indent(lines.get(a)?);
-    for l in lines.get(..a)?.iter().rev() {
+    for (h, l) in lines.get(..a)?.iter().enumerate().rev() {
         let t = l.trim();
         if t.is_empty() || indent(l) >= k {
             continue;
@@ -1115,16 +1114,69 @@ fn return_type(lines: &[String], a: usize) -> Option<&str> {
         if !t.ends_with('{') || t.contains(" = ") || BLOCK_WORDS.iter().any(|w| t.starts_with(w)) {
             continue;
         }
-        let (head, _) = t.split_once('(')?;
-        return head.rsplit_once(' ').map(|(ty, _)| ty);
+        return t.contains('(').then_some(h);
     }
     None
+}
+
+/// The return type of the method holding line `a` of `lines` (as written, with what
+/// comes before it on its line, such as `public static`), `None` when that is not
+/// found or a lambda lies between.
+fn return_type(lines: &[String], a: usize) -> Option<&str> {
+    let (head, _) = lines.get(method_head(lines, a)?)?.trim().split_once('(')?;
+    head.rsplit_once(' ').map(|(ty, _)| ty)
+}
+
+/// Whether `e` (with its notes taken off) is a literal: a number, a character, a string,
+/// `true`, `false` or `null`.
+fn literal(e: &str) -> bool {
+    let e = match e.split_once(" /*") {
+        Some((v, n)) if n.ends_with("*/") && !n.contains("*/ ") => v,
+        _ => e,
+    };
+    let n = e.strip_prefix('-').unwrap_or(e);
+    // One quoted literal, whole: with its contents taken off, its two quotes alone.
+    let quoted = |q: char| e.starts_with(q) && without_literals(e).is_some_and(|w| w.len() == 2);
+    matches!(e, "true" | "false" | "null")
+        || (n.starts_with(|c: char| c.is_ascii_digit())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+        || quoted('\'')
+        || quoted('"')
+}
+
+/// Names the method holding line `a` of `lines` declares before it: its parameters and
+/// its variables (whose reading has no effect and nothing changes before `a`'s value).
+fn locals_before(lines: &[String], a: usize) -> Vec<&str> {
+    let Some(h) = method_head(lines, a) else {
+        return Vec::new();
+    };
+    let mut out: Vec<&str> = Vec::new();
+    if let Some(params) = lines
+        .get(h)
+        .and_then(|l| l.split_once('('))
+        .and_then(|(_, r)| r.rsplit_once(')'))
+        .map(|(p, _)| p)
+    {
+        for p in params.split(", ") {
+            let p = p.split_once(" /*").map_or(p, |(v, _)| v);
+            if let Some((_, n)) = p.trim().rsplit_once(' ') {
+                out.push(n);
+            }
+        }
+    }
+    for l in lines.get(h + 1..a).unwrap_or_default() {
+        if let Some(n) = declared_name(l.trim()) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 /// `text` (restructure mode, a class's) with each variable declared with its value
 /// (`T x = e;`) and named once after, by the next statement, written as that value there
 /// where its type is no other: `return x;` of a method returning `T`, `T y = x;`, an
-/// element of `new T[]{..}` with nothing called before it. A variable named by debug
+/// element of `new T[]{..}` after only literals and the method's variables. A variable
+/// named by debug
 /// information (a `// local` note in its block) is kept, and so is one where control
 /// may come back (a line indented less closing no block).
 pub fn inline_single_use(text: &str) -> String {
@@ -1209,15 +1261,21 @@ fn inlined_at(lines: &[String], named: &[Vec<String>], a: usize) -> Option<(usiz
             bty == ty
         } else {
             // An element of an array of `T` made with its elements (whatever the variable
-            // holding it), a whole one, with nothing called before it.
+            // holding it), a whole one, after only literals and the method's variables
+            // (reading nothing else that its value could change, and doing nothing).
             let open = format!("new {ty}[]{{");
             let start = before.rfind(&open).map(|i| i + open.len());
+            let locals = locals_before(lines, a);
             bv.starts_with(&open)
                 && bv.ends_with('}')
                 && start.is_some_and(|s| {
-                    before
-                        .get(s..)
-                        .is_some_and(|p| !p.contains('(') && (p.is_empty() || p.ends_with(", ")))
+                    before.get(s..).is_some_and(|p| {
+                        p.is_empty()
+                            || p.strip_suffix(", ").is_some_and(|q| {
+                                q.split(", ")
+                                    .all(|w| literal(w) || (is_name(w) && locals.contains(&w)))
+                            })
+                    })
                 })
                 && (after.starts_with(", ") || after.starts_with('}'))
         }
@@ -7663,9 +7721,9 @@ mod tests {
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
-        declares, fold_booleans, identifiers, inline_single_use, label_line, name_for_call,
-        name_for_new, name_for_type, negated, param_name, rename_vars, return_type, unique_name,
-        valid_name,
+        declares, fold_booleans, identifiers, inline_single_use, label_line, literal,
+        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars, return_type,
+        unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -10154,6 +10212,24 @@ mod tests {
         ] {
             assert_eq!(inlined("void", body), body, "{body:?}");
         }
+        // Before it in the array: a field, an element, a division (each read or done
+        // before the value, which may change it or not be reached): kept.
+        for body in [
+            &["int b = g();", "int[] a = new int[]{H.count, b};", "h(a);"][..],
+            &["int b = g();", "int[] a = new int[]{c[0], b};", "h(a);"],
+            &["int b = g();", "int[] a = new int[]{1 / x, b};", "h(a);"],
+            &["int b = g();", "int[] a = new int[]{count, b};", "h(a);"],
+        ] {
+            assert_eq!(inlined("void", body), body, "{body:?}");
+        }
+        // After literals and the method's variables: inlined.
+        let text = "    int[] m(int p /* v1 */) {\n        int q = 2;\n        h(q);\n        int b = g();\n        int[] a = new int[]{1, 'c', \"s\", -2L, 100000 /* 0x186a0 */, p, q, b};\n        h(a);\n    }\n";
+        assert!(
+            inline_single_use(text)
+                .contains("new int[]{1, 'c', \"s\", -2L, 100000 /* 0x186a0 */, p, q, g()};"),
+            "{}",
+            inline_single_use(text)
+        );
         // Inlined in turn: the one before then taken by the same statement.
         assert_eq!(
             inlined(
@@ -10210,6 +10286,41 @@ mod tests {
         // A label indented less (a method keeping its jumps): kept.
         let text = "    int m() {\n        int a = f();\n        return a;\n    L1:\n        h(a);\n    }\n";
         assert_eq!(inline_single_use(text), text);
+    }
+
+    #[test]
+    fn literals() {
+        for e in [
+            "1",
+            "-2L",
+            "0x1f",
+            "1.5f",
+            "'c'",
+            "'\\''",
+            "\"a, b\"",
+            "\"\"",
+            "true",
+            "null",
+            "100000 /* 0x186a0 */",
+        ] {
+            assert!(literal(e), "{e}");
+        }
+        for e in [
+            "x",
+            "a.b",
+            "f()",
+            "1 + 2",
+            "\"a\" + b",
+            "'a' + 'b'",
+            "-x",
+            "c[0]",
+            "1 /* a */ + b",
+            "\"a\\\\\" + x + \"b\"",
+            "'a' + x + 'b'",
+            "\"a",
+        ] {
+            assert!(!literal(e), "{e}");
+        }
     }
 
     #[test]

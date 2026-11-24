@@ -394,3 +394,12 @@
     move-result-object v0
     return-object v0
 .end method
+
+# A value named by debug information: kept in its variable.
+.method public static named()I
+    .registers 1
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v0
+    .local v0, "named":I
+    return v0
+.end method

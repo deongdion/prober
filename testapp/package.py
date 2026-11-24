@@ -655,6 +655,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "return i == i2;",
                   "return !z;",
                   "return new int[]{1, i + 1, 2};",
+                  # Named by debug information: kept (named before values are put in).
+                  "int named = Inl.idx();",
                   # Nested tests with nothing between: one; a boolean tested: itself.
                   "if (i >= 0 && i < iArr.length) {",
                   "if (z) {",

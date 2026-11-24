@@ -2482,12 +2482,13 @@ fn write_method(
             && (ctx.inline || !renames.is_empty())
             && let Some(m) = out.get(header_at..)
         {
+            // Named first: debug names are what tell kept variables.
+            let m = simple::rename_vars(m, &renames);
             let m = if ctx.inline {
-                simple::inline_single_use(&simple::declare_at_assign(&simple::fold_booleans(m)))
+                simple::inline_single_use(&simple::declare_at_assign(&simple::fold_booleans(&m)))
             } else {
-                m.to_string()
+                m
             };
-            let m = simple::rename_vars(&m, &renames);
             out.truncate(header_at);
             out.push_str(&m);
             if out.len() > ctx.limit {
