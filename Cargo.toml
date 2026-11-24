@@ -19,3 +19,13 @@ toml = "0.8"
 debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
+
+# Checks while working (tests, testapp, mutation runs, javac measurement): the same
+# optimized code without whole-program LTO, rebuilt incrementally in seconds. Its
+# output is the release build's.
+[profile.fast]
+inherits = "release"
+debug = false
+lto = false
+codegen-units = 256
+incremental = true
