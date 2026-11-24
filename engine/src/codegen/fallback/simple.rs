@@ -1030,15 +1030,13 @@ fn bool_test(c: &str) -> Option<String> {
     if !balanced(x) || !ops.iter().all(|o| binds(o).is_some_and(|b| b >= 8)) {
         return None;
     }
-    Some(if holds {
-        x.strip_prefix('(')
-            .and_then(|r| r.strip_suffix(')'))
-            .filter(|r| balanced(r))
-            .unwrap_or(x)
-            .to_string()
-    } else {
-        negated(x)
-    })
+    // Its brackets, when they hold it all, are the test's own.
+    let x = x
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| balanced(r))
+        .unwrap_or(x);
+    Some(if holds { x.to_string() } else { negated(x) })
 }
 
 /// Line `t` (trimmed) opening an `if` (`if (c) {` or `} else if (c) {`) or a `while`
@@ -9591,6 +9589,7 @@ mod tests {
         assert_eq!(bool_test("f() != true").as_deref(), Some("!f()"));
         assert_eq!(bool_test("p == q != false").as_deref(), Some("p == q"));
         assert_eq!(bool_test("p == q == false").as_deref(), Some("p != q"));
+        assert_eq!(bool_test("(p == q) == false").as_deref(), Some("p != q"));
         // Not all the left operand, or no constant.
         assert_eq!(bool_test("a & b != false"), None);
         assert_eq!(bool_test("a && b == true"), None);
