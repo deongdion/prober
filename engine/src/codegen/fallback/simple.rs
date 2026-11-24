@@ -1174,8 +1174,10 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
             {
                 let mut new = vec![format!(
                     "{pad}{head}{} && {}) {{\n",
+                    // The second test against a constant as the boolean, as its line
+                    // would have become (the first line's was, just before).
                     and_operand(a),
-                    and_operand(b)
+                    and_operand(&bool_test(b).unwrap_or_else(|| b.to_string()))
                 )];
                 new.extend(
                     inside
@@ -1224,6 +1226,8 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                     && z == z2
                     && inner(tail + 2, 8)? == format!("break {label};")
                     && inner(tail + 3, 4)? == "}";
+                // A test against a constant as the boolean, as an `if` has it.
+                let c = bool_test(&c).unwrap_or(c);
                 let value = match (a.as_str(), b.as_str()) {
                     ("true", "false") => c,
                     ("false", "true") => negated(&c),
@@ -9612,6 +9616,18 @@ mod tests {
             f(&nested("a || b", "c ? d : e", "", "        h();\n")),
             "        if ((a || b) && (c ? d : e)) {\n            g();\n        }\n        h();\n"
         );
+        // A test against a constant in either: the boolean.
+        assert_eq!(
+            f(&nested("i >= 0", "z == true", "", "")),
+            "        if (i >= 0 && z) {\n            g();\n        }\n"
+        );
+        assert_eq!(
+            f(&nested("y != false", "z == false", "", "")),
+            "        if (y && !z) {\n            g();\n        }\n"
+        );
+        // So in a boolean chosen by a test.
+        let chosen = "        L0: {\n            if (x == true) {\n                z = false;\n                break L0;\n            }\n            z = true;\n        }\n";
+        assert_eq!(f(chosen), "        z = !x;\n");
         // Three deep: all one.
         let three = "        if (a) {\n            if (b) {\n                if (c) {\n                    g();\n                }\n            }\n        }\n";
         assert_eq!(
