@@ -997,7 +997,9 @@ fn is_name(w: &str) -> bool {
 /// Method text `text` (restructure mode) with a boolean chosen by a test written as
 /// the test: `L: { .. if (c) { z = false; break L; } z = true; }` as `.. z = !c;` (where
 /// nothing else leaves to `L`), `z = e; return z;` as `return e;` (where `z` is a
-/// boolean nothing else uses) and `x ^ true` as `!x`.
+/// boolean nothing else uses), `x ^ true` as `!x`, a test of a boolean against
+/// `true` or `false` as the boolean (see [`bool_test`]) and `if (a) { if (b) { .. } }`
+/// (nothing else in either, no `else`) as `if (a && b) { .. }`.
 pub fn fold_booleans(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     // Each round folds one, looking on from where the last one did (a fold changes
@@ -1010,6 +1012,65 @@ pub fn fold_booleans(text: &str) -> String {
         }
     }
     lines.concat()
+}
+
+/// Test `c` of a boolean against a constant (`x != false`, `x == true`, `x == false`,
+/// `x != true`) as the boolean: `x`, or `x` negated; `None` for another.
+fn bool_test(c: &str) -> Option<String> {
+    let (x, holds) = [
+        (" != false", true),
+        (" == true", true),
+        (" == false", false),
+        (" != true", false),
+    ]
+    .iter()
+    .find_map(|&(end, holds)| c.strip_suffix(end).map(|x| (x, holds)))?;
+    // `x` all of the left operand: what it holds binds no looser than `==`.
+    let ops = top_operators(x)?;
+    if !balanced(x) || !ops.iter().all(|o| binds(o).is_some_and(|b| b >= 8)) {
+        return None;
+    }
+    Some(if holds {
+        x.strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .filter(|r| balanced(r))
+            .unwrap_or(x)
+            .to_string()
+    } else {
+        negated(x)
+    })
+}
+
+/// Line `t` (trimmed) opening an `if` (`if (c) {` or `} else if (c) {`) or a `while`
+/// (`while (c) {`): what comes before the test, and the test.
+fn test_head(t: &str) -> Option<(&'static str, &str)> {
+    let c = t.strip_suffix(") {")?;
+    let (head, c) = ["if (", "} else if (", "while ("]
+        .iter()
+        .find_map(|&h| c.strip_prefix(h).map(|c| (h, c)))?;
+    balanced(c).then_some((head, c))
+}
+
+/// The line opening the block that holds line `k` (indented `ind`) of `lines`: the
+/// nearest one before it indented less (an empty line is no opening); 0 for none.
+fn holder(lines: &[String], k: usize, ind: usize) -> usize {
+    (0..k)
+        .rev()
+        .find(|&j| {
+            lines.get(j).is_some_and(|l| {
+                let t = l.trim_end_matches(['\n', '\r']);
+                !t.trim().is_empty() && t.len() - t.trim_start_matches(' ').len() < ind
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Test `e` as an operand of `&&`: bracketed when what it holds binds looser.
+fn and_operand(e: &str) -> String {
+    match top_operators(e) {
+        Some(ops) if ops.iter().all(|o| binds(o).is_some_and(|b| b >= 4)) => e.to_string(),
+        _ => format!("({e})"),
+    }
 }
 
 /// Whether statement `s` (a line, trimmed) declares a variable: `T name;` or
@@ -1081,6 +1142,53 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                 return Some(k);
             }
         }
+        // A boolean tested against `true` or `false`: the boolean.
+        if let Some((head, c)) = test_head(text)
+            && let Some(b) = bool_test(c)
+        {
+            if let Some(slot) = lines.get_mut(k) {
+                *slot = format!("{pad}{head}{b}) {{\n");
+            }
+            return Some(k);
+        }
+        // `if (a) { if (b) { .. } }`: one test, both holding (nothing else in the first,
+        // no `else` to either).
+        if let Some((head @ ("if (" | "} else if ("), a)) = test_head(text)
+            && let Some(next) = lines.get(k + 1).map(|l| body(l))
+            && indent(&next) == ind + 4
+            && let Some(("if (", b)) = test_head(next.trim_start())
+        {
+            let inner_close = format!("{pad}    }}");
+            let close = format!("{pad}}}");
+            let Some(ic) = (k + 2..lines.len())
+                .find(|&j| lines.get(j).is_some_and(|l| body(l) == inner_close))
+            else {
+                continue;
+            };
+            let inside = (k + 2..ic)
+                .map(|j| lines.get(j).map(|l| body(l)))
+                .collect::<Option<Vec<_>>>();
+            if let Some(inside) = inside
+                && inside.iter().all(|l| l.is_empty() || indent(l) >= ind + 8)
+                && lines.get(ic + 1).is_some_and(|l| body(l) == close)
+            {
+                let mut new = vec![format!(
+                    "{pad}{head}{} && {}) {{\n",
+                    and_operand(a),
+                    and_operand(b)
+                )];
+                new.extend(
+                    inside
+                        .iter()
+                        .map(|l| format!("{}\n", l.get(4..).unwrap_or(""))),
+                );
+                new.push(format!("{close}\n"));
+                lines.splice(k..=ic + 1, new);
+                // Looked at from the outermost `if` down, one holding this one was looked
+                // at before and folds the same either way: on from this one.
+                return Some(k);
+            }
+        }
         // `L: { .. if (c) { z = a; break L; } z = b; }` (`a`, `b` the two booleans).
         if let Some(label) = text.strip_suffix(": {").filter(|l| is_name(l))
             && count(label) == 2
@@ -1145,10 +1253,7 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                 new.push(f);
                 lines.splice(k..=end, new);
                 // The block holding it (it may now end as one to fold) is looked at again.
-                let holder = (0..k)
-                    .rev()
-                    .find(|&j| lines.get(j).is_some_and(|l| indent(&body(l)) < ind));
-                return Some(holder.unwrap_or(0));
+                return Some(holder(lines, k, ind));
             }
         }
         // `z = e;` then `return z;`, with `z` a boolean used nowhere else.
@@ -7274,9 +7379,9 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        balanced, bare_between, compared_test, debug_locals, declares, fold_booleans, identifiers,
-        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars, unique_name,
-        valid_name,
+        balanced, bare_between, bool_test, compared_test, debug_locals, declares, fold_booleans,
+        identifiers, name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
+        unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -9474,6 +9579,58 @@ mod tests {
     }
 
     #[test]
+    fn folded_tests() {
+        // A boolean against a constant: the boolean.
+        assert_eq!(bool_test("x != false").as_deref(), Some("x"));
+        assert_eq!(bool_test("(a & b) == true").as_deref(), Some("a & b"));
+        assert_eq!(bool_test("(a & b) == false").as_deref(), Some("!(a & b)"));
+        assert_eq!(bool_test("f() != true").as_deref(), Some("!f()"));
+        assert_eq!(bool_test("p == q != false").as_deref(), Some("p == q"));
+        assert_eq!(bool_test("p == q == false").as_deref(), Some("p != q"));
+        // Not all the left operand, or no constant.
+        assert_eq!(bool_test("a & b != false"), None);
+        assert_eq!(bool_test("a && b == true"), None);
+        assert_eq!(bool_test("x != 0"), None);
+        let f = |t: &str| fold_booleans(t);
+        assert_eq!(f("        if (x != false) {\n"), "        if (x) {\n");
+        assert_eq!(
+            f("        } else if (x == false) {\n"),
+            "        } else if (!x) {\n"
+        );
+        assert_eq!(f("        while (x == true) {\n"), "        while (x) {\n");
+        // Nested tests, nothing else: one.
+        let nested = |a: &str, b: &str, mid: &str, after: &str| {
+            format!(
+                "        if ({a}) {{\n            if ({b}) {{\n                g();\n{mid}            }}\n        }}\n{after}"
+            )
+        };
+        assert_eq!(
+            f(&nested("i >= 0", "i < a.length", "", "")),
+            "        if (i >= 0 && i < a.length) {\n            g();\n        }\n"
+        );
+        assert_eq!(
+            f(&nested("a || b", "c ? d : e", "", "        h();\n")),
+            "        if ((a || b) && (c ? d : e)) {\n            g();\n        }\n        h();\n"
+        );
+        // Three deep: all one.
+        let three = "        if (a) {\n            if (b) {\n                if (c) {\n                    g();\n                }\n            }\n        }\n";
+        assert_eq!(
+            f(three),
+            "        if (a && b && c) {\n            g();\n        }\n"
+        );
+        // An `else` (to either), or more in the first: kept.
+        for t in [
+            nested("a", "b", "            } else {\n                h();\n", ""),
+            "        if (a) {\n            if (b) {\n                g();\n            }\n        } else {\n            h();\n        }\n".to_string(),
+            "        if (a) {\n            if (b) {\n                g();\n            }\n            h();\n        }\n".to_string(),
+            "        if (a) {\n                if (b) {\n                    g();\n                }\n            }\n        }\n".to_string(),
+            "        while (a) {\n            if (b) {\n                g();\n            }\n        }\n".to_string(),
+        ] {
+            assert_eq!(f(&t), t);
+        }
+    }
+
+    #[test]
     fn declarations() {
         for d in [
             "int x;",
@@ -9541,25 +9698,11 @@ mod tests {
             "    boolean f() {\n        boolean z;\n        z = c == 1.0f;\n        h(z);\n        return z;\n    }\n"
         );
         // The block holding one folded, folded in turn when it now ends as one.
-        let nested = "        L1: {
-            if (d) {
-                y = false;
-                break L1;
-            }
-            L0: {
-                if (true) {
-                    y = true;
-                    break L0;
-                }
-                y = false;
-            }
-        }
-";
-        assert_eq!(
-            fold_booleans(nested),
-            "        y = !d;
-"
-        );
+        let nested = "        L1: {\n            if (d) {\n                y = false;\n                break L1;\n            }\n            L0: {\n                if (true) {\n                    y = true;\n                    break L0;\n                }\n                y = false;\n            }\n        }\n";
+        assert_eq!(fold_booleans(nested), "        y = !d;\n");
+        // An empty line between: the same.
+        let spaced = nested.replacen("        L1: {\n", "        L1: {\n\n", 1);
+        assert_eq!(fold_booleans(&spaced), "\n        y = !d;\n");
         // Not two booleans, or the label left from elsewhere too: kept.
         for t in [
             label("", "x", "true", r),

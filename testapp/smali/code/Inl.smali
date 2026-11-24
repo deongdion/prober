@@ -360,3 +360,26 @@
     xor-int/lit8 v0, p0, 0x1
     return v0
 .end method
+
+# Nested tests with nothing between: one `&&`; a boolean tested: itself.
+.method public static nest([II)V
+    .registers 4
+    if-ltz p1, :end
+    array-length v0, p0
+    if-ge p1, v0, :end
+    aget v0, p0, p1
+    add-int/lit8 v0, v0, 0x1
+    aput v0, p0, p1
+    :end
+    return-void
+.end method
+
+.method public static flag([IZ)V
+    .registers 4
+    if-eqz p1, :end
+    const/4 v0, 0x0
+    const/4 v1, 0x1
+    aput v1, p0, v0
+    :end
+    return-void
+.end method
