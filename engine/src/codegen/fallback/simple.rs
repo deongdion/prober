@@ -1087,8 +1087,14 @@ pub fn declare_at_assign(text: &str) -> String {
 /// of this class or its superclasses), `own.m(..)` as `m(..)`, and `own.f` as `f` for a
 /// static field `f` of the class (in `fields`; not a member class) when no name in the
 /// text is spelled `f` otherwise (no variable or parameter hides it). Strings and
-/// comments are left alone.
-pub fn implicit_receivers(text: &str, own: &str, fields: &HashSet<String>) -> String {
+/// comments are left alone. `own.m(..)` stays where Java could take an instance method
+/// of that name instead: unless `instance` lists the names that may be one (`None`: any).
+pub fn implicit_receivers(
+    text: &str,
+    own: &str,
+    fields: &HashSet<String>,
+    instance: Option<&HashSet<String>>,
+) -> String {
     let ids = identifiers(text);
     // Names the text holds otherwise: anything not after a dot.
     let bare: HashSet<&str> = ids.iter().filter(|e| !e.2).map(|e| e.1).collect();
@@ -1137,7 +1143,8 @@ pub fn implicit_receivers(text: &str, own: &str, fields: &HashSet<String>) -> St
             continue;
         }
         let rest = text.get(j + name.len()..).unwrap_or_default();
-        let called = rest.starts_with('(');
+        let called =
+            rest.starts_with('(') && (w == "this" || instance.is_some_and(|s| !s.contains(name)));
         let field = w != "this" && !called && fields.contains(name) && !bare.contains(name);
         if called || field {
             drop.push((i, j));
@@ -1155,6 +1162,89 @@ pub fn implicit_receivers(text: &str, own: &str, fields: &HashSet<String>) -> St
         out.push_str(t);
     }
     out
+}
+
+/// Method text `text` (restructure mode) with each caught exception's variable named
+/// as the reference decompiler names it: `unused` where its handler never names it, else
+/// `th` for a `Throwable`, `e` for another; each made unique in the method (`e2`,
+/// `unused2`). A variable named by debug information (in `kept`) keeps its name.
+pub fn name_catches(text: &str, kept: &HashSet<String>) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // The variable of the `catch` on line `k`: its type and name.
+    let caught = |l: &str| -> Option<(String, String)> {
+        let t = l.trim();
+        let head = t.strip_prefix("} catch (")?.strip_suffix(") {")?;
+        let (ty, x) = head.rsplit_once(' ')?;
+        is_name(x).then(|| (ty.to_string(), x.to_string()))
+    };
+    let catches: Vec<(usize, String, String)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(k, l)| caught(l).map(|(ty, x)| (k, ty, x)))
+        .collect();
+    let renamed: HashSet<String> = catches
+        .iter()
+        .map(|c| c.2.clone())
+        .filter(|x| !kept.contains(x))
+        .collect();
+    // Names the method holds otherwise.
+    let mut taken: HashSet<String> = identifiers(text)
+        .into_iter()
+        .filter(|e| !e.2 && !renamed.contains(e.1))
+        .map(|e| e.1.to_string())
+        .collect();
+    for (k, ty, x) in catches {
+        if !renamed.contains(&x) {
+            continue;
+        }
+        let Some(pad) = lines.get(k).map(|l| indent(l)) else {
+            continue;
+        };
+        // The handler: the lines after, to the next one indented no deeper.
+        let end = (k + 1..lines.len())
+            .find(|&j| {
+                lines
+                    .get(j)
+                    .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+            })
+            .unwrap_or(lines.len());
+        let names = |l: &str| identifiers(l).iter().any(|e| !e.2 && e.1 == x);
+        let used = lines
+            .get(k + 1..end)
+            .unwrap_or_default()
+            .iter()
+            .any(|l| names(l));
+        let base = if !used {
+            "unused"
+        } else if ty == "java.lang.Throwable" {
+            "th"
+        } else {
+            "e"
+        };
+        let n = unique_name(base, &mut taken);
+        for j in k..end {
+            if let Some(l) = lines.get_mut(j) {
+                let mut out = String::with_capacity(l.len());
+                let mut at = 0;
+                for (i, w, member) in identifiers(l) {
+                    if member || w != x || (j == k && !l.get(..i).is_some_and(|h| h.ends_with(' ')))
+                    {
+                        continue;
+                    }
+                    if let Some(h) = l.get(at..i) {
+                        out.push_str(h);
+                    }
+                    out.push_str(&n);
+                    at = i + w.len();
+                }
+                if let Some(t) = l.get(at..) {
+                    out.push_str(t);
+                }
+                *l = out;
+            }
+        }
+    }
+    lines.concat()
 }
 
 /// What a line opening a block opens.
@@ -7876,7 +7966,7 @@ fn field_raw(ctx: &Ctx, idx: u32) -> String {
 }
 
 /// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
-fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
+pub(super) fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
     let Ok(m) = ctx.dex.method(idx) else {
         return (
             format!("method@{idx}"),
@@ -7924,8 +8014,8 @@ mod tests {
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
-        literal, name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
-        renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
+        literal, name_catches, name_for_call, name_for_new, name_for_type, negated, param_name,
+        rename_vars, renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
 
@@ -10499,36 +10589,96 @@ mod tests {
     }
 
     #[test]
+    fn caught_names() {
+        let text = "    void m() {\n        try {\n            f();\n        } catch (java.io.IOException $e) {\n            g($e);\n        } catch (java.lang.Throwable x) {\n            throw x;\n        }\n        try {\n            f();\n        } catch (java.lang.Error e) {\n        }\n        try {\n            f();\n        } catch (java.lang.Error ex) {\n            // e\n        } catch (A | B y) {\n            h(\"y\", this.y);\n        }\n        try {\n            f();\n        } catch (java.lang.Exception named) {\n            g(named);\n        }\n    }\n";
+        let kept = HashSet::from(["named".to_string()]);
+        assert_eq!(
+            name_catches(text, &kept),
+            "    void m() {\n        try {\n            f();\n        } catch (java.io.IOException e) {\n            g(e);\n        } catch (java.lang.Throwable th) {\n            throw th;\n        }\n        try {\n            f();\n        } catch (java.lang.Error unused) {\n        }\n        try {\n            f();\n        } catch (java.lang.Error unused2) {\n            // e\n        } catch (A | B unused3) {\n            h(\"y\", this.y);\n        }\n        try {\n            f();\n        } catch (java.lang.Exception named) {\n            g(named);\n        }\n    }\n"
+        );
+        // A variable with a note after, as written; a member `e`, a blank line in the
+        // handler, the variable's name as a word of its type: no matter.
+        let text = "        } catch (T x /* v2 */) {
+            g(x);
+        }
+        } catch (x.E x) {
+
+            g(this.e, x);
+        }
+        } catch (T y) {
+        }
+";
+        assert_eq!(
+            name_catches(text, &HashSet::new()),
+            "        } catch (T x /* v2 */) {
+            g(x);
+        }
+        } catch (x.E e) {
+
+            g(this.e, e);
+        }
+        } catch (T unused) {
+        }
+"
+        );
+        // A name the method holds otherwise: the next free one.
+        let text = "    void m(int e) {\n        try {\n            f(e);\n        } catch (T x) {\n            g(x);\n        }\n    }\n";
+        assert!(
+            name_catches(text, &HashSet::new()).contains("} catch (T e2) {\n            g(e2);")
+        );
+    }
+
+    #[test]
     fn implicit_receiver() {
         let own = "a.b.C";
         let fields = HashSet::from(["F".to_string(), "f".to_string()]);
         let text = "    void m(int f /* v1 */) {\n        this.g(a.b.C.h(1), this.x, a.b.C.F, f);\n        a.b.C.f = 1;\n        q.a.b.C.h(); a.b.C.D.h(); o.a.b.C.F = 2;\n        a.b.C.this.g(); x.this.g(); this.<T>g();\n        s(\"this.g()\"); // a.b.C.h()\n    }\n";
         assert_eq!(
-            implicit_receivers(text, own, &fields),
+            implicit_receivers(text, own, &fields, Some(&HashSet::new())),
             "    void m(int f /* v1 */) {\n        g(h(1), this.x, F, f);\n        a.b.C.f = 1;\n        q.a.b.C.h(); a.b.C.D.h(); o.a.b.C.F = 2;\n        a.b.C.this.g(); x.this.g(); this.<T>g();\n        s(\"this.g()\"); // a.b.C.h()\n    }\n"
         );
         // A class in no package.
-        assert_eq!(implicit_receivers("C.h(C.F);", "C", &fields), "h(F);");
+        assert_eq!(
+            implicit_receivers("C.h(C.F);", "C", &fields, Some(&HashSet::new())),
+            "h(F);"
+        );
         // Words apart, other words, `this` not followed by a member, a field of `this`:
         // as written.
         for t in ["a.b(C.h());", "a.x.C.h();", "f(this, g());", "f(this.F);"] {
-            assert_eq!(implicit_receivers(t, own, &fields), t);
+            assert_eq!(
+                implicit_receivers(t, own, &fields, Some(&HashSet::new())),
+                t
+            );
         }
         // A static field's member: through the field.
-        assert_eq!(implicit_receivers("C.F.g();", "C", &fields), "F.g();");
+        assert_eq!(
+            implicit_receivers("C.F.g();", "C", &fields, Some(&HashSet::new())),
+            "F.g();"
+        );
+        // A static method that an instance one of its name could stand for (one the class
+        // has, or any where it may inherit some): qualified.
+        let inst = HashSet::from(["h".to_string()]);
+        assert_eq!(
+            implicit_receivers("C.h(); C.k();", "C", &fields, Some(&inst)),
+            "C.h(); k();"
+        );
+        assert_eq!(
+            implicit_receivers("C.h(); this.g();", "C", &fields, None),
+            "C.h(); g();"
+        );
         // A member class (no static field of that name): as written.
         assert_eq!(
-            implicit_receivers("C.D d = C.G;", "C", &fields),
+            implicit_receivers("C.D d = C.G;", "C", &fields, Some(&HashSet::new())),
             "C.D d = C.G;"
         );
         assert_eq!(
-            implicit_receivers("f(C.class, C.this);", "C", &fields),
+            implicit_receivers("f(C.class, C.this);", "C", &fields, Some(&HashSet::new())),
             "f(C.class, C.this);"
         );
         // A variable named as the class: its members as written.
         let text = "C C = f(); C.h(); this.g();";
         assert_eq!(
-            implicit_receivers(text, "C", &fields),
+            implicit_receivers(text, "C", &fields, Some(&HashSet::new())),
             "C C = f(); C.h(); g();"
         );
     }

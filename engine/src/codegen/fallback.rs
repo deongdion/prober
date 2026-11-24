@@ -1310,6 +1310,19 @@ pub fn write_class(
         .iter()
         .map(|f| simple::field_name(ctx, f.field))
         .collect();
+    // Names that may name an instance method of the class (its own, or any when its
+    // superclass is not `Object`): calls of its static methods by them stay qualified
+    // in instance methods, where Java could take an instance one instead.
+    let plain_super =
+        def.superclass == crate::dex::NO_INDEX || ctx.raw_ty(def.superclass) == "java.lang.Object";
+    let instance_names: Option<std::collections::HashSet<String>> = plain_super.then(|| {
+        data.direct_methods
+            .iter()
+            .chain(&data.virtual_methods)
+            .filter(|m| m.access_flags & F::STATIC == 0)
+            .map(|m| simple::method_parts(ctx, m.method).0)
+            .collect()
+    });
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1325,6 +1338,7 @@ pub fn write_class(
         var_slots: &var_slots,
         var_fields: &var_fields,
         static_names: &static_names,
+        instance_names: instance_names.as_ref(),
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1738,6 +1752,8 @@ struct ClassInfo<'a> {
     var_fields: &'a std::collections::HashMap<String, Option<String>>,
     /// The class's static fields, by their names as written.
     static_names: &'a std::collections::HashSet<String>,
+    /// Names of the class's instance methods; `None` when its superclass may add some.
+    instance_names: Option<&'a std::collections::HashSet<String>>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -2497,14 +2513,22 @@ fn write_method(
             let (m, kept) = simple::renamed_keeping(m, &renames, &debug);
             let m = if ctx.inline {
                 let own = ctx.names.display(class.raw);
-                simple::implicit_receivers(
+                let none = std::collections::HashSet::new();
+                let m = simple::implicit_receivers(
                     &simple::unlabel_jumps(&simple::inline_single_use(
                         &simple::declare_at_assign(&simple::fold_booleans(&m)),
                         &kept,
                     )),
                     &own,
                     class.static_names,
-                )
+                    // In a static method no instance method can be taken.
+                    if is_static {
+                        Some(&none)
+                    } else {
+                        class.instance_names
+                    },
+                );
+                simple::name_catches(&m, &kept)
             } else {
                 m
             };

@@ -668,6 +668,15 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # Not into invoke-polymorphic (written as a comment, the call would go).
                   ">idx();" + chr(10) + "int i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
               ],
+              # Caught exceptions named as the reference decompiler names them: `e`
+              # (made unique in the method), `th` for a `Throwable`.
+              "sources/t/smali/Catchy.java": ["} catch (IOException e) {", "} catch (IllegalStateException e2) {"],
+              "sources/t/smali/Fin.java": ["} catch (Throwable th) {"],
+              # A static method of the class by its name alone, unless an instance one of
+              # that name could be taken instead (one the class has, or any where its
+              # superclass is not Object).
+              "sources/t/smali/Recv.java": ["return pick(obj);", "return Recv.pick(obj) + one();"],
+              "sources/t/smali/RecvSub.java": ["return RecvSub.two();"],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
