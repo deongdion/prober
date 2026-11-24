@@ -645,9 +645,8 @@ mod tests {
         let m = parse_method("<T:Ljava/util/List<TR;>;R:TT;S:TS;U:Ljava/lang/Object;>()V").unwrap();
         let raw = |i: usize| bound_erasure(&m.params[i], &m.params).raw_class();
         assert_eq!(raw(0).as_deref(), Some("java.util.List"));
-        assert!(
-            matches!(&bound_erasure(&m.params[0], &m.params), Type::Class { parts, .. } if parts.iter().all(|(_, a)| a.is_empty()))
-        );
+        assert!(matches!(&bound_erasure(&m.params[0], &m.params),
+                Type::Class { parts, .. } if parts.iter().all(|(_, a)| a.is_empty())));
         assert_eq!(raw(1).as_deref(), Some("java.util.List"), "R extends T");
         assert_eq!(raw(2).as_deref(), Some("java.lang.Object"), "a cycle");
     }

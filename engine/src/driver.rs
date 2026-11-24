@@ -1335,7 +1335,7 @@ impl Program<'_> {
             }
         }
         // Type variables visible in this class, outermost first: for every enclosing class
-        // the parameters of its enclosing method (outside simple mode: there they are
+        // the parameters of its enclosing method (in simple mode not: there they are
         // written erased, `hidden`), then its own; for this class only the enclosing
         // method's (its own are added while writing it).
         let mut chain = vec![raw];

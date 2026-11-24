@@ -8,7 +8,7 @@ static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 
 /// One platform class: direct parents (erased, superclass first) and methods by key
 /// `name(param,types)` with their access flags, and the exceptions those declaring any
-/// declare thrown.
+/// declare thrown (a type variable as its erasure).
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
@@ -199,6 +199,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             r.arg_type(&names)?; // generic return
             r.arg_list(&names)?; // type parameters
             let flags = r.i32()? as u32;
+            // A type variable thrown is stored erased (as Java counts it on a raw type).
             let thrown = r.arg_list(&names)?;
             let key: Box<str> = format!("{mname}({})", args.join(",")).into();
             if !thrown.is_empty() {
@@ -239,6 +240,14 @@ mod tests {
             Some("java.io.IOException")
         );
         assert!(!io.throws.contains_key("markSupported()"));
+        // `<X extends Throwable> T orElseThrow(Supplier<? extends X>) throws X`: erased.
+        let opt = cp.get("java.util.Optional").unwrap();
+        assert_eq!(
+            opt.throws
+                .get("orElseThrow(java.util.function.Supplier)")
+                .map(|t| &*t[0]),
+            Some("java.lang.Throwable")
+        );
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
     }

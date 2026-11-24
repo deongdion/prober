@@ -184,7 +184,8 @@ fn ctor_calls(
     (call.filter(|_| calls == 1), quiet, own_sets)
 }
 
-/// Raw names of the classes the `dalvik.annotation.Throws` among `anns` lists.
+/// Raw names of the classes the `dalvik.annotation.Throws` among `anns` lists (a type
+/// variable as its erasure, as Java counts it called on a raw type).
 fn declared_throws(anns: &[crate::dex::Annotation], types: &[Box<str>]) -> Box<[Box<str>]> {
     use crate::dex::value::EncodedValue;
     anns.iter()
@@ -310,10 +311,10 @@ impl Hierarchy {
                             if let Some((key, ret)) = method_key(dex, types, m.method) {
                                 method_names
                                     .push(hash128(&key[..key.find('(').unwrap_or(key.len())]));
-                                let throws = dir
-                                    .as_ref()
-                                    .map(|d| declared_throws(d.method(m.method), types))
-                                    .unwrap_or_default();
+                                let throws = match dir.as_ref() {
+                                    Some(d) => declared_throws(d.method(m.method), types),
+                                    None => Box::default(),
+                                };
                                 methods.push(AppMethod {
                                     key: hash128(&key),
                                     flags: m.access_flags,
@@ -479,35 +480,83 @@ impl Hierarchy {
         )
     }
 
-    /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
-    /// and the widest access among the overridden methods. Empty when nothing is overridden.
-    /// The exceptions (raw names) the method `key` (`name(param,types)`) a call
-    /// referring to it in class `class` reaches declares thrown: of the first class
-    /// declaring it, `class` then its supertypes (superclass first); None when none of
-    /// those the app or the platform knows declares it.
-    pub fn throws_of(&self, class: &str, key: &str) -> Option<Vec<Box<str>>> {
-        let key_hash = hash128(key);
-        let mut queue: VecDeque<&str> = VecDeque::from([class]);
-        let mut seen: HashSet<&str> = HashSet::new();
-        while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) || seen.len() > 4096 {
-                continue;
-            }
-            if let Some(a) = self.app.get(c) {
-                if let Some(m) = a.method(key_hash) {
-                    return Some(m.throws.to_vec());
-                }
-                queue.extend(a.parents.iter().map(|p| &**p));
-            } else if let Some(p) = self.clsp.get(c) {
-                if p.methods.contains_key(key) {
-                    return Some(p.throws.get(key).map(|t| t.to_vec()).unwrap_or_default());
-                }
-                queue.extend(p.parents.iter().map(|p| &**p));
-            }
+    /// Flags and declared exceptions of method `key` in class `c`,
+    /// if `c` (known) declares it; `Err` when `c` is unknown.
+    fn declared(&self, c: &str, key: &str, key_hash: u128) -> Result<Option<Declared>, ()> {
+        if let Some(a) = self.app.get(c) {
+            Ok(a.method(key_hash).map(|m| (m.flags, m.throws.to_vec())))
+        } else if let Some(p) = self.clsp.get(c) {
+            Ok(p.methods
+                .get(key)
+                .map(|&f| (f, p.throws.get(key).map(|t| t.to_vec()).unwrap_or_default())))
+        } else {
+            Err(())
         }
-        None
     }
 
+    fn parents_of(&self, c: &str) -> &[Box<str>] {
+        match self.app.get(c) {
+            Some(a) => &a.parents,
+            None => self.clsp.get(c).map(|p| &p.parents[..]).unwrap_or_default(),
+        }
+    }
+
+    /// The exceptions (raw names) a call of method `key` (`name(param,types)`) referring
+    /// to class `class` may throw as Java counts them: those of the method a superclass
+    /// chain from `class` declares first, when it is not abstract; otherwise each that
+    /// every abstract declaration (on the chain and on the interfaces reached) allows.
+    /// None when a class on the way is unknown or none is found.
+    pub fn throws_of(&self, class: &str, key: &str) -> Option<Vec<Box<str>>> {
+        let key_hash = hash128(key);
+        let mut found: Vec<Vec<Box<str>>> = Vec::new();
+        // The superclass chain.
+        let mut chain: Vec<&str> = Vec::new();
+        let mut cur = class;
+        for _ in 0..256 {
+            chain.push(cur);
+            if let Some((flags, t)) = self.declared(cur, key, key_hash).ok()? {
+                if flags & F::ABSTRACT == 0 {
+                    return Some(t);
+                }
+                found.push(t);
+                break;
+            }
+            if cur == "java.lang.Object" {
+                break;
+            }
+            let parents = self.parents_of(cur);
+            cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
+        }
+        // The interfaces of every class on the chain, and theirs.
+        let mut queue: VecDeque<&str> = chain
+            .iter()
+            .flat_map(|c| self.parents_of(c).iter().skip(1).map(|p| &**p))
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(i) = queue.pop_front() {
+            if !seen.insert(i) || seen.len() > 4096 {
+                continue;
+            }
+            match self.declared(i, key, key_hash).ok()? {
+                Some((_, t)) => found.push(t),
+                None => queue.extend(self.parents_of(i).iter().map(|p| &**p)),
+            }
+        }
+        let (first, rest) = found.split_first()?;
+        Some(
+            first
+                .iter()
+                .filter(|e| {
+                    rest.iter()
+                        .all(|l| l.iter().any(|d| self.extends(e, d) == Some(true)))
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
+    /// and the widest access among the overridden methods. Empty when nothing is overridden.
     pub fn overridden_in<'s>(
         &'s self,
         class: &'s str,
@@ -559,6 +608,9 @@ impl Hierarchy {
         found
     }
 }
+
+/// Flags and declared exceptions of a method.
+type Declared = (u32, Vec<Box<str>>);
 
 /// Result of [`Hierarchy::overridden_in`].
 #[derive(Debug, Default)]

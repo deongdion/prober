@@ -1476,6 +1476,106 @@ fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<Strin
 /// class `C`), and its parameter and return types as written.
 pub type Called = (String, Vec<String>, String);
 
+/// A statement calling a method, and the classes (as written) that method declares thrown.
+pub type Thrown = (String, Vec<Box<str>>);
+
+/// Whether a `catch` clause of the `try` opening at line `k` of `lines` (indentation
+/// `ind`) rethrows its parameter (`throw e;` in its body).
+fn rethrows(lines: &[&str], k: usize, ind: usize) -> bool {
+    let mut it = lines.iter().skip(k + 1);
+    while let Some(l) = it.next() {
+        let t = l.trim();
+        let i = l.len() - l.trim_start().len();
+        if t.is_empty() || i > ind {
+            continue;
+        }
+        if i < ind {
+            return false;
+        }
+        let Some((_, name)) = t
+            .strip_prefix("} catch (")
+            .and_then(|c| c.strip_suffix(") {"))
+            .and_then(|c| c.rsplit_once(' '))
+        else {
+            if t == "} finally {" {
+                continue;
+            }
+            return false;
+        };
+        let rethrow = format!("throw {name};");
+        if it
+            .clone()
+            .take_while(|b| b.trim().is_empty() || b.len() - b.trim_start().len() > ind)
+            .any(|b| b.trim() == rethrow)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The name of the exception [`checked_calls`] catches.
+const RETHROWN: &str = "$e";
+
+/// Body `body` with each statement `thrown` lists, whose method declares a class thrown
+/// that `checked` takes (a checked exception the method writing it neither declares nor
+/// is known to catch), enclosed in a `try` catching every exception and throwing it again
+/// through the static method `name` ([`sneaky_method`]): the same exception goes on, as
+/// the language that wrote it (Kotlin) does not check exceptions. Statements are matched
+/// by their text, which later passes may have changed (then left); those in the body of a
+/// `try` with a clause rethrowing its parameter are left too. None when there is none, or
+/// the body names the `catch` parameter already.
+pub fn checked_calls(
+    body: &str,
+    thrown: &[Thrown],
+    checked: &dyn Fn(&str) -> bool,
+    name: &str,
+) -> Option<String> {
+    if thrown.is_empty() || body.contains(RETHROWN) {
+        return None;
+    }
+    let throwing: std::collections::HashSet<&str> = thrown
+        .iter()
+        .filter(|(_, t)| t.iter().any(|t| checked(t)))
+        .map(|(s, _)| s.as_str())
+        .collect();
+    if throwing.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut changed = false;
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    // Indentation of the `try` statements whose body the line is in, and whether a
+    // `catch` of it rethrows its parameter.
+    let mut tries: Vec<(usize, bool)> = Vec::new();
+    for (k, l) in lines.iter().enumerate() {
+        let line = l.trim_end_matches('\n');
+        let stmt = line.trim_start();
+        let ind = line.get(..line.len() - stmt.len()).unwrap_or_default();
+        if !stmt.is_empty() {
+            while tries.last().is_some_and(|&(t, _)| ind.len() <= t) {
+                tries.pop();
+            }
+        }
+        // In the body of a `try` with a clause rethrowing its parameter: that throws what
+        // the `try` can (Java's precise rethrow), which this one would no longer.
+        if !stmt.is_empty() && !tries.iter().any(|t| t.1) && throwing.contains(stmt) {
+            let _ = writeln!(out, "{ind}try {{");
+            let _ = writeln!(out, "{ind}    {stmt}");
+            let _ = writeln!(out, "{ind}}} catch (java.lang.Throwable {RETHROWN}) {{");
+            let _ = writeln!(out, "{ind}    throw {name}({RETHROWN});");
+            let _ = writeln!(out, "{ind}}}");
+            changed = true;
+        } else {
+            if stmt == "try {" {
+                tries.push((ind.len(), rethrows(&lines, k, ind.len())));
+            }
+            out.push_str(l);
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Body `body` (after head `head`, which declares its temporaries) with each parameter
 /// (names `names`, declared types `types`) whose type has a wildcard argument used whole
 /// where a value of another parameterization goes written on a raw type: stored in a
@@ -3911,6 +4011,7 @@ pub fn write_body(
     events: &[(u32, Event)],
     edit: Option<&Edit>,
     helpers: Option<&std::cell::RefCell<Vec<String>>>,
+    thrown: &mut Vec<Thrown>,
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
@@ -4732,6 +4833,21 @@ pub fn write_body(
                         let _ = write!(s, "{}.{name}({call_args});", owner.1);
                     }
                 }
+                // What the method called declares thrown, for the statement as written (a
+                // constructor call of the class or its superclass cannot be enclosed).
+                let chained = s.starts_with("super(")
+                    || s.starts_with("this(")
+                    || s.contains(".super(")
+                    || s.contains(".<init>(");
+                if !chained
+                    && let Some((key, _)) =
+                        crate::hierarchy::method_key(ctx.dex, ctx.orig_types, insn.index)
+                    && let Some(t) = ctx.hierarchy.throws_of(&raw_owner, &key)
+                    && !t.is_empty()
+                {
+                    let t = t.iter().map(|r| ctx.names.display(r).into()).collect();
+                    thrown.push((s.clone(), t));
+                }
             }
             0x7b..=0x8f => {
                 let op = UNOPS[(insn.opcode - 0x7b) as usize];
@@ -5188,7 +5304,7 @@ mod tests {
 
     use super::{
         Called, Prologue, VarSlots, calls_unqualified, cast_returns, cast_uses, catchable,
-        ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
+        checked_calls, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
         inline_ctor_prefix, interface_init, late_new, literal_fits, object_super_first,
         outside_literals, prologue_call, prologue_method, quiet_super_first, raw_receivers,
         raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
@@ -6245,6 +6361,39 @@ mod tests {
         assert_eq!(interface_init(own, "b.I"), None);
         let own = "    public static final a.T x;\n    static {\n        x = b.I.g(r0);\n    }\n";
         assert_eq!(interface_init(own, "b.I"), None);
+    }
+
+    #[test]
+    fn checked_calls_are_enclosed() {
+        let thrown = vec![
+            (
+                "r0 = v1.read();".to_string(),
+                vec!["java.io.IOException".into()],
+            ),
+            (
+                "v1.close();".to_string(),
+                vec!["java.io.IOException".into()],
+            ),
+            ("v1.size();".to_string(), vec!["a.Unchecked".into()]),
+        ];
+        let checked = |t: &str| t == "java.io.IOException";
+        let f = |b: &str| checked_calls(b, &thrown, &checked, "$s");
+        assert_eq!(
+            f("        r0 = v1.read();\n        v1.size();\n").as_deref(),
+            Some(
+                "        try {\n            r0 = v1.read();\n        } catch (java.lang.Throwable $e) {\n            throw $s($e);\n        }\n        v1.size();\n"
+            )
+        );
+        // Not in a `try` rethrowing its parameter, but in one that does not.
+        let rethrown = "        try {\n            v1.close();\n        } catch (java.io.IOException e) {\n            throw e;\n        }\n";
+        assert_eq!(f(rethrown), None);
+        let kept = "        try {\n            v1.close();\n        } catch (java.io.IOException e) {\n            r0 = 1;\n        }\n";
+        assert!(f(kept).is_some_and(|b| b.contains("    try {\n                v1.close();\n")));
+        // After the `try`; nothing thrown that is checked; the name taken.
+        let after = "        try {\n            r0 = 1;\n        } catch (java.io.IOException e) {\n            throw e;\n        }\n        v1.close();\n";
+        assert!(f(after).is_some_and(|b| b.contains("$s($e)")));
+        assert_eq!(f("        v1.size();\n"), None);
+        assert_eq!(f("        v1.close();\n        $e = 1;\n"), None);
     }
 
     #[test]

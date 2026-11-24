@@ -2280,6 +2280,7 @@ fn write_method(
             })
         });
         let start = out.len();
+        let mut thrown = Vec::new();
         let (count, failed) = simple::write_body(
             ctx,
             &code,
@@ -2291,6 +2292,7 @@ fn write_method(
             events,
             edit.as_ref(),
             (!ctx.constant_body).then_some(class.helpers),
+            &mut thrown,
             out,
             stats,
         );
@@ -2376,14 +2378,29 @@ fn write_method(
                 matches!(t, "java.lang.Exception" | "java.lang.Throwable")
                     || raw_of(t).is_some_and(|t| ctx.hierarchy.is_checked(&t) == Some(false))
             };
+            // Only where a method of the class or its supertypes is not named so.
+            let free_name = !named_up(ctx, class.raw, SNEAKY);
+            let mut sneaked = false;
             if let Some(b) = out
                 .get(start..)
                 .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, &free, SNEAKY))
-                // Only where a method of the class or its supertypes is not named so.
-                && !named_up(ctx, class.raw, SNEAKY)
+                && free_name
             {
                 out.truncate(start);
                 out.push_str(&b);
+                sneaked = true;
+            }
+            // Calls of methods declaring such an exception thrown.
+            if let Some(b) = out
+                .get(start..)
+                .and_then(|b| simple::checked_calls(b, &thrown, &checked, SNEAKY))
+                && free_name
+            {
+                out.truncate(start);
+                out.push_str(&b);
+                sneaked = true;
+            }
+            if sneaked {
                 let method = simple::sneaky_method(SNEAKY);
                 if !class.helpers.borrow().contains(&method) {
                     class.helpers.borrow_mut().push(method);
