@@ -328,3 +328,35 @@
     const/4 v0, 0x0
     return v0
 .end method
+
+# A boolean chosen by a test and returned: the test itself (as javac writes it).
+.method public static gtb(F)Z
+    .registers 2
+    const/high16 v0, 0x40400000
+    cmpl-float v0, p0, v0
+    if-lez v0, :no
+    const/4 v0, 0x1
+    goto :end
+    :no
+    const/4 v0, 0x0
+    :end
+    return v0
+.end method
+
+.method public static eqb(II)Z
+    .registers 3
+    if-ne p0, p1, :no
+    const/4 v0, 0x1
+    goto :end
+    :no
+    const/4 v0, 0x0
+    :end
+    return v0
+.end method
+
+# A boolean flipped: `!z`.
+.method public static notb(Z)Z
+    .registers 2
+    xor-int/lit8 v0, p0, 0x1
+    return v0
+.end method

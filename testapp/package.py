@@ -649,6 +649,10 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "if (!(f >= 1.0f)) {",
                   "if (d < 0.0d) {",
                   "if (j > j2) {",
+                  # A boolean chosen by a test (or flipped) and returned: the test.
+                  "return f > 3.0f;",
+                  "return i == i2;",
+                  "return !z;",
                   # Not into invoke-polymorphic (written as a comment, the call would go).
                   ">iIdx = t.smali.Inl.idx();" + chr(10) + "i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
               ],

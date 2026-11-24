@@ -949,6 +949,193 @@ fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
     }
 }
 
+/// Boolean `c` (a test, as an `if` writes it) negated: `!(x)` as `x`, `!x` as `x`,
+/// `a == b` as `a != b` (and back), a name or call as `!c`, otherwise `!(c)`. An order
+/// is not turned (`!(a < b)` is not `a >= b` for a NaN).
+fn negated(c: &str) -> String {
+    if let Some(inner) = c
+        .strip_prefix("!(")
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| balanced(r))
+    {
+        return inner.to_string();
+    }
+    match top_operators(c).as_deref() {
+        Some([]) => {
+            // `!x`: no operator binds it, so the `!` holds all of it.
+            if let Some(x) = c.strip_prefix('!').filter(|x| !x.starts_with('=')) {
+                return x.to_string();
+            }
+            return format!("!{c}");
+        }
+        Some([op @ ("==" | "!=")]) => {
+            let to = if *op == "==" { " != " } else { " == " };
+            let at = c
+                .match_indices(&format!(" {op} "))
+                .map(|(k, _)| k)
+                .find(|&k| c.get(..k).is_some_and(balanced));
+            if let Some(k) = at
+                && let (Some(a), Some(b)) = (c.get(..k), c.get(k + 4..))
+            {
+                return format!("{a}{to}{b}");
+            }
+        }
+        _ => {}
+    }
+    format!("!({c})")
+}
+
+/// Whether `w` is one Java name (ASCII).
+fn is_name(w: &str) -> bool {
+    let mut cs = w.chars();
+    cs.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !JAVA_KEYWORDS.contains(&w)
+}
+
+/// Method text `text` (restructure mode) with a boolean chosen by a test written as
+/// the test: `L: { .. if (c) { z = false; break L; } z = true; }` as `.. z = !c;` (where
+/// nothing else leaves to `L`), `z = e; return z;` as `return e;` (where `z` is a
+/// boolean nothing else uses) and `x ^ true` as `!x`.
+pub fn fold_booleans(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // Each round folds one; past this many, the rest stay.
+    for _ in 0..256 {
+        if !fold_boolean(&mut lines) {
+            break;
+        }
+    }
+    lines.concat()
+}
+
+/// One fold of [`fold_booleans`] in `lines`; false when none is left.
+fn fold_boolean(lines: &mut Vec<String>) -> bool {
+    let joined = lines.concat();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for (_, w, member) in identifiers(&joined) {
+        if !member {
+            *uses.entry(w).or_default() += 1;
+        }
+    }
+    let count = |w: &str| uses.get(w).copied().unwrap_or(0);
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let body = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
+    for k in 0..lines.len() {
+        let Some(line) = lines.get(k).map(|l| body(l)) else {
+            continue;
+        };
+        let ind = indent(&line);
+        let pad = " ".repeat(ind);
+        let text = line.trim_start();
+        // `x ^ true` (a boolean flipped) as `!x`: `x` all that `^` takes on its left.
+        if let Some(head) = text.strip_suffix(" ^ true;") {
+            let (to, x) = match head.strip_prefix("return ") {
+                Some(x) => ("return ".to_string(), x),
+                None => match head.split_once(" = ") {
+                    Some((z, x)) if is_name(z) => (format!("{z} = "), x),
+                    _ => ("".to_string(), ""),
+                },
+            };
+            if !to.is_empty()
+                && balanced(x)
+                && let Some(ops) = top_operators(x)
+                && ops.iter().all(|o| binds(o).is_some_and(|b| b >= 6))
+            {
+                let n = if ops.is_empty() {
+                    format!("!{x}")
+                } else {
+                    format!("!({x})")
+                };
+                if let Some(slot) = lines.get_mut(k) {
+                    *slot = format!("{pad}{to}{n};\n");
+                }
+                return true;
+            }
+        }
+        // `L: { .. if (c) { z = a; break L; } z = b; }` (`a`, `b` the two booleans).
+        if let Some(label) = text.strip_suffix(": {").filter(|l| is_name(l))
+            && count(label) == 2
+        {
+            let close = format!("{pad}}}");
+            let Some(end) =
+                (k + 1..lines.len()).find(|&j| lines.get(j).is_some_and(|l| body(l) == close))
+            else {
+                continue;
+            };
+            let Some(tail) = end.checked_sub(5).filter(|&t| t > k) else {
+                continue;
+            };
+            let inner = |j: usize, extra: usize| -> Option<String> {
+                let l = body(lines.get(j)?);
+                (indent(&l) == ind + extra).then(|| l.trim_start().to_string())
+            };
+            let folded = (|| {
+                let c = inner(tail, 4)?
+                    .strip_prefix("if (")?
+                    .strip_suffix(") {")?
+                    .to_string();
+                let (z, a) = inner(tail + 1, 8)?
+                    .strip_suffix(';')?
+                    .split_once(" = ")
+                    .map(|(z, a)| (z.to_string(), a.to_string()))?;
+                let (z2, b) = inner(tail + 4, 4)?
+                    .strip_suffix(';')?
+                    .split_once(" = ")
+                    .map(|(z, b)| (z.to_string(), b.to_string()))?;
+                let fits = balanced(&c)
+                    && is_name(&z)
+                    && z == z2
+                    && inner(tail + 2, 8)? == format!("break {label};")
+                    && inner(tail + 3, 4)? == "}";
+                let value = match (a.as_str(), b.as_str()) {
+                    ("true", "false") => c,
+                    ("false", "true") => negated(&c),
+                    _ => return None,
+                };
+                fits.then(|| format!("{pad}{z} = {value};\n"))
+            })();
+            // What comes before the test, in the block or not, is the same code.
+            let before = (k + 1..tail)
+                .map(|j| lines.get(j).map(|l| body(l)))
+                .collect::<Option<Vec<_>>>();
+            if let (Some(f), Some(before)) = (folded, before)
+                && before.iter().all(|l| l.is_empty() || indent(l) >= ind + 4)
+            {
+                let mut new: Vec<String> = before
+                    .iter()
+                    .map(|l| format!("{}\n", l.get(4..).unwrap_or("")))
+                    .collect();
+                new.push(f);
+                lines.splice(k..=end, new);
+                return true;
+            }
+        }
+        // `z = e;` then `return z;`, with `z` a boolean used nowhere else.
+        if let Some((z, e)) = text.strip_suffix(';').and_then(|t| t.split_once(" = "))
+            && is_name(z)
+            && count(z) == 3
+            && lines
+                .get(k + 1)
+                .is_some_and(|l| body(l) == format!("{pad}return {z};"))
+            && let Some(decl) = lines
+                .iter()
+                .position(|l| l.trim() == format!("boolean {z};"))
+                // Declared before (the lines after it move up as it goes).
+                .filter(|&d| d < k)
+        {
+            let ret = format!("{pad}return {e};\n");
+            if let Some(slot) = lines.get_mut(k) {
+                *slot = ret;
+            }
+            lines.remove(k + 1);
+            lines.remove(decl);
+            return true;
+        }
+    }
+    false
+}
+
 /// Method text `text` (its header and body) with its variables named as `renames`
 /// says (old name, wanted name), each made unique, in the order they first appear,
 /// among the names the text uses otherwise (not members, nor names called) and the
@@ -7047,8 +7234,9 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        balanced, bare_between, compared_test, debug_locals, identifiers, name_for_call,
-        name_for_new, name_for_type, param_name, rename_vars, unique_name, valid_name,
+        balanced, bare_between, compared_test, debug_locals, fold_booleans, identifiers,
+        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars, unique_name,
+        valid_name,
     };
     use std::collections::HashSet;
 
@@ -9243,6 +9431,91 @@ mod tests {
             .map(|l| (l.reg, l.start, l.end))
             .collect();
         assert_eq!(got, [(1, 2, 3), (2, 5, 6), (1, 7, 8), (2, 9, u32::MAX)]);
+    }
+
+    #[test]
+    fn folded_booleans() {
+        // Negated: brackets and `!` taken off, `==`/`!=` turned, an order kept.
+        assert_eq!(negated("!(a > 3.0f)"), "a > 3.0f");
+        assert_eq!(negated("c != 1.0f"), "c == 1.0f");
+        assert_eq!(negated("f(a == b) == c"), "f(a == b) != c");
+        assert_eq!(negated("a < b"), "!(a < b)");
+        assert_eq!(negated("!x.y()"), "x.y()");
+        assert_eq!(negated("x"), "!x");
+        assert_eq!(negated("a && b"), "!(a && b)");
+        assert_eq!(negated("!(a) && (b)"), "!(!(a) && (b))");
+        let label = |pre: &str, a: &str, b: &str, ret: &str| {
+            format!(
+                "    boolean f() {{\n        boolean z;\n        L0: {{\n{pre}            \
+                 if (c != 1.0f) {{\n                z = {a};\n                break L0;\n            \
+                 }}\n            z = {b};\n        }}\n{ret}    }}\n"
+            )
+        };
+        // The test, or its negation, returned.
+        let r = "        return z;\n";
+        assert_eq!(
+            fold_booleans(&label("", "false", "true", r)),
+            "    boolean f() {\n        return c == 1.0f;\n    }\n"
+        );
+        assert_eq!(
+            fold_booleans(&label(
+                "            // line 3\n            d = g();\n",
+                "true",
+                "false",
+                r
+            )),
+            "    boolean f() {\n        // line 3\n        d = g();\n        return c != 1.0f;\n    }\n"
+        );
+        // Used again: assigned, not returned.
+        let used = "        h(z);\n        return z;\n";
+        assert_eq!(
+            fold_booleans(&label("", "false", "true", used)),
+            "    boolean f() {\n        boolean z;\n        z = c == 1.0f;\n        h(z);\n        return z;\n    }\n"
+        );
+        // Not two booleans, or the label left from elsewhere too: kept.
+        for t in [
+            label("", "x", "true", r),
+            label("", "true", "true", r),
+            label("            if (q) break L0;\n", "false", "true", r),
+            label("        e();\n", "false", "true", r),
+        ] {
+            assert_eq!(fold_booleans(&t), t);
+        }
+        // `^ true` flipped where it takes all on its left.
+        let x = |e: &str| format!("        z = {e} ^ true;\n");
+        assert_eq!(fold_booleans(&x("v")), "        z = !v;\n");
+        assert_eq!(fold_booleans(&x("a ^ b")), "        z = !(a ^ b);\n");
+        assert_eq!(fold_booleans(&x("a == b")), "        z = !(a == b);\n");
+        assert_eq!(fold_booleans(&x("a | b")), x("a | b"));
+        assert_eq!(
+            fold_booleans("        return v ^ true;\n"),
+            "        return !v;\n"
+        );
+        // Returned once assigned: only a boolean nothing else uses.
+        let ret = |decl: &str, more: &str| {
+            format!("        {decl} z;\n        z = e();\n{more}        return z;\n")
+        };
+        assert_eq!(fold_booleans(&ret("boolean", "")), "        return e();\n");
+        let after = "        z = e();\n        return z;\n        boolean z;\n".to_string();
+        let used =
+            "        boolean z;\n        h(z);\n        z = e();\n        return z;\n".to_string();
+        let inner = "        boolean z;\n            z = e();\n        return z;\n".to_string();
+        for t in [
+            ret("int", ""),
+            ret("boolean", "        // line 4\n"),
+            after,
+            used,
+            inner,
+        ] {
+            assert_eq!(fold_booleans(&t), t);
+        }
+        // The test's branch not leaving the block, or two variables: kept.
+        for t in [
+            "        L0: {\n            if (q) break L0;\n            if (c) {\n                z = false;\n                h();\n            }\n            z = true;\n        }\n",
+            "        L0: {\n            if (c) {\n                y = false;\n                break L0;\n            }\n            z = true;\n        }\n",
+        ] {
+            assert_eq!(fold_booleans(t), t);
+        }
     }
 
     #[test]

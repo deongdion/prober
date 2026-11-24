@@ -2475,12 +2475,18 @@ fn write_method(
                 }
             }
         }
-        // Restructure mode: variables (and parameters) named, in the header and body.
+        // Restructure mode: booleans chosen by a test written as the test, and variables
+        // (and parameters) named, in the header and body.
         if failed.is_none()
-            && !renames.is_empty()
+            && (ctx.inline || !renames.is_empty())
             && let Some(m) = out.get(header_at..)
         {
-            let m = simple::rename_vars(m, &renames);
+            let m = if ctx.inline {
+                simple::fold_booleans(m)
+            } else {
+                m.to_string()
+            };
+            let m = simple::rename_vars(&m, &renames);
             out.truncate(header_at);
             out.push_str(&m);
             if out.len() > ctx.limit {
