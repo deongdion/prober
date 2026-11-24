@@ -1082,6 +1082,81 @@ pub fn declare_at_assign(text: &str) -> String {
     lines.concat()
 }
 
+/// Method text `text` (restructure mode) of class `own` (as written) with the receiver
+/// left implicit where Java takes the same member so: `this.m(..)` as `m(..)` (a method
+/// of this class or its superclasses), `own.m(..)` as `m(..)`, and `own.f` as `f` for a
+/// static field `f` of the class (in `fields`; not a member class) when no name in the
+/// text is spelled `f` otherwise (no variable or parameter hides it). Strings and
+/// comments are left alone.
+pub fn implicit_receivers(text: &str, own: &str, fields: &HashSet<String>) -> String {
+    let ids = identifiers(text);
+    // Names the text holds otherwise: anything not after a dot.
+    let bare: HashSet<&str> = ids.iter().filter(|e| !e.2).map(|e| e.1).collect();
+    let own_parts: Vec<&str> = own.split('.').collect();
+    // The class's first word named as anything but a qualifier (a variable `C` of class
+    // `C`): its members are left as written.
+    let first = own_parts.first().copied().unwrap_or_default();
+    let qualifier = ids.iter().all(|e| {
+        e.2 || e.1 != first
+            || text
+                .get(e.0 + e.1.len()..)
+                .is_some_and(|r| r.starts_with('.'))
+    });
+    let mut drop: Vec<(usize, usize)> = Vec::new();
+    for (n, &(i, w, member)) in ids.iter().enumerate() {
+        if member {
+            continue;
+        }
+        // The receiver's words, each right after the last's dot.
+        let parts: &[&str] = if w == "this" {
+            &["this"]
+        } else if qualifier {
+            &own_parts
+        } else {
+            continue;
+        };
+        let mut end = i;
+        let mut ok = true;
+        for (k, part) in parts.iter().enumerate() {
+            let Some(&(j, v, _)) = ids.get(n + k) else {
+                ok = false;
+                break;
+            };
+            let after_dot = k == 0 || text.get(end..j) == Some(".");
+            if v != *part || !after_dot {
+                ok = false;
+                break;
+            }
+            end = j + v.len();
+        }
+        let Some(&(j, name, _)) = ids.get(n + parts.len()) else {
+            continue;
+        };
+        // (`C.class`, `C.this`: neither called nor a static field.)
+        if !ok || text.get(end..j) != Some(".") {
+            continue;
+        }
+        let rest = text.get(j + name.len()..).unwrap_or_default();
+        let called = rest.starts_with('(');
+        let field = w != "this" && !called && fields.contains(name) && !bare.contains(name);
+        if called || field {
+            drop.push((i, j));
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut k = 0;
+    for (i, j) in drop {
+        if let Some(h) = text.get(k..i) {
+            out.push_str(h);
+        }
+        k = j;
+    }
+    if let Some(t) = text.get(k..) {
+        out.push_str(t);
+    }
+    out
+}
+
 /// What a line opening a block opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opened {
@@ -1090,12 +1165,16 @@ enum Opened {
     Other,
 }
 
-/// What line `t` (trimmed, ending with `{`) opens, and the label it gives that.
-fn opened(t: &str) -> (Opened, Option<&str>) {
-    let (label, rest) = match t.split_once(": ") {
-        Some((l, r)) if is_name(l) => (Some(l), r),
-        _ => (None, t),
-    };
+/// What line `t` (trimmed, ending with `{`) opens, and the labels it gives that.
+fn opened(t: &str) -> (Opened, Vec<&str>) {
+    let mut labels = Vec::new();
+    let mut rest = t;
+    while let Some((l, r)) = rest.split_once(": ")
+        && is_name(l)
+    {
+        labels.push(l);
+        rest = r;
+    }
     let kind = if rest.starts_with("while (") || rest.starts_with("for (") || rest == "do {" {
         Opened::Loop
     } else if rest.starts_with("switch (") {
@@ -1103,7 +1182,7 @@ fn opened(t: &str) -> (Opened, Option<&str>) {
     } else {
         Opened::Other
     };
-    (kind, label)
+    (kind, labels)
 }
 
 /// `text` (restructure mode, a method's) with each `break X;` (`continue X;`) whose label
@@ -1112,7 +1191,7 @@ fn opened(t: &str) -> (Opened, Option<&str>) {
 pub fn unlabel_jumps(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     // Each block open: its indent, what it is, its label.
-    let mut stack: Vec<(usize, Opened, Option<String>)> = Vec::new();
+    let mut stack: Vec<(usize, Opened, Vec<String>)> = Vec::new();
     // Loops with a label: the line opening each, and the label.
     let mut loops: Vec<(usize, String)> = Vec::new();
     for k in 0..lines.len() {
@@ -1143,32 +1222,35 @@ pub fn unlabel_jumps(text: &str) -> String {
                 .iter()
                 .rev()
                 .find(|e| e.1 == Opened::Loop || (kw == "break" && e.1 == Opened::Switch));
-            if target.is_some_and(|e| e.1 == Opened::Loop && e.2.as_deref() == Some(label))
+            if target.is_some_and(|e| e.1 == Opened::Loop && e.2.iter().any(|l| l == label))
                 && let Some(l) = lines.get_mut(k)
             {
                 *l = l.replacen(&format!("{kw} {label};"), &format!("{kw};"), 1);
             }
         }
         if t.ends_with('{') {
-            let (kind, label) = opened(&t);
-            if let (Opened::Loop, Some(l)) = (kind, label) {
-                loops.push((k, l.to_string()));
+            let (kind, labels) = opened(&t);
+            if kind == Opened::Loop {
+                loops.extend(labels.iter().map(|l| (k, l.to_string())));
             }
-            stack.push((ind, kind, label.map(str::to_string)));
+            stack.push((ind, kind, labels.iter().map(|l| l.to_string()).collect()));
         }
     }
     // A loop's label no jump names any more: taken away.
+    let named: HashSet<String> = lines
+        .iter()
+        .filter_map(|l| {
+            let t = l.trim().strip_suffix(';')?;
+            ["break ", "continue "].iter().find_map(|kw| {
+                let (b, label) = t.rsplit_once(kw)?;
+                (b.is_empty() || b.ends_with(' ')).then(|| label.to_string())
+            })
+        })
+        .collect();
     for (at, label) in loops {
-        let named = lines.iter().any(|l| {
-            let t = l.trim();
-            [format!("break {label};"), format!("continue {label};")]
-                .iter()
-                .any(|j| {
-                    t.strip_suffix(j.as_str())
-                        .is_some_and(|b| b.is_empty() || b.ends_with(' '))
-                })
-        });
-        if !named && let Some(l) = lines.get_mut(at) {
+        if !named.contains(label.as_str())
+            && let Some(l) = lines.get_mut(at)
+        {
             *l = l.replacen(&format!("{label}: "), "", 1);
         }
     }
@@ -7712,7 +7794,7 @@ pub fn write_body(
     (count, failed)
 }
 
-fn field_name(ctx: &Ctx, idx: u32) -> String {
+pub(super) fn field_name(ctx: &Ctx, idx: u32) -> String {
     match ctx.dex.field(idx) {
         Ok(f) => {
             let name = ctx.dex.string(f.name).unwrap_or_default();
@@ -7841,8 +7923,8 @@ mod tests {
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
-        declares, fold_booleans, identifiers, inline_single_use, label_line, literal,
-        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
+        declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
+        literal, name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
         renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
@@ -10417,6 +10499,41 @@ mod tests {
     }
 
     #[test]
+    fn implicit_receiver() {
+        let own = "a.b.C";
+        let fields = HashSet::from(["F".to_string(), "f".to_string()]);
+        let text = "    void m(int f /* v1 */) {\n        this.g(a.b.C.h(1), this.x, a.b.C.F, f);\n        a.b.C.f = 1;\n        q.a.b.C.h(); a.b.C.D.h(); o.a.b.C.F = 2;\n        a.b.C.this.g(); x.this.g(); this.<T>g();\n        s(\"this.g()\"); // a.b.C.h()\n    }\n";
+        assert_eq!(
+            implicit_receivers(text, own, &fields),
+            "    void m(int f /* v1 */) {\n        g(h(1), this.x, F, f);\n        a.b.C.f = 1;\n        q.a.b.C.h(); a.b.C.D.h(); o.a.b.C.F = 2;\n        a.b.C.this.g(); x.this.g(); this.<T>g();\n        s(\"this.g()\"); // a.b.C.h()\n    }\n"
+        );
+        // A class in no package.
+        assert_eq!(implicit_receivers("C.h(C.F);", "C", &fields), "h(F);");
+        // Words apart, other words, `this` not followed by a member, a field of `this`:
+        // as written.
+        for t in ["a.b(C.h());", "a.x.C.h();", "f(this, g());", "f(this.F);"] {
+            assert_eq!(implicit_receivers(t, own, &fields), t);
+        }
+        // A static field's member: through the field.
+        assert_eq!(implicit_receivers("C.F.g();", "C", &fields), "F.g();");
+        // A member class (no static field of that name): as written.
+        assert_eq!(
+            implicit_receivers("C.D d = C.G;", "C", &fields),
+            "C.D d = C.G;"
+        );
+        assert_eq!(
+            implicit_receivers("f(C.class, C.this);", "C", &fields),
+            "f(C.class, C.this);"
+        );
+        // A variable named as the class: its members as written.
+        let text = "C C = f(); C.h(); this.g();";
+        assert_eq!(
+            implicit_receivers(text, "C", &fields),
+            "C C = f(); C.h(); g();"
+        );
+    }
+
+    #[test]
     fn unlabeled_jumps() {
         let m = |b: &[&str]| {
             format!(
@@ -10527,6 +10644,27 @@ mod tests {
             "}",
         ];
         assert_eq!(unlabel_jumps(&m(&body)), m(&body));
+        // Two labels on a loop: either names it; the one no jump names goes.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: while (a) {",
+                "    L0002: C0003: for (;;) {",
+                "        if (b) break C0001;",
+                "        if (c) continue C0003;",
+                "        break L0002;",
+                "    }",
+                "}"
+            ])),
+            m(&[
+                "C0001: while (a) {",
+                "    for (;;) {",
+                "        if (b) break C0001;",
+                "        if (c) continue;",
+                "        break;",
+                "    }",
+                "}"
+            ])
+        );
         // A label named in a jump still: kept; one named nowhere: taken away.
         assert_eq!(
             unlabel_jumps(&m(&[

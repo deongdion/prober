@@ -609,7 +609,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "return i + 1 + (i + 2);",
                   # Read twice; thrown (Java checks what a thrown expression's type says).
                   ">int i3 = i + i2;" + chr(10) + "n = i3;" + chr(10) + "return i3;",
-                  ">RuntimeException runtimeException = Inl.e;" + chr(10) + "throw runtimeException;",
+                  ">RuntimeException runtimeException = e;" + chr(10) + "throw runtimeException;",
                   # Out of a `try` only what cannot throw.
                   ">iHashCode = obj.hashCode();",
                   "return iHashCode + 1;",
@@ -618,19 +618,19 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # Also read where branches meet; an element read past a field set.
                   ">int i2 = i + 1;" + chr(10) + "n = i2;",
                   # A call not moved past a field set, though a later value goes in.
-                  ">String strA = Inl.a();" + chr(10) + "this.fld = i;" + chr(10) + "Inl.f(strA, i + 1);",
+                  ">String strA = a();" + chr(10) + "this.fld = i;" + chr(10) + "f(strA, i + 1);",
                   # A set evaluates the array and index first.
-                  ">int iIdx = Inl.idx();" + chr(10) + "Inl.arr[Inl.idx()] = iIdx;",
+                  ">int iIdx = idx();" + chr(10) + "arr[idx()] = iIdx;",
                   # Read again in another block; a loop variable written between.
-                  ">String obj2 = obj.toString();" + chr(10) + "Inl.take(obj2);",
+                  ">String obj2 = obj.toString();" + chr(10) + "take(obj2);",
                   ">int i3 = i + 1;" + chr(10) + "i = i * 2;" + chr(10) + "i2 = i2 + i3;",
                   # Maybe a type variable: not where overloads choose.
-                  ">Object obj = list.get(0);" + chr(10) + "Inl.pick(obj);",
+                  ">Object obj = list.get(0);" + chr(10) + "pick(obj);",
                   # The later operand written first goes in; the earlier, written after it, not.
-                  ">String strA = Inl.a();" + chr(10) + "Inl.f(strA, i + 1);",
+                  ">String strA = a();" + chr(10) + "f(strA, i + 1);",
                   # Field sets: the object first; wide values too.
-                  ">int iIdx = Inl.idx();" + chr(10) + "Inl.holder().fld = iIdx;" + chr(10) + "long jWide = Inl.wide();" + chr(10) + "Inl.holder().w = jWide;" + chr(10) + "long jWide2 = Inl.wide();" + chr(10) + "Inl.wa[Inl.idx()] = jWide2;",
-                  "return Inl.wide();",
+                  ">int iIdx = idx();" + chr(10) + "holder().fld = iIdx;" + chr(10) + "long jWide = wide();" + chr(10) + "holder().w = jWide;" + chr(10) + "long jWide2 = wide();" + chr(10) + "wa[idx()] = jWide2;",
+                  "return wide();",
                   # Names by type and by what writes them; a keyword or a name taken gets a number.
                   "public static void pickE(Enum enum2) {",
                   "public static int elem(int[] iArr) {",
@@ -638,9 +638,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # Maybe type variables: not compared by reference.
                   ">Object obj = list.get(0);" + chr(10) + "Object obj2 = list.get(1);" + chr(10) + "if (obj != obj2) {",
                   # Erased bounds read from members: not into calls or `instanceof`.
-                  ">Enum enumValueOf = Enum.valueOf(cls, str);" + chr(10) + "Inl.pickE(enumValueOf);" + chr(10) + "Object[] array = list.toArray(new Object[0]);" + chr(10) + "Inl.pickA(array);" + chr(10) + "Object obj = list.get(0);" + chr(10) + "return obj instanceof String;",
+                  ">Enum enumValueOf = Enum.valueOf(cls, str);" + chr(10) + "pickE(enumValueOf);" + chr(10) + "Object[] array = list.toArray(new Object[0]);" + chr(10) + "pickA(array);" + chr(10) + "Object obj = list.get(0);" + chr(10) + "return obj instanceof String;",
                   # A value cast to an erased bound: Java types it as the cast says.
-                  "Inl.pickN((Number) obj);",
+                  "pickN((Number) obj);",
                   # One operator chained: brackets only on its right (`+` there may join
                   # strings or widen).
                   "return i + i2 + i3;",
@@ -656,9 +656,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "return !z;",
                   "return new int[]{1, i + 1, 2};",
                   # Named by debug information: kept (named before values are put in).
-                  "int named = Inl.idx();",
+                  "int named = idx();",
                   "return count;",
-                  "int r0 = Inl.idx();",
+                  "int r0 = idx();",
                   "String strTrim = str.trim();",
                   # A loop's own label named by its jumps: written bare, the label gone.
                   ">if (i <= 0) continue;" + chr(10) + "break;",
@@ -666,7 +666,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "if (i >= 0 && i < iArr.length) {",
                   "if (z) {",
                   # Not into invoke-polymorphic (written as a comment, the call would go).
-                  ">Inl.idx();" + chr(10) + "int i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
+                  ">idx();" + chr(10) + "int i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
               ],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})

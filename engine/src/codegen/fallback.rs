@@ -1304,6 +1304,12 @@ pub fn write_class(
     } else {
         Default::default()
     };
+    // Static fields by their names as written (members left implicit name only these).
+    let static_names: std::collections::HashSet<String> = data
+        .static_fields
+        .iter()
+        .map(|f| simple::field_name(ctx, f.field))
+        .collect();
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1318,6 +1324,7 @@ pub fn write_class(
         ctor_arities: &ctor_arities,
         var_slots: &var_slots,
         var_fields: &var_fields,
+        static_names: &static_names,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1729,6 +1736,8 @@ struct ClassInfo<'a> {
     var_slots: &'a simple::VarSlots,
     /// The class's instance fields of a class type variable erased to `Object`, by name.
     var_fields: &'a std::collections::HashMap<String, Option<String>>,
+    /// The class's static fields, by their names as written.
+    static_names: &'a std::collections::HashSet<String>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -2487,10 +2496,15 @@ fn write_method(
             // Named first: debug names are what tell kept variables.
             let (m, kept) = simple::renamed_keeping(m, &renames, &debug);
             let m = if ctx.inline {
-                simple::unlabel_jumps(&simple::inline_single_use(
-                    &simple::declare_at_assign(&simple::fold_booleans(&m)),
-                    &kept,
-                ))
+                let own = ctx.names.display(class.raw);
+                simple::implicit_receivers(
+                    &simple::unlabel_jumps(&simple::inline_single_use(
+                        &simple::declare_at_assign(&simple::fold_booleans(&m)),
+                        &kept,
+                    )),
+                    &own,
+                    class.static_names,
+                )
             } else {
                 m
             };
