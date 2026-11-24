@@ -603,6 +603,11 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">r0 = v1.get(0);" + chr(10) + "t.smali.Inl.pick(r0);",
                   # The later operand written first goes in; the earlier, written after it, not.
                   ">r0 = t.smali.Inl.a();" + chr(10) + "t.smali.Inl.f(r0, v2 + 1);",
+                  # Field sets: the object first; wide values too.
+                  ">r0 = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.holder().fld = r0;" + chr(10) + "r0_1 = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.holder().w = r0_1;" + chr(10) + "r0_2 = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.wa[t.smali.Inl.idx()] = r0_2;",
+                  "return t.smali.Inl.wide();",
+                  # Maybe type variables: not compared by reference.
+                  ">r0 = v2.get(0);" + chr(10) + "r1 = v2.get(1);" + chr(10) + "if (r0 != r1) {",
               ],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);"]}})

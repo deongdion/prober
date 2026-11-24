@@ -5731,12 +5731,24 @@ pub fn write_body(
             if insns.get(start as usize).is_some_and(generic) {
                 return false;
             }
-            // `Object` as the instructions know it may be a type variable Java resolves
-            // (a library's generic member read through a parameterized receiver): no
-            // call takes it, so none picks another overload.
-            if matches!(read_by, Some(0x6e..=0x72 | 0x74..=0x78))
-                && natural(start, def).as_deref() == Some("java.lang.Object")
-            {
+            // A type a type variable erases to may be one Java resolves to another (a
+            // library's generic member read through a parameterized receiver,
+            // `Enum.valueOf`, `toArray`): no call takes it (none picks another
+            // overload) and no `==` compares it (Java may find the classes unrelated).
+            let erased = natural(start, def).is_some_and(|n| {
+                matches!(
+                    n.trim_end_matches("[]"),
+                    "java.lang.Object"
+                        | "java.lang.Enum"
+                        | "java.lang.Comparable"
+                        | "java.lang.Number"
+                )
+            });
+            if erased && matches!(read_by, Some(0x6e..=0x72 | 0x74..=0x78 | 0x32 | 0x33)) {
+                return false;
+            }
+            // A polymorphic call's descriptor is its operands' types as written.
+            if matches!(read_by, Some(0xfa | 0xfb)) {
                 return false;
             }
             if let Some(n) = natural(start, def)

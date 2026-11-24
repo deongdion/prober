@@ -237,10 +237,10 @@ impl Typed {
     /// taken into the reader already, writes no variable it (or what went into it)
     /// reads, and, where any of those may throw or change something, could change
     /// places with it (throws nothing and changes nothing); a throwing one also needs
-    /// the same `try` ranges as the reader. So what runs keeps its order. `allowed(start, def, reader)` says
-    /// whether the instructions from `start` to `def` (a call and the move of its
-    /// result, or one) may be written as an expression in instruction `reader`;
-    /// `refused` values are left out.
+    /// the same `try` ranges as the reader. So what runs keeps its order.
+    /// `allowed(start, def, reader)` says whether the instructions from `start` to
+    /// `def` (a call and the move of its result, or one) may be written as an
+    /// expression in instruction `reader`; `refused` values are left out.
     pub fn inline_plan(
         &self,
         tries: &[crate::dex::TryBlock],

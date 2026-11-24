@@ -177,3 +177,58 @@
     invoke-static {v0, v1}, Lt/smali/Inl;->f(Ljava/lang/String;I)V
     return-void
 .end method
+.field w:J
+.field static wa:[J
+.method public static holder()Lt/smali/Inl;
+    .registers 1
+    const/4 v0, 0x0
+    return-object v0
+.end method
+.method public static wide()J
+    .registers 2
+    const-wide/16 v0, 0x0
+    return-wide v0
+.end method
+# A field set: the object before the value; wide values too.
+.method public static sets()V
+    .registers 4
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v0
+    invoke-static {}, Lt/smali/Inl;->holder()Lt/smali/Inl;
+    move-result-object v1
+    iput v0, v1, Lt/smali/Inl;->fld:I
+    invoke-static {}, Lt/smali/Inl;->wide()J
+    move-result-wide v0
+    invoke-static {}, Lt/smali/Inl;->holder()Lt/smali/Inl;
+    move-result-object v2
+    iput-wide v0, v2, Lt/smali/Inl;->w:J
+    invoke-static {}, Lt/smali/Inl;->wide()J
+    move-result-wide v0
+    sget-object v2, Lt/smali/Inl;->wa:[J
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v3
+    aput-wide v0, v2, v3
+    return-void
+.end method
+# Values a type variable may stand for: not compared by reference.
+.method public static same(Ljava/util/List;)Z
+    .registers 3
+    const/4 v0, 0x0
+    invoke-interface {p0, v0}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v0
+    const/4 v1, 0x1
+    invoke-interface {p0, v1}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v1
+    if-ne v0, v1, :n
+    const/4 v0, 0x1
+    return v0
+    :n
+    const/4 v0, 0x0
+    return v0
+.end method
+.method public static wideRet()J
+    .registers 2
+    invoke-static {}, Lt/smali/Inl;->wide()J
+    move-result-wide v0
+    return-wide v0
+.end method
