@@ -267,6 +267,10 @@ fn valid_name(n: &str) -> bool {
 /// local runs from its start to the unit before its end (or the next local started in its
 /// register), or to the end of the code; a restart brings back the last local its
 /// register started. Locals without a valid Java name are left out.
+fn is_wide(ty: Option<&str>) -> bool {
+    matches!(ty, Some("long" | "double"))
+}
+
 fn debug_locals(
     events: &[(u32, Event)],
     local: &dyn Fn(Option<u32>, Option<u32>) -> (Option<String>, Option<String>),
@@ -295,7 +299,20 @@ fn debug_locals(
         match ev {
             Event::StartLocal { reg, name, ty, .. } => {
                 close(&mut locals, &mut open, *reg, *at);
+                // A wide local below holding this register too ends.
+                if let Some(below) = reg.checked_sub(1)
+                    && open
+                        .get(&below)
+                        .and_then(|&k| locals.get(k))
+                        .is_some_and(|l| is_wide(l.ty.as_deref()))
+                {
+                    close(&mut locals, &mut open, below, *at);
+                }
                 let (name, ty) = local(*name, *ty);
+                // A wide local takes the register above too.
+                if is_wide(ty.as_deref()) {
+                    close(&mut locals, &mut open, reg.saturating_add(1), *at);
+                }
                 match name.filter(|n| valid_name(n)) {
                     Some(name) => {
                         last.insert(*reg, Some(locals.len()));
@@ -331,6 +348,15 @@ fn debug_locals(
         }
     }
     locals
+}
+
+/// A currency sign or connecting mark past ASCII (Java takes them in names).
+fn java_mark(c: char) -> bool {
+    matches!(c,
+        '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20c0}' | '\u{58f}' | '\u{60b}' | '\u{9f2}'
+        | '\u{9f3}' | '\u{e3f}' | '\u{17db}' | '\u{fdfc}' | '\u{fe69}' | '\u{ff04}'
+        | '\u{ffe0}' | '\u{ffe1}' | '\u{ffe5}' | '\u{ffe6}' | '\u{203f}' | '\u{2040}'
+        | '\u{2054}' | '\u{fe33}' | '\u{fe34}' | '\u{fe4d}'..='\u{fe4f}' | '\u{ff3f}')
 }
 
 /// A parameter's name from its type `ty`, when it has only a placeholder name (`vN`,
@@ -526,14 +552,10 @@ const JAVA_KEYWORDS: &[&str] = &[
 /// its byte offset and whether a `.` comes right before it (a member, not a name of the
 /// body).
 fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
-    // Past ASCII, anything not a space is taken as part of a name (Java allows currency
-    // signs and other marks there).
-    let start = |c: char| {
-        c.is_alphabetic() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
-    };
-    let part = |c: char| {
-        c.is_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
-    };
+    // Letters, `_` and `$`, currency signs and connecting marks start a name; digits and
+    // combining marks also go on one (as Java allows).
+    let start = |c: char| c.is_alphabetic() || c == '_' || c == '$' || java_mark(c);
+    let part = |c: char| start(c) || c.is_numeric() || ('\u{300}'..='\u{36f}').contains(&c);
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -8839,6 +8861,32 @@ mod tests {
             .map(|l| (l.start, l.end))
             .collect();
         assert_eq!(got, [(2, 4), (5, u32::MAX)]);
+        // A wide local ends where its upper register takes another, and a wide one
+        // started ends the local of the register above.
+        let typed = |n: Option<u32>, t: Option<u32>| {
+            (
+                n.and_then(|i| ["a", "b"].get(i as usize).map(|s| s.to_string())),
+                t.map(|i| if i == 0 { "long" } else { "int" }.to_string()),
+            )
+        };
+        let start_t = |reg, name, ty| Event::StartLocal {
+            reg,
+            name: Some(name),
+            ty: Some(ty),
+            signature: None,
+        };
+        let events = [(2, start_t(1, 0, 0)), (6, start_t(2, 1, 1))];
+        let got: Vec<(u32, u32, u32)> = debug_locals(&events, &typed)
+            .into_iter()
+            .map(|l| (l.reg, l.start, l.end))
+            .collect();
+        assert_eq!(got, [(1, 2, 5), (2, 6, u32::MAX)]);
+        let events = [(2, start_t(2, 1, 1)), (6, start_t(1, 0, 0))];
+        let got: Vec<(u32, u32, u32)> = debug_locals(&events, &typed)
+            .into_iter()
+            .map(|l| (l.reg, l.start, l.end))
+            .collect();
+        assert_eq!(got, [(2, 2, 5), (1, 6, u32::MAX)]);
     }
 
     #[test]
@@ -8926,6 +8974,12 @@ mod tests {
             .map(|(_, w, _)| w)
             .collect();
         assert_eq!(ids, ["a\u{a3}r0", "r0"]);
+        // Marks Java does not take end a name.
+        let ids: Vec<&str> = identifiers("r0\u{ab}r1")
+            .into_iter()
+            .map(|(_, w, _)| w)
+            .collect();
+        assert_eq!(ids, ["r0", "r1"]);
         // Order by the first use as a name (a member of the same spelling does not count).
         let renames = [
             ("r0".to_string(), "i".to_string()),

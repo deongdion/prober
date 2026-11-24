@@ -476,9 +476,12 @@ impl Typed {
                     .is_some_and(|x| x.reg == value.reg)
             });
             let at_reads = reads.get(v).map(Vec::as_slice).unwrap_or(&[]);
-            let found = (!reads_reg)
-                .then(|| of_reg(value.reg, def_at))
-                .flatten()
+            // A local started right after the write names its value (the table starts a
+            // local past the instruction storing it).
+            let next_at = self.cfg.insns.get(d as usize + 1).map(|x| x.offset);
+            let found = next_at
+                .and_then(|a| locals.iter().find(|l| l.reg == value.reg && l.start == a))
+                .or_else(|| (!reads_reg).then(|| of_reg(value.reg, def_at)).flatten())
                 .or_else(|| at_reads.iter().find_map(|&o| of_reg(value.reg, o)))
                 .or_else(|| {
                     let last = at_reads.iter().copied().max()?;

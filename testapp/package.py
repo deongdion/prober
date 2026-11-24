@@ -482,6 +482,9 @@ cases.append({"name": "-m restructure names", "input": "java-api26.apk", "ref": 
                   "d2 = -x;",
                   # A parameter named by the code keeps its name.
                   "public static long loops(int[] values /* v8 */) {",
+                  # Locals the table starts right after the instruction writing them.
+                  "long sum;",
+                  "sum = sum + ((long) values[i]);",
               ]}})
 cases.append({"name": "-m restructure names anonymous", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["-m", "restructure", "--class", "t.code.Lambdas"], "only": ["t.code.Lambdas"],
