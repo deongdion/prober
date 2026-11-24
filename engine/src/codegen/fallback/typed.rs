@@ -63,6 +63,16 @@ pub struct Typed {
     pub flow_mismatch: bool,
 }
 
+/// A value written where it is read (see [`Typed::inline_plan`]): its variable, the
+/// offset of the statement writing it and of the instruction reading it.
+#[derive(Debug, Clone)]
+pub struct Inline {
+    pub value: u32,
+    pub name: String,
+    pub def_at: u32,
+    pub use_at: u32,
+}
+
 /// What a statement writing a literal becomes.
 pub enum LiteralDef {
     /// Nothing: the literal is written where it is read.
@@ -215,6 +225,146 @@ impl Typed {
             self.names.get(var as usize)?,
             literal(ctx, op, x, k)
         )))
+    }
+
+    /// Values written where they are read instead of through their variable (restructure
+    /// mode, after jadx's `CodeShrinkVisitor`): each read once, by an instruction of the
+    /// block writing it (not a phi), its variable holding it alone and named by the
+    /// body (`rN`, not a name the code had). For each instruction, its reads are taken
+    /// last first: a value written before the ones taken so far (the border) goes into
+    /// it when every instruction between it and the border, not taken into the reader
+    /// already, writes no variable it (or what went into it) reads, and, where any of
+    /// those may throw or change something, could change places with it (throws
+    /// nothing and changes nothing); a throwing one also needs the same `try` ranges as
+    /// the reader. So what runs keeps its order. `allowed(start, def, reader)` says
+    /// whether the instructions from `start` to `def` (a call and the move of its
+    /// result, or one) may be written as an expression in instruction `reader`;
+    /// `refused` values are left out.
+    pub fn inline_plan(
+        &self,
+        tries: &[crate::dex::TryBlock],
+        allowed: &dyn Fn(u32, u32, u32) -> bool,
+        refused: &std::collections::HashSet<u32>,
+    ) -> Vec<Inline> {
+        use crate::ir::sem::can_throw;
+        let n = self.ssa.values.len();
+        // Reads of each value; a phi's read counts past one.
+        let mut reads = vec![0u32; n];
+        for &v in &self.ssa.uses {
+            if let Some(c) = reads.get_mut(v as usize) {
+                *c += 1;
+            }
+        }
+        for p in &self.ssa.phis {
+            for &v in &p.args {
+                if let Some(c) = reads.get_mut(v as usize) {
+                    *c += 2;
+                }
+            }
+        }
+        let op_at = |i: u32| self.cfg.insns.get(i as usize).map(|x| x.opcode);
+        let offset_at = |i: u32| self.cfg.insns.get(i as usize).map(|x| x.offset);
+        // A string constant cannot fail as Java sees it.
+        let quiet = |i: u32| op_at(i).is_some_and(|op| !can_throw(op) || matches!(op, 0x1a | 0x1b));
+        let throws =
+            |i: u32| op_at(i).is_some_and(|op| can_throw(op) && !matches!(op, 0x1a | 0x1b));
+        let ranges = |i: u32| -> Vec<usize> {
+            let Some(off) = offset_at(i) else {
+                return Vec::new();
+            };
+            tries
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.start <= off && off < t.start + u32::from(t.count))
+                .map(|(k, _)| k)
+                .collect()
+        };
+        let var_of = |v: u32| self.vars.of.get(v as usize).copied().unwrap_or(NONE);
+        let vars_of = |i: u32, def: bool| -> Vec<u32> {
+            self.operands(i, def)
+                .unwrap_or(&[])
+                .iter()
+                .map(|&v| var_of(v))
+                .filter(|&x| x != NONE)
+                .collect()
+        };
+        let mut out = Vec::new();
+        // Per instruction, the instructions taken into it (itself among them).
+        let mut tree: HashMap<u32, Vec<u32>> = HashMap::new();
+        for block in &self.cfg.blocks {
+            let first = block.insns.start;
+            for u in block.insns.clone() {
+                let mut border = u;
+                let mut taken: Vec<u32> = vec![u];
+                let uses: Vec<u32> = self.operands(u, false).unwrap_or(&[]).to_vec();
+                for &v in uses.iter().rev() {
+                    let Some(Def::Insn(d)) = self.ssa.values.get(v as usize).map(|x| x.def) else {
+                        continue;
+                    };
+                    let var = var_of(v);
+                    if d < first
+                        || d >= border
+                        || refused.contains(&v)
+                        || reads.get(v as usize) != Some(&1)
+                        || var == NONE
+                        || self.shared.get(var as usize).copied().unwrap_or(true)
+                        || !self
+                            .names
+                            .get(var as usize)
+                            .is_some_and(|n| super::simple::is_temp(n))
+                    {
+                        continue;
+                    }
+                    // A call's result is moved by the next instruction.
+                    let start = if op_at(d).is_some_and(|o| matches!(o, 0x0a..=0x0c)) {
+                        match d.checked_sub(1) {
+                            Some(s) => s,
+                            None => continue,
+                        }
+                    } else {
+                        d
+                    };
+                    if start < first || !allowed(start, d, u) {
+                        continue;
+                    }
+                    let mut moved: Vec<u32> = Vec::new();
+                    for i in start..=d {
+                        match tree.get(&i) {
+                            Some(t) => moved.extend(t.iter().copied()),
+                            None => moved.push(i),
+                        }
+                    }
+                    let read: Vec<u32> = moved.iter().flat_map(|&i| vars_of(i, false)).collect();
+                    let movable = moved.iter().all(|&i| quiet(i));
+                    let between_ok = (start + 1..border)
+                        .filter(|i| !taken.contains(i) && !moved.contains(i))
+                        .all(|i| {
+                            vars_of(i, true).iter().all(|x| !read.contains(x))
+                                && (movable || quiet(i))
+                        });
+                    let here = ranges(u);
+                    let same_try = moved.iter().all(|&i| !throws(i) || ranges(i) == here);
+                    if !between_ok || !same_try {
+                        continue;
+                    }
+                    let (Some(name), Some(def_at), Some(use_at)) =
+                        (self.names.get(var as usize), offset_at(start), offset_at(u))
+                    else {
+                        continue;
+                    };
+                    out.push(Inline {
+                        value: v,
+                        name: name.clone(),
+                        def_at,
+                        use_at,
+                    });
+                    taken.extend(moved);
+                    border = start;
+                }
+                tree.insert(u, taken);
+            }
+        }
+        out
     }
 }
 

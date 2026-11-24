@@ -570,6 +570,31 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
                   "public static final t.smali.Obf za;",
                   "public static final t.smali.Obf BLUE;",
               ]}})
+# Values read once written where they are read (restructure mode).
+cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": None, **J26,
+              "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
+              "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
+              "args": ["-m", "restructure"], "skip_bodies": True,
+              "files": {"sources/t/smali/Inl.java": [
+                  "return (v1 + v2) * 2;",
+                  "return v1.toString().trim();",
+                  ">r0 = v2[0];" + chr(10) + "n = 5;" + chr(10) + "return r0;",
+                  "if (v1.hashCode() <= 0) {",
+                  # Each value its own: a parameter written again is another variable.
+                  "return (v1 + 1) + (v1 + 2);",
+                  # Read twice; thrown (Java checks what a thrown expression's type says).
+                  ">r0 = v1 + v2;" + chr(10) + "n = r0;" + chr(10) + "return r0;",
+                  ">r0 = t.smali.Inl.e;" + chr(10) + "throw r0;",
+                  # Out of a `try` only what cannot throw.
+                  ">r0 = v1.hashCode();",
+                  "return r0 + 1;",
+                  # An element of a parameter's array.
+                  "return v2[0];",
+                  # Also read where branches meet; an element read past a field set.
+                  ">r0 = v2 + 1;" + chr(10) + "n = r0;",
+              ],
+              # Before a constructor's call of another: as in simple mode.
+              "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],

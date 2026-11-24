@@ -27,6 +27,8 @@ use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
+    /// Java-like statements, a value read once written where it is read.
+    Restructure,
     /// Declarations plus one Java-like statement per instruction, with labels and goto.
     Simple,
     /// Declarations plus every instruction, no control-flow recovery.
@@ -391,7 +393,8 @@ fn run() -> anyhow::Result<i32> {
             }
         },
         kotlin_names: !args.no_kotlin_names,
-        simple: matches!(args.mode, Mode::Simple),
+        simple: matches!(args.mode, Mode::Simple | Mode::Restructure),
+        inline: matches!(args.mode, Mode::Restructure),
         deobf: args.deobf.then_some(engine::mapping::Deobf {
             min: args.deobf_min,
             max: args.deobf_max,
@@ -431,7 +434,7 @@ fn run() -> anyhow::Result<i32> {
             start.elapsed().as_secs_f64()
         );
     }
-    if !args.quiet && matches!(args.mode, Mode::Simple) {
+    if !args.quiet && matches!(args.mode, Mode::Simple | Mode::Restructure) {
         eprintln!(
             "  bodies with variables: {} ({} left with registers); {} phi copies; {} variables declared Object",
             s.typed_methods, s.register_methods, s.copies, s.object_vars

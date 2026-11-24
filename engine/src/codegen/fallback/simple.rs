@@ -23,11 +23,233 @@ use crate::ir::cfg::{Cfg, EdgeKind};
 /// Written as blocks and loops, the byte ranges `drop` go (its label, try comments, the
 /// statement taking a caught exception, which the `catch` writes), and the statement
 /// (`stmt`) is put in a `try` where the instruction throws to a handler.
+/// A body's lines, branches, declarations and what its statements throw, as written.
+type Written = (Vec<Line>, HashMap<u32, Jump>, String, Vec<Thrown>);
+
+#[derive(Clone)]
 struct Line {
     offset: u32,
     text: String,
     drop: Vec<(usize, usize)>,
     stmt: (usize, usize),
+}
+
+/// Whether expression `e` reads as one operand wherever it goes (a name, a literal not
+/// negative, a call, a field or element read, `new T(..)`): no operator, cast or space
+/// outside its brackets and literals.
+fn primary(e: &str) -> bool {
+    let Some(bare) = without_literals(e) else {
+        return false;
+    };
+    let rest = match bare.strip_prefix("new ") {
+        // An array made: an element read after it would read into its dimensions.
+        Some(r) => {
+            if r.find(['(', '[']).and_then(|k| r.get(k..k + 1)) != Some("(") {
+                return false;
+            }
+            r
+        }
+        None => bare.as_str(),
+    };
+    if rest.is_empty() || rest.starts_with(['-', '(', '!', '~']) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for c in rest.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ' ' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '!' | '~' | '<' | '>' | '='
+            | '?' | ':'
+                if depth == 0 =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Text `text` with the name at `at` (`len` bytes) replaced by expression `expr`,
+/// grouped unless it is [`primary`] or stands alone there (a statement's whole value, an
+/// argument, an index, a condition).
+fn place(text: &str, at: usize, len: usize, expr: &str) -> Option<String> {
+    let before = text.get(..at)?;
+    let after = text.get(at + len..)?;
+    let b = before.trim_end();
+    let alone_before = b.ends_with('(')
+        || b.ends_with('[')
+        || b.ends_with(',')
+        || b.ends_with(" =")
+        || b.ends_with("return")
+        || b.ends_with("throw");
+    let alone_after = after.trim_start().starts_with([';', ')', ',', ']']);
+    if primary(expr) || (alone_before && alone_after) {
+        Some(format!("{before}{expr}{after}"))
+    } else {
+        Some(format!("{before}({expr}){after}"))
+    }
+}
+
+/// `lines` and `jumps` with each value of `plan` (in code order) written where it is
+/// read: its statement `name = expr;` left out and `expr` put for the one read of
+/// `name` (in the reading line's statement, or in its `if` or `switch` test). What
+/// `thrown` says a statement throws, the statement it goes into throws (a test cannot
+/// take a `try`: none goes into one). The variables gone; `Err` with the first value
+/// whose statement or read is not so.
+fn inline_lines(
+    lines: &mut [Line],
+    jumps: &mut HashMap<u32, Jump>,
+    thrown: &mut [Thrown],
+    plan: &[super::typed::Inline],
+) -> Result<Vec<String>, u32> {
+    let at: HashMap<u32, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(k, l)| (l.offset, k))
+        .collect();
+    // A constructor's call of another and what comes before it stay as the rules
+    // moving them (see `argument_prologues`) know them.
+    let chain_at = lines
+        .iter()
+        .find(|l| {
+            let t = l.text.get(l.stmt.0..l.stmt.1).unwrap_or("").trim();
+            t.starts_with("super(") || t.starts_with("this(") || t.contains(".super(")
+        })
+        .map(|l| l.offset);
+    let mut order: Vec<&super::typed::Inline> = plan.iter().collect();
+    order.sort_by_key(|p| p.def_at);
+    let mut gone = Vec::new();
+    for p in order {
+        let bad = Err(p.value);
+        if chain_at.is_some_and(|c| p.use_at <= c) {
+            return bad;
+        }
+        let (Some(&d), Some(&u)) = (at.get(&p.def_at), at.get(&p.use_at)) else {
+            return bad;
+        };
+        if d == u {
+            return bad;
+        }
+        // The statement writing it.
+        let Some(def) = lines.get(d) else {
+            return bad;
+        };
+        let (s0, s1) = def.stmt;
+        let Some(expr) = def
+            .text
+            .get(s0..s1)
+            .map(str::trim)
+            .and_then(|t| t.strip_prefix(p.name.as_str()))
+            .and_then(|t| t.strip_prefix(" = "))
+            .and_then(|t| t.strip_suffix(';'))
+            .map(str::to_string)
+        else {
+            return bad;
+        };
+        if expr.is_empty() || expr.contains('\n') || def.drop.iter().any(|&(a, b)| a < s1 && b > s0)
+        {
+            return bad;
+        }
+        // Its one read.
+        let Some(user) = lines.get(u) else {
+            return bad;
+        };
+        let (u0, u1) = user.stmt;
+        let stmt = user.text.get(u0..u1).unwrap_or("");
+        let in_stmt = reads_of(stmt, &p.name);
+        let tests: Vec<&String> = match jumps.get(&p.use_at).map(|j| &j.kind) {
+            Some(JumpKind::If(a, b, _)) => vec![a, b],
+            Some(JumpKind::Switch(c, _)) => vec![c],
+            _ => Vec::new(),
+        };
+        let in_tests: Vec<Vec<usize>> = tests.iter().map(|t| reads_of(t, &p.name)).collect();
+        let def_s = def
+            .text
+            .get(s0..s1)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let use_s = stmt.trim().to_string();
+        if !in_tests.is_empty() && thrown.iter().any(|(t, _)| *t == def_s) {
+            return bad;
+        }
+        // A constructor call on a `new` not folded: [`late_new`] finds it as written.
+        if use_s.contains(".<init>(") {
+            return bad;
+        }
+        // A branch's test is written both in its statement and apart: the same read.
+        let once = if in_tests.is_empty() {
+            in_stmt.len() == 1
+        } else {
+            in_stmt.len() <= 1 && in_tests.iter().all(|r| r.len() == 1)
+        };
+        if !once {
+            return bad;
+        }
+        if let Some(&k) = in_stmt.first() {
+            let Some(new) = place(stmt, k, p.name.len(), &expr) else {
+                return bad;
+            };
+            let Some(user) = lines.get_mut(u) else {
+                return bad;
+            };
+            let (Some(head), Some(tail)) = (user.text.get(..u0), user.text.get(u1..)) else {
+                return bad;
+            };
+            let new_s = new.trim().to_string();
+            for (t, _) in thrown.iter_mut() {
+                if *t == def_s || *t == use_s {
+                    *t = new_s.clone();
+                }
+            }
+            let grown = new.len() as isize - (u1 - u0) as isize;
+            user.text = format!("{head}{new}{tail}");
+            user.stmt = (u0, u1.checked_add_signed(grown).ok_or(p.value)?);
+            for r in &mut user.drop {
+                if r.0 >= u1 {
+                    r.0 = r.0.checked_add_signed(grown).ok_or(p.value)?;
+                    r.1 = r.1.checked_add_signed(grown).ok_or(p.value)?;
+                }
+            }
+        }
+        if !in_tests.is_empty() {
+            let Some(j) = jumps.get_mut(&p.use_at) else {
+                return bad;
+            };
+            let put = |t: &mut String| -> Option<()> {
+                let k = *reads_of(t, &p.name).first()?;
+                *t = place(t, k, p.name.len(), &expr)?;
+                Some(())
+            };
+            let done = match &mut j.kind {
+                JumpKind::If(a, b, _) => put(a).and_then(|_| put(b)),
+                JumpKind::Switch(c, _) => put(c),
+                JumpKind::Goto => None,
+            };
+            if done.is_none() {
+                return bad;
+            }
+        }
+        // The statement left out.
+        let Some(def) = lines.get_mut(d) else {
+            return bad;
+        };
+        let (Some(head), Some(tail)) = (def.text.get(..s0), def.text.get(s1..)) else {
+            return bad;
+        };
+        def.text = format!("{head}{tail}");
+        def.stmt = (s0, s0);
+        for r in &mut def.drop {
+            if r.0 >= s1 {
+                r.0 -= s1 - s0;
+                r.1 -= s1 - s0;
+            }
+        }
+        gone.push(p.name.clone());
+    }
+    Ok(gone)
 }
 
 /// The items of a `fill-array-data` payload as literals of element type `elem`; `None`
@@ -140,7 +362,7 @@ fn ctor_call_split(text: &str) -> Option<(String, String)> {
 }
 
 /// Whether `name` is a variable the typed pass names (`r<register>[_<n>]`).
-fn is_temp(name: &str) -> bool {
+pub(super) fn is_temp(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('r') else {
         return false;
     };
@@ -3900,10 +4122,12 @@ fn cut(text: &str, drop: &[(usize, usize)], end: usize) -> Option<String> {
 
 /// A branch, for writing as `break` or `continue`: the statement's parts (the line's
 /// text before the statement stays).
+#[derive(Clone)]
 struct Jump {
     kind: JumpKind,
 }
 
+#[derive(Clone)]
 enum JumpKind {
     Goto,
     /// `if (..)` jumping to the offset, and the `if` of the opposite test.
@@ -4457,7 +4681,7 @@ pub struct Edit {
 }
 
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
-/// error, if decoding stopped early.
+/// error, if decoding stopped early. `generic_ret`: the method's return type is generic.
 #[allow(clippy::too_many_arguments)]
 pub fn write_body(
     ctx: &Ctx,
@@ -4471,6 +4695,7 @@ pub fn write_body(
     edit: Option<&Edit>,
     helpers: Option<&std::cell::RefCell<Vec<String>>>,
     thrown: &mut Vec<Thrown>,
+    generic_ret: bool,
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
@@ -5412,6 +5637,144 @@ pub fn write_body(
             stmt,
         });
     }
+    // Restructure mode: a value read once, where it is read. What was there before, to
+    // write when the body with them takes no blocks.
+    let mut before_inline: Option<Written> = None;
+    if ctx.inline
+        && failed.is_none()
+        && let Some(t) = typed.as_ref()
+    {
+        let insns = &t.cfg().insns;
+        // The type a value has as Java writes its expression, by the instruction
+        // computing it (`start`) and the one writing it (`def`, the move of a call's
+        // result or the same): only where it is the variable's own, so that no call
+        // reading it picks another overload.
+        let natural = |start: u32, def: u32| -> Option<String> {
+            let i = insns.get(start as usize)?;
+            let op = i.opcode;
+            let prim = |p: &str| Some(p.to_string());
+            match op {
+                0x1a | 0x1b => prim("java.lang.String"),
+                0x1c => prim("java.lang.Class"),
+                0x1f | 0x23 => Some(ctx.ty(i.index).to_string()),
+                0x20 => prim("boolean"),
+                0x21 | 0x2d..=0x31 => prim("int"),
+                // The array's element type (a parameter has no variable typed).
+                0x44..=0x4a => {
+                    let reg = *i.regs().get(1)?;
+                    let arr = match t.type_at(i.offset, reg) {
+                        Some(a) => a.to_string(),
+                        None => param_ty
+                            .get(t.name(ctx, i.offset, reg, false, None)?.as_str())?
+                            .clone(),
+                    };
+                    arr.strip_suffix("[]").map(str::to_string)
+                }
+                0x52..=0x58 | 0x60..=0x66 => {
+                    let f = ctx.dex.field(i.index).ok()?;
+                    Some(ctx.ty(f.type_).to_string())
+                }
+                0x6e..=0x72 | 0x74..=0x78 if def != start => {
+                    let m = ctx.dex.method(i.index).ok()?;
+                    let p = ctx.dex.proto(m.proto).ok()?;
+                    Some(ctx.ty(p.return_type).to_string())
+                }
+                0x7b | 0x7c | 0x84 | 0x87 | 0x8a => prim("int"),
+                0x7d | 0x7e | 0x81 | 0x88 | 0x8b => prim("long"),
+                0x7f | 0x82 | 0x85 | 0x8c => prim("float"),
+                0x80 | 0x83 | 0x86 | 0x89 => prim("double"),
+                0x8d => prim("byte"),
+                0x8e => prim("char"),
+                0x8f => prim("short"),
+                0x90..=0x9a | 0xb0..=0xba | 0xd0..=0xe2 => prim("int"),
+                0x9b..=0xa5 | 0xbb..=0xc5 => prim("long"),
+                0xa6..=0xaa | 0xc6..=0xca => prim("float"),
+                0xab..=0xaf | 0xcb..=0xcf => prim("double"),
+                _ => None,
+            }
+        };
+        // A field or method of the dex declared with a generic signature.
+        let generic = |i: &crate::dex::insn::Insn| {
+            let member = match i.opcode {
+                0x52..=0x6d => ctx.dex.field(i.index).ok().map(|f| (f.class, f.name)),
+                0x6e..=0x72 | 0x74..=0x78 => {
+                    ctx.dex.method(i.index).ok().map(|m| (m.class, m.name))
+                }
+                _ => None,
+            };
+            member.is_some_and(|(class, name)| {
+                matches!(
+                    (ctx.orig_types.get(class as usize), ctx.dex.string(name)),
+                    (Some(owner), Ok(name)) if ctx.generic_members.contains(format!("{owner}.{name}").as_str())
+                )
+            })
+        };
+        let allowed = |start: u32, def: u32, reader: u32| -> bool {
+            let Some(d) = insns.get(def as usize) else {
+                return false;
+            };
+            // Java types a call or field read by its declaration, maybe generic: cast
+            // from that to a class it cannot be (a raw variable could), returned where
+            // the method's type is generic, or handed to a member generic (a raw
+            // variable takes any type argument; see `cast_returns`).
+            let plain = |n: &str| {
+                !n.contains('.')
+                    || n == "java.lang.String"
+                    || n.strip_suffix("[]").is_some_and(|e| !e.contains('.'))
+            };
+            let read_by = insns.get(reader as usize).map(|x| x.opcode);
+            // A thrown value: what Java says it throws is its declared type.
+            if read_by == Some(0x27) {
+                return false;
+            }
+            // A member Java types by its generic signature, where the variable (raw) did not.
+            if insns.get(start as usize).is_some_and(generic) {
+                return false;
+            }
+            if let Some(n) = natural(start, def)
+                && !plain(&n)
+                && (read_by == Some(0x1f)
+                    || (read_by == Some(0x11) && generic_ret)
+                    || insns.get(reader as usize).is_some_and(generic))
+            {
+                return false;
+            }
+            let Some(&reg) = d.regs().first() else {
+                return false;
+            };
+            let declared = t.type_of(d.offset, reg, true).map(|ty| match ty.find('<') {
+                Some(k) => ty.get(..k).unwrap_or(ty),
+                None => ty,
+            });
+            natural(start, def).is_some_and(|n| declared == Some(n.as_str()))
+        };
+        let mut refused = HashSet::new();
+        // Each failed value leaves the plan; past this many, nothing is written so.
+        for _ in 0..64 {
+            let plan = t.inline_plan(&code.tries, &allowed, &refused);
+            if plan.is_empty() {
+                break;
+            }
+            let mut l2 = lines.clone();
+            let mut j2 = jumps.clone();
+            let mut t2 = thrown.clone();
+            match inline_lines(&mut l2, &mut j2, &mut t2, &plan) {
+                Ok(gone) => {
+                    let h2 = without_vars(&head, &gone);
+                    before_inline = Some((
+                        std::mem::replace(&mut lines, l2),
+                        std::mem::replace(&mut jumps, j2),
+                        std::mem::replace(&mut head, h2),
+                        std::mem::replace(thrown, t2),
+                    ));
+                    break;
+                }
+                Err(v) => {
+                    refused.insert(v);
+                }
+            }
+        }
+    }
     // A name for caught exceptions that no parameter has.
     let exn = (0..)
         .map(|k| {
@@ -5427,7 +5790,7 @@ pub fn write_body(
         .as_ref()
         .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
     let flow = flow.map(|(cfg, plan)| (cfg, &plan.nodes, plan));
-    let written = match (flow, &failed) {
+    let render = |lines: &[Line], jumps: &HashMap<u32, Jump>, head: &str| match (flow, &failed) {
         (Some((cfg, nodes, plan)), None) if !copy_after_branch => {
             let mut r = Render {
                 cfg,
@@ -5440,7 +5803,7 @@ pub fn write_body(
                     })
                     .collect(),
                 lines: lines.iter().map(|l| (l.offset, l)).collect(),
-                jumps: &jumps,
+                jumps,
                 catches: &|o| {
                     let tr = code
                         .tries
@@ -5475,6 +5838,15 @@ pub fn write_body(
         }
         _ => None,
     };
+    let mut written = render(&lines, &jumps, &head);
+    if written.is_none()
+        && let Some((l, j, h, t)) = before_inline.take()
+    {
+        written = render(&l, &j, &h);
+        lines = l;
+        head = h;
+        *thrown = t;
+    }
     let mut body = match written {
         Some(text) => {
             stats.structured_methods += 1;
@@ -5795,6 +6167,7 @@ mod tests {
         rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block, unguard,
         without_last_return, without_literals, without_vars,
     };
+    use super::{Jump, JumpKind, Line, inline_lines, place, primary};
 
     #[test]
     fn literals_in_range_are_seen() {
@@ -6745,14 +7118,14 @@ mod tests {
         };
         let src = "        java.lang.Object r1;\n        java.lang.String r2;\n        int r3;\n        r1 = v2.get();\n            this.put(r1, v1);\n        r3 = this.put(r2, r1);\n        return this.put(v2, r1);\n        this.value = v1;\n        this.value = r2;\n        this.n = r1;\n";
         assert_eq!(
-            f(&src, &[]).as_deref(),
+            f(src, &[]).as_deref(),
             Some(
                 "        java.lang.Object r1;\n        java.lang.String r2;\n        int r3;\n        r1 = v2.get();\n            this.put((K) r1, (V) v1);\n        r3 = this.put(r2, (V) r1);\n        return this.put(v2, (V) r1);\n        this.value = (T) v1;\n        this.value = r2;\n        this.n = r1;\n"
             )
         );
         // A type variable of the method itself; one method of two; a slot of no variable;
         // a call not alone; another receiver; a local declared twice.
-        assert_eq!(f(&src, &["K", "V", "T"]), None);
+        assert_eq!(f(src, &["K", "V", "T"]), None);
         for other in [
             "        this.two(r1);\n",
             "        this.at(r1);\n",
@@ -6765,7 +7138,7 @@ mod tests {
             assert_eq!(f(&b, &[]), None, "{other}");
         }
         let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n";
-        assert_eq!(f(&twice, &[]), None);
+        assert_eq!(f(twice, &[]), None);
     }
 
     #[test]
@@ -7715,7 +8088,7 @@ mod tests {
                 ))
             .is_some()
         );
-        assert_eq!(f(&wrapped), None);
+        assert_eq!(f(wrapped), None);
         assert_eq!(
             f(&src.replace(
                 "r0.recycle();\n        // line 198",
@@ -7887,5 +8260,121 @@ mod tests {
         assert_eq!(unguard(other, &guards(), brk, ind), None);
         // No test at all.
         assert_eq!(unguard("    y();\n", &guards(), brk, ind), None);
+    }
+
+    #[test]
+    fn inlined_values() {
+        // Operands as written: no operator, cast or array made outside brackets.
+        assert!(primary("a.b(c, d)"));
+        assert!(primary("\"x + y\""));
+        assert!(primary("new t.Foo(a, b)"));
+        assert!(!primary("a + b"));
+        assert!(!primary("-1"));
+        assert!(!primary("(int) x"));
+        assert!(!primary("new int[3]"));
+        assert!(!primary("a ? b : c"));
+        // Grouped unless alone where it goes.
+        assert_eq!(
+            place("return r0 * 2;", 7, 2, "a + b").as_deref(),
+            Some("return (a + b) * 2;")
+        );
+        assert_eq!(
+            place("f(r0, x);", 2, 2, "a + b").as_deref(),
+            Some("f(a + b, x);")
+        );
+        assert_eq!(
+            place("r1 = r0;", 5, 2, "a - b").as_deref(),
+            Some("r1 = a - b;")
+        );
+        assert_eq!(
+            place("x = r0 == y;", 4, 2, "a - b").as_deref(),
+            Some("x = (a - b) == y;")
+        );
+        assert_eq!(
+            place("x = y == r0;", 9, 2, "a - b").as_deref(),
+            Some("x = y == (a - b);")
+        );
+        let line = |offset: u32, text: &str| Line {
+            offset,
+            text: format!("    {text}\n"),
+            drop: Vec::new(),
+            stmt: (4, 4 + text.len()),
+        };
+        let one = |value: u32, name: &str, def_at: u32, use_at: u32| super::super::typed::Inline {
+            value,
+            name: name.to_string(),
+            def_at,
+            use_at,
+        };
+        // Into a statement, then into a branch test (both its forms).
+        let mut lines = vec![
+            line(0, "r0 = a.b();"),
+            line(2, "r1 = r0.c(r0x);"),
+            line(4, "r2 = r1 + 1;"),
+            line(6, "if (r2 > 0) goto L0;"),
+        ];
+        let mut jumps = HashMap::from([(
+            6,
+            Jump {
+                kind: JumpKind::If("if (r2 > 0)".into(), "if (r2 <= 0)".into(), 9),
+            },
+        )]);
+        let plan = [one(1, "r0", 0, 2), one(2, "r1", 2, 4), one(3, "r2", 4, 6)];
+        let gone = inline_lines(&mut lines, &mut jumps, &mut Vec::new(), &plan);
+        assert_eq!(gone, Ok(vec!["r0".into(), "r1".into(), "r2".into()]));
+        let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "    \n",
+                "    \n",
+                "    \n",
+                "    if ((a.b().c(r0x) + 1) > 0) goto L0;\n"
+            ]
+        );
+        assert!(matches!(
+            &jumps.get(&6).map(|j| &j.kind),
+            Some(JumpKind::If(a, b, 9)) if a == "if ((a.b().c(r0x) + 1) > 0)" && b == "if ((a.b().c(r0x) + 1) <= 0)"
+        ));
+        // What a statement throws, the one it goes into throws; so not into a test after.
+        let mut lines = vec![line(0, "r0 = a.b();"), line(2, "r1 = r0.c();")];
+        let mut thrown = vec![("r0 = a.b();".to_string(), vec![Box::from("E")])];
+        let plan2 = [one(1, "r0", 0, 2)];
+        assert!(inline_lines(&mut lines, &mut HashMap::new(), &mut thrown, &plan2).is_ok());
+        assert_eq!(
+            thrown.first().map(|t| t.0.as_str()),
+            Some("r1 = a.b().c();")
+        );
+        // Read twice, or not written as `name = expr;`: refused, by value.
+        let mut lines = vec![line(0, "r0 = a.b();"), line(2, "f(r0, r0);")];
+        let plan = [one(7, "r0", 0, 2)];
+        assert_eq!(
+            inline_lines(&mut lines, &mut HashMap::new(), &mut Vec::new(), &plan),
+            Err(7)
+        );
+        let mut lines = vec![line(0, "r0 += 1;"), line(2, "f(r0);")];
+        assert_eq!(
+            inline_lines(&mut lines, &mut HashMap::new(), &mut Vec::new(), &plan),
+            Err(7)
+        );
+        // A value of a statement that throws checked exceptions: not into a test.
+        let mut lines = vec![line(0, "r0 = a.b();"), line(2, "if (r0 > 0) goto L0;")];
+        let mut jumps = HashMap::from([(
+            2,
+            Jump {
+                kind: JumpKind::If("if (r0 > 0)".into(), "if (r0 <= 0)".into(), 9),
+            },
+        )]);
+        let mut thrown = vec![("r0 = a.b();".to_string(), vec![Box::from("E")])];
+        assert_eq!(
+            inline_lines(&mut lines, &mut jumps, &mut thrown, &plan),
+            Err(7)
+        );
+        // Nothing before a constructor's call of another, nor into it.
+        let mut lines = vec![line(0, "r0 = a.b();"), line(2, "super(r0);")];
+        assert_eq!(
+            inline_lines(&mut lines, &mut HashMap::new(), &mut Vec::new(), &plan),
+            Err(7)
+        );
     }
 }

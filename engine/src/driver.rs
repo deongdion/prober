@@ -48,6 +48,8 @@ pub struct Options {
     pub kotlin_names: bool,
     /// Method bodies as Java-like statements with `goto` (`simple` mode).
     pub simple: bool,
+    /// In simple mode, a value read once written where it is read (`restructure` mode).
+    pub inline: bool,
     /// Counters updated while running, for a progress display.
     pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
     /// Most source text of a class and of a method body.
@@ -550,6 +552,16 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         } else {
             HashMap::new()
         };
+        // Members Java types by their generic signature (restructure mode).
+        let generic_members: std::collections::HashSet<Box<str>> = if opts.inline {
+            dexes
+                .par_iter()
+                .zip(orig_types.par_iter())
+                .flat_map_iter(|(d, t)| fallback::generic_members(d, t))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         // Enums other classes rely on in a way their constant list would break (simple
         // mode, see `enums::shared`).
         let shared_enums: std::collections::HashSet<Box<str>> = if opts.simple {
@@ -952,10 +964,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             debug_info: opts.debug_info,
             res_names: res_names.as_deref(),
             simple: opts.simple,
+            inline: opts.inline,
             mapping: opts.mapping.as_ref(),
             outer_this: &outer_this,
             shared_enums: &shared_enums,
             generic_supers: &generic_supers,
+            generic_members: &generic_members,
         };
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
@@ -1212,12 +1226,14 @@ struct Program<'a> {
     debug_info: bool,
     res_names: Option<&'a crate::res::Names>,
     simple: bool,
+    inline: bool,
     mapping: Option<&'a crate::mapping::Mapping>,
     /// Inner classes written with their outer instance implicit.
     outer_this: &'a HashMap<Box<str>, fallback::outer::OuterThis>,
     /// Enums whose constant list other classes would break.
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
+    generic_members: &'a std::collections::HashSet<Box<str>>,
     /// Text of the run's classes, and of each dex's.
     dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
@@ -1468,11 +1484,13 @@ impl Program<'_> {
             debug_info: self.debug_info,
             resources: self.res_names,
             simple: self.simple,
+            inline: self.inline,
             mapping: self.mapping,
             constant_body: false,
             outer_this: self.outer_this,
             shared_enums: self.shared_enums,
             generic_supers: self.generic_supers,
+            generic_members: self.generic_members,
             hidden: &[],
         }
     }

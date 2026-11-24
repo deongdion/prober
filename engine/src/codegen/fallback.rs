@@ -48,6 +48,8 @@ pub struct Ctx<'a> {
     pub resources: Option<&'a crate::res::Names>,
     /// Method bodies as Java-like statements (`simple` mode) instead of instructions.
     pub simple: bool,
+    /// In simple mode, a value read once written where it is read (`restructure` mode).
+    pub inline: bool,
     /// Original source files and line numbers from a mapping file.
     pub mapping: Option<&'a crate::mapping::Mapping>,
     /// Most text this class may write (its share of the run's budget); checked as it is
@@ -66,6 +68,8 @@ pub struct Ctx<'a> {
     pub shared_enums: &'a std::collections::HashSet<Box<str>>,
     /// Superclasses given the type arguments their class's interfaces need (simple mode).
     pub generic_supers: &'a std::collections::HashMap<Box<str>, sig::Type>,
+    /// Members with a generic signature (restructure mode, see [`generic_members`]).
+    pub generic_members: &'a std::collections::HashSet<Box<str>>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -2295,6 +2299,7 @@ fn write_method(
             edit.as_ref(),
             (!ctx.constant_body).then_some(class.helpers),
             &mut thrown,
+            gen_ret.is_some(),
             out,
             stats,
         );
@@ -3107,6 +3112,43 @@ fn written_generic(
             .iter()
             .zip(params.iter())
             .all(|(t, p)| checked(ctx, t, ctx.raw_ty(*p), &r).is_some())
+}
+
+/// Fields and methods of dex `dex` declared with a generic signature, each as
+/// `owner.name` (its class as written in the dex, raw): the ones whose value Java types
+/// by that signature, not as the instructions do.
+pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
+    let mut out = Vec::new();
+    let key = |class: u32, name: u32| -> Option<Box<str>> {
+        let owner = types.get(class as usize)?;
+        let name = dex.string(name).ok()?;
+        Some(format!("{owner}.{name}").into())
+    };
+    for d in 0..dex.class_def_count() {
+        let Ok(def) = dex.class_def(d) else {
+            continue;
+        };
+        let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
+            continue;
+        };
+        for (idx, anns) in &dir.fields {
+            if joined_signature(dex, types, anns).is_some()
+                && let Ok(f) = dex.field(*idx)
+                && let Some(k) = key(f.class, f.name)
+            {
+                out.push(k);
+            }
+        }
+        for (idx, anns) in &dir.methods {
+            if joined_signature(dex, types, anns).is_some()
+                && let Ok(m) = dex.method(*idx)
+                && let Some(k) = key(m.class, m.name)
+            {
+                out.push(k);
+            }
+        }
+    }
+    out
 }
 
 fn joined_signature(dex: &DexFile, types: &[Box<str>], anns: &[Annotation]) -> Option<String> {
