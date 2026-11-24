@@ -1311,10 +1311,12 @@ pub fn write_class(
         .map(|f| simple::field_name(ctx, f.field))
         .collect();
     // Names that may name an instance method of the class (its own, or any when its
-    // superclass is not `Object`): calls of its static methods by them stay qualified
-    // in instance methods, where Java could take an instance one instead.
-    let plain_super =
-        def.superclass == crate::dex::NO_INDEX || ctx.raw_ty(def.superclass) == "java.lang.Object";
+    // superclass is not `Object` or it implements an interface, which may give it a
+    // default one): calls of its static methods by them stay qualified in instance
+    // methods, where Java could take an instance one instead.
+    let plain_super = (def.superclass == crate::dex::NO_INDEX
+        || ctx.raw_ty(def.superclass) == "java.lang.Object")
+        && interfaces.is_empty();
     let instance_names: Option<std::collections::HashSet<String>> = plain_super.then(|| {
         data.direct_methods
             .iter()

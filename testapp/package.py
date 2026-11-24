@@ -677,6 +677,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               # superclass is not Object).
               "sources/t/smali/Recv.java": ["return pick(obj);", "return Recv.pick(obj) + one();"],
               "sources/t/smali/RecvSub.java": ["return RecvSub.two();"],
+              "sources/t/smali/RecvIf.java": ["RecvIf.three();"],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
