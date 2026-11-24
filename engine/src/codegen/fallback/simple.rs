@@ -1568,7 +1568,7 @@ pub fn bool_int(want: &str, have: Option<&str>, text: &str, store: bool) -> Opti
     }
     if want == "boolean" && have.is_some_and(integral) {
         return Some(if store {
-            format!("({text} & 0xff) != 0")
+            format!("({operand} & 0xff) != 0")
         } else {
             format!("{operand} != 0")
         });
@@ -6473,6 +6473,10 @@ mod tests {
         assert_eq!(
             bool_int("boolean", Some("int"), "r1", true).as_deref(),
             Some("(r1 & 0xff) != 0")
+        );
+        assert_eq!(
+            bool_int("boolean", Some("int"), "a | b", true).as_deref(),
+            Some("((a | b) & 0xff) != 0")
         );
     }
 
