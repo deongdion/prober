@@ -376,7 +376,11 @@ def check_case(case, failures):
             truth = {r: c for r, c in truth.items() if keep(r)}
         # Classes written as an enum constant's body have no declaration of their own.
         missing = sorted(set(truth) - set(got) - set(case.get("inlined", [])))
-        extra = sorted(set(got) - set(truth))
+        # Classes the output adds (an interface's static block holder) are expected there.
+        added = set(case.get("added", []))
+        extra = sorted(set(got) - set(truth) - added)
+        if added - set(got):
+            failures.append(f"{name}: added classes not written: {sorted(added - set(got))}")
         if missing:
             failures.append(f"{name}: {len(missing)} classes missing from output, e.g. {missing[:5]}")
         if extra:

@@ -564,6 +564,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 (out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n", encoding="utf-8")
 cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
+              "added": ["t.smali.IfInit.$Init"],
               "args": ["-m", "simple", "--mappings-path", "{OUT}/enum-mapping.txt"], "skip_bodies": True,
               "files": {"sources/t/smali/Obf.java": [
                   "public static final t.smali.Obf za;",
@@ -572,6 +573,7 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
+              "added": ["t.smali.IfInit.$Init"],
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
@@ -654,7 +656,13 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A parameter of a wildcard type stored, returned and passed: on its raw type;
               # a call with two such arguments left (raw ones could make it ambiguous).
               "sources/t/smali/RawUse.java": ["this.f = (java.util.List) v1;", "t.smali.RawUse.take((java.util.List) v1);",
-                                              "t.smali.RawUse.two(v1, v1);", "return (java.util.List) v1;"],
+                                              "t.smali.RawUse.two(v1, v1);", "return (java.util.List) v1;",
+                                              "t.smali.RawUse.pick((java.lang.Object) v1);"],
+              # An interface's static block: in a nested class its fields are initialized from.
+              "sources/t/smali/IfInit.java": ["public static final java.lang.String D = $Init.D;",
+                                              "public static final java.lang.Object N = $Init.N;",
+                                              "final class $Init {", "static java.lang.String D;",
+                                              "~    static {"],
               "sources/t/smali/Rawr.java": ["r0 = ((java.util.function.Function) v1).apply(v2);"],
               "sources/t/smali/Gsup.java": ["public class Gsup extends t.smali.GsupLambda<java.lang.String> implements t.smali.GsupF0<java.lang.String> {", "public java.lang.String get() {", "~java.lang.Object get()", "public void put(java.lang.String v1) {", "~put(java.lang.Object"],
               "sources/t/smali/Gsup2.java": ["public class Gsup2 extends t.smali.GsupLambda implements t.smali.GsupF1<java.lang.String> {"],

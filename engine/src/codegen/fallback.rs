@@ -1347,6 +1347,16 @@ pub fn write_class(
         }
         return Ok(());
     }
+    // An interface's static block (which Java does not allow there) in a nested class.
+    if ctx.simple
+        && acc & F::INTERFACE != 0
+        && let Some(m) = out
+            .get(header_end..)
+            .and_then(|m| simple::interface_init(m, ctx.ty(def.class)))
+    {
+        out.truncate(header_end);
+        out.push_str(&m);
+    }
     for m in helpers.borrow().iter() {
         out.push('\n');
         out.push_str(m);
