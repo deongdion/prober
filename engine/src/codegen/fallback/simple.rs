@@ -262,6 +262,77 @@ fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+/// The local variable table from debug events `events` (`local` reads a local's name and
+/// type from their indexes): each local's register and the code units it covers. A
+/// local runs from its start to the unit before its end (or the next local started in its
+/// register), or to the end of the code; a restart brings back the last local its
+/// register started. Locals without a valid Java name are left out.
+fn debug_locals(
+    events: &[(u32, Event)],
+    local: &dyn Fn(Option<u32>, Option<u32>) -> (Option<String>, Option<String>),
+) -> Vec<super::typed::DebugLocal> {
+    let mut locals: Vec<super::typed::DebugLocal> = Vec::new();
+    let mut open: HashMap<u32, usize> = HashMap::new();
+    // The last local each register started (none when its name was not valid).
+    let mut last: HashMap<u32, Option<usize>> = HashMap::new();
+    // Ends the open local of `reg` before `at` (one ending where it starts covers nothing).
+    let close = |locals: &mut Vec<super::typed::DebugLocal>,
+                 open: &mut HashMap<u32, usize>,
+                 reg: u32,
+                 at: u32| {
+        if let Some(k) = open.remove(&reg)
+            && let Some(l) = locals.get_mut(k)
+        {
+            if at <= l.start {
+                l.start = u32::MAX;
+                l.end = 0;
+            } else {
+                l.end = at - 1;
+            }
+        }
+    };
+    for (at, ev) in events {
+        match ev {
+            Event::StartLocal { reg, name, ty, .. } => {
+                close(&mut locals, &mut open, *reg, *at);
+                let (name, ty) = local(*name, *ty);
+                match name.filter(|n| valid_name(n)) {
+                    Some(name) => {
+                        last.insert(*reg, Some(locals.len()));
+                        open.insert(*reg, locals.len());
+                        locals.push(super::typed::DebugLocal {
+                            reg: *reg,
+                            start: *at,
+                            end: u32::MAX,
+                            name,
+                            ty,
+                        });
+                    }
+                    None => {
+                        last.insert(*reg, None);
+                    }
+                }
+            }
+            Event::EndLocal(reg) => close(&mut locals, &mut open, *reg, *at),
+            Event::RestartLocal(reg) => {
+                close(&mut locals, &mut open, *reg, *at);
+                if let Some(&Some(k)) = last.get(reg)
+                    && let Some(l) = locals.get(k).cloned()
+                {
+                    open.insert(*reg, locals.len());
+                    locals.push(super::typed::DebugLocal {
+                        start: *at,
+                        end: u32::MAX,
+                        ..l
+                    });
+                }
+            }
+            Event::Line(_) => {}
+        }
+    }
+    locals
+}
+
 /// A parameter's name from its type `ty`, when it has only a placeholder name (`vN`,
 /// `pN`) and the type gives a valid one.
 fn param_name(name: &str, ty: &str) -> Option<String> {
@@ -368,17 +439,17 @@ pub fn name_for_call(name: &str, owner: &str, ty: &str) -> Option<String> {
     if name == "getInstance" {
         return Some(name_for_class(owner));
     }
-    for p in ["get", "set", "to", "parse", "read", "format"] {
-        if let Some(rest) = name.strip_prefix(p) {
-            return name_from(rest);
-        }
-    }
     match name {
         "iterator" => return Some("it".into()),
         "toString" => return Some(name_for_class(owner)),
         "forName" if owner == "java.lang.Class" => return Some("cls".into()),
         "size" | "length" | "list" | "map" | "next" => return Some(name.into()),
         _ => {}
+    }
+    for p in ["get", "set", "to", "parse", "read", "format"] {
+        if let Some(rest) = name.strip_prefix(p) {
+            return name_from(rest);
+        }
     }
     let t = name_for_type(ty);
     if t.eq_ignore_ascii_case(name) {
@@ -455,8 +526,14 @@ const JAVA_KEYWORDS: &[&str] = &[
 /// its byte offset and whether a `.` comes right before it (a member, not a name of the
 /// body).
 fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
-    let start = |c: char| c.is_alphabetic() || c == '_' || c == '$';
-    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // Past ASCII, anything not a space is taken as part of a name (Java allows currency
+    // signs and other marks there).
+    let start = |c: char| {
+        c.is_alphabetic() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
+    };
+    let part = |c: char| {
+        c.is_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
+    };
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -6124,59 +6201,13 @@ pub fn write_body(
             });
             natural(start, def).is_some_and(|n| declared == Some(n.as_str()))
         };
-        // Names from the local variable table: ranges from its events (a local still
-        // live at the end covers the rest of the code).
-        let mut locals: Vec<super::typed::DebugLocal> = Vec::new();
-        let mut open: HashMap<u32, usize> = HashMap::new();
-        let mut ended: HashMap<u32, usize> = HashMap::new();
-        for (at, ev) in events {
-            match ev {
-                Event::StartLocal { reg, name, ty, .. } => {
-                    if let Some(&k) = open.get(reg)
-                        && let Some(l) = locals.get_mut(k)
-                    {
-                        l.end = at.saturating_sub(1);
-                    }
-                    let name = name
-                        .and_then(|i| ctx.dex.string(i).ok())
-                        .map(|c| c.into_owned());
-                    let valid = name.as_deref().is_some_and(valid_name);
-                    if let (Some(name), true) = (name, valid) {
-                        open.insert(*reg, locals.len());
-                        locals.push(super::typed::DebugLocal {
-                            reg: *reg,
-                            start: *at,
-                            end: u32::MAX,
-                            name,
-                            ty: ty.map(|t| ctx.ty(t).to_string()),
-                        });
-                    } else {
-                        open.remove(reg);
-                    }
-                }
-                Event::EndLocal(reg) => {
-                    if let Some(k) = open.remove(reg)
-                        && let Some(l) = locals.get_mut(k)
-                    {
-                        l.end = *at;
-                        ended.insert(*reg, k);
-                    }
-                }
-                Event::RestartLocal(reg) => {
-                    if let Some(&k) = ended.get(reg)
-                        && let Some(l) = locals.get(k).cloned()
-                    {
-                        open.insert(*reg, locals.len());
-                        locals.push(super::typed::DebugLocal {
-                            start: *at,
-                            end: u32::MAX,
-                            ..l
-                        });
-                    }
-                }
-                Event::Line(_) => {}
-            }
-        }
+        let locals = debug_locals(events, &|name, ty| {
+            (
+                name.and_then(|i| ctx.dex.string(i).ok())
+                    .map(|c| c.into_owned()),
+                ty.map(|t| ctx.ty(t).to_string()),
+            )
+        });
         *renames = t.debug_names(&locals);
         // The others named by their type and what writes them (parameters by type).
         let by_debug: HashSet<String> = renames.iter().map(|(o, _)| o.clone()).collect();
@@ -6651,8 +6682,8 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        identifiers, name_for_call, name_for_new, name_for_type, param_name, rename_vars,
-        unique_name, valid_name,
+        debug_locals, identifiers, name_for_call, name_for_new, name_for_type, param_name,
+        rename_vars, unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -8750,6 +8781,67 @@ mod tests {
     }
 
     #[test]
+    fn debug_local_ranges() {
+        use crate::dex::debug::Event;
+        let start = |reg, name| Event::StartLocal {
+            reg,
+            name: Some(name),
+            ty: None,
+            signature: None,
+        };
+        // Names by index: 0 "a", 1 "b", 2 not a Java name.
+        let local = |n: Option<u32>, _: Option<u32>| {
+            let name = n.and_then(|i| ["a", "b", "x-y"].get(i as usize).map(|s| s.to_string()));
+            (name, None)
+        };
+        let events = [
+            (2, start(1, 0)),
+            (5, Event::EndLocal(1)),
+            (6, start(1, 2)),
+            (8, Event::RestartLocal(1)),
+            (9, start(2, 1)),
+            (9, Event::EndLocal(2)),
+            (10, start(3, 1)),
+            (12, start(3, 0)),
+        ];
+        let got: Vec<(u32, u32, u32, String)> = debug_locals(&events, &local)
+            .into_iter()
+            .map(|l| (l.reg, l.start, l.end, l.name))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                // Its end's unit is past it.
+                (1, 2, 4, "a".to_string()),
+                // The last local started in v1 had no valid name: nothing comes back.
+                // Ending where it starts: covers nothing.
+                (2, u32::MAX, 0, "b".to_string()),
+                // Ended by the next local started in its register.
+                (3, 10, 11, "b".to_string()),
+                (3, 12, u32::MAX, "a".to_string()),
+            ]
+        );
+        // A restart brings back the last valid local of the register.
+        let events = [
+            (2, start(1, 0)),
+            (4, Event::EndLocal(1)),
+            (7, Event::RestartLocal(1)),
+        ];
+        let got: Vec<(u32, u32)> = debug_locals(&events, &local)
+            .into_iter()
+            .map(|l| (l.start, l.end))
+            .collect();
+        assert_eq!(got, [(2, 3), (7, u32::MAX)]);
+        // A restart while its local is open ends that one first.
+        let events = [(2, start(1, 0)), (5, Event::RestartLocal(1))];
+        let got: Vec<(u32, u32)> = debug_locals(&events, &local)
+            .into_iter()
+            .map(|l| (l.start, l.end))
+            .collect();
+        assert_eq!(got, [(2, 4), (5, u32::MAX)]);
+    }
+
+    #[test]
     fn variable_names() {
         // By type.
         assert_eq!(name_for_type("int"), "i");
@@ -8778,6 +8870,14 @@ mod tests {
         assert_eq!(
             name_for_call("size", "java.util.List", "int").as_deref(),
             Some("size")
+        );
+        assert_eq!(
+            name_for_call("toString", "java.lang.StringBuilder", "java.lang.String").as_deref(),
+            Some("sb")
+        );
+        assert_eq!(
+            name_for_call("toArray", "java.util.List", "java.lang.Object[]").as_deref(),
+            Some("array")
         );
         assert_eq!(name_for_call("get", "a.B", "int"), None);
         // Parameters: placeholders only, valid names only.
@@ -8820,6 +8920,12 @@ mod tests {
         .map(|(_, w, m)| (w, m))
         .collect();
         assert_eq!(ids, [("a", false), ("b", true), ("h", false)]);
+        // A name with a mark Java allows past ASCII is one name.
+        let ids: Vec<&str> = identifiers("a\u{a3}r0 r0")
+            .into_iter()
+            .map(|(_, w, _)| w)
+            .collect();
+        assert_eq!(ids, ["a\u{a3}r0", "r0"]);
         // Order by the first use as a name (a member of the same spelling does not count).
         let renames = [
             ("r0".to_string(), "i".to_string()),

@@ -2483,6 +2483,9 @@ fn write_method(
             let m = simple::rename_vars(m, &renames);
             out.truncate(header_at);
             out.push_str(&m);
+            if out.len() > ctx.limit {
+                return Err(crate::Error::OutputLimit);
+            }
         }
         if let Some(e) = failed {
             body_failure(out, &e, stats);

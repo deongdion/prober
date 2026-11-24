@@ -618,7 +618,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # A set evaluates the array and index first.
                   ">iIdx = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.arr[t.smali.Inl.idx()] = iIdx;",
                   # Read again in another block; a loop variable written between.
-                  ">string = obj.toString();" + chr(10) + "t.smali.Inl.take(string);",
+                  ">obj2 = obj.toString();" + chr(10) + "t.smali.Inl.take(obj2);",
                   ">i3 = i + 1;" + chr(10) + "i = i * 2;" + chr(10) + "i2 = i2 + i3;",
                   # Maybe a type variable: not where overloads choose.
                   ">obj = list.get(0);" + chr(10) + "t.smali.Inl.pick(obj);",
