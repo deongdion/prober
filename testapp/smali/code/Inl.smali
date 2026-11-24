@@ -232,3 +232,28 @@
     move-result-wide v0
     return-wide v0
 .end method
+.method public static pickE(Ljava/lang/Enum;)V
+    .registers 1
+    return-void
+.end method
+.method public static pickA([Ljava/lang/Object;)V
+    .registers 1
+    return-void
+.end method
+# Erased bounds: an enum by name, a list's array, a list's element tested.
+.method public static erased(Ljava/lang/Class;Ljava/lang/String;Ljava/util/List;)Z
+    .registers 5
+    invoke-static {p0, p1}, Ljava/lang/Enum;->valueOf(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;
+    move-result-object v0
+    invoke-static {v0}, Lt/smali/Inl;->pickE(Ljava/lang/Enum;)V
+    const/4 v0, 0x0
+    new-array v0, v0, [Ljava/lang/Object;
+    invoke-interface {p2, v0}, Ljava/util/List;->toArray([Ljava/lang/Object;)[Ljava/lang/Object;
+    move-result-object v0
+    invoke-static {v0}, Lt/smali/Inl;->pickA([Ljava/lang/Object;)V
+    const/4 v0, 0x0
+    invoke-interface {p2, v0}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v0
+    instance-of v0, v0, Ljava/lang/String;
+    return v0
+.end method

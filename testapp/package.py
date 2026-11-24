@@ -608,6 +608,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "return t.smali.Inl.wide();",
                   # Maybe type variables: not compared by reference.
                   ">r0 = v2.get(0);" + chr(10) + "r1 = v2.get(1);" + chr(10) + "if (r0 != r1) {",
+                  # Erased bounds read from members: not into calls or `instanceof`.
+                  ">r0 = java.lang.Enum.valueOf(v2, v3);" + chr(10) + "t.smali.Inl.pickE(r0);" + chr(10) + "r0_2 = v4.toArray(new java.lang.Object[0]);" + chr(10) + "t.smali.Inl.pickA(r0_2);" + chr(10) + "r0_3 = v4.get(0);" + chr(10) + "return r0_3 instanceof java.lang.String;",
               ],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);"]}})
