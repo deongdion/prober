@@ -676,7 +676,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                            # A method's and a supertype's in place; own variables of that name kept.
                                            "public java.util.List<java.lang.Object> all() {",
                                            "static final class AnonymousClass1 implements java.util.function.Supplier<java.lang.Object> {",
-                                           "public <R> R id(R v1) {", "java.util.List<R> own;"],
+                                           "public <R> R id(R v1) {", "java.util.List<R> own;",
+                                           "static final class AnonymousClass3 extends t.smali.GsupLambda<java.lang.Object> implements t.smali.GsupF0<java.lang.Object> {",
+                                           "static final class AnonymousClass4<R> extends t.smali.GsupLambda<R> implements t.smali.GsupF0<R> {"],
               # A checked catch around a call declaring nothing: a throw Java counts, never run.
               "sources/t/smali/Catchy.java": ["1*if (false) throw (java.io.IOException) null;",
                                               "~throw (java.lang.IllegalStateException) null",

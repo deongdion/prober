@@ -7,12 +7,14 @@ use crate::{Error, Result};
 static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 
 /// One platform class: direct parents (erased, superclass first) and methods by key
-/// `name(param,types)` with their access flags.
+/// `name(param,types)` with their access flags, and the exceptions those declaring any
+/// declare thrown.
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
     pub parents: Vec<Box<str>>,
     pub methods: HashMap<Box<str>, u32>,
+    pub throws: HashMap<Box<str>, Box<[Box<str>]>>,
 }
 
 #[derive(Debug, Default)]
@@ -188,6 +190,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
         r.arg_list(&names)?; // type parameters
         let mcount = r.i16()?.max(0);
         let mut methods = HashMap::with_capacity(mcount as usize);
+        let mut throws = HashMap::new();
         for _ in 0..mcount {
             let mname = r.string()?;
             let args = r.arg_list(&names)?;
@@ -196,16 +199,18 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             r.arg_type(&names)?; // generic return
             r.arg_list(&names)?; // type parameters
             let flags = r.i32()? as u32;
-            r.arg_list(&names)?; // throws
-            methods.insert(
-                format!("{mname}({})", args.join(",")).into_boxed_str(),
-                flags,
-            );
+            let thrown = r.arg_list(&names)?;
+            let key: Box<str> = format!("{mname}({})", args.join(",")).into();
+            if !thrown.is_empty() {
+                throws.insert(key.clone(), thrown.into_iter().map(Into::into).collect());
+            }
+            methods.insert(key, flags);
         }
         classes.push(ClspClass {
             name: name.clone(),
             parents,
             methods,
+            throws,
         });
     }
     let by_name = classes
@@ -228,6 +233,12 @@ mod tests {
             0x4,
             "Object.clone is protected"
         );
+        let io = cp.get("java.io.InputStream").unwrap();
+        assert_eq!(
+            io.throws.get("read()").map(|t| &*t[0]),
+            Some("java.io.IOException")
+        );
+        assert!(!io.throws.contains_key("markSupported()"));
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
     }

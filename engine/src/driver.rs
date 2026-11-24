@@ -1335,8 +1335,9 @@ impl Program<'_> {
             }
         }
         // Type variables visible in this class, outermost first: for every enclosing class
-        // the parameters of its enclosing method, then its own; for this class only the
-        // enclosing method's (its own are added while writing it).
+        // the parameters of its enclosing method (outside simple mode: there they are
+        // written erased, `hidden`), then its own; for this class only the enclosing
+        // method's (its own are added while writing it).
         let mut chain = vec![raw];
         let mut cur = raw;
         while let Some(o) = self.names.outer.get(cur) {
@@ -1353,7 +1354,7 @@ impl Program<'_> {
                 if self.simple {
                     for t in p {
                         hidden.retain(|(n, _)| *n != t.name);
-                        hidden.push((t.name.clone(), crate::signature::bound_erasure(t)));
+                        hidden.push((t.name.clone(), crate::signature::bound_erasure(t, p)));
                     }
                 } else {
                     fallback::push_type_params(&mut outer_scope, p);

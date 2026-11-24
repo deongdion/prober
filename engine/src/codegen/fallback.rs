@@ -887,8 +887,9 @@ pub fn write_class(
         .filter(|cs| fits(cs));
     // The superclass with the type arguments it needs, when that fits as well.
     let class_sig = written_sig.map(|cs| {
+        // Computed from the written signatures: with the variables hidden there erased.
         let given = ctx.generic_supers.get(orig).map(|t| sig::ClassSig {
-            superclass: t.clone(),
+            superclass: unhide(ctx, t, &cs.params, false),
             ..cs.clone()
         });
         given.filter(|g| fits(g)).unwrap_or(cs)

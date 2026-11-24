@@ -12,11 +12,13 @@ use crate::{
 
 /// One app method: 128-bit hash of its key `name(params)`, access flags and return kind.
 /// 128 bits make a false match practically impossible (about 2^-100 for this many keys).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AppMethod {
     key: u128,
     flags: u32,
     ret: RetKind,
+    /// Raw names of the classes `dalvik.annotation.Throws` lists.
+    throws: Box<[Box<str>]>,
 }
 
 /// Return type as far as overriding cares: reference types are all alike (covariant
@@ -182,6 +184,23 @@ fn ctor_calls(
     (call.filter(|_| calls == 1), quiet, own_sets)
 }
 
+/// Raw names of the classes the `dalvik.annotation.Throws` among `anns` lists.
+fn declared_throws(anns: &[crate::dex::Annotation], types: &[Box<str>]) -> Box<[Box<str>]> {
+    use crate::dex::value::EncodedValue;
+    anns.iter()
+        .filter(|a| types.get(a.type_ as usize).map(|s| &**s) == Some("dalvik.annotation.Throws"))
+        .flat_map(|a| a.elements.iter())
+        .flat_map(|(_, v)| match v {
+            EncodedValue::Array(parts) => parts.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|p| match p {
+            EncodedValue::Type(i) => types.get(*i as usize).cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Deterministic 128-bit hash: two SipHash-1-3 runs with different prefixes.
 fn hash128(s: &str) -> u128 {
     use std::hash::{DefaultHasher, Hasher};
@@ -286,14 +305,20 @@ impl Hierarchy {
                         ctor_list.dedup_by_key(|c| c.key);
                         let mut methods: Vec<AppMethod> = Vec::new();
                         let mut method_names: Vec<u128> = Vec::new();
+                        let dir = dex.annotations_directory(def.annotations_off).ok();
                         for m in data.direct_methods.iter().chain(&data.virtual_methods) {
                             if let Some((key, ret)) = method_key(dex, types, m.method) {
                                 method_names
                                     .push(hash128(&key[..key.find('(').unwrap_or(key.len())]));
+                                let throws = dir
+                                    .as_ref()
+                                    .map(|d| declared_throws(d.method(m.method), types))
+                                    .unwrap_or_default();
                                 methods.push(AppMethod {
                                     key: hash128(&key),
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
+                                    throws,
                                 });
                             }
                         }
@@ -456,6 +481,33 @@ impl Hierarchy {
 
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
+    /// The exceptions (raw names) the method `key` (`name(param,types)`) a call
+    /// referring to it in class `class` reaches declares thrown: of the first class
+    /// declaring it, `class` then its supertypes (superclass first); None when none of
+    /// those the app or the platform knows declares it.
+    pub fn throws_of(&self, class: &str, key: &str) -> Option<Vec<Box<str>>> {
+        let key_hash = hash128(key);
+        let mut queue: VecDeque<&str> = VecDeque::from([class]);
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) || seen.len() > 4096 {
+                continue;
+            }
+            if let Some(a) = self.app.get(c) {
+                if let Some(m) = a.method(key_hash) {
+                    return Some(m.throws.to_vec());
+                }
+                queue.extend(a.parents.iter().map(|p| &**p));
+            } else if let Some(p) = self.clsp.get(c) {
+                if p.methods.contains_key(key) {
+                    return Some(p.throws.get(key).map(|t| t.to_vec()).unwrap_or_default());
+                }
+                queue.extend(p.parents.iter().map(|p| &**p));
+            }
+        }
+        None
+    }
+
     pub fn overridden_in<'s>(
         &'s self,
         class: &'s str,

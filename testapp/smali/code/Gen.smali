@@ -4,7 +4,7 @@
 .class public Lt/smali/Gen;
 .super Ljava/lang/Object;
 .annotation system Ldalvik/annotation/MemberClasses;
-    value = { Lt/smali/Gen$1;, Lt/smali/Gen$2; }
+    value = { Lt/smali/Gen$1;, Lt/smali/Gen$2;, Lt/smali/Gen$3;, Lt/smali/Gen$4; }
 .end annotation
 .method public static run(Ljava/util/List;)Ljava/lang/Object;
     .registers 2

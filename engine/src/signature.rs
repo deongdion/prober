@@ -450,22 +450,33 @@ pub fn write_params(params: &[TypeParam], out: &mut String, display: &dyn Fn(&st
     out.push('>');
 }
 
-/// Type `t` with the type variables `map` names replaced.
 /// The erasure of type variable `p` as a type: its first bound without type arguments
-/// (a class or interface), or `java.lang.Object`.
-pub fn bound_erasure(p: &TypeParam) -> Type {
-    match p.bounds.first() {
-        Some(Type::Class { package, parts }) => Type::Class {
-            package: package.clone(),
-            parts: parts.iter().map(|(n, _)| (n.clone(), Vec::new())).collect(),
-        },
-        _ => Type::Class {
-            package: "java.lang".to_string(),
-            parts: vec![("Object".to_string(), Vec::new())],
-        },
+/// (a class or interface), the erasure of another of `others` it is bounded by (`R
+/// extends T`), or `java.lang.Object`.
+pub fn bound_erasure(p: &TypeParam, others: &[TypeParam]) -> Type {
+    let mut cur = p;
+    for _ in 0..16 {
+        match cur.bounds.first() {
+            Some(Type::Class { package, parts }) => {
+                return Type::Class {
+                    package: package.clone(),
+                    parts: parts.iter().map(|(n, _)| (n.clone(), Vec::new())).collect(),
+                };
+            }
+            Some(Type::Var(v)) => match others.iter().find(|o| o.name == *v) {
+                Some(o) => cur = o,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    Type::Class {
+        package: "java.lang".to_string(),
+        parts: vec![("Object".to_string(), Vec::new())],
     }
 }
 
+/// Type `t` with the type variables `map` names replaced.
 pub fn substitute(t: &Type, map: &std::collections::HashMap<&str, &Type>) -> Type {
     match t {
         Type::Var(v) => map
@@ -628,6 +639,18 @@ pub fn generic_super(cs: &ClassSig, sig_of: &dyn Fn(&str) -> Option<ClassSig>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_erasures() {
+        let m = parse_method("<T:Ljava/util/List<TR;>;R:TT;S:TS;U:Ljava/lang/Object;>()V").unwrap();
+        let raw = |i: usize| bound_erasure(&m.params[i], &m.params).raw_class();
+        assert_eq!(raw(0).as_deref(), Some("java.util.List"));
+        assert!(
+            matches!(&bound_erasure(&m.params[0], &m.params), Type::Class { parts, .. } if parts.iter().all(|(_, a)| a.is_empty()))
+        );
+        assert_eq!(raw(1).as_deref(), Some("java.util.List"), "R extends T");
+        assert_eq!(raw(2).as_deref(), Some("java.lang.Object"), "a cycle");
+    }
 
     fn show(t: &Type) -> String {
         let mut s = String::new();
