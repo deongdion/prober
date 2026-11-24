@@ -275,3 +275,56 @@
     invoke-static {v0}, Lt/smali/Inl;->pickN(Ljava/lang/Number;)V
     return v1
 .end method
+
+# One operator chained: no brackets on its left.
+.method public static sum3(III)I
+    .registers 4
+    add-int v0, p0, p1
+    add-int v0, v0, p2
+    return v0
+.end method
+
+# Booleans or-ed are a boolean.
+.method public static ors(ZZZ)Z
+    .registers 4
+    or-int v0, p0, p1
+    or-int v0, v0, p2
+    return v0
+.end method
+
+# Comparisons tested against 0: the values compared (a NaN gives -1, the test holds).
+.method public static fl(F)I
+    .registers 3
+    const/high16 v0, 0x3f800000
+    cmpl-float v0, p0, v0
+    if-ltz v0, :less
+    const/4 v0, 0x1
+    return v0
+    :less
+    const/4 v0, 0x0
+    return v0
+.end method
+
+# A NaN gives 1: the test does not hold.
+.method public static dg(D)I
+    .registers 4
+    const-wide/16 v0, 0x0
+    cmpg-double v0, p0, v0
+    if-ltz v0, :less
+    const/4 v0, 0x1
+    return v0
+    :less
+    const/4 v0, 0x0
+    return v0
+.end method
+
+.method public static lg(JJ)I
+    .registers 5
+    cmp-long v0, p0, p2
+    if-gtz v0, :more
+    const/4 v0, 0x1
+    return v0
+    :more
+    const/4 v0, 0x0
+    return v0
+.end method

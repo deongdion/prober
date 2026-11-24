@@ -71,9 +71,230 @@ fn primary(e: &str) -> bool {
     depth == 0
 }
 
+/// How tightly binary operator `op` binds (as Java's precedence; higher first), for the
+/// operators written with a space on each side.
+fn binds(op: &str) -> Option<u8> {
+    Some(match op {
+        "*" | "/" | "%" => 12,
+        "+" | "-" => 11,
+        "<<" | ">>" | ">>>" => 10,
+        "<" | ">" | "<=" | ">=" | "instanceof" => 9,
+        "==" | "!=" => 8,
+        "&" => 7,
+        "^" => 6,
+        "|" => 5,
+        "&&" => 4,
+        "||" => 3,
+        "?" | ":" => 2,
+        _ => return None,
+    })
+}
+
+/// The binary operators of expression `e` outside its brackets and literals, in order.
+fn top_operators(e: &str) -> Option<Vec<&'static str>> {
+    const OPS: &[&str] = &[
+        "*",
+        "/",
+        "%",
+        "+",
+        "-",
+        "<<",
+        ">>",
+        ">>>",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "instanceof",
+        "==",
+        "!=",
+        "&",
+        "^",
+        "|",
+        "&&",
+        "||",
+        "?",
+        ":",
+    ];
+    let bare = without_literals(e)?;
+    let mut flat = String::new();
+    let mut depth = 0i32;
+    for c in bare.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if depth == 0 => flat.push(c),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some(
+        flat.split(' ')
+            .filter_map(|w| OPS.iter().find(|&&o| o == w).copied())
+            .collect(),
+    )
+}
+
+/// Whether expression `expr` needs no brackets between operators `left` and `right`
+/// (each `None` where it stands alone there; see [`binds`]), as the reference
+/// decompiler leaves them out: on the left of the same operator of `+`, `*`, `&` and
+/// `|` (the order Java reads it in), on the right of the same `&` or `|` (the same bits
+/// whatever the widths; `+` may join strings or widen, `*` widen, after it), and
+/// arithmetic compared.
+fn bare_between(expr: &str, left: Option<&str>, right: Option<&str>) -> bool {
+    let Some(ops) = top_operators(expr) else {
+        return false;
+    };
+    let Some(weakest) = ops.iter().filter_map(|o| binds(o)).min() else {
+        return false;
+    };
+    // The operator its outermost one is: the last of the weakest (they group leftward).
+    let Some(root) = ops
+        .iter()
+        .rev()
+        .find(|o| binds(o) == Some(weakest))
+        .copied()
+    else {
+        return false;
+    };
+    let l = left.map_or(Some(0), binds);
+    let r = right.map_or(Some(0), binds);
+    let (Some(l), Some(r)) = (l, r) else {
+        return false;
+    };
+    // The operator taking it: the tighter of the two (the left one when even).
+    let (parent, on_right) = if l >= r { (left, true) } else { (right, false) };
+    let Some(parent) = parent else {
+        return false;
+    };
+    let one_op = ops.iter().all(|o| *o == root);
+    let chain = parent == root
+        && one_op
+        && matches!(root, "+" | "*" | "&" | "|")
+        && (!on_right || matches!(root, "&" | "|"));
+    let compared = matches!(binds(parent), Some(8 | 9)) && weakest >= 11;
+    // The order is kept: the operator taking it binds no looser than what it holds and
+    // the other one no tighter than that operator (the left one taking it on a tie, as
+    // operators group leftward).
+    chain || compared
+}
+
+/// The binary operator (see [`binds`]) written before byte `at` of `text` and the one
+/// written from byte `end`, each with a space on both sides.
+fn neighbours(text: &str, at: usize, end: usize) -> (Option<&str>, Option<&str>) {
+    let left = text
+        .get(..at)
+        .and_then(|b| b.strip_suffix(' '))
+        .and_then(|b| b.rsplit_once(' '))
+        .map(|(_, w)| w)
+        .filter(|w| binds(w).is_some());
+    let right = text
+        .get(end..)
+        .and_then(|a| a.strip_prefix(' '))
+        .and_then(|a| a.split_once(' '))
+        .map(|(w, _)| w)
+        .filter(|w| binds(w).is_some());
+    (left, right)
+}
+
+/// The two values a comparison written `e` compares and what it gives for a NaN: `a > b
+/// ? 1 : a == b ? 0 : -1` (-1), `a < b ? -1 : a == b ? 0 : 1` (1), `Long.compare(a, b)`
+/// (none: longs have no NaN); each may be in brackets.
+fn compared(e: &str) -> Option<(String, String, Option<i8>)> {
+    if let Some(args) = e
+        .strip_prefix("java.lang.Long.compare(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        // The comma between the two arguments: outside brackets and literals.
+        let bare = without_literals(args)?;
+        if bare.len() != args.len() {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut comma = None;
+        for (k, c) in bare.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    if comma.is_some() {
+                        return None;
+                    }
+                    comma = Some(k);
+                }
+                _ => {}
+            }
+        }
+        let k = comma?;
+        let a = args.get(..k)?.trim();
+        let b = args.get(k + 1..)?.trim();
+        // Each goes beside a comparison: bracketed unless what it holds binds tighter.
+        let operand = |x: &str| match top_operators(x) {
+            Some(ops) if ops.iter().all(|o| binds(o).is_some_and(|p| p > 9)) => x.to_string(),
+            _ => format!("({x})"),
+        };
+        return Some((operand(a), operand(b), None));
+    }
+    let e = e
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(e);
+    let (test, rest, nan, op) = if let Some(r) = e.strip_suffix(" ? 0 : -1") {
+        let (t, q) = r.split_once(" ? 1 : ")?;
+        (t, q, -1, " > ")
+    } else {
+        let r = e.strip_suffix(" ? 0 : 1")?;
+        let (t, q) = r.split_once(" ? -1 : ")?;
+        (t, q, 1, " < ")
+    };
+    // `test` is `a op b` and `rest` `a == b`: the split where both agree.
+    test.match_indices(op).find_map(|(k, _)| {
+        let a = test.get(..k)?;
+        let b = test.get(k + op.len()..)?;
+        (rest == format!("{a} == {b}")).then(|| (a.to_string(), b.to_string(), Some(nan)))
+    })
+}
+
+/// Test `t` (`if (x op 0)`) where `x` is a comparison's result (see [`compared`])
+/// written as the values compared: `a op b`, or `!(a op' b)` (`op'` the opposite) where
+/// the test holds for a NaN (as `op` between the values never does).
+fn compared_test(t: &str) -> Option<String> {
+    let inner = t.strip_prefix("if (")?.strip_suffix(')')?;
+    let (x, op) = ["==", "!=", "<", ">=", ">", "<="]
+        .iter()
+        .find_map(|op| Some((inner.strip_suffix(&format!(" {op} 0"))?, *op)))?;
+    let (a, b, nan) = compared(x)?;
+    let holds = |r: i8| match op {
+        "==" => r == 0,
+        "!=" => r != 0,
+        "<" => r < 0,
+        ">=" => r >= 0,
+        ">" => r > 0,
+        _ => r <= 0,
+    };
+    let opposite = match op {
+        "==" => "!=",
+        "!=" => "==",
+        "<" => ">=",
+        ">=" => "<",
+        ">" => "<=",
+        _ => ">",
+    };
+    // A NaN makes `a op b` false but for `!=`.
+    let nan_true = nan.is_some_and(holds);
+    Some(if nan_true && op != "!=" {
+        format!("if (!({a} {opposite} {b}))")
+    } else {
+        format!("if ({a} {op} {b})")
+    })
+}
+
 /// Text `text` with the name at `at` (`len` bytes) replaced by expression `expr`,
-/// grouped unless it is [`primary`] or stands alone there (a statement's whole value, an
-/// argument, an index, a condition).
+/// grouped unless it is [`primary`], stands alone there (a statement's whole value, an
+/// argument, an index, a condition) or goes between operators without brackets (see
+/// [`bare_between`]).
 fn place(text: &str, at: usize, len: usize, expr: &str) -> Option<String> {
     let before = text.get(..at)?;
     let after = text.get(at + len..)?;
@@ -85,7 +306,11 @@ fn place(text: &str, at: usize, len: usize, expr: &str) -> Option<String> {
         || b.ends_with("return")
         || b.ends_with("throw");
     let alone_after = after.trim_start().starts_with([';', ')', ',', ']']);
-    if primary(expr) || (alone_before && alone_after) {
+    let (left, right) = neighbours(text, at, at + len);
+    let between = (alone_before || left.is_some())
+        && (alone_after || right.is_some())
+        && bare_between(expr, left, right);
+    if primary(expr) || (alone_before && alone_after) || between {
         Some(format!("{before}{expr}{after}"))
     } else {
         Some(format!("{before}({expr}){after}"))
@@ -272,7 +497,8 @@ fn is_wide(ty: Option<&str>) -> bool {
 /// local runs from its start to the unit before its end (or before the next local
 /// started, or restarted, in a register it holds: a `long` or `double` one holds the
 /// register above too), or to the end of the code; a restart brings back the last local
-/// its register started. Locals without a valid Java name are left out.
+/// its register started (and, named or not, ends what that one would). Locals without a
+/// valid Java name are left out.
 fn debug_locals(
     events: &[(u32, Event)],
     local: &dyn Fn(Option<u32>, Option<u32>) -> (Option<String>, Option<String>),
@@ -376,12 +602,15 @@ fn other_number(c: char) -> bool {
 
 /// A currency sign or connecting mark past ASCII (Java takes them in names).
 fn java_mark(c: char) -> bool {
+    // Currency signs, then connecting marks, each in code point order.
     matches!(c,
-        '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20c0}' | '\u{58f}' | '\u{60b}' | '\u{7fe}'
-        | '\u{7ff}' | '\u{9f2}' | '\u{9f3}' | '\u{9fb}' | '\u{af1}' | '\u{bf9}' | '\u{a838}'
-        | '\u{11fdd}'..='\u{11fe0}' | '\u{1e2ff}' | '\u{1ecb0}' | '\u{e3f}' | '\u{17db}' | '\u{fdfc}' | '\u{fe69}' | '\u{ff04}'
-        | '\u{ffe0}' | '\u{ffe1}' | '\u{ffe5}' | '\u{ffe6}' | '\u{203f}' | '\u{2040}'
-        | '\u{2054}' | '\u{fe33}' | '\u{fe34}' | '\u{fe4d}'..='\u{fe4f}' | '\u{ff3f}')
+        '\u{a2}'..='\u{a5}' | '\u{58f}' | '\u{60b}' | '\u{7fe}' | '\u{7ff}' | '\u{9f2}'
+        | '\u{9f3}' | '\u{9fb}' | '\u{af1}' | '\u{bf9}' | '\u{e3f}' | '\u{17db}'
+        | '\u{20a0}'..='\u{20c0}' | '\u{a838}' | '\u{fdfc}' | '\u{fe69}' | '\u{ff04}'
+        | '\u{ffe0}' | '\u{ffe1}' | '\u{ffe5}' | '\u{ffe6}' | '\u{11fdd}'..='\u{11fe0}'
+        | '\u{1e2ff}' | '\u{1ecb0}'
+        | '\u{203f}' | '\u{2040}' | '\u{2054}' | '\u{fe33}' | '\u{fe34}'
+        | '\u{fe4d}'..='\u{fe4f}' | '\u{ff3f}')
 }
 
 /// A parameter's name from its type `ty`, when it has only a placeholder name (`vN`,
@@ -579,7 +808,13 @@ const JAVA_KEYWORDS: &[&str] = &[
 fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
     // Letters, `_` and `$`, currency signs and connecting marks start a name; digits and
     // combining marks also go on one (as Java allows).
-    let start = |c: char| c.is_alphabetic() || c == '_' || c == '$' || java_mark(c);
+    // Circled letters count as alphabetic but are no Java letters.
+    let start = |c: char| {
+        (c.is_alphabetic() && !('\u{24b6}'..='\u{24e9}').contains(&c))
+            || c == '_'
+            || c == '$'
+            || java_mark(c)
+    };
     let part = |c: char| {
         start(c) || (c.is_numeric() && !other_number(c)) || ('\u{300}'..='\u{36f}').contains(&c)
     };
@@ -6125,6 +6360,28 @@ pub fn write_body(
             let i = insns.get(start as usize)?;
             let op = i.opcode;
             let prim = |p: &str| Some(p.to_string());
+            // The type the register read at `k` holds there (a parameter by its own).
+            let read_ty = |k: usize| -> Option<String> {
+                let reg = *i.regs().get(k)?;
+                match t.type_at(i.offset, reg) {
+                    Some(a) => Some(a.to_string()),
+                    None => param_ty
+                        .get(t.name(ctx, i.offset, reg, false, None)?.as_str())
+                        .cloned(),
+                }
+            };
+            // `&`, `|` and `^` of two booleans are a boolean.
+            let reads = match op {
+                0x95..=0x97 => Some((1, 2)),
+                0xb5..=0xb7 => Some((0, 1)),
+                _ => None,
+            };
+            if let Some((a, b)) = reads
+                && read_ty(a).as_deref() == Some("boolean")
+                && read_ty(b).as_deref() == Some("boolean")
+            {
+                return prim("boolean");
+            }
             match op {
                 0x1a | 0x1b => prim("java.lang.String"),
                 0x1c => prim("java.lang.Class"),
@@ -6175,10 +6432,13 @@ pub fn write_body(
                 _ => None,
             };
             member.is_some_and(|(class, name)| {
-                matches!(
-                    (ctx.orig_types.get(class as usize), ctx.dex.string(name)),
-                    (Some(owner), Ok(name)) if ctx.generic_members.contains(format!("{owner}.{name}").as_str())
-                )
+                let (Some(owner), Ok(name)) =
+                    (ctx.orig_types.get(class as usize), ctx.dex.string(name))
+                else {
+                    return false;
+                };
+                ctx.generic_members
+                    .contains(format!("{owner}.{name}").as_str())
             })
         };
         let allowed = |start: u32, def: u32, reader: u32| -> bool {
@@ -6208,9 +6468,12 @@ pub fn write_body(
             // `Enum.valueOf`, `toArray`): no call takes it (none picks another
             // overload) and no `==` or `instanceof` tests it (Java may find the classes
             // unrelated).
-            let read_member = insns
-                .get(start as usize)
-                .is_some_and(|i| matches!(i.opcode, 0x44..=0x4a | 0x52..=0x58 | 0x60..=0x66 | 0x6e..=0x72 | 0x74..=0x78));
+            let read_member = insns.get(start as usize).is_some_and(|i| {
+                matches!(
+                    i.opcode,
+                    0x44..=0x4a | 0x52..=0x58 | 0x60..=0x66 | 0x6e..=0x72 | 0x74..=0x78
+                )
+            });
             let erased = read_member
                 && natural(start, def).is_some_and(|n| {
                     matches!(
@@ -6322,6 +6585,16 @@ pub fn write_body(
             let mut t2 = thrown.clone();
             match inline_lines(&mut l2, &mut j2, &mut t2, &plan) {
                 Ok(gone) => {
+                    // A comparison's result tested against 0: the values compared.
+                    for j in j2.values_mut() {
+                        if let JumpKind::If(a, b, _) = &mut j.kind {
+                            for t in [a, b] {
+                                if let Some(x) = compared_test(t) {
+                                    *t = x;
+                                }
+                            }
+                        }
+                    }
                     let h2 = without_vars(&head, &gone);
                     before_inline = Some((
                         std::mem::replace(&mut lines, l2),
@@ -6731,8 +7004,8 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        debug_locals, identifiers, name_for_call, name_for_new, name_for_type, param_name,
-        rename_vars, unique_name, valid_name,
+        bare_between, compared_test, debug_locals, identifiers, name_for_call, name_for_new,
+        name_for_type, param_name, rename_vars, unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -8930,6 +9203,85 @@ mod tests {
     }
 
     #[test]
+    fn compared_tests() {
+        let c = |t: &str| compared_test(t);
+        // cmpl: a NaN gives -1.
+        let l = "(x > 1.0f ? 1 : x == 1.0f ? 0 : -1)";
+        assert_eq!(
+            c(&format!("if ({l} != 0)")).as_deref(),
+            Some("if (x != 1.0f)")
+        );
+        assert_eq!(
+            c(&format!("if ({l} == 0)")).as_deref(),
+            Some("if (x == 1.0f)")
+        );
+        assert_eq!(
+            c(&format!("if ({l} > 0)")).as_deref(),
+            Some("if (x > 1.0f)")
+        );
+        assert_eq!(
+            c(&format!("if ({l} >= 0)")).as_deref(),
+            Some("if (x >= 1.0f)")
+        );
+        assert_eq!(
+            c(&format!("if ({l} < 0)")).as_deref(),
+            Some("if (!(x >= 1.0f))")
+        );
+        assert_eq!(
+            c(&format!("if ({l} <= 0)")).as_deref(),
+            Some("if (!(x > 1.0f))")
+        );
+        // cmpg: a NaN gives 1.
+        let g = "(a.b() < -2.0d ? -1 : a.b() == -2.0d ? 0 : 1)";
+        assert_eq!(
+            c(&format!("if ({g} > 0)")).as_deref(),
+            Some("if (!(a.b() <= -2.0d))")
+        );
+        assert_eq!(
+            c(&format!("if ({g} >= 0)")).as_deref(),
+            Some("if (!(a.b() < -2.0d))")
+        );
+        assert_eq!(
+            c(&format!("if ({g} < 0)")).as_deref(),
+            Some("if (a.b() < -2.0d)")
+        );
+        assert_eq!(
+            c(&format!("if ({g} != 0)")).as_deref(),
+            Some("if (a.b() != -2.0d)")
+        );
+        // Longs.
+        assert_eq!(
+            c("if (java.lang.Long.compare(f(a, b), c ? d : e) <= 0)").as_deref(),
+            Some("if (f(a, b) <= (c ? d : e))")
+        );
+        assert_eq!(
+            c("if (java.lang.Long.compare(a + 1, b) > 0)").as_deref(),
+            Some("if (a + 1 > b)")
+        );
+        // Others stay.
+        assert_eq!(c("if (x > 0)"), None);
+        assert_eq!(c("if ((x > 1 ? 1 : y == 1 ? 0 : -1) != 0)"), None);
+        assert_eq!(c(&format!("if ({l} != 1)")), None);
+        // Brackets: not around an operand of the same operator on its right but `&`, `|`.
+        assert!(bare_between("a + b", None, Some("+")));
+        assert!(!bare_between("a + b", Some("+"), None));
+        assert!(bare_between("a | b", Some("|"), None));
+        assert!(!bare_between("a + b", Some("*"), Some("+")));
+        assert!(!bare_between("a + b", None, Some("*")));
+        assert!(!bare_between("a * b", None, Some("+")));
+        assert!(bare_between("a - b * c", Some("<"), None));
+        assert!(!bare_between("a << b", Some("<"), None));
+        assert!(!bare_between("a + b", Some("-"), None));
+        assert!(!bare_between("a - b + c", None, Some("+")));
+        // Even on both sides: the left one takes it.
+        assert!(!bare_between("a + b", Some("+"), Some("+")));
+        assert!(bare_between("a | b", Some("|"), Some("|")));
+        // Not other operators chained.
+        assert!(!bare_between("a - b", None, Some("-")));
+        assert!(!bare_between("a / b", None, Some("/")));
+    }
+
+    #[test]
     fn variable_names() {
         // By type.
         assert_eq!(name_for_type("int"), "i");
@@ -9083,11 +9435,11 @@ mod tests {
         );
         assert_eq!(
             place("x = r0 == y;", 4, 2, "a - b").as_deref(),
-            Some("x = (a - b) == y;")
+            Some("x = a - b == y;")
         );
         assert_eq!(
             place("x = y == r0;", 9, 2, "a - b").as_deref(),
-            Some("x = y == (a - b);")
+            Some("x = y == a - b;")
         );
         let line = |offset: u32, text: &str| Line {
             offset,
@@ -9124,12 +9476,12 @@ mod tests {
                 "    \n",
                 "    \n",
                 "    \n",
-                "    if ((a.b().c(r0x) + 1) > 0) goto L0;\n"
+                "    if (a.b().c(r0x) + 1 > 0) goto L0;\n"
             ]
         );
         assert!(matches!(
             &jumps.get(&6).map(|j| &j.kind),
-            Some(JumpKind::If(a, b, 9)) if a == "if ((a.b().c(r0x) + 1) > 0)" && b == "if ((a.b().c(r0x) + 1) <= 0)"
+            Some(JumpKind::If(a, b, 9)) if a == "if (a.b().c(r0x) + 1 > 0)" && b == "if (a.b().c(r0x) + 1 <= 0)"
         ));
         // What a statement throws, the one it goes into throws; so not into a test after.
         let mut lines = vec![line(0, "r0 = a.b();"), line(2, "r1 = r0.c();")];

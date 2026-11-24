@@ -605,7 +605,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">i = iArr[0];" + chr(10) + "n = 5;" + chr(10) + "return i;",
                   "if (obj.hashCode() <= 0) {",
                   # Each value its own: a parameter written again is another variable.
-                  "return (i + 1) + (i + 2);",
+                  "return i + 1 + (i + 2);",
                   # Read twice; thrown (Java checks what a thrown expression's type says).
                   ">i3 = i + i2;" + chr(10) + "n = i3;" + chr(10) + "return i3;",
                   ">runtimeException = t.smali.Inl.e;" + chr(10) + "throw runtimeException;",
@@ -640,6 +640,15 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">enumValueOf = java.lang.Enum.valueOf(cls, str);" + chr(10) + "t.smali.Inl.pickE(enumValueOf);" + chr(10) + "array = list.toArray(new java.lang.Object[0]);" + chr(10) + "t.smali.Inl.pickA(array);" + chr(10) + "obj = list.get(0);" + chr(10) + "return obj instanceof java.lang.String;",
                   # A value cast to an erased bound: Java types it as the cast says.
                   "t.smali.Inl.pickN((java.lang.Number) obj);",
+                  # One operator chained: brackets only on its right (`+` there may join
+                  # strings or widen).
+                  "return i + i2 + i3;",
+                  "return z | z2 | z3;",
+                  # A comparison's result tested against 0: the values compared, kept
+                  # true for a NaN where the test is.
+                  "if (!(f >= 1.0f)) {",
+                  "if (d < 0.0d) {",
+                  "if (j > j2) {",
                   # Not into invoke-polymorphic (written as a comment, the call would go).
                   ">iIdx = t.smali.Inl.idx();" + chr(10) + "i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
               ],

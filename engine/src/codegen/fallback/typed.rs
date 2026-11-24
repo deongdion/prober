@@ -432,9 +432,9 @@ impl Typed {
     /// after the instruction writing it (where the table starts a stored local; even when
     /// that instruction reads the register), else one whose range holds that instruction
     /// (unless it also reads the register), else one reading it, else one overlapping the
-    /// span from its write to its last read; a variable takes the first name its values take, where the local's
-    /// type (when given) is the variable's own. Only variables named by the body
-    /// (`rN`); (old name, new name) pairs, names not yet made unique.
+    /// span from its write to its last read; a variable takes the first name its values
+    /// take, where the local's type (when given) is the variable's own. Only variables
+    /// named by the body (`rN`); (old name, new name) pairs, names not yet made unique.
     pub fn debug_names(&self, locals: &[DebugLocal]) -> Vec<(String, String)> {
         if locals.is_empty() {
             return Vec::new();
