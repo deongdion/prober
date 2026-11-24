@@ -15,6 +15,8 @@ use crate::{
 #[derive(Clone)]
 struct AppMethod {
     key: u128,
+    /// Hash of its name and its number of parameters.
+    shape: (u128, usize),
     flags: u32,
     ret: RetKind,
     /// Raw names of the classes `dalvik.annotation.Throws` lists.
@@ -229,6 +231,18 @@ pub struct Hierarchy {
     clsp: std::sync::Arc<Classpath>,
 }
 
+/// Hash of the name of method key `name(params)` and its number of parameters.
+fn key_shape(key: &str) -> (u128, usize) {
+    let (name, rest) = key.split_once('(').unwrap_or((key, ")"));
+    let params = rest.strip_suffix(')').unwrap_or(rest);
+    let arity = if params.is_empty() {
+        0
+    } else {
+        params.matches(',').count() + 1
+    };
+    (hash128(name), arity)
+}
+
 fn package_of(name: &str) -> &str {
     name.rfind('.').map(|i| &name[..i]).unwrap_or("")
 }
@@ -326,6 +340,7 @@ impl Hierarchy {
                                 };
                                 methods.push(AppMethod {
                                     key: hash128(&key),
+                                    shape: key_shape(&key),
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
                                     throws,
@@ -518,6 +533,39 @@ impl Hierarchy {
         }
     }
 
+    /// The number of methods named `name` taking `arity` parameters a call referring to
+    /// `class` chooses among: those of `class` and of its supertypes, each signature once
+    /// (constructors: those of `class`). Classes neither the app nor the platform has add
+    /// none.
+    pub fn overloads(&self, class: &str, name: &str, arity: usize) -> usize {
+        let want = (hash128(name), arity);
+        let mut keys: HashSet<u128> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::from([class]);
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) || seen.len() > 256 {
+                continue;
+            }
+            match self.app.get(c) {
+                Some(a) => keys.extend(a.methods.iter().filter(|m| m.shape == want).map(|m| m.key)),
+                None => {
+                    if let Some(p) = self.clsp.get(c) {
+                        keys.extend(
+                            p.methods
+                                .keys()
+                                .filter(|k| key_shape(k) == want)
+                                .map(|k| hash128(k)),
+                        );
+                    }
+                }
+            }
+            if name != "<init>" {
+                queue.extend(self.parents_of(c).iter().map(|p| &**p));
+            }
+        }
+        keys.len()
+    }
+
     fn parents_of(&self, c: &str) -> &[Box<str>] {
         match self.app.get(c) {
             Some(a) => &a.parents,
@@ -683,6 +731,7 @@ mod tests {
             .iter()
             .map(|(k, flags, throws)| AppMethod {
                 key: hash128(k),
+                shape: key_shape(k),
                 flags: *flags,
                 ret: RetKind::of("void"),
                 throws: throws.iter().map(|t| (*t).into()).collect(),
@@ -724,6 +773,46 @@ mod tests {
         // A's concrete m() implements I's: nothing thrown.
         assert_eq!(h.throws_of("a.B", "m()"), Some(Vec::new()));
         assert_eq!(h.throws_of("a.I", "m()").map(|t| t.len()), Some(1));
+    }
+
+    #[test]
+    fn overload_counts() {
+        let mut app = HashMap::new();
+        app.insert(
+            "a.A".into(),
+            class(
+                &["java.lang.Object"],
+                &[
+                    ("<init>(int)", 0, &[]),
+                    ("<init>(long)", 0, &[]),
+                    ("m(int)", 0, &[]),
+                    ("m()", 0, &[]),
+                    ("m(int,int)", 0, &[]),
+                ],
+            ),
+        );
+        // B overrides m(int) (one signature) and adds m(long); I adds m(char).
+        app.insert(
+            "a.B".into(),
+            class(&["a.A", "a.I"], &[("m(int)", 0, &[]), ("m(long)", 0, &[])]),
+        );
+        app.insert(
+            "a.I".into(),
+            class(&["java.lang.Object"], &[("m(char)", F::ABSTRACT, &[])]),
+        );
+        let h = Hierarchy {
+            app,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+        };
+        assert_eq!(h.overloads("a.A", "m", 1), 1);
+        assert_eq!(h.overloads("a.B", "m", 1), 3);
+        assert_eq!(h.overloads("a.B", "m", 0), 1);
+        assert_eq!(h.overloads("a.B", "m", 2), 1);
+        // Constructors: the class's own only.
+        assert_eq!(h.overloads("a.A", "<init>", 1), 2);
+        assert_eq!(h.overloads("a.B", "<init>", 1), 0);
+        assert_eq!(h.overloads("x.Unknown", "m", 1), 0);
     }
 
     #[test]

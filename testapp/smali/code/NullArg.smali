@@ -1,0 +1,86 @@
+# `null` passed to an overloaded method (restructure mode): cast to the type of the one
+# called, so Java picks it; to one without overloads of its arity, bare.
+.class public Lt/smali/NullArg;
+.super Ljava/lang/Object;
+
+.method public constructor <init>()V
+    .registers 1
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    return-void
+.end method
+
+.method public constructor <init>(Ljava/lang/String;)V
+    .registers 2
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    return-void
+.end method
+
+.method public constructor <init>(Ljava/lang/Integer;)V
+    .registers 2
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    return-void
+.end method
+
+.method public static m(Ljava/lang/String;)I
+    .registers 2
+    const/4 v0, 0x1
+    return v0
+.end method
+
+.method public static m(Ljava/lang/Integer;)I
+    .registers 2
+    const/4 v0, 0x2
+    return v0
+.end method
+
+.method public static only(Ljava/lang/String;I)I
+    .registers 3
+    const/4 v0, 0x3
+    return v0
+.end method
+
+.method public static only(Ljava/lang/String;)I
+    .registers 2
+    const/4 v0, 0x3
+    return v0
+.end method
+
+.method public static calls()I
+    .registers 3
+    const/4 v0, 0x0
+    invoke-static {v0}, Lt/smali/NullArg;->m(Ljava/lang/Integer;)I
+    move-result v1
+    invoke-static {v0}, Lt/smali/NullArg;->only(Ljava/lang/String;)I
+    move-result v2
+    add-int/2addr v1, v2
+    return v1
+.end method
+
+.method public static made()Ljava/lang/Object;
+    .registers 2
+    new-instance v0, Lt/smali/NullArg;
+    const/4 v1, 0x0
+    invoke-direct {v0, v1}, Lt/smali/NullArg;-><init>(Ljava/lang/String;)V
+    return-object v0
+.end method
+
+.method public static pair(Ljava/lang/String;Ljava/lang/Integer;)I
+    .registers 3
+    const/4 v0, 0x4
+    return v0
+.end method
+
+.method public static pair(Ljava/lang/String;Ljava/lang/String;)I
+    .registers 3
+    const/4 v0, 0x5
+    return v0
+.end method
+
+# Only the `null` among the arguments is cast.
+.method public static pairs(Ljava/lang/String;)I
+    .registers 3
+    const/4 v0, 0x0
+    invoke-static {p0, v0}, Lt/smali/NullArg;->pair(Ljava/lang/String;Ljava/lang/Integer;)I
+    move-result v1
+    return v1
+.end method

@@ -2228,7 +2228,14 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
                 });
                 match name_end {
                     Some(e) if cast => {
-                        pending.push(open.len());
+                        // `null` cast (to pick an overload) throws nothing.
+                        let null = chars
+                            .get(e + 2..e + 6)
+                            .is_some_and(|w| w == ['n', 'u', 'l', 'l'])
+                            && !at(e + 6).is_some_and(word_char);
+                        if !null {
+                            pending.push(open.len());
+                        }
                         i = e + 1;
                     }
                     _ => {
@@ -4135,6 +4142,17 @@ fn static_type(t: &str) -> Option<String> {
     ok.then_some(t)
 }
 
+/// `null` when `a` is `null` cast to a type (`(T) null`, `(a.b.T[]) null`), as a call
+/// argument picking an overload is written.
+fn cast_null(a: &str) -> Option<&'static str> {
+    let ty = a.strip_prefix('(')?.strip_suffix(") null")?;
+    (!ty.is_empty()
+        && ty
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '[' | ']')))
+    .then_some("null")
+}
+
 /// What [`argument_prologues`] makes: the body, the variables gone and the methods.
 #[derive(Debug, PartialEq)]
 struct ArgPrologues {
@@ -4386,7 +4404,8 @@ fn argument_prologues(
         if parts.contains(&i) {
             continue;
         }
-        let bare = without_literals(a)?;
+        // `null` cast to pick an overload computes nothing either.
+        let bare = without_literals(cast_null(a).unwrap_or(a))?;
         // No member, element, division, assignment (shifts' `<<=`, `>>=` among them) or
         // `++`/`--`.
         let compared = ["==", "!=", "<=", ">="]
@@ -7127,6 +7146,26 @@ pub fn write_body(
                         it.next();
                     }
                 }
+                // Restructure mode: `null` passed where the method has overloads of as many
+                // parameters, cast to the type of the one the instructions call, which Java
+                // then picks (a bare `null` fits each, so the call may be ambiguous or
+                // pick another).
+                if ctx.inline
+                    && a.iter().any(|x| x == "null")
+                    && ctx.hierarchy.overloads(&owner.0, &name, wide.len()) > 1
+                {
+                    let ps = ctx
+                        .dex
+                        .method(insn.index)
+                        .and_then(|m| ctx.dex.proto(m.proto))
+                        .and_then(|p| ctx.dex.type_list(p.parameters_off))
+                        .unwrap_or_default();
+                    for (x, t) in a.iter_mut().zip(ps.iter()) {
+                        if x == "null" {
+                            *x = format!("({}) null", ctx.ty(*t));
+                        }
+                    }
+                }
                 let call_args = if edit.is_some_and(|e| e.drop_two == Some(insn.offset)) {
                     a.get(2..).unwrap_or_default().join(", ")
                 } else {
@@ -8256,6 +8295,10 @@ mod tests {
         assert!(!inert("super(\"a\\\"\", "));
         // A cast or an operator applies after; a call made, a condition, an element: not.
         assert!(inert("this((t.C) "));
+        // `null` cast throws nothing; a cast value, or a name starting `null`, may.
+        assert!(inert("this((t.C) null, (t.C[]) null, "));
+        assert!(!inert("this((t.C) v1, "));
+        assert!(!inert("this((t.C) nullable, "));
         assert!(inert("super(-"));
         assert!(inert("super((v1 + 2) * "));
         assert!(!inert("super(f(v1) + "));
@@ -8326,6 +8369,19 @@ mod tests {
             ]
         );
         assert_eq!(p.gone, vec!["r0", "r1", "r2"]);
+        // `null` cast to pick an overload computes nothing; a cast member read does.
+        let cast = body.replace("1 + 2, null);", "1 + 2, (a.D[]) null);");
+        assert_eq!(
+            f(&cast).unwrap().body,
+            "        // line 4
+        super($p$0(v1), v2, 1 + 2, (a.D[]) null);
+        this.x = v2;
+"
+        );
+        assert_eq!(
+            f(&body.replace("1 + 2, null);", "1 + 2, (a.D) a.E.f);")),
+            None
+        );
         // Two arguments computed in their order, a block among them; a copy of `this` read
         // nowhere left out, a copy of a parameter written in the call.
         let body = "        r3 = this;\n        r4 = v2 & 1;\n        L1: {\n            if (r4 == 0) {\n                r5 = v4;\n                break L1;\n            }\n            r5 = 0;\n        }\n        r0 = v1;\n        r2 = a.C.f(v1);\n        this(r5, (v2 & 2) != 0 ? null : r0, r2);\n";
