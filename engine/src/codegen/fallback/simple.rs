@@ -2153,30 +2153,7 @@ fn prologue_method(
 ) -> Option<String> {
     let typed = |i: usize| -> Option<(String, String)> {
         let (n, t) = params.get(i)?;
-        let t = t
-            .strip_suffix("...")
-            .map_or_else(|| t.clone(), |e| format!("{e}[]"));
-        // Each name in it qualified (a class) or a primitive: no type variable.
-        let ok = t
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
-            .filter(|w| !w.is_empty())
-            .all(|w| {
-                w.contains('.')
-                    || matches!(
-                        w,
-                        "boolean"
-                            | "byte"
-                            | "short"
-                            | "char"
-                            | "int"
-                            | "long"
-                            | "float"
-                            | "double"
-                            | "extends"
-                            | "super"
-                    )
-            });
-        ok.then(|| (n.clone(), t))
+        static_type(t).map(|t| (n.clone(), t))
     };
     // A `throws` clause naming a type variable: not either.
     let thrown_ok = !throws.contains("/*")
@@ -2200,6 +2177,387 @@ fn prologue_method(
     }
     m.push_str(&format!("        return {rn};\n    }}\n"));
     Some(m)
+}
+
+/// Type `t` as a static method may write it (`T...` as `T[]`): each name in it qualified
+/// (a class) or a primitive; None when it names a type variable.
+fn static_type(t: &str) -> Option<String> {
+    let t = t
+        .strip_suffix("...")
+        .map_or_else(|| t.to_string(), |e| format!("{e}[]"));
+    let ok = t
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+        .filter(|w| !w.is_empty())
+        .all(|w| {
+            w.contains('.')
+                || matches!(
+                    w,
+                    "boolean"
+                        | "byte"
+                        | "short"
+                        | "char"
+                        | "int"
+                        | "long"
+                        | "float"
+                        | "double"
+                        | "extends"
+                        | "super"
+                )
+        });
+    ok.then_some(t)
+}
+
+/// What [`argument_prologues`] makes: the body, the variables gone and the methods.
+#[derive(Debug, PartialEq)]
+struct ArgPrologues {
+    body: String,
+    gone: Vec<String>,
+    methods: Vec<String>,
+}
+
+/// A constructor body whose statements before its one `super(...)` or `this(...)` call
+/// (right in the body; each a line or a block of its own) compute some of the call's
+/// arguments, each such argument a variable: the statements split by the argument they
+/// compute (a statement only acting going with the next one, those after the last with
+/// it), each part moved into a static method of the class (named by `name(k)` for the
+/// k-th; None when taken) that runs them and returns the variable, called in the
+/// argument's place. Java does not let statements come first; this way they still run
+/// in their order, before the call: only when the parts come in the order of their
+/// arguments and every other argument computes nothing (names, literals, operators that
+/// cannot throw), so nothing runs in a different order. A part's variables are read
+/// nowhere else, nor a parameter it sets; it does not name `this`, `super` or a
+/// parameter the header does not show (`hidden`), nor leaves the body. A copy `rN =
+/// this;` read nowhere is left out, a copy `rN = vM;` of a parameter of the same type set
+/// nowhere before the call, read once by the call and nowhere else, written there. The
+/// parameters `params` (name and type as declared), the declarations `head` (`T name;`),
+/// the constructor's `throws` clause `throws`. None otherwise.
+fn argument_prologues(
+    body: &str,
+    head: &str,
+    params: &[(String, String)],
+    hidden: &[String],
+    name: &dyn Fn(usize) -> Option<String>,
+    throws: &str,
+) -> Option<ArgPrologues> {
+    let thrown_ok = !throws.contains("/*")
+        && throws
+            .strip_prefix(" throws ")
+            .is_none_or(|l| l.split(", ").all(|t| t.contains('.')));
+    if !thrown_ok {
+        return None;
+    }
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let is_call = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with("super(") || t.starts_with("this(")
+    };
+    if lines.iter().filter(|l| is_call(l)).count() != 1 {
+        return None;
+    }
+    let call_at = lines.iter().position(|l| is_call(l))?;
+    let call_line = lines.get(call_at)?;
+    let call = call_line.trim();
+    if indent(call_line) != 8 || !call.ends_with(");") || call.contains("->") {
+        return None;
+    }
+    let open = call.find('(')?;
+    let callee = call.get(..open)?;
+    let mut args: Vec<String> = split_args(call.get(open + 1..call.len() - 2)?)?
+        .into_iter()
+        .map(|a| a.trim().to_string())
+        .collect();
+    let rest: String = lines.iter().skip(call_at + 1).copied().collect();
+    // The statements: [first line, end).
+    let quiet =
+        |t: &str| t.is_empty() || t.starts_with("//") || (t.starts_with("/*") && t.ends_with("*/"));
+    let mut stmts: Vec<(usize, usize)> = Vec::new();
+    // Comments right before the call: its own, kept.
+    let mut tail = call_at;
+    let mut k = 0;
+    while k < call_at {
+        let start = k;
+        // Comments go with the statement after them.
+        while k < call_at && lines.get(k).is_some_and(|l| quiet(l.trim())) {
+            k += 1;
+        }
+        if k == call_at {
+            tail = start;
+            break;
+        }
+        let l = lines.get(k)?;
+        let t = l.trim();
+        if indent(l) != 8 {
+            return None;
+        }
+        k += 1;
+        if t.ends_with('{') {
+            loop {
+                if k >= call_at {
+                    return None;
+                }
+                let l = lines.get(k)?;
+                k += 1;
+                if indent(l) == 8 {
+                    let t = l.trim();
+                    if !t.starts_with('}') {
+                        return None;
+                    }
+                    if !t.ends_with('{') {
+                        break;
+                    }
+                }
+            }
+        } else if !t.ends_with(';') {
+            return None;
+        }
+        stmts.push((start, k));
+    }
+    if stmts.is_empty() {
+        return None;
+    }
+    let text = |&(a, b): &(usize, usize)| -> String {
+        lines.iter().skip(a).take(b - a).copied().collect()
+    };
+    let texts: Vec<String> = stmts.iter().map(text).collect();
+    // Locals declared, with their types.
+    let locals: Vec<(String, String)> = head
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim().strip_suffix(';')?;
+            if t.contains(" = ") || t.starts_with("/*") || t.starts_with("//") {
+                return None;
+            }
+            let (ty, n) = t.rsplit_once(' ')?;
+            word_name(n).then(|| (n.to_string(), ty.to_string()))
+        })
+        .collect();
+    let type_of = |n: &str| {
+        locals
+            .iter()
+            .chain(params.iter())
+            .find(|(m, _)| m == n)
+            .map(|(_, t)| t.clone())
+    };
+    let names: Vec<&str> = locals
+        .iter()
+        .chain(params.iter())
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let has = |t: &str, n: &str| !reads_of(t, n).is_empty();
+    let prefix_lines: Vec<&str> = lines.iter().take(call_at).copied().collect();
+    let set_before = |n: &str| sets_of(&prefix_lines, n) != 0;
+    let others = |s: usize, n: &str| texts.iter().enumerate().any(|(j, t)| j != s && has(t, n));
+    // Copies left out or written in the call.
+    let mut dropped = vec![false; stmts.len()];
+    let mut gone: Vec<String> = Vec::new();
+    for (s, t) in texts.iter().enumerate() {
+        let Some((x, y)) = t.trim().strip_suffix(';').and_then(|c| c.split_once(" = ")) else {
+            continue;
+        };
+        if !locals.iter().any(|(n, _)| n == x) || others(s, x) || has(&rest, x) {
+            continue;
+        }
+        if y == "this" {
+            if args.iter().any(|a| has(a, x)) {
+                return None;
+            }
+        } else {
+            let same = params
+                .iter()
+                .any(|(p, ty)| p == y && type_of(x).as_deref() == Some(ty));
+            // Read once in the call.
+            let uses: Vec<(usize, usize)> = args
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| reads_of(a, x).into_iter().map(move |at| (i, at)))
+                .collect();
+            let [(i, at)] = uses.as_slice() else {
+                continue;
+            };
+            if !same || set_before(y) {
+                continue;
+            }
+            if let Some(a) = args.get_mut(*i) {
+                a.replace_range(*at..*at + x.len(), y);
+            }
+        }
+        if let Some(d) = dropped.get_mut(s) {
+            *d = true;
+        }
+        gone.push(x.to_string());
+    }
+    // The statements each argument needs, the last first.
+    let mut owner: Vec<Option<usize>> = vec![None; stmts.len()];
+    for (i, a) in args.iter().enumerate() {
+        let mut need: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| set_before(n) && has(a, n))
+            .collect();
+        for s in (0..stmts.len()).rev() {
+            let (Some(t), Some(false)) = (texts.get(s), dropped.get(s).copied()) else {
+                continue;
+            };
+            let ls: Vec<&str> = t.split_inclusive('\n').collect();
+            if !need.iter().any(|n| sets_of(&ls, n) != 0) {
+                continue;
+            }
+            match owner.get(s).copied().flatten() {
+                Some(o) if o != i => return None,
+                _ => {}
+            }
+            if let Some(o) = owner.get_mut(s) {
+                *o = Some(i);
+            }
+            for n in names.iter().copied() {
+                if set_before(n) && has(t, n) && !need.contains(&n) {
+                    need.push(n);
+                }
+            }
+        }
+    }
+    // Statements only acting: with the next part, or the last one.
+    let mut next: Option<usize> = None;
+    for s in (0..stmts.len()).rev() {
+        if dropped.get(s).copied() == Some(true) {
+            continue;
+        }
+        match owner.get(s).copied().flatten() {
+            Some(o) => next = Some(o),
+            None => {
+                if let Some(o) = owner.get_mut(s) {
+                    *o = next;
+                }
+            }
+        }
+    }
+    let last = owner.iter().flatten().copied().max()?;
+    for (s, o) in owner.iter_mut().enumerate() {
+        if o.is_none() && dropped.get(s).copied() == Some(false) {
+            *o = Some(last);
+        }
+    }
+    // In the order of their arguments.
+    let order: Vec<usize> = owner.iter().flatten().copied().collect();
+    if order.windows(2).any(|w| w.first() > w.get(1)) {
+        return None;
+    }
+    let mut parts: Vec<usize> = order.clone();
+    parts.dedup();
+    // The other arguments compute nothing.
+    let primitive = |w: &str| {
+        matches!(
+            w,
+            "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
+        )
+    };
+    for (i, a) in args.iter().enumerate() {
+        if parts.contains(&i) {
+            continue;
+        }
+        let bare = without_literals(a)?;
+        // No member, element, division, assignment or `++`/`--`.
+        let compared = ["==", "!=", "<=", ">="]
+            .iter()
+            .fold(bare.clone(), |t, op| t.replace(op, " "));
+        if compared.contains(['.', '[', '/', '%', '{', '='].as_slice())
+            || bare.contains("++")
+            || bare.contains("--")
+            || bare.contains("->")
+        {
+            return None;
+        }
+        let ok = bare
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| !w.is_empty())
+            .all(|w| {
+                w.starts_with(|c: char| c.is_ascii_digit())
+                    || matches!(w, "null" | "true" | "false")
+                    || primitive(w)
+                    || params.iter().any(|(p, _)| p == w) && !set_before(w)
+            });
+        if !ok {
+            return None;
+        }
+    }
+    let mut methods: Vec<String> = Vec::new();
+    for (k, &i) in parts.iter().enumerate() {
+        let ret = args.get(i)?.clone();
+        let own: Vec<usize> = (0..stmts.len())
+            .filter(|&s| owner.get(s).copied().flatten() == Some(i))
+            .collect();
+        let part: String = own.iter().filter_map(|&s| texts.get(s).cloned()).collect();
+        let outside = |n: &str| {
+            texts
+                .iter()
+                .enumerate()
+                .any(|(s, t)| !own.contains(&s) && has(t, n))
+                || has(&rest, n)
+                || args
+                    .iter()
+                    .enumerate()
+                    .any(|(j, a)| has(a, n) && (j != i || *a != n))
+        };
+        if ["this", "super", "return", "goto"]
+            .iter()
+            .any(|w| names_word(&part, w))
+            || hidden.iter().any(|h| has(&part, h))
+        {
+            return None;
+        }
+        let part_lines: Vec<&str> = part.split_inclusive('\n').collect();
+        let mut decls: Vec<String> = Vec::new();
+        for (n, ty) in &locals {
+            if !has(&part, n) {
+                continue;
+            }
+            if sets_of(&part_lines, n) == 0 || outside(n) {
+                return None;
+            }
+            decls.push(format!("        {} {n};\n", static_type(ty)?));
+            gone.push(n.clone());
+        }
+        let mut passed: Vec<String> = Vec::new();
+        let mut list: Vec<String> = Vec::new();
+        for (p, ty) in params {
+            if !has(&part, p) {
+                continue;
+            }
+            if set_before(p) && outside(p) {
+                return None;
+            }
+            passed.push(p.clone());
+            list.push(format!("{} {p}", static_type(ty)?));
+        }
+        // The argument a variable the part sets.
+        if !word_name(&ret) || sets_of(&part_lines, &ret) == 0 {
+            return None;
+        }
+        let rt = static_type(&type_of(&ret)?)?;
+        let m_name = name(k)?;
+        let mut m = format!(
+            "    private static {rt} {m_name}({}){throws} {{\n",
+            list.join(", ")
+        );
+        for d in &decls {
+            m.push_str(d);
+        }
+        m.push_str(&part);
+        m.push_str(&format!("        return {ret};\n    }}\n"));
+        methods.push(m);
+        if let Some(a) = args.get_mut(i) {
+            *a = format!("{m_name}({})", passed.join(", "));
+        }
+    }
+    let mut out: String = lines.iter().take(call_at).skip(tail).copied().collect();
+    out.push_str(&format!("        {callee}({});\n", args.join(", ")));
+    out.push_str(&rest);
+    Some(ArgPrologues {
+        body: out,
+        gone,
+        methods,
+    })
 }
 
 /// Constructor body `body` whose `super(...)` or `this(...)` call, right in it, follows
@@ -5215,6 +5573,18 @@ pub fn write_body(
             head = without_vars(&head, &p.gone);
             helpers.borrow_mut().push(m);
         }
+        // Statements computing the call's arguments: each argument's by a static method
+        // in its place.
+        let base = helpers.borrow().len();
+        let name = |k: usize| {
+            let n = format!("$prologue${}", base + k);
+            (!ctx.hierarchy.has_method_named(class_raw, &n)).then_some(n)
+        };
+        if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws) {
+            body = p.body;
+            head = without_vars(&head, &p.gone);
+            helpers.borrow_mut().extend(p.methods);
+        }
     }
     // `Object`'s constructor does nothing: its call goes first. So does a call of one
     // that, up to `Object`'s, never lets `this` be seen, before the class's own fields
@@ -5412,13 +5782,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Called, Prologue, VarSlots, bool_int, calls_unqualified, cast_returns, cast_uses,
-        catchable, checked_calls, ctor_call_split, declared_params, default_args, ends_abruptly,
-        inert_before, inline_ctor_prefix, interface_init, late_new, literal_fits, names_word,
-        object_super_first, outside_literals, prologue_call, prologue_method, quiet_super_first,
-        raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method,
-        sneaky_throws, split_args, synchronized_block, unguard, without_last_return,
-        without_literals, without_vars,
+        Called, Prologue, VarSlots, argument_prologues, bool_int, calls_unqualified, cast_returns,
+        cast_uses, catchable, checked_calls, ctor_call_split, declared_params, default_args,
+        ends_abruptly, inert_before, inline_ctor_prefix, interface_init, late_new, literal_fits,
+        names_word, object_super_first, outside_literals, prologue_call, prologue_method,
+        quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch,
+        rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block, unguard,
+        without_last_return, without_literals, without_vars,
     };
 
     #[test]
@@ -5695,6 +6065,136 @@ mod tests {
         assert_eq!(
             f("        x();\n        super();\n        super();\n"),
             None
+        );
+    }
+
+    #[test]
+    fn argument_statements() {
+        let head = "        /* registers: 9 */\n        java.lang.String r0;\n        java.lang.StringBuilder r1;\n        java.lang.String r2;\n        a.B r3;\n        int r4;\n        int r5;\n        T r6;\n";
+        let params: Vec<(String, String)> = [
+            ("v1", "java.lang.String"),
+            ("v2", "int"),
+            ("v3", "a.B"),
+            ("v4", "int"),
+        ]
+        .iter()
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .collect();
+        let f = |body: &str| {
+            argument_prologues(body, head, &params, &[], &|k| Some(format!("$p${k}")), "")
+        };
+        // A check, then the value built: one method in its argument's place.
+        let body = "        r0 = \"s\";\n        a.C.check(v1, r0);\n        r1 = new java.lang.StringBuilder(v1);\n        // line 3\n        r2 = r1.toString();\n        // line 4\n        super(r2, v2, 1 + 2, null);\n        this.x = v2;\n";
+        let p = f(body).unwrap();
+        assert_eq!(
+            p.body,
+            "        // line 4\n        super($p$0(v1), v2, 1 + 2, null);\n        this.x = v2;\n"
+        );
+        assert_eq!(
+            p.methods,
+            vec![
+                "    private static java.lang.String $p$0(java.lang.String v1) {\n        java.lang.String r0;\n        java.lang.StringBuilder r1;\n        java.lang.String r2;\n        r0 = \"s\";\n        a.C.check(v1, r0);\n        r1 = new java.lang.StringBuilder(v1);\n        // line 3\n        r2 = r1.toString();\n        return r2;\n    }\n"
+                    .to_string()
+            ]
+        );
+        assert_eq!(p.gone, vec!["r0", "r1", "r2"]);
+        // Two arguments computed in their order, a block among them; a copy of `this` read
+        // nowhere left out, a copy of a parameter written in the call.
+        let body = "        r3 = this;\n        r4 = v2 & 1;\n        L1: {\n            if (r4 == 0) {\n                r5 = v4;\n                break L1;\n            }\n            r5 = 0;\n        }\n        r0 = v1;\n        r2 = a.C.f(v1);\n        this(r5, (v2 & 2) != 0 ? null : r0, r2);\n";
+        let p = f(body).unwrap();
+        assert_eq!(
+            p.body,
+            "        this($p$0(v2, v4), (v2 & 2) != 0 ? null : v1, $p$1(v1));\n"
+        );
+        assert_eq!(p.methods.len(), 2);
+        assert!(p.methods.first().unwrap().contains("int $p$0(int v2, int v4) {\n        int r4;\n        int r5;\n        r4 = v2 & 1;\n        L1: {\n"));
+        assert_eq!(p.gone, vec!["r3", "r0", "r4", "r5", "r2"]);
+        // A parameter a part sets, returned.
+        assert_eq!(
+            f("        if (v2 == 0) {\n            v3 = a.C.g();\n        }\n        super(v3);\n")
+                .map(|p| p.body),
+            Some("        super($p$0(v2, v3));\n".to_string())
+        );
+        for body in [
+            // The parts against their arguments' order.
+            "        r2 = a.C.f(v1);\n        r0 = a.C.f(v1);\n        super(r0, r2);\n",
+            // Another argument computing (a field read, a call, a division).
+            "        r0 = a.C.f(v1);\n        super(r0, v3.x);\n",
+            "        r0 = a.C.f(v1);\n        super(a.C.f(v1), r0);\n",
+            "        r0 = a.C.f(v1);\n        super(r0, v2 / v4);\n",
+            "        r0 = a.C.f(v1);\n        super(r0, v2 = 1);\n",
+            // A name not a parameter (a field) in another.
+            "        r0 = a.C.f(v1);\n        super(r0, seen);\n",
+            // Read after the call, or by two arguments.
+            "        r0 = a.C.f(v1);\n        super(r0);\n        this.s = r0;\n",
+            "        r0 = a.C.f(v1);\n        super(r0, r0);\n",
+            // A parameter a part sets read by another argument or after the call.
+            "        v2 = a.C.h();\n        r0 = a.C.f(v1);\n        super(r0, v2);\n",
+            "        v4 = a.C.h();\n        r0 = a.C.f(v1);\n        super(r0);\n        this.x = v4;\n",
+            // `this`, a jump out, a type variable, an argument not a variable.
+            "        r0 = a.C.f(this);\n        super(r0);\n",
+            "        r0 = a.C.f(v1);\n        return;\n        super(r0);\n",
+            "        r6 = a.C.t(v1);\n        super(r6);\n",
+            "        r0 = a.C.f(v1);\n        super((java.lang.Object) r0);\n",
+            // A statement not right in the body, nothing before the call.
+            "            r0 = a.C.f(v1);\n        super(r0);\n",
+            "        super(v1);\n",
+        ] {
+            assert_eq!(f(body), None, "{body}");
+        }
+        // A copy of a parameter set after it: kept, the part returning the copy.
+        let p = f("        r0 = v1;\n        v1 = a.C.h();\n        super(r0);\n").unwrap();
+        assert_eq!(p.body, "        super($p$0(v1));\n");
+        assert!(
+            p.methods
+                .first()
+                .unwrap()
+                .ends_with("        return r0;\n    }\n")
+        );
+        let body = "        r0 = a.C.f(v1);\n        super(r0);\n";
+        // A parameter the header does not show, a name taken, a `throws` naming a type
+        // variable.
+        let hidden = ["v1".to_string()];
+        assert_eq!(
+            argument_prologues(
+                body,
+                head,
+                &params,
+                &hidden,
+                &|k| Some(format!("$p${k}")),
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            argument_prologues(body, head, &params, &[], &|_| None, ""),
+            None
+        );
+        assert_eq!(
+            argument_prologues(
+                body,
+                head,
+                &params,
+                &[],
+                &|k| Some(format!("$p${k}")),
+                " throws E"
+            ),
+            None
+        );
+        assert!(
+            argument_prologues(
+                body,
+                head,
+                &params,
+                &[],
+                &|k| Some(format!("$p${k}")),
+                " throws a.E"
+            )
+            .unwrap()
+            .methods
+            .first()
+            .unwrap()
+            .contains("(java.lang.String v1) throws a.E {")
         );
     }
 

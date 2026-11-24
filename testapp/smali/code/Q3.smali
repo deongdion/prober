@@ -1,4 +1,5 @@
-# A statement setting the value the call passes, or a branch, before it: not moved.
+# A statement setting the value the call passes (computed by a static method in its
+# place: the statements keep their order), or a branch before a call passing nothing (stays).
 .class public Lt/smali/Q3;
 .super Lt/smali/QBase2;
 .method public constructor <init>(Ljava/lang/Object;I)V
