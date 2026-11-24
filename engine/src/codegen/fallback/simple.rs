@@ -229,11 +229,7 @@ fn balanced(e: &str) -> bool {
             '(' => open.push(')'),
             '[' => open.push(']'),
             '{' => open.push('}'),
-            ')' | ']' | '}' => {
-                if open.pop() != Some(c) {
-                    return false;
-                }
-            }
+            ')' | ']' | '}' if open.pop() != Some(c) => return false,
             _ => {}
         }
     }
