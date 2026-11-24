@@ -146,7 +146,7 @@ fn split(name: &str) -> (&str, &str) {
 }
 
 /// Outer class candidate (raw) and inner short name, split at the last `$` of the short name.
-fn split_inner(name: &str) -> Option<(String, &str)> {
+pub(crate) fn split_inner(name: &str) -> Option<(String, &str)> {
     let (pkg, short) = split(name);
     let sep = short.rfind('$')?;
     if sep == 0 || sep == short.len() - 1 {
@@ -496,6 +496,11 @@ impl ClassNames {
     }
 
     /// Display name for any class name (app or not). Arrays keep their `[]` suffix.
+    /// Whether raw class `raw` is one of the app's.
+    pub fn is_app(&self, raw: &str) -> bool {
+        self.app.contains(raw)
+    }
+
     pub fn display<'s>(&'s self, raw: &'s str) -> Cow<'s, str> {
         let base = raw.trim_end_matches("[]");
         let dims = &raw[base.len()..];

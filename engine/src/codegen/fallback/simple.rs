@@ -848,7 +848,7 @@ const JAVA_KEYWORDS: &[&str] = &[
 /// Identifiers of `text` outside string and character literals and comments, each with
 /// its byte offset and whether a `.` comes right before it (a member, not a name of the
 /// body).
-fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
+pub(super) fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
     // Letters, `_` and `$`, currency signs and connecting marks start a name; digits and
     // combining marks also go on one (as Java allows).
     // Circled letters count as alphabetic but are no Java letters.
@@ -9594,7 +9594,10 @@ mod tests {
         assert_eq!(bool_test("p == q == false").as_deref(), Some("p != q"));
         assert_eq!(bool_test("(p == q) == false").as_deref(), Some("p != q"));
         assert_eq!(bool_test("((p == q)) == false").as_deref(), Some("p != q"));
-        assert_eq!(bool_test("(a ? b : c) == false").as_deref(), Some("!(a ? b : c)"));
+        assert_eq!(
+            bool_test("(a ? b : c) == false").as_deref(),
+            Some("!(a ? b : c)")
+        );
         assert_eq!(bool_test("(x = y) == false").as_deref(), Some("!(x = y)"));
         // Not all the left operand, or no constant.
         assert_eq!(bool_test("a & b != false"), None);

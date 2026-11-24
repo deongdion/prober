@@ -948,7 +948,32 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
 
         let (zip_out, resources_ms) = join_resources(&mut report)?;
         let t2 = Instant::now();
+        let class_index = opts.inline.then(|| {
+            // The fields of the inputs' classes, by the names written.
+            let fields = first
+                .par_iter()
+                .filter_map(|(&raw, &(di, d))| {
+                    let dex = dexes.get(di)?;
+                    let types = orig_types.get(di)?;
+                    let data = dex.class_data(dex.class_def(d).ok()?.class_data_off).ok()?;
+                    let v: Vec<Box<str>> = data
+                        .static_fields
+                        .iter()
+                        .chain(&data.instance_fields)
+                        .filter_map(|f| {
+                            let fid = dex.field(f.field).ok()?;
+                            let n = dex.string(fid.name).ok()?;
+                            let t = types.get(fid.type_ as usize)?;
+                            Some(members.field(raw, &n, t).into())
+                        })
+                        .collect();
+                    (!v.is_empty()).then(|| (Box::from(raw), v))
+                })
+                .collect();
+            fallback::imports::ClassIndex::new(&orig_types, &names, &hierarchy, fields)
+        });
         let prog = Program {
+            class_index: class_index.as_ref(),
             dex_texts: &dex_texts,
             limits: opts.text_limits,
             dexes: &dexes,
@@ -1234,6 +1259,8 @@ struct Program<'a> {
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
     generic_members: &'a std::collections::HashSet<Box<str>>,
+    /// Classes by the names written (restructure mode: names written short).
+    class_index: Option<&'a fallback::imports::ClassIndex>,
     /// Text of the run's classes, and of each dex's.
     dex_texts: &'a [std::sync::Arc<crate::input::TextBudget>],
     limits: TextLimits,
@@ -1439,6 +1466,18 @@ impl Program<'_> {
                 Ok(()) => {
                     if count && !texts.spend(own) {
                         return Err(Error::TextBudget);
+                    }
+                    // A class file: the classes it names short where they can be.
+                    if !nested
+                        && !body
+                        && let Some(ix) = self.class_index
+                        && let Some(text) = out.get(start..)
+                    {
+                        let short = fallback::imports::shorten(text, raw, ix, |c| {
+                            self.hierarchy.parents(c)
+                        });
+                        out.truncate(start);
+                        out.push_str(&short);
                     }
                     stats.add(&st);
                     stats.add(&child_stats);
