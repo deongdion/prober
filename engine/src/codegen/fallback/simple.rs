@@ -1177,14 +1177,14 @@ fn locals_before(lines: &[String], a: usize) -> Vec<&str> {
 /// where its type is no other: `return x;` of a method returning `T`, `T y = x;`, an
 /// element of `new T[]{..}` after only literals and the method's variables. A variable
 /// named by debug
-/// information (a `// local` note in its block) is kept, and so is one where control
-/// may come back (a line indented less closing no block).
-pub fn inline_single_use(text: &str) -> String {
+/// information (in `kept`, or with a `// local` note in its block) is kept, and so is
+/// one where control may come back (a line indented less closing no block).
+pub fn inline_single_use(text: &str, kept: &HashSet<String>) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
     let mut a = 0;
     while a < lines.len() {
-        match inlined_at(&lines, &named, a) {
+        match inlined_at(&lines, &named, a, kept) {
             Some((b, new)) => {
                 if let Some(n) = named.get_mut(b) {
                     *n = line_names(&new);
@@ -1208,11 +1208,16 @@ pub fn inline_single_use(text: &str) -> String {
 /// For the declaration with a value at line `a` of `lines` (`named`: the names each
 /// line names): the line of the statement taking that value instead, and that line so
 /// written.
-fn inlined_at(lines: &[String], named: &[Vec<String>], a: usize) -> Option<(usize, String)> {
+fn inlined_at(
+    lines: &[String],
+    named: &[Vec<String>],
+    a: usize,
+    kept: &HashSet<String>,
+) -> Option<(usize, String)> {
     let line = lines.get(a)?;
     let t = line.trim();
     let (head, e) = t.strip_suffix(';')?.split_once(" = ")?;
-    let x = declared_name(t)?;
+    let x = declared_name(t).filter(|x| !kept.contains(*x))?;
     let ty = head.rsplit_once(' ')?.0;
     let pad = indent(line);
     // The next statement, at the same depth.
@@ -1265,13 +1270,14 @@ fn inlined_at(lines: &[String], named: &[Vec<String>], a: usize) -> Option<(usiz
             // (reading nothing else that its value could change, and doing nothing).
             let open = format!("new {ty}[]{{");
             let start = before.rfind(&open).map(|i| i + open.len());
-            let locals = locals_before(lines, a);
             bv.starts_with(&open)
                 && bv.ends_with('}')
                 && start.is_some_and(|s| {
                     before.get(s..).is_some_and(|p| {
                         p.is_empty()
                             || p.strip_suffix(", ").is_some_and(|q| {
+                                // (Looked for only here: the method read back once.)
+                                let locals = locals_before(lines, a);
                                 q.split(", ")
                                     .all(|w| literal(w) || (is_name(w) && locals.contains(&w)))
                             })
@@ -1622,13 +1628,23 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
     None
 }
 
+/// [`renamed_keeping`] alone.
+#[cfg(test)]
+fn rename_vars(text: &str, renames: &[(String, String)]) -> String {
+    renamed_keeping(text, renames, &HashSet::new()).0
+}
+
 /// Method text `text` (its header and body) with its variables named as `renames`
 /// says (old name, wanted name), each made unique, in the order they first appear,
 /// among the names the text uses otherwise (not members, nor names called) and the
-/// ones given before.
-pub fn rename_vars(text: &str, renames: &[(String, String)]) -> String {
+/// ones given before; and the names the variables named `of` (old names) end up with.
+pub fn renamed_keeping(
+    text: &str,
+    renames: &[(String, String)],
+    of: &HashSet<String>,
+) -> (String, HashSet<String>) {
     if renames.is_empty() {
-        return text.to_string();
+        return (text.to_string(), HashSet::new());
     }
     let ids = identifiers(text);
     let old: HashMap<&str, &str> = renames
@@ -1669,7 +1685,12 @@ pub fn rename_vars(text: &str, renames: &[(String, String)]) -> String {
     if let Some(t) = text.get(k..) {
         out.push_str(t);
     }
-    out
+    let kept = map
+        .iter()
+        .filter(|(o, _)| of.contains(**o))
+        .map(|(_, n)| n.clone())
+        .collect();
+    (out, kept)
 }
 
 /// The items of a `fill-array-data` payload as literals of element type `elem`; `None`
@@ -6103,7 +6124,8 @@ pub struct Edit {
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
 /// error, if decoding stopped early. `generic_ret`: the method's return type is generic.
 /// `renames` gets the names (old, wanted) its variables take from the local variable
-/// table (restructure mode), for [`rename_vars`] once the body is final.
+/// table (restructure mode), for [`renamed_keeping`] once the body is final; `debug` the old
+/// names of those named by that table.
 #[allow(clippy::too_many_arguments)]
 pub fn write_body(
     ctx: &Ctx,
@@ -6119,6 +6141,7 @@ pub fn write_body(
     thrown: &mut Vec<Thrown>,
     generic_ret: bool,
     renames: &mut Vec<(String, String)>,
+    debug: &mut HashSet<String>,
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
@@ -7239,6 +7262,7 @@ pub fn write_body(
         *renames = t.debug_names(&locals);
         // The others named by their type and what writes them (parameters by type).
         let by_debug: HashSet<String> = renames.iter().map(|(o, _)| o.clone()).collect();
+        debug.clone_from(&by_debug);
         for (r, n) in params {
             if Some(*r) != this_reg
                 && let Some(ty) = param_ty.get(n.as_str())
@@ -7722,8 +7746,8 @@ mod tests {
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, inline_single_use, label_line, literal,
-        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars, return_type,
-        unique_name, valid_name,
+        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
+        renamed_keeping, return_type, unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -10162,12 +10186,15 @@ mod tests {
     /// Method body `lines` of a method returning `ret` through [`inline_single_use`].
     fn inlined(ret: &str, lines: &[&str]) -> Vec<String> {
         let text: String = lines.iter().map(|l| format!("        {l}\n")).collect();
-        inline_single_use(&format!("    public {ret} m() {{\n{text}    }}\n"))
-            .lines()
-            .skip(1)
-            .filter(|l| *l != "    }")
-            .map(|l| l.strip_prefix("        ").unwrap_or(l).to_string())
-            .collect()
+        inline_single_use(
+            &format!("    public {ret} m() {{\n{text}    }}\n"),
+            &HashSet::new(),
+        )
+        .lines()
+        .skip(1)
+        .filter(|l| *l != "    }")
+        .map(|l| l.strip_prefix("        ").unwrap_or(l).to_string())
+        .collect()
     }
 
     #[test]
@@ -10212,6 +10239,11 @@ mod tests {
         ] {
             assert_eq!(inlined("void", body), body, "{body:?}");
         }
+        // Named by debug information (whatever its note): kept.
+        let text = "    int m() {\n        int i = f();\n        // restart local v0\n        return i;\n    }\n";
+        let kept = HashSet::from(["i".to_string()]);
+        assert_eq!(inline_single_use(text, &kept), text);
+        assert_ne!(inline_single_use(text, &HashSet::new()), text);
         // Before it in the array: a field, an element, a division (each read or done
         // before the value, which may change it or not be reached): kept.
         for body in [
@@ -10225,10 +10257,10 @@ mod tests {
         // After literals and the method's variables: inlined.
         let text = "    int[] m(int p /* v1 */) {\n        int q = 2;\n        h(q);\n        int b = g();\n        int[] a = new int[]{1, 'c', \"s\", -2L, 100000 /* 0x186a0 */, p, q, b};\n        h(a);\n    }\n";
         assert!(
-            inline_single_use(text)
+            inline_single_use(text, &HashSet::new())
                 .contains("new int[]{1, 'c', \"s\", -2L, 100000 /* 0x186a0 */, p, q, g()};"),
             "{}",
-            inline_single_use(text)
+            inline_single_use(text, &HashSet::new())
         );
         // Inlined in turn: the one before then taken by the same statement.
         assert_eq!(
@@ -10285,7 +10317,7 @@ mod tests {
         }
         // A label indented less (a method keeping its jumps): kept.
         let text = "    int m() {\n        int a = f();\n        return a;\n    L1:\n        h(a);\n    }\n";
-        assert_eq!(inline_single_use(text), text);
+        assert_eq!(inline_single_use(text, &HashSet::new()), text);
     }
 
     #[test]
@@ -10701,6 +10733,15 @@ mod tests {
         assert_eq!(
             rename_vars("f(this.r1, r0, r1);", &renames),
             "f(this.r1, i, i2);"
+        );
+        // The names those chosen end up with, made unique.
+        let of = HashSet::from(["r1".to_string()]);
+        assert_eq!(
+            renamed_keeping("f(i, r0, r1);", &renames, &of),
+            (
+                "f(i, i2, i3);".to_string(),
+                HashSet::from(["i3".to_string()])
+            )
         );
         // Renamed in the order first seen, header too; members, calls and literals kept.
         let text = "void m(int p0) {

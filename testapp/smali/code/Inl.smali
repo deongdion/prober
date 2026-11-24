@@ -403,3 +403,15 @@
     .local v0, "named":I
     return v0
 .end method
+
+# Named again (its register restarted): kept too.
+.method public static again([I)I
+    .registers 2
+    const/4 v0, 0x1
+    .local v0, "count":I
+    invoke-static {v0}, Lt/smali/Inl;->arr(I)[I
+    .end local v0
+    array-length v0, p0
+    .restart local v0
+    return v0
+.end method

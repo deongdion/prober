@@ -2289,6 +2289,7 @@ fn write_method(
         let start = out.len();
         let mut thrown = Vec::new();
         let mut renames = Vec::new();
+        let mut debug = std::collections::HashSet::new();
         // Helpers this method adds (statements moved out of it) get what its body gets.
         let helpers_before = class.helpers.borrow().len();
         let (count, failed) = simple::write_body(
@@ -2305,6 +2306,7 @@ fn write_method(
             &mut thrown,
             gen_ret.is_some(),
             &mut renames,
+            &mut debug,
             out,
             stats,
         );
@@ -2483,9 +2485,12 @@ fn write_method(
             && let Some(m) = out.get(header_at..)
         {
             // Named first: debug names are what tell kept variables.
-            let m = simple::rename_vars(m, &renames);
+            let (m, kept) = simple::renamed_keeping(m, &renames, &debug);
             let m = if ctx.inline {
-                simple::inline_single_use(&simple::declare_at_assign(&simple::fold_booleans(&m)))
+                simple::inline_single_use(
+                    &simple::declare_at_assign(&simple::fold_booleans(&m)),
+                    &kept,
+                )
             } else {
                 m
             };
