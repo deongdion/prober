@@ -1026,9 +1026,20 @@ fn declared_name(s: &str) -> Option<&str> {
     declares(s).then(|| head.rsplit_once(' ').map(|(_, n)| n))?
 }
 
-/// Whether `text` names `name` (as a name of the body, not a member).
-fn names(text: &str, name: &str) -> bool {
-    identifiers(text).iter().any(|&(_, w, m)| !m && w == name)
+/// The names line `l` names (as names of the body, not members), each as often as it
+/// does.
+fn line_names(l: &str) -> Vec<String> {
+    identifiers(l)
+        .into_iter()
+        .filter(|&(_, _, m)| !m)
+        .map(|(_, w, _)| w.to_string())
+        .collect()
+}
+
+/// Whether line `t` (trimmed) is a jump's label (`L0006:`), which a jump may come to
+/// from anywhere.
+fn label_line(t: &str) -> bool {
+    t.strip_suffix(':').is_some_and(is_name)
 }
 
 /// Whether expression `e` is a call (or makes an object): one that can stand as a
@@ -1043,18 +1054,27 @@ fn call(e: &str) -> bool {
 /// `text` (restructure mode, a class's) with each variable declared bare (`T x;`)
 /// declared where it is first assigned (`T x = e;`) instead, where that assignment is a
 /// statement of its own naming `x` first, and `x` is named after it only within its
-/// block (a line indented less ends that) and declared no more; named nowhere else, a
-/// call's value is dropped (`e;`).
+/// block (a line indented less and closing a block ends that) and declared no more;
+/// named nowhere else, a call's value is dropped (`e;`). A line indented less that
+/// closes no block (a jump's label, where a method keeps its jumps) or a label between
+/// leaves the variable as it is: control may come back.
 pub fn declare_at_assign(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
     let mut d = 0;
     while d < lines.len() {
-        match declared_at_assign(&lines, d) {
+        match declared_at_assign(&lines, &named, d) {
             Some((a, new)) => {
+                if let Some(n) = named.get_mut(a) {
+                    *n = line_names(&new);
+                }
                 if let Some(l) = lines.get_mut(a) {
                     *l = new;
                 }
                 lines.remove(d);
+                if d < named.len() {
+                    named.remove(d);
+                }
             }
             None => d += 1,
         }
@@ -1062,9 +1082,158 @@ pub fn declare_at_assign(text: &str) -> String {
     lines.concat()
 }
 
-/// For the bare declaration at line `d` of `lines`: the line of the assignment to
-/// declare it at instead, and that line so declaring.
-fn declared_at_assign(lines: &[String], d: usize) -> Option<(usize, String)> {
+/// Words that start a statement opening a block rather than a method.
+const BLOCK_WORDS: &[&str] = &[
+    "if ",
+    "for ",
+    "while ",
+    "switch ",
+    "synchronized ",
+    "catch ",
+    "try ",
+    "else ",
+    "do ",
+    "}",
+    "return ",
+    "throw ",
+];
+
+/// The return type of the method holding line `a` of `lines` (as written, with what
+/// comes before it on its line, such as `public static`), `None` when that is not
+/// found or a lambda lies between.
+fn return_type(lines: &[String], a: usize) -> Option<&str> {
+    let mut k = indent(lines.get(a)?);
+    for l in lines.get(..a)?.iter().rev() {
+        let t = l.trim();
+        if t.is_empty() || indent(l) >= k {
+            continue;
+        }
+        k = indent(l);
+        if t.contains("->") {
+            return None;
+        }
+        if !t.ends_with('{') || t.contains(" = ") || BLOCK_WORDS.iter().any(|w| t.starts_with(w)) {
+            continue;
+        }
+        let (head, _) = t.split_once('(')?;
+        return head.rsplit_once(' ').map(|(ty, _)| ty);
+    }
+    None
+}
+
+/// `text` (restructure mode, a class's) with each variable declared with its value
+/// (`T x = e;`) and named once after, by the next statement, written as that value there
+/// where its type is no other: `return x;` of a method returning `T`, `T y = x;`, an
+/// element of `new T[]{..}` with nothing called before it. A variable named by debug
+/// information (a `// local` note in its block) is kept, and so is one where control
+/// may come back (a line indented less closing no block).
+pub fn inline_single_use(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
+    let mut a = 0;
+    while a < lines.len() {
+        match inlined_at(&lines, &named, a) {
+            Some((b, new)) => {
+                if let Some(n) = named.get_mut(b) {
+                    *n = line_names(&new);
+                }
+                if let Some(l) = lines.get_mut(b) {
+                    *l = new;
+                }
+                lines.remove(a);
+                if a < named.len() {
+                    named.remove(a);
+                }
+                // The statement before may now be inlined in its turn.
+                a = a.saturating_sub(1);
+            }
+            None => a += 1,
+        }
+    }
+    lines.concat()
+}
+
+/// For the declaration with a value at line `a` of `lines` (`named`: the names each
+/// line names): the line of the statement taking that value instead, and that line so
+/// written.
+fn inlined_at(lines: &[String], named: &[Vec<String>], a: usize) -> Option<(usize, String)> {
+    let line = lines.get(a)?;
+    let t = line.trim();
+    let (head, e) = t.strip_suffix(';')?.split_once(" = ")?;
+    let x = declared_name(t)?;
+    let ty = head.rsplit_once(' ')?.0;
+    let pad = indent(line);
+    // The next statement, at the same depth.
+    let b = (a + 1..lines.len()).find(|&k| {
+        lines
+            .get(k)
+            .is_some_and(|l| !l.trim().is_empty() && !l.trim().starts_with("//"))
+    })?;
+    let bl = lines.get(b)?;
+    if indent(bl) != pad {
+        return None;
+    }
+    // Named once after, by that statement, and by no debug note of its block.
+    let mut uses = 0;
+    for (k, l) in lines.iter().enumerate().skip(a + 1) {
+        let lt = l.trim();
+        if !lt.is_empty() && indent(l) < pad {
+            if lt.starts_with('}') {
+                break;
+            }
+            return None;
+        }
+        // (A label after brings control back to where the value is no longer named.)
+        if lt.starts_with("// local ") && lt.ends_with(&format!(" {x}")) {
+            return None;
+        }
+        uses += named
+            .get(k)
+            .map_or(0, |n| n.iter().filter(|w| *w == x).count());
+    }
+    if uses != 1 {
+        return None;
+    }
+    let at = identifiers(bl)
+        .iter()
+        .find(|&&(_, w, m)| !m && w == x)
+        .map(|&(i, _, _)| i)?;
+    let bt = bl.trim();
+    let before = bl.get(..at)?;
+    let after = bl.get(at + x.len()..)?;
+    let fits = if bt == format!("return {x};") {
+        return_type(lines, a).is_some_and(|r| r == ty || r.ends_with(&format!(" {ty}")))
+    } else if let Some((bh, bv)) = bt.strip_suffix(';').and_then(|r| r.split_once(" = ")) {
+        let bty = bh.rsplit_once(' ').map_or("", |(y, _)| y);
+        if bv == x {
+            bty == ty
+        } else {
+            // An element of an array of `T` made with its elements (whatever the variable
+            // holding it), a whole one, with nothing called before it.
+            let open = format!("new {ty}[]{{");
+            let start = before.rfind(&open).map(|i| i + open.len());
+            bv.starts_with(&open)
+                && bv.ends_with('}')
+                && start.is_some_and(|s| {
+                    before
+                        .get(s..)
+                        .is_some_and(|p| !p.contains('(') && (p.is_empty() || p.ends_with(", ")))
+                })
+                && (after.starts_with(", ") || after.starts_with('}'))
+        }
+    } else {
+        false
+    };
+    fits.then(|| (b, format!("{before}{e}{after}")))
+}
+
+/// For the bare declaration at line `d` of `lines` (`named`: the names each line names):
+/// the line of the assignment to declare it at instead, and that line so declaring.
+fn declared_at_assign(
+    lines: &[String],
+    named: &[Vec<String>],
+    d: usize,
+) -> Option<(usize, String)> {
     let line = lines.get(d)?;
     let t = line.trim();
     if t.contains(" = ") {
@@ -1076,10 +1245,17 @@ fn declared_at_assign(lines: &[String], d: usize) -> Option<(usize, String)> {
     let mut first = None;
     let mut last = d;
     for (k, l) in lines.iter().enumerate().skip(d + 1) {
-        if !l.trim().is_empty() && indent(l) < di {
-            break;
+        let lt = l.trim();
+        if !lt.is_empty() && indent(l) < di {
+            if lt.starts_with('}') {
+                break;
+            }
+            return None;
         }
-        if names(l, name) {
+        if label_line(lt) {
+            return None;
+        }
+        if named.get(k).is_some_and(|n| n.iter().any(|w| w == name)) {
             // Declared again: left as it is.
             if declared_name(l.trim()) == Some(name) {
                 return None;
@@ -1096,7 +1272,7 @@ fn declared_at_assign(lines: &[String], d: usize) -> Option<(usize, String)> {
         .strip_prefix(name)?
         .strip_prefix(" = ")?
         .strip_suffix(';')?;
-    if ai < di || names(rhs, name) {
+    if ai < di || line_names(rhs).iter().any(|w| w == name) {
         return None;
     }
     // Named past the assignment's block: left as it is.
@@ -7487,8 +7663,9 @@ mod tests {
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
-        declares, fold_booleans, identifiers, name_for_call, name_for_new, name_for_type, negated,
-        param_name, rename_vars, unique_name, valid_name,
+        declares, fold_booleans, identifiers, inline_single_use, label_line, name_for_call,
+        name_for_new, name_for_type, negated, param_name, rename_vars, return_type, unique_name,
+        valid_name,
     };
     use std::collections::HashSet;
 
@@ -9850,6 +10027,68 @@ mod tests {
                 "}",
             ]
         );
+        // Jumps: a label indented less, or one between (control may come back).
+        for body in [
+            &[
+                "int x;",
+                "x = f();",
+                "if (c) {",
+                "    goto L1;",
+                "}",
+                "L1:",
+                "h(x);",
+            ][..],
+            &["int x;", "x = f();", "h(x);", "L1:", "h(x);"],
+        ] {
+            assert_eq!(declared_at(body), body, "{body:?}");
+        }
+        let text =
+            "    void m() {\n        int x;\n        x = f();\n    L1:\n        h(x);\n    }\n";
+        assert_eq!(declare_at_assign(text), text);
+        // Cases, a try, a loop: within the block, or kept.
+        assert_eq!(
+            declared_at(&[
+                "int x;",
+                "switch (k) {",
+                "    case 1: {",
+                "        x = f();",
+                "        h(x);",
+                "    }",
+                "}"
+            ]),
+            [
+                "switch (k) {",
+                "    case 1: {",
+                "        int x = f();",
+                "        h(x);",
+                "    }",
+                "}"
+            ]
+        );
+        for body in [
+            &[
+                "int x;",
+                "switch (k) {",
+                "    case 1: {",
+                "        x = 1;",
+                "    }",
+                "    case 2: {",
+                "        h(x);",
+                "    }",
+                "}",
+            ][..],
+            &[
+                "int x;",
+                "try {",
+                "    x = f();",
+                "} catch (E e) {",
+                "    h(x);",
+                "}",
+            ],
+            &["int x;", "do {", "    x = f();", "} while (x > 0);"],
+        ] {
+            assert_eq!(declared_at(body), body, "{body:?}");
+        }
         // Each of several, the later ones too.
         assert_eq!(
             declared_at(&["int a;", "int b;", "a = 1;", "b = a;", "h(b);"]),
@@ -9860,6 +10099,156 @@ mod tests {
             declared_at(&["int x;", "// x", "o.x = 1;", "x = 2;", "h(x);"]),
             ["// x", "o.x = 1;", "int x = 2;", "h(x);"]
         );
+    }
+
+    /// Method body `lines` of a method returning `ret` through [`inline_single_use`].
+    fn inlined(ret: &str, lines: &[&str]) -> Vec<String> {
+        let text: String = lines.iter().map(|l| format!("        {l}\n")).collect();
+        inline_single_use(&format!("    public {ret} m() {{\n{text}    }}\n"))
+            .lines()
+            .skip(1)
+            .filter(|l| *l != "    }")
+            .map(|l| l.strip_prefix("        ").unwrap_or(l).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn inlined_single_use() {
+        // Returned by a method returning its type; one variable of the type taking it;
+        // an element of an array of its type, the array then returned.
+        assert_eq!(
+            inlined("int[]", &["int[] a = f();", "return a;"]),
+            ["return f();"]
+        );
+        assert_eq!(
+            inlined("void", &["String s = f();", "String t = s;", "h(t, t);"]),
+            ["String t = f();", "h(t, t);"]
+        );
+        assert_eq!(
+            inlined(
+                "String[]",
+                &[
+                    "String s = \"1\";",
+                    "String[] a = new String[]{s, \"2\"};",
+                    "return a;"
+                ]
+            ),
+            ["return new String[]{\"1\", \"2\"};"]
+        );
+        assert_eq!(
+            inlined(
+                "int[]",
+                &["int b = g();", "int[] a = new int[]{1, b};", "return a;"]
+            ),
+            ["return new int[]{1, g()};"]
+        );
+        // Named again after the statement taking it: kept. An element of an array within
+        // one with a call before it: kept.
+        for body in [
+            &["int a = f();", "int b = a;", "h(a);"][..],
+            &[
+                "int b = g();",
+                "int[][] a = new int[][]{f(), new int[]{b}};",
+                "h(a);",
+            ],
+        ] {
+            assert_eq!(inlined("void", body), body, "{body:?}");
+        }
+        // Inlined in turn: the one before then taken by the same statement.
+        assert_eq!(
+            inlined(
+                "void",
+                &[
+                    "int b = g();",
+                    "int c = f();",
+                    "int[] a = new int[]{b, c};",
+                    "h(a);"
+                ]
+            ),
+            ["int[] a = new int[]{g(), f()};", "h(a);"]
+        );
+        // Part of an element: kept.
+        for body in [
+            &["int b = c ? 1 : 2;", "int[] a = new int[]{1 + b};", "h(a);"][..],
+            &["int b = c ? 1 : 2;", "int[] a = new int[]{b + 1};", "h(a);"],
+        ] {
+            assert_eq!(inlined("void", body), body, "{body:?}");
+        }
+        // Something called before it in the array: kept there (the array is returned).
+        assert_eq!(
+            inlined(
+                "int[]",
+                &["int b = g();", "int[] a = new int[]{h(), b};", "return a;"]
+            ),
+            ["int b = g();", "return new int[]{h(), b};"]
+        );
+        // Comments between are passed over.
+        assert_eq!(
+            inlined("int", &["int a = f();", "// line 3", "return a;"]),
+            ["// line 3", "return f();"]
+        );
+        // Kept: another return type, another variable type, used twice, used later,
+        // named by debug information, something called before it in the array, another
+        // statement, a label after, the next statement in another block.
+        for (ret, body) in [
+            ("long", &["int a = f();", "return a;"][..]),
+            ("Object", &["int a = f();", "return a;"]),
+            ("void", &["int a = f();", "long b = a;", "h(b, b);"]),
+            ("int", &["int a = f();", "return a + a;"]),
+            ("void", &["int a = f();", "h(1);", "h(a);"]),
+            ("int", &["int a = f();", "return a;", "// local v0: int a"]),
+            (
+                "int[]",
+                &["int b = g();", "long[] a = new long[]{b};", "return a;"],
+            ),
+            ("void", &["int a = f();", "h(a);"]),
+            ("int", &["int a = f();", "return a;", "L1:", "h(a);"]),
+            ("int", &["int a = f();", "if (c) {", "    return a;", "}"]),
+        ] {
+            assert_eq!(inlined(ret, body), body, "{body:?}");
+        }
+        // A label indented less (a method keeping its jumps): kept.
+        let text = "    int m() {\n        int a = f();\n        return a;\n    L1:\n        h(a);\n    }\n";
+        assert_eq!(inline_single_use(text), text);
+    }
+
+    #[test]
+    fn return_types() {
+        let lines: Vec<String> = [
+            "    public static <T> T[] m(int i) throws E {",
+            "        if (c) {",
+            "            x = 1;",
+            "        }",
+            "        Runnable r = () -> {",
+            "            y = 2;",
+            "        };",
+            "    }",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        assert_eq!(return_type(&lines, 2), Some("public static <T> T[]"));
+        assert_eq!(return_type(&lines, 5), None);
+        assert_eq!(return_type(&lines, 0), None);
+        let lines: Vec<String> = [
+            "    int m() {",
+            "        Object o = new Object() {",
+            "            x = 1;",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        assert_eq!(return_type(&lines, 2), Some("int"));
+    }
+
+    #[test]
+    fn labels() {
+        for t in ["L0006:", "loop:"] {
+            assert!(label_line(t), "{t}");
+        }
+        for t in ["default:", "case 1:", "x = a ? b :", "L0006: {"] {
+            assert!(!label_line(t), "{t}");
+        }
     }
 
     #[test]

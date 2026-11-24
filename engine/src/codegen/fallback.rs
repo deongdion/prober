@@ -2483,7 +2483,7 @@ fn write_method(
             && let Some(m) = out.get(header_at..)
         {
             let m = if ctx.inline {
-                simple::declare_at_assign(&simple::fold_booleans(m))
+                simple::inline_single_use(&simple::declare_at_assign(&simple::fold_booleans(m)))
             } else {
                 m.to_string()
             };
