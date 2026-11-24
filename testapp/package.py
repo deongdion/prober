@@ -470,6 +470,27 @@ cases.append({"name": "--class package", "input": "java-api26.apk", "ref": None,
               "args": ["--class", "t.over.**"], "only": ["t.over.a.Base", "t.over.a.SamePackage", "t.over.b.Derived"]})
 cases.append({"name": "--class missing", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["--class", "t.none.Missing"], "only": [], "exit": 3, "unmatched": ["t.none.Missing"]})
+# Restructure mode: locals named from the local variable table (and kept, not written
+# into their reads), the others by type; parameters keep their names.
+cases.append({"name": "-m restructure names", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--class", "t.code.Control"], "only": ["t.code.Control"], "skip_bodies": True,
+              "files": {"sources/t/code/Control.java": [
+                  "public static double arithmetic(int a /* v8 */, long b /* v9 */, float c /* v11 */, double d /* v12 */) {",
+                  ">double d2;" + chr(10) + "int i;" + chr(10) + "long l;" + chr(10) + "float f;" + chr(10) + "double x;",
+                  "i = ((a << 3) >>> 1) ^ (~a);",
+                  "x = ((((double) l) * d) + ((double) f)) - ((double) i);",
+                  "d2 = -x;",
+                  # A parameter named by the code keeps its name.
+                  "public static long loops(int[] values /* v8 */) {",
+              ]}})
+cases.append({"name": "-m restructure names anonymous", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--class", "t.code.Lambdas"], "only": ["t.code.Lambdas"],
+              "skip_bodies": True,
+              "files": {"sources/t/code/Lambdas.java": [
+                  # A class without a name: named by its interface.
+                  "runnable = new t.code.Lambdas.AnonymousClass0(this);",
+                  "intUnaryOperator = new t.code.Lambdas.AnonymousClass5(this);",
+              ]}})
 
 # Debug info: parameter and local names, source lines; and without it.
 cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26,
@@ -576,43 +597,51 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
               "args": ["-m", "restructure"], "skip_bodies": True,
               "files": {"sources/t/smali/Inl.java": [
-                  "return (v1 + v2) * 2;",
-                  "return v1.toString().trim();",
-                  ">r0 = v2[0];" + chr(10) + "n = 5;" + chr(10) + "return r0;",
-                  "if (v1.hashCode() <= 0) {",
+                  "return (i + i2) * 2;",
+                  "return obj.toString().trim();",
+                  ">i = iArr[0];" + chr(10) + "n = 5;" + chr(10) + "return i;",
+                  "if (obj.hashCode() <= 0) {",
                   # Each value its own: a parameter written again is another variable.
-                  "return (v1 + 1) + (v1 + 2);",
+                  "return (i + 1) + (i + 2);",
                   # Read twice; thrown (Java checks what a thrown expression's type says).
-                  ">r0 = v1 + v2;" + chr(10) + "n = r0;" + chr(10) + "return r0;",
-                  ">r0 = t.smali.Inl.e;" + chr(10) + "throw r0;",
+                  ">i3 = i + i2;" + chr(10) + "n = i3;" + chr(10) + "return i3;",
+                  ">runtimeException = t.smali.Inl.e;" + chr(10) + "throw runtimeException;",
                   # Out of a `try` only what cannot throw.
-                  ">r0 = v1.hashCode();",
-                  "return r0 + 1;",
+                  ">iHashCode = obj.hashCode();",
+                  "return iHashCode + 1;",
                   # An element of a parameter's array.
-                  "return v2[0];",
+                  "return iArr[0];",
                   # Also read where branches meet; an element read past a field set.
-                  ">r0 = v2 + 1;" + chr(10) + "n = r0;",
+                  ">i2 = i + 1;" + chr(10) + "n = i2;",
                   # A call not moved past a field set, though a later value goes in.
-                  ">r0 = t.smali.Inl.a();" + chr(10) + "this.fld = v3;" + chr(10) + "t.smali.Inl.f(r0, v3 + 1);",
+                  ">strA = t.smali.Inl.a();" + chr(10) + "this.fld = i;" + chr(10) + "t.smali.Inl.f(strA, i + 1);",
                   # A set evaluates the array and index first.
-                  ">r0 = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.arr[t.smali.Inl.idx()] = r0;",
+                  ">iIdx = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.arr[t.smali.Inl.idx()] = iIdx;",
                   # Read again in another block; a loop variable written between.
-                  ">r0 = v1.toString();" + chr(10) + "t.smali.Inl.take(r0);",
-                  ">r0 = v2 + 1;" + chr(10) + "v2 = v2 * 2;" + chr(10) + "r1 = r1 + r0;",
+                  ">string = obj.toString();" + chr(10) + "t.smali.Inl.take(string);",
+                  ">i3 = i + 1;" + chr(10) + "i = i * 2;" + chr(10) + "i2 = i2 + i3;",
                   # Maybe a type variable: not where overloads choose.
-                  ">r0 = v1.get(0);" + chr(10) + "t.smali.Inl.pick(r0);",
+                  ">obj = list.get(0);" + chr(10) + "t.smali.Inl.pick(obj);",
                   # The later operand written first goes in; the earlier, written after it, not.
-                  ">r0 = t.smali.Inl.a();" + chr(10) + "t.smali.Inl.f(r0, v2 + 1);",
+                  ">strA = t.smali.Inl.a();" + chr(10) + "t.smali.Inl.f(strA, i + 1);",
                   # Field sets: the object first; wide values too.
-                  ">r0 = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.holder().fld = r0;" + chr(10) + "r0_1 = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.holder().w = r0_1;" + chr(10) + "r0_2 = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.wa[t.smali.Inl.idx()] = r0_2;",
+                  ">iIdx = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.holder().fld = iIdx;" + chr(10) + "jWide = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.holder().w = jWide;" + chr(10) + "jWide2 = t.smali.Inl.wide();" + chr(10) + "t.smali.Inl.wa[t.smali.Inl.idx()] = jWide2;",
                   "return t.smali.Inl.wide();",
+                  # Names by type and by what writes them; a keyword or a name taken gets a number.
+                  "public static void pickE(java.lang.Enum enum2) {",
+                  "public static int elem(int[] iArr) {",
+                  "public static int handle(java.lang.invoke.MethodHandle methodHandle, java.util.List list) {",
                   # Maybe type variables: not compared by reference.
-                  ">r0 = v2.get(0);" + chr(10) + "r1 = v2.get(1);" + chr(10) + "if (r0 != r1) {",
+                  ">obj = list.get(0);" + chr(10) + "obj2 = list.get(1);" + chr(10) + "if (obj != obj2) {",
                   # Erased bounds read from members: not into calls or `instanceof`.
-                  ">r0 = java.lang.Enum.valueOf(v2, v3);" + chr(10) + "t.smali.Inl.pickE(r0);" + chr(10) + "r0_2 = v4.toArray(new java.lang.Object[0]);" + chr(10) + "t.smali.Inl.pickA(r0_2);" + chr(10) + "r0_3 = v4.get(0);" + chr(10) + "return r0_3 instanceof java.lang.String;",
+                  ">enumValueOf = java.lang.Enum.valueOf(cls, str);" + chr(10) + "t.smali.Inl.pickE(enumValueOf);" + chr(10) + "array = list.toArray(new java.lang.Object[0]);" + chr(10) + "t.smali.Inl.pickA(array);" + chr(10) + "obj = list.get(0);" + chr(10) + "return obj instanceof java.lang.String;",
+                  # A value cast to an erased bound: Java types it as the cast says.
+                  "t.smali.Inl.pickN((java.lang.Number) obj);",
+                  # Not into invoke-polymorphic (written as a comment, the call would go).
+                  ">iIdx = t.smali.Inl.idx();" + chr(10) + "i = /* invoke-polymorphic {v2, v0}, java.lang.invoke.MethodHandle.invokeExact(java.lang.Object[]):java.lang.Object, (int):int */;",
               ],
               # Before a constructor's call of another: as in simple mode.
-              "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);"]}})
+              "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],

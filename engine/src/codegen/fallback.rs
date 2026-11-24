@@ -2081,6 +2081,8 @@ fn write_method(
             let _ = writeln!(out, "    {}", Note::Signature(&comment_text(s)));
         }
     }
+    // Where the method's header starts (restructure mode names its parameters).
+    let header_at = out.len();
     out.push_str("    ");
     let extra = extra_flags(acc, true);
     if !extra.is_empty() {
@@ -2285,6 +2287,7 @@ fn write_method(
         });
         let start = out.len();
         let mut thrown = Vec::new();
+        let mut renames = Vec::new();
         // Helpers this method adds (statements moved out of it) get what its body gets.
         let helpers_before = class.helpers.borrow().len();
         let (count, failed) = simple::write_body(
@@ -2300,6 +2303,7 @@ fn write_method(
             (!ctx.constant_body).then_some(class.helpers),
             &mut thrown,
             gen_ret.is_some(),
+            &mut renames,
             out,
             stats,
         );
@@ -2470,6 +2474,15 @@ fn write_method(
                     class.helpers.borrow_mut().push(method);
                 }
             }
+        }
+        // Restructure mode: variables (and parameters) named, in the header and body.
+        if failed.is_none()
+            && !renames.is_empty()
+            && let Some(m) = out.get(header_at..)
+        {
+            let m = simple::rename_vars(m, &renames);
+            out.truncate(header_at);
+            out.push_str(&m);
         }
         if let Some(e) = failed {
             body_failure(out, &e, stats);

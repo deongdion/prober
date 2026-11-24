@@ -63,6 +63,17 @@ pub struct Typed {
     pub flow_mismatch: bool,
 }
 
+/// A local variable of the code's table: its register, the range of code units it
+/// covers (both ends included), its name and declared type.
+#[derive(Debug, Clone)]
+pub struct DebugLocal {
+    pub reg: u32,
+    pub start: u32,
+    pub end: u32,
+    pub name: String,
+    pub ty: Option<String>,
+}
+
 /// A value written where it is read (see [`Typed::inline_plan`]): its variable, the
 /// offset of the statement writing it and of the instruction reading it.
 #[derive(Debug, Clone)]
@@ -375,6 +386,130 @@ impl Typed {
             }
         }
         out
+    }
+
+    /// The values of the variables named `names`.
+    pub fn values_of(
+        &self,
+        names: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<u32> {
+        (0..self.ssa.values.len() as u32)
+            .filter(|&v| {
+                self.vars
+                    .of
+                    .get(v as usize)
+                    .and_then(|&x| self.names.get(x as usize))
+                    .is_some_and(|n| names.contains(n))
+            })
+            .collect()
+    }
+
+    /// The body's variables: name, declared type and the instructions writing their
+    /// values (in code order).
+    pub fn var_info(&self) -> Vec<(String, String, Vec<u32>)> {
+        let mut defs: Vec<Vec<u32>> = vec![Vec::new(); self.names.len()];
+        for (v, value) in self.ssa.values.iter().enumerate() {
+            if let Def::Insn(d) = value.def
+                && let Some(&var) = self.vars.of.get(v)
+                && let Some(list) = defs.get_mut(var as usize)
+            {
+                list.push(d);
+            }
+        }
+        self.names
+            .iter()
+            .zip(defs)
+            .enumerate()
+            .map(|(k, (n, mut d))| {
+                d.sort_unstable();
+                (n.clone(), self.types.get(k).cloned().unwrap_or_default(), d)
+            })
+            .collect()
+    }
+
+    /// New names for the body's variables from the code's local variable table
+    /// (restructure mode): each value takes the local of its register whose range
+    /// holds the instruction writing it (unless that instruction also reads the
+    /// register), else one reading it, else one overlapping the span from its write to
+    /// its last read; a variable takes the first name its values take, where the local's
+    /// type (when given) is the variable's own. Only variables named by the body
+    /// (`rN`); (old name, new name) pairs, names not yet made unique.
+    pub fn debug_names(&self, locals: &[DebugLocal]) -> Vec<(String, String)> {
+        if locals.is_empty() {
+            return Vec::new();
+        }
+        let n = self.ssa.values.len();
+        // Offsets of the instructions reading each value.
+        let mut reads: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (i, insn) in self.cfg.insns.iter().enumerate() {
+            for &v in self.operands(i as u32, false).unwrap_or(&[]) {
+                if let Some(r) = reads.get_mut(v as usize)
+                    && r.last() != Some(&insn.offset)
+                {
+                    r.push(insn.offset);
+                }
+            }
+        }
+        let of_reg = |reg: u32, at: u32| {
+            locals
+                .iter()
+                .find(|l| l.reg == reg && l.start <= at && at <= l.end)
+        };
+        let mut named: Vec<Option<&DebugLocal>> = vec![None; self.names.len()];
+        for (v, value) in self.ssa.values.iter().enumerate() {
+            let Def::Insn(d) = value.def else {
+                continue;
+            };
+            let Some(&var) = self.vars.of.get(v) else {
+                continue;
+            };
+            if var == NONE || named.get(var as usize).is_none_or(Option::is_some) {
+                continue;
+            }
+            let Some(def_at) = self.cfg.insns.get(d as usize).map(|x| x.offset) else {
+                continue;
+            };
+            let reads_reg = self.operands(d, false).unwrap_or(&[]).iter().any(|&u| {
+                self.ssa
+                    .values
+                    .get(u as usize)
+                    .is_some_and(|x| x.reg == value.reg)
+            });
+            let at_reads = reads.get(v).map(Vec::as_slice).unwrap_or(&[]);
+            let found = (!reads_reg)
+                .then(|| of_reg(value.reg, def_at))
+                .flatten()
+                .or_else(|| at_reads.iter().find_map(|&o| of_reg(value.reg, o)))
+                .or_else(|| {
+                    let last = at_reads.iter().copied().max()?;
+                    locals
+                        .iter()
+                        .find(|l| l.reg == value.reg && l.start <= last && def_at <= l.end)
+                });
+            let Some(local) = found else {
+                continue;
+            };
+            let own = self.types.get(var as usize).map(|t| match t.find('<') {
+                Some(k) => t.get(..k).unwrap_or(t),
+                None => t.as_str(),
+            });
+            if local.ty.as_deref().is_some_and(|t| Some(t) != own) {
+                continue;
+            }
+            if let Some(slot) = named.get_mut(var as usize) {
+                *slot = Some(local);
+            }
+        }
+        named
+            .iter()
+            .enumerate()
+            .filter_map(|(var, l)| {
+                let old = self.names.get(var)?;
+                let l = (*l)?;
+                (super::simple::is_temp(old) && *old != l.name)
+                    .then(|| (old.clone(), l.name.clone()))
+            })
+            .collect()
     }
 }
 

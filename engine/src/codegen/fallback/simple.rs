@@ -252,6 +252,349 @@ fn inline_lines(
     Ok(gone)
 }
 
+/// Whether `n` can name a Java variable: a letter, `_` or `$`, then those or digits
+/// (ASCII only, so no class or method name mangled past Java's rules gets in).
+fn valid_name(n: &str) -> bool {
+    n.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// A parameter's name from its type `ty`, when it has only a placeholder name (`vN`,
+/// `pN`) and the type gives a valid one.
+fn param_name(name: &str, ty: &str) -> Option<String> {
+    let placeholder = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('p'))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    let guess = name_for_type(ty);
+    (placeholder && valid_name(&guess)).then_some(guess)
+}
+
+/// A name for a new object of class `shown`: a class without a name (`AnonymousClassN`)
+/// by its supertype `parent` (none when it has none to name it by), others by the class.
+fn name_for_new(shown: &str, parent: Option<&str>) -> Option<String> {
+    let short = shown.rsplit('.').next().unwrap_or(shown);
+    if short.starts_with("AnonymousClass") {
+        parent.map(name_for_type)
+    } else {
+        Some(name_for_type(shown))
+    }
+}
+
+/// Short names of common classes as variable names.
+const TYPE_ALIASES: &[(&str, &str)] = &[
+    ("java.lang.String", "str"),
+    ("java.lang.Class", "cls"),
+    ("java.lang.Throwable", "th"),
+    ("java.lang.Object", "obj"),
+    ("java.util.Iterator", "it"),
+    ("java.util.HashMap", "map"),
+    ("java.lang.Boolean", "bool"),
+    ("java.lang.Short", "sh"),
+    ("java.lang.Integer", "num"),
+    ("java.lang.Character", "ch"),
+    ("java.lang.Byte", "b"),
+    ("java.lang.Float", "f"),
+    ("java.lang.Long", "l"),
+    ("java.lang.Double", "d"),
+    ("java.lang.StringBuilder", "sb"),
+    ("java.lang.Exception", "exc"),
+];
+
+/// A class's simple name made a variable name: all capitals lowered, else its first
+/// letter lowered; a name already so of under three letters gets `Var` after it.
+fn name_from(name: &str) -> Option<String> {
+    let first = name.chars().next()?;
+    if name.to_uppercase() == name && name.chars().any(char::is_alphabetic) {
+        return Some(name.to_lowercase());
+    }
+    if first.is_uppercase() {
+        let rest = name.get(first.len_utf8()..).unwrap_or("");
+        return Some(format!("{}{rest}", first.to_lowercase()));
+    }
+    (name.chars().count() < 3).then(|| format!("{name}Var"))
+}
+
+/// A variable name for a class written `ty` (as Java writes it, outer classes by dots).
+fn name_for_class(ty: &str) -> String {
+    if let Some(&(_, a)) = TYPE_ALIASES.iter().find(|(t, _)| *t == ty) {
+        return a.to_string();
+    }
+    let short = ty.rsplit('.').next().unwrap_or(ty);
+    if let Some(n) = name_from(short) {
+        return n;
+    }
+    let lower = short.to_lowercase();
+    if lower == short {
+        format!("{lower}Var")
+    } else {
+        lower
+    }
+}
+
+/// A variable name for a value of type `ty`: a primitive's letter (`int` `i`, `long`
+/// `j`, `boolean` `z`), an array's element name and `Arr`, a type variable lowered, a
+/// class by [`name_for_class`].
+pub fn name_for_type(ty: &str) -> String {
+    let ty = match ty.find('<') {
+        Some(k) => ty.get(..k).unwrap_or(ty),
+        None => ty,
+    };
+    if let Some(elem) = ty.strip_suffix("[]") {
+        return format!("{}Arr", name_for_type(elem.trim_end_matches("[]")));
+    }
+    match ty {
+        "int" => "i".into(),
+        "long" => "j".into(),
+        "boolean" => "z".into(),
+        "byte" => "b".into(),
+        "short" => "s".into(),
+        "char" => "c".into(),
+        "float" => "f".into(),
+        "double" => "d".into(),
+        _ if !ty.contains('.') => ty.to_lowercase(),
+        _ => name_for_class(ty),
+    }
+}
+
+/// A variable name for the result of a call of method `name` of class `owner` held as
+/// `ty`: what follows a `get`/`set`/`to`/`parse`/`read`/`format` prefix, `it` for an
+/// iterator, the class for `getInstance` and `toString`, else the type's name and the
+/// method's (a name good alone kept).
+pub fn name_for_call(name: &str, owner: &str, ty: &str) -> Option<String> {
+    if name == "getInstance" {
+        return Some(name_for_class(owner));
+    }
+    for p in ["get", "set", "to", "parse", "read", "format"] {
+        if let Some(rest) = name.strip_prefix(p) {
+            return name_from(rest);
+        }
+    }
+    match name {
+        "iterator" => return Some("it".into()),
+        "toString" => return Some(name_for_class(owner)),
+        "forName" if owner == "java.lang.Class" => return Some("cls".into()),
+        "size" | "length" | "list" | "map" | "next" => return Some(name.into()),
+        _ => {}
+    }
+    let t = name_for_type(ty);
+    if t.eq_ignore_ascii_case(name) {
+        return Some(name.into());
+    }
+    let mut c = name.chars();
+    let first = c.next()?;
+    Some(format!("{t}{}{}", first.to_uppercase(), c.as_str()))
+}
+
+const JAVA_KEYWORDS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "var",
+    "yield",
+    "record",
+    "sealed",
+    "permits",
+    "_",
+];
+
+/// Identifiers of `text` outside string and character literals and comments, each with
+/// its byte offset and whether a `.` comes right before it (a member, not a name of the
+/// body).
+fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
+    let start = |c: char| c.is_alphabetic() || c == '_' || c == '$';
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev = '\0';
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let next = it.peek().map(|&(_, d)| d);
+        if line_comment {
+            line_comment = c != '\n';
+            prev = c;
+            continue;
+        }
+        if block_comment {
+            if c == '*' && next == Some('/') {
+                it.next();
+                block_comment = false;
+            }
+            prev = ' ';
+            continue;
+        }
+        if quote.is_none() && c == '/' && next == Some('/') {
+            line_comment = true;
+            continue;
+        }
+        if quote.is_none() && c == '/' && next == Some('*') {
+            it.next();
+            block_comment = true;
+            continue;
+        }
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open || c == '\n' {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if start(c) && !part(prev) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = it.peek() {
+                if !part(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                it.next();
+            }
+            if let Some(w) = text.get(i..end) {
+                let member =
+                    text.get(..i).and_then(|h| h.trim_end().chars().next_back()) == Some('.');
+                out.push((i, w, member));
+            }
+            prev = 'a';
+            continue;
+        }
+        prev = c;
+    }
+    out
+}
+
+/// `name` made unique among `taken` (and a Java keyword never): a number after it,
+/// one past the one it ends with, or 2 upward. It joins `taken`.
+fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
+    let free = |n: &str, taken: &HashSet<String>| !taken.contains(n) && !JAVA_KEYWORDS.contains(&n);
+    if free(name, taken) {
+        taken.insert(name.to_string());
+        return name.to_string();
+    }
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (base, mut k) = match name.split_at_checked(name.len() - digits) {
+        Some((b, d)) if !d.is_empty() && !b.is_empty() => {
+            (b, d.parse::<u64>().unwrap_or(1).saturating_add(1))
+        }
+        _ => (name, 2),
+    };
+    loop {
+        let n = format!("{base}{k}");
+        if free(&n, taken) {
+            taken.insert(n.clone());
+            return n;
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+/// Method text `text` (its header and body) with its variables named as `renames`
+/// says (old name, wanted name), each made unique, in the order they first appear,
+/// among the names the text uses otherwise (not members, nor names called) and the
+/// ones given before.
+pub fn rename_vars(text: &str, renames: &[(String, String)]) -> String {
+    if renames.is_empty() {
+        return text.to_string();
+    }
+    let ids = identifiers(text);
+    let old: HashMap<&str, &str> = renames
+        .iter()
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .collect();
+    let called = |i: usize, w: &str| {
+        text.get(i + w.len()..)
+            .is_some_and(|r| r.trim_start().starts_with('('))
+    };
+    let mut taken: HashSet<String> = ids
+        .iter()
+        .filter(|&&(i, w, member)| !member && !old.contains_key(w) && !called(i, w))
+        .map(|(_, w, _)| w.to_string())
+        .collect();
+    let mut map: HashMap<&str, String> = HashMap::new();
+    for &(_, w, member) in &ids {
+        if member || map.contains_key(w) {
+            continue;
+        }
+        if let Some(&n) = old.get(w) {
+            let u = unique_name(n, &mut taken);
+            map.insert(w, u);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut k = 0;
+    for (i, w, member) in ids {
+        let Some(n) = (!member).then(|| map.get(w)).flatten() else {
+            continue;
+        };
+        if let Some(h) = text.get(k..i) {
+            out.push_str(h);
+        }
+        out.push_str(n);
+        k = i + w.len();
+    }
+    if let Some(t) = text.get(k..) {
+        out.push_str(t);
+    }
+    out
+}
+
 /// The items of a `fill-array-data` payload as literals of element type `elem`; `None`
 /// if the type has another width or a value it cannot hold.
 fn array_items(ctx: &Ctx, elem: &str, width: u16, data: &[u8]) -> Option<String> {
@@ -4682,6 +5025,8 @@ pub struct Edit {
 
 /// Writes the body of a method in simple mode. Returns the instruction count and a decode
 /// error, if decoding stopped early. `generic_ret`: the method's return type is generic.
+/// `renames` gets the names (old, wanted) its variables take from the local variable
+/// table (restructure mode), for [`rename_vars`] once the body is final.
 #[allow(clippy::too_many_arguments)]
 pub fn write_body(
     ctx: &Ctx,
@@ -4696,6 +5041,7 @@ pub fn write_body(
     helpers: Option<&std::cell::RefCell<Vec<String>>>,
     thrown: &mut Vec<Thrown>,
     generic_ret: bool,
+    renames: &mut Vec<(String, String)>,
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
@@ -5778,7 +6124,113 @@ pub fn write_body(
             });
             natural(start, def).is_some_and(|n| declared == Some(n.as_str()))
         };
-        let mut refused = HashSet::new();
+        // Names from the local variable table: ranges from its events (a local still
+        // live at the end covers the rest of the code).
+        let mut locals: Vec<super::typed::DebugLocal> = Vec::new();
+        let mut open: HashMap<u32, usize> = HashMap::new();
+        let mut ended: HashMap<u32, usize> = HashMap::new();
+        for (at, ev) in events {
+            match ev {
+                Event::StartLocal { reg, name, ty, .. } => {
+                    if let Some(&k) = open.get(reg)
+                        && let Some(l) = locals.get_mut(k)
+                    {
+                        l.end = at.saturating_sub(1);
+                    }
+                    let name = name
+                        .and_then(|i| ctx.dex.string(i).ok())
+                        .map(|c| c.into_owned());
+                    let valid = name.as_deref().is_some_and(valid_name);
+                    if let (Some(name), true) = (name, valid) {
+                        open.insert(*reg, locals.len());
+                        locals.push(super::typed::DebugLocal {
+                            reg: *reg,
+                            start: *at,
+                            end: u32::MAX,
+                            name,
+                            ty: ty.map(|t| ctx.ty(t).to_string()),
+                        });
+                    } else {
+                        open.remove(reg);
+                    }
+                }
+                Event::EndLocal(reg) => {
+                    if let Some(k) = open.remove(reg)
+                        && let Some(l) = locals.get_mut(k)
+                    {
+                        l.end = *at;
+                        ended.insert(*reg, k);
+                    }
+                }
+                Event::RestartLocal(reg) => {
+                    if let Some(&k) = ended.get(reg)
+                        && let Some(l) = locals.get(k).cloned()
+                    {
+                        open.insert(*reg, locals.len());
+                        locals.push(super::typed::DebugLocal {
+                            start: *at,
+                            end: u32::MAX,
+                            ..l
+                        });
+                    }
+                }
+                Event::Line(_) => {}
+            }
+        }
+        *renames = t.debug_names(&locals);
+        // The others named by their type and what writes them (parameters by type).
+        let by_debug: HashSet<String> = renames.iter().map(|(o, _)| o.clone()).collect();
+        for (r, n) in params {
+            if Some(*r) != this_reg
+                && let Some(ty) = param_ty.get(n.as_str())
+                && let Some(guess) = param_name(n, ty)
+            {
+                renames.push((n.clone(), guess));
+            }
+        }
+        for (name, ty, defs) in t.var_info() {
+            if !is_temp(&name) || by_debug.contains(&name) || ty.is_empty() {
+                continue;
+            }
+            let from_insn = |d: u32| -> Option<String> {
+                let i = insns.get(d as usize)?;
+                match i.opcode {
+                    // A call's result.
+                    0x0a..=0x0c => {
+                        let c = insns.get(d.checked_sub(1)? as usize)?;
+                        if !matches!(c.opcode, 0x6e..=0x72 | 0x74..=0x78) {
+                            return None;
+                        }
+                        let m = ctx.dex.method(c.index).ok()?;
+                        let mname = ctx.dex.string(m.name).ok()?;
+                        name_for_call(&mname, ctx.ty(m.class), &ty)
+                    }
+                    // A new object: by its class, or a class without a name by its
+                    // superclass (its first interface when that is `Object`).
+                    0x22 => {
+                        let shown = ctx.ty(i.index);
+                        let parents = ctx.hierarchy.parents(ctx.raw_ty(i.index)).unwrap_or(&[]);
+                        let parent = parents
+                            .iter()
+                            .find(|p| &***p != "java.lang.Object")
+                            .map(|p| ctx.names.display(p).into_owned());
+                        name_for_new(shown, parent.as_deref())
+                    }
+                    0x21 => Some("length".into()),
+                    _ => None,
+                }
+            };
+            // A name not valid in Java (a mangled method or class name) is passed over.
+            let guess = defs
+                .iter()
+                .find_map(|&d| from_insn(d).filter(|g| valid_name(g)))
+                .unwrap_or_else(|| name_for_type(&ty));
+            if valid_name(&guess) {
+                renames.push((name, guess));
+            }
+        }
+        // A variable the code named stays (as its author wrote it).
+        let mut refused: HashSet<u32> = t.values_of(&by_debug);
         // Each failed value leaves the plan; past this many, nothing is written so.
         for _ in 0..64 {
             let plan = t.inline_plan(&code.tries, &allowed, &refused);
@@ -6198,6 +6650,11 @@ mod tests {
         without_last_return, without_literals, without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
+    use super::{
+        identifiers, name_for_call, name_for_new, name_for_type, param_name, rename_vars,
+        unique_name, valid_name,
+    };
+    use std::collections::HashSet;
 
     #[test]
     fn literals_in_range_are_seen() {
@@ -8290,6 +8747,109 @@ mod tests {
         assert_eq!(unguard(other, &guards(), brk, ind), None);
         // No test at all.
         assert_eq!(unguard("    y();\n", &guards(), brk, ind), None);
+    }
+
+    #[test]
+    fn variable_names() {
+        // By type.
+        assert_eq!(name_for_type("int"), "i");
+        assert_eq!(name_for_type("long"), "j");
+        assert_eq!(name_for_type("boolean"), "z");
+        assert_eq!(name_for_type("int[][]"), "iArr");
+        assert_eq!(name_for_type("java.lang.String"), "str");
+        assert_eq!(name_for_type("java.util.List<java.lang.String>"), "list");
+        assert_eq!(name_for_type("java.net.URL"), "url");
+        assert_eq!(name_for_type("a.b"), "bVar");
+        assert_eq!(name_for_type("T"), "t");
+        // By call.
+        assert_eq!(
+            name_for_call("getName", "a.B", "java.lang.String").as_deref(),
+            Some("name")
+        );
+        assert_eq!(
+            name_for_call("iterator", "java.util.List", "java.util.Iterator").as_deref(),
+            Some("it")
+        );
+        assert_eq!(
+            name_for_call("getInstance", "a.Foo", "a.Foo").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(name_for_call("idx", "a.B", "int").as_deref(), Some("iIdx"));
+        assert_eq!(
+            name_for_call("size", "java.util.List", "int").as_deref(),
+            Some("size")
+        );
+        assert_eq!(name_for_call("get", "a.B", "int"), None);
+        // Parameters: placeholders only, valid names only.
+        assert_eq!(param_name("v3", "int[]").as_deref(), Some("iArr"));
+        assert_eq!(param_name("p0", "java.lang.String").as_deref(), Some("str"));
+        assert_eq!(param_name("values", "int[]"), None);
+        assert_eq!(param_name("p", "int"), None);
+        assert_eq!(param_name("v1", "a.\u{d55c}"), None);
+        // New objects: a class without a name by its supertype.
+        assert_eq!(
+            name_for_new("a.B.AnonymousClass0", Some("java.lang.Runnable")).as_deref(),
+            Some("runnable")
+        );
+        assert_eq!(name_for_new("a.B.AnonymousClass0", None), None);
+        assert_eq!(
+            name_for_new("java.lang.StringBuilder", None).as_deref(),
+            Some("sb")
+        );
+        // Valid Java names only (mangled names passed over).
+        assert!(
+            valid_name("iIdx")
+                && valid_name("$a")
+                && !valid_name("objSend-JP2dKIU")
+                && !valid_name("2a")
+        );
+        // Unique: numbered past a taken name or a keyword.
+        let mut taken: HashSet<String> =
+            ["i".to_string(), "i2".to_string(), "str5".to_string()].into();
+        assert_eq!(unique_name("i", &mut taken), "i3");
+        assert_eq!(unique_name("str5", &mut taken), "str6");
+        assert_eq!(unique_name("enum", &mut taken), "enum2");
+        assert_eq!(unique_name("x", &mut taken), "x");
+        assert_eq!(unique_name("x", &mut taken), "x2");
+        // Identifiers past literals and comments, members marked.
+        let ids: Vec<(&str, bool)> = identifiers(
+            "a.b(\"c d\", 'e') // f
+/* g */ h",
+        )
+        .into_iter()
+        .map(|(_, w, m)| (w, m))
+        .collect();
+        assert_eq!(ids, [("a", false), ("b", true), ("h", false)]);
+        // Order by the first use as a name (a member of the same spelling does not count).
+        let renames = [
+            ("r0".to_string(), "i".to_string()),
+            ("r1".to_string(), "i".to_string()),
+        ];
+        assert_eq!(
+            rename_vars("f(this.r1, r0, r1);", &renames),
+            "f(this.r1, i, i2);"
+        );
+        // Renamed in the order first seen, header too; members, calls and literals kept.
+        let text = "void m(int p0) {
+    r0 = p0 + this.r0;
+    r1 = \"r0\";
+    i(r1);
+}
+";
+        let renames = [
+            ("r1".to_string(), "i".to_string()),
+            ("r0".to_string(), "i".to_string()),
+            ("p0".to_string(), "i".to_string()),
+        ];
+        assert_eq!(
+            rename_vars(text, &renames),
+            "void m(int i) {
+    i2 = i + this.r0;
+    i3 = \"r0\";
+    i(i3);
+}
+"
+        );
     }
 
     #[test]

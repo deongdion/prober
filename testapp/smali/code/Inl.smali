@@ -257,3 +257,21 @@
     instance-of v0, v0, Ljava/lang/String;
     return v0
 .end method
+.method public static pickN(Ljava/lang/Number;)V
+    .registers 1
+    return-void
+.end method
+# A polymorphic call's operands stay as written; a value cast to an erased bound goes in.
+.method public static handle(Ljava/lang/invoke/MethodHandle;Ljava/util/List;)I
+    .registers 4
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v0
+    invoke-polymorphic {p0, v0}, Ljava/lang/invoke/MethodHandle;->invokeExact([Ljava/lang/Object;)Ljava/lang/Object;, (I)I
+    move-result v1
+    const/4 v0, 0x0
+    invoke-interface {p1, v0}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Ljava/lang/Number;
+    invoke-static {v0}, Lt/smali/Inl;->pickN(Ljava/lang/Number;)V
+    return v1
+.end method
