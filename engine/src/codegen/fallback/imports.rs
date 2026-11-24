@@ -185,7 +185,8 @@ pub fn shorten<'a>(
     // Names joined by bare dots: a class (the longest start naming one) and what it
     // holds, or a name used otherwise.
     let ids = super::simple::identifiers(text);
-    let mut uses: Vec<(usize, usize, &str)> = Vec::new();
+    // Each: where it starts and ends, the class, the first name.
+    let mut uses: Vec<(usize, usize, &str, &str)> = Vec::new();
     // Names of variables and type variables (no method's: those don't hide a class).
     let mut used: HashSet<&str> = HashSet::new();
     // Names the dotted names of the file start with.
@@ -224,7 +225,7 @@ pub fn shorten<'a>(
         match best {
             Some((e, r)) => {
                 roots.insert(w);
-                uses.push((at, e, r));
+                uses.push((at, e, r, w));
             }
             _ if declared_at(text, at) => {
                 if body.is_none() && w == ix.simple(top) {
@@ -243,17 +244,21 @@ pub fn shorten<'a>(
     }
     // Member classes the file's classes inherit: their names are taken.
     let mut inherited: HashSet<&str> = HashSet::new();
+    // Names of the fields of the file's classes and their ancestors.
+    let mut fields: HashSet<&str> = HashSet::new();
     let mut seen: HashSet<&str> = own_set.clone();
     let mut queue: Vec<&str> = own.clone();
+    let mut ancestors = 0;
     while let Some(c) = queue.pop() {
         for p in parents(c).unwrap_or_default() {
-            if seen.len() < MAX_ANCESTORS && seen.insert(p) {
+            if ancestors < MAX_ANCESTORS && seen.insert(p) {
+                ancestors += 1;
                 queue.push(p);
                 for m in ix.members.get(&**p).into_iter().flatten() {
                     inherited.insert(ix.simple(m));
                 }
                 for f in ix.fields.get(&**p).into_iter().flatten() {
-                    used.insert(f);
+                    fields.insert(f);
                 }
             }
         }
@@ -261,9 +266,14 @@ pub fn shorten<'a>(
     // The file's own fields (written in it, but as members where named through it).
     for c in &own {
         for f in ix.fields.get(*c).into_iter().flatten() {
-            used.insert(f);
+            fields.insert(f);
         }
     }
+    // A name starting with a local variable's is that variable's member, no class (one
+    // starting with a field's is read as that field's member written long too: no
+    // worse written short).
+    uses.retain(|&(_, _, _, w)| !used.contains(w) || fields.contains(w));
+    used.extend(fields.iter().copied());
     let body = body.unwrap_or(from);
     // Generic: the top-level class declared with type variables.
     let generic = text.get(..body).is_some_and(|h| {
@@ -275,7 +285,7 @@ pub fn shorten<'a>(
     let free = |s: &str| !used.contains(s) && !inherited.contains(s);
     // Top-level classes named, by simple name.
     let mut tops: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for &(_, _, r) in &uses {
+    for &(_, _, r, _) in &uses {
         if let Some(&t) = ix.path(r).first()
             && !own_set.contains(t)
         {
@@ -295,7 +305,7 @@ pub fn shorten<'a>(
     let mut imports: Vec<&str> = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for (at, end, r) in uses {
+    for (at, end, r, _) in uses {
         let path = ix.path(r);
         let Some(&t) = path.first() else {
             continue;
@@ -422,10 +432,10 @@ mod tests {
 
     #[test]
     fn written_short() {
-        let t = "package p;\n\nclass Top {\n    s.Alpha a;\n    q.Far f;\n    p.Near n;\n    java.lang.String s;\n    q.Far.Sub u;\n    p.Top.In.Deep d;\n    p.Top t;\n}\n";
+        let t = "package p;\n\nclass Top {\n    s.Alpha a;\n    q.Far f;\n    p.Near n;\n    java.lang.String str;\n    q.Far.Sub u;\n    p.Top.In.Deep d;\n    p.Top t;\n}\n";
         assert_eq!(
             short(t, &[]),
-            "package p;\n\nimport q.Far;\nimport s.Alpha;\n\nclass Top {\n    Alpha a;\n    Far f;\n    Near n;\n    String s;\n    Far.Sub u;\n    In.Deep d;\n    Top t;\n}\n"
+            "package p;\n\nimport q.Far;\nimport s.Alpha;\n\nclass Top {\n    Alpha a;\n    Far f;\n    Near n;\n    String str;\n    Far.Sub u;\n    In.Deep d;\n    Top t;\n}\n"
         );
         // Two classes of one simple name: both stay long.
         let t = "package p;\n\nclass Top {\n    q.Far f;\n    r.Far g;\n}\n";
@@ -451,6 +461,17 @@ mod tests {
         let got = short(t, &[("p.Top", &["q.Base".into()])]);
         assert!(got.contains(" Base.Kept k;"), "{got}");
         assert!(got.contains(" s.Kept x;"), "{got}");
+        // A local variable's member named as a class; a field's, written short.
+        let t = "package p;\n\nclass Top {\n    void m(Object q) {\n        x = q.Far;\n    }\n}\n";
+        assert_eq!(short(t, &[]), t);
+        let ix = index(CLASSES, &[("p.Top", &["q"])]);
+        let t = "package p;\n\nclass Top {\n    String q;\n    void m() {\n        x = q.Far.f;\n    }\n}\n";
+        let got = shorten(t, "p.Top", &ix, |_| None);
+        assert!(got.contains("x = Far.f;"), "{got}");
+        // A class of the platform named as one of the package's.
+        let ix = index(&["p.Top", "p.String", "java.lang.String"], &[]);
+        let t = "package p;\n\nclass Top {\n    java.lang.String s;\n}\n";
+        assert_eq!(shorten(t, "p.Top", &ix, |_| None), t);
         // A class of the default package; one named as a top-level class of the package.
         let t = "package p;\n\nclass Top {\n    Solo.Inner s;\n    q.Near n;\n}\n";
         assert_eq!(short(t, &[]), t);
@@ -484,6 +505,22 @@ mod tests {
         let ix = index(CLASSES, &[("p.Top", &["In", "Top"])]);
         let t = "package p;\n\nclass Top {\n    p.Top.In.Deep d;\n}\n";
         assert_eq!(shorten(t, "p.Top", &ix, |_| None), t);
+    }
+
+    #[test]
+    fn placed() {
+        // No package line: imports first.
+        let ix = index(&["Top", "q.Far"], &[]);
+        assert_eq!(
+            shorten("class Top {\n    q.Far f;\n}\n", "Top", &ix, |_| None),
+            "import q.Far;\n\nclass Top {\n    Far f;\n}\n"
+        );
+        // A comment after the package line's empty line stays after the imports.
+        let t = "package p;\n\n/* renamed from: x */\nclass Top {\n    q.Far f;\n}\n";
+        assert_eq!(
+            short(t, &[]),
+            "package p;\n\nimport q.Far;\n\n/* renamed from: x */\nclass Top {\n    Far f;\n}\n"
+        );
     }
 
     #[test]

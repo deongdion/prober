@@ -495,12 +495,12 @@ impl ClassNames {
         self.outer.contains_key(raw)
     }
 
-    /// Display name for any class name (app or not). Arrays keep their `[]` suffix.
     /// Whether raw class `raw` is one of the app's.
     pub fn is_app(&self, raw: &str) -> bool {
         self.app.contains(raw)
     }
 
+    /// Display name for any class name (app or not). Arrays keep their `[]` suffix.
     pub fn display<'s>(&'s self, raw: &'s str) -> Cow<'s, str> {
         let base = raw.trim_end_matches("[]");
         let dims = &raw[base.len()..];

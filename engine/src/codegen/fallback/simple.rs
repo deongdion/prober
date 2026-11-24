@@ -1014,6 +1014,108 @@ pub fn fold_booleans(text: &str) -> String {
     lines.concat()
 }
 
+/// Spaces line `l` starts with.
+fn indent(l: &str) -> usize {
+    l.len() - l.trim_start_matches(' ').len()
+}
+
+/// Name statement `s` declares (`T x;`, `T x = e;`).
+fn declared_name(s: &str) -> Option<&str> {
+    let head = s.strip_suffix(';')?;
+    let head = head.split_once(" = ").map_or(head, |(h, _)| h);
+    declares(s).then(|| head.rsplit_once(' ').map(|(_, n)| n))?
+}
+
+/// Whether `text` names `name` (as a name of the body, not a member).
+fn names(text: &str, name: &str) -> bool {
+    identifiers(text).iter().any(|&(_, w, m)| !m && w == name)
+}
+
+/// Whether expression `e` is a call (or makes an object): one that can stand as a
+/// statement.
+fn call(e: &str) -> bool {
+    e.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && e.ends_with(')')
+        && balanced(e)
+        && top_operators(e).is_some_and(|o| o.is_empty())
+}
+
+/// `text` (restructure mode, a class's) with each variable declared bare (`T x;`)
+/// declared where it is first assigned (`T x = e;`) instead, where that assignment is a
+/// statement of its own naming `x` first, and `x` is named after it only within its
+/// block (a line indented less ends that) and declared no more; named nowhere else, a
+/// call's value is dropped (`e;`).
+pub fn declare_at_assign(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut d = 0;
+    while d < lines.len() {
+        match declared_at_assign(&lines, d) {
+            Some((a, new)) => {
+                if let Some(l) = lines.get_mut(a) {
+                    *l = new;
+                }
+                lines.remove(d);
+            }
+            None => d += 1,
+        }
+    }
+    lines.concat()
+}
+
+/// For the bare declaration at line `d` of `lines`: the line of the assignment to
+/// declare it at instead, and that line so declaring.
+fn declared_at_assign(lines: &[String], d: usize) -> Option<(usize, String)> {
+    let line = lines.get(d)?;
+    let t = line.trim();
+    if t.contains(" = ") {
+        return None;
+    }
+    let name = declared_name(t)?;
+    let ty = t.strip_suffix(';')?.rsplit_once(' ')?.0;
+    let di = indent(line);
+    let mut first = None;
+    let mut last = d;
+    for (k, l) in lines.iter().enumerate().skip(d + 1) {
+        if !l.trim().is_empty() && indent(l) < di {
+            break;
+        }
+        if names(l, name) {
+            // Declared again: left as it is.
+            if declared_name(l.trim()) == Some(name) {
+                return None;
+            }
+            first.get_or_insert(k);
+            last = k;
+        }
+    }
+    let a = first?;
+    let al = lines.get(a)?;
+    let ai = indent(al);
+    let rhs = al
+        .trim()
+        .strip_prefix(name)?
+        .strip_prefix(" = ")?
+        .strip_suffix(';')?;
+    if ai < di || names(rhs, name) {
+        return None;
+    }
+    // Named past the assignment's block: left as it is.
+    if lines
+        .get(a + 1..=last)
+        .unwrap_or_default()
+        .iter()
+        .any(|l| !l.trim().is_empty() && indent(l) < ai)
+    {
+        return None;
+    }
+    let pad = al.get(..ai).unwrap_or("");
+    let end = if al.ends_with('\n') { "\n" } else { "" };
+    if last == a && call(rhs) {
+        return Some((a, format!("{pad}{rhs};{end}")));
+    }
+    Some((a, format!("{pad}{ty} {name} = {rhs};{end}")))
+}
+
 /// Test `c` of a boolean against a constant (`x != false`, `x == true`, `x == false`,
 /// `x != true`) as the boolean: `x`, or `x` negated; `None` for another.
 fn bool_test(c: &str) -> Option<String> {
@@ -7384,9 +7486,9 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        balanced, bare_between, bool_test, compared_test, debug_locals, declares, fold_booleans,
-        identifiers, name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
-        unique_name, valid_name,
+        balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
+        declares, fold_booleans, identifiers, name_for_call, name_for_new, name_for_type, negated,
+        param_name, rename_vars, unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -9651,6 +9753,132 @@ mod tests {
             "        while (a) {\n            if (b) {\n                g();\n            }\n        }\n".to_string(),
         ] {
             assert_eq!(f(&t), t);
+        }
+    }
+
+    /// Method body `lines` (each indented 8 under 4 of the method's) through
+    /// [`declare_at_assign`].
+    fn declared_at(lines: &[&str]) -> Vec<String> {
+        let text: String = lines.iter().map(|l| format!("        {l}\n")).collect();
+        declare_at_assign(&format!("    void m() {{\n{text}    }}\n"))
+            .lines()
+            .skip(1)
+            .filter(|l| *l != "    }")
+            .map(|l| l.strip_prefix("        ").unwrap_or(l).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn declared_at_assign() {
+        // At its first assignment, with all after it in its block.
+        assert_eq!(
+            declared_at(&[
+                "int x;",
+                "f();",
+                "x = g();",
+                "h(x);",
+                "if (c) {",
+                "    x = 2;",
+                "}",
+                "h(x);"
+            ]),
+            [
+                "f();",
+                "int x = g();",
+                "h(x);",
+                "if (c) {",
+                "    x = 2;",
+                "}",
+                "h(x);"
+            ]
+        );
+        // Inside a block, named only there.
+        assert_eq!(
+            declared_at(&["String s;", "if (c) {", "    s = a();", "    h(s);", "}"]),
+            ["if (c) {", "    String s = a();", "    h(s);", "}"]
+        );
+        // A call's value named nowhere else is dropped; another's kept declared.
+        assert_eq!(
+            declared_at(&["Object o;", "o = new Thread();"]),
+            ["new Thread();"]
+        );
+        assert_eq!(declared_at(&["int i;", "i = a + 1;"]), ["int i = a + 1;"]);
+        // Left as they are: named past the assignment's block, first named otherwise,
+        // named on its own right, declared again, assigned with more on the line.
+        for body in [
+            &["int x;", "if (c) {", "    x = 1;", "}", "h(x);"][..],
+            &[
+                "int x;",
+                "if (c) {",
+                "    x = 1;",
+                "} else {",
+                "    x = 2;",
+                "}",
+                "h(x);",
+            ],
+            &["int x;", "h(x);", "x = 1;"],
+            &["int x;", "x = x + 1;"],
+            &["int x;", "x = 1;", "{", "    int x = 2;", "}"],
+            &["int x;", "x += 1;"],
+            &["int x;", "x = f(", "    1);"],
+            &["int x = 0;", "x = 1;", "h(x);"],
+        ] {
+            assert_eq!(declared_at(body), body, "{body:?}");
+        }
+        // One of a block, another of the name in a later block.
+        assert_eq!(
+            declared_at(&[
+                "if (c) {",
+                "    int x;",
+                "    x = 1;",
+                "    h(x);",
+                "}",
+                "if (d) {",
+                "    int x;",
+                "    x = 2;",
+                "    h(x);",
+                "}",
+            ]),
+            [
+                "if (c) {",
+                "    int x = 1;",
+                "    h(x);",
+                "}",
+                "if (d) {",
+                "    int x = 2;",
+                "    h(x);",
+                "}",
+            ]
+        );
+        // Each of several, the later ones too.
+        assert_eq!(
+            declared_at(&["int a;", "int b;", "a = 1;", "b = a;", "h(b);"]),
+            ["int a = 1;", "int b = a;", "h(b);"]
+        );
+        // Comments and members of the name's are no naming of it.
+        assert_eq!(
+            declared_at(&["int x;", "// x", "o.x = 1;", "x = 2;", "h(x);"]),
+            ["// x", "o.x = 1;", "int x = 2;", "h(x);"]
+        );
+    }
+
+    #[test]
+    fn calls() {
+        for e in ["f()", "a.b(c)", "new T(1, 2)", "this.<T>f(x)", "a.b().c()"] {
+            assert!(call(e), "{e}");
+        }
+        for e in [
+            "(T) f()",
+            "!f()",
+            "a + f()",
+            "c ? f() : g()",
+            "x",
+            "a[f()]",
+            "\"s\".trim()",
+            "() -> f()",
+            "a)(b()",
+        ] {
+            assert!(!call(e), "{e}");
         }
     }
 

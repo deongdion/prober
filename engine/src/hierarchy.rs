@@ -447,13 +447,13 @@ impl Hierarchy {
         })
     }
 
-    /// Direct supertypes of `class` (superclass first), from the app or the platform;
-    /// `None` if neither has it.
     /// The platform's classes.
     pub fn platform(&self) -> &Classpath {
         &self.clsp
     }
 
+    /// Direct supertypes of `class` (superclass first), from the app or the platform;
+    /// `None` if neither has it.
     pub fn parents(&self, class: &str) -> Option<&[Box<str>]> {
         match self.app.get(class) {
             Some(c) => Some(&c.parents),
