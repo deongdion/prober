@@ -809,8 +809,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # Any statement not naming `this` too; not one setting what the call passes, nor
               # a branch.
               "sources/t/smali/Q2.java": [">super();" + chr(10) + "java.lang.String r0;"],
-              "sources/t/smali/ArgPro.java": ["super($prologue$0(v3), v4);",
-                                              "private static java.lang.String $prologue$0(java.lang.String v3) {",
+              "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);",
+                                              ">try {" + chr(10) + "r0 = t.smali.Thrower.b(v3);" + chr(10) + "} catch (java.lang.Throwable $e) {",
+                                              "private static java.lang.String $prologue$2(java.lang.String v3) {",
                                               ">java.util.Objects.requireNonNull(v3, r0);" + chr(10) + "r1 = \"Failed: \";",
                                               ">r0 = java.lang.String.valueOf(v3);" + chr(10) + "super(r0, 0);"],
               "sources/t/smali/Q4.java": [">seen = r0;" + chr(10) + "super();", "super($prologue$0(v2));"],

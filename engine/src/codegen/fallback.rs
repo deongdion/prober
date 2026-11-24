@@ -2281,6 +2281,8 @@ fn write_method(
         });
         let start = out.len();
         let mut thrown = Vec::new();
+        // Helpers this method adds (statements moved out of it) get what its body gets.
+        let helpers_before = class.helpers.borrow().len();
         let (count, failed) = simple::write_body(
             ctx,
             &code,
@@ -2364,26 +2366,18 @@ fn write_method(
                 }
                 None
             };
-            // The classes declared thrown (a type variable, unqualified, covers none of
-            // what is thrown as a class).
-            let declared: Vec<Option<String>> = throws
-                .strip_prefix(" throws ")
-                .map(|t| {
-                    t.split(", ")
-                        .filter(|d| d.contains('.'))
-                        .map(raw_of)
-                        .collect()
-                })
-                .unwrap_or_default();
-            // A checked exception none declared covers (an unknown one may).
-            let checked = |t: &str| {
-                raw_of(t).is_some_and(|t| {
-                    ctx.hierarchy.is_checked(&t) == Some(true)
-                        && !declared.iter().any(|d| {
-                            d.as_ref()
-                                .is_none_or(|d| ctx.hierarchy.extends(&t, d) != Some(false))
-                        })
-                })
+            // The classes declared thrown by a `throws` clause (a type variable,
+            // unqualified, covers none of what is thrown as a class).
+            let declared_of = |throws: &str| -> Vec<Option<String>> {
+                throws
+                    .strip_prefix(" throws ")
+                    .map(|t| {
+                        t.split(", ")
+                            .filter(|d| d.contains('.'))
+                            .map(raw_of)
+                            .collect()
+                    })
+                    .unwrap_or_default()
             };
             // A type a `catch` may take whatever its `try` throws: an unchecked one,
             // `Exception` or `Throwable`.
@@ -2393,40 +2387,83 @@ fn write_method(
             };
             // Only where a method of the class or its supertypes is not named so.
             let free_name = !named_up(ctx, class.raw, SNEAKY);
+            // A `catch` of a checked type its `try` may not throw as Java sees it.
+            let caught = |t: &str| {
+                !matches!(t, "java.lang.Exception" | "java.lang.Throwable")
+                    && raw_of(t).is_some_and(|t| ctx.hierarchy.is_checked(&t) == Some(true))
+            };
+            // A body of parameters `names` of types `types` with `throws` clause `throws`,
+            // checked exceptions it throws undeclared made unchecked and `catch`es Java
+            // sees nothing throw to taken out; and whether the helper doing so is needed.
+            let finish = |b: &str, names: &[String], types: &[String], throws: &str| {
+                let declared = declared_of(throws);
+                // A checked exception none declared covers (an unknown one may).
+                let checked = |t: &str| {
+                    raw_of(t).is_some_and(|t| {
+                        ctx.hierarchy.is_checked(&t) == Some(true)
+                            && !declared.iter().any(|d| {
+                                d.as_ref()
+                                    .is_none_or(|d| ctx.hierarchy.extends(&t, d) != Some(false))
+                            })
+                    })
+                };
+                let mut b = b.to_string();
+                let mut sneaked = false;
+                if free_name {
+                    if let Some(x) =
+                        simple::sneaky_throws(&b, names, types, &checked, &free, SNEAKY)
+                    {
+                        b = x;
+                        sneaked = true;
+                    }
+                    // Calls of methods declaring such an exception thrown.
+                    if let Some(x) = simple::checked_calls(&b, &thrown, &checked, SNEAKY) {
+                        b = x;
+                        sneaked = true;
+                    }
+                }
+                if let Some(x) = simple::catchable(&b, &caught) {
+                    b = x;
+                }
+                (b, sneaked)
+            };
             let mut sneaked = false;
-            if let Some(b) = out
-                .get(start..)
-                .and_then(|b| simple::sneaky_throws(b, &names, &types, &checked, &free, SNEAKY))
-                && free_name
-            {
+            if let Some(b) = out.get(start..) {
+                let (b, s) = finish(b, &names, &types, &throws);
                 out.truncate(start);
                 out.push_str(&b);
-                sneaked = true;
+                sneaked |= s;
             }
-            // Calls of methods declaring such an exception thrown.
-            if let Some(b) = out
-                .get(start..)
-                .and_then(|b| simple::checked_calls(b, &thrown, &checked, SNEAKY))
-                && free_name
-            {
-                out.truncate(start);
-                out.push_str(&b);
-                sneaked = true;
+            // Each helper added: its header, body and closing line.
+            let added: Vec<(usize, String)> = class
+                .helpers
+                .borrow()
+                .iter()
+                .enumerate()
+                .skip(helpers_before)
+                .map(|(k, h)| (k, h.clone()))
+                .collect();
+            for (k, h) in added {
+                let Some((header, rest)) = h.split_once('\n') else {
+                    continue;
+                };
+                let (Some(body), Some((names, types, throws))) = (
+                    rest.strip_suffix("    }\n"),
+                    simple::declared_params(header),
+                ) else {
+                    continue;
+                };
+                let (b, s) = finish(body, &names, &types, &throws);
+                sneaked |= s;
+                if let Some(slot) = class.helpers.borrow_mut().get_mut(k) {
+                    *slot = format!("{header}\n{b}    }}\n");
+                }
             }
             if sneaked {
                 let method = simple::sneaky_method(SNEAKY);
                 if !class.helpers.borrow().contains(&method) {
                     class.helpers.borrow_mut().push(method);
                 }
-            }
-            // A `catch` of a checked type its `try` may not throw as Java sees it.
-            let caught = |t: &str| {
-                !matches!(t, "java.lang.Exception" | "java.lang.Throwable")
-                    && raw_of(t).is_some_and(|t| ctx.hierarchy.is_checked(&t) == Some(true))
-            };
-            if let Some(b) = out.get(start..).and_then(|b| simple::catchable(b, &caught)) {
-                out.truncate(start);
-                out.push_str(&b);
             }
         }
         if let Some(e) = failed {

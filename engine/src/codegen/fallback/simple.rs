@@ -2378,8 +2378,10 @@ fn argument_prologues(
             if !same || set_before(y) {
                 continue;
             }
-            if let Some(a) = args.get_mut(*i) {
-                a.replace_range(*at..*at + x.len(), y);
+            if let Some(a) = args.get_mut(*i)
+                && let (Some(before), Some(after)) = (a.get(..*at), a.get(*at + x.len()..))
+            {
+                *a = format!("{before}{y}{after}");
             }
         }
         if let Some(d) = dropped.get_mut(s) {
@@ -2457,11 +2459,14 @@ fn argument_prologues(
             continue;
         }
         let bare = without_literals(a)?;
-        // No member, element, division, assignment or `++`/`--`.
+        // No member, element, division, assignment (shifts' `<<=`, `>>=` among them) or
+        // `++`/`--`.
         let compared = ["==", "!=", "<=", ">="]
             .iter()
             .fold(bare.clone(), |t, op| t.replace(op, " "));
         if compared.contains(['.', '[', '/', '%', '{', '='].as_slice())
+            || bare.contains("<<=")
+            || bare.contains(">>=")
             || bare.contains("++")
             || bare.contains("--")
             || bare.contains("->")
@@ -6123,6 +6128,7 @@ mod tests {
             "        r0 = a.C.f(v1);\n        super(a.C.f(v1), r0);\n",
             "        r0 = a.C.f(v1);\n        super(r0, v2 / v4);\n",
             "        r0 = a.C.f(v1);\n        super(r0, v2 = 1);\n",
+            "        r0 = a.C.f(v1);\n        super(r0, v2 <<= 1);\n",
             // A name not a parameter (a field) in another.
             "        r0 = a.C.f(v1);\n        super(r0, seen);\n",
             // Read after the call, or by two arguments.
