@@ -512,6 +512,10 @@ impl Hierarchy {
         // The superclass chain.
         let mut chain: Vec<&str> = Vec::new();
         let mut cur = class;
+        // A constructor is not inherited: only the class's own.
+        if key.starts_with("<init>(") {
+            return self.declared(class, key, key_hash).ok()?.map(|(_, t)| t);
+        }
         for _ in 0..256 {
             chain.push(cur);
             if let Some((flags, t)) = self.declared(cur, key, key_hash).ok()? {

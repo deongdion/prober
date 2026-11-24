@@ -49,3 +49,11 @@
     invoke-virtual {p0}, Lt/smali/ThrowerAbs2;->n()V
     return-void
 .end method
+.field static $event:I
+.method public static h(Ljava/io/InputStream;)V
+    .registers 2
+    const/4 v0, 0x1
+    sput v0, Lt/smali/Thrower;->$event:I
+    invoke-virtual {p0}, Ljava/io/InputStream;->close()V
+    return-void
+.end method

@@ -1479,6 +1479,17 @@ pub type Called = (String, Vec<String>, String);
 /// A statement calling a method, and the classes (as written) that method declares thrown.
 pub type Thrown = (String, Vec<Box<str>>);
 
+/// Whether text `t` holds `word` as a whole identifier (`$e`, not `$event`).
+fn names_word(t: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    t.match_indices(word).any(|(i, _)| {
+        !t.get(..i).is_some_and(|h| h.ends_with(ident))
+            && !t
+                .get(i + word.len()..)
+                .is_some_and(|r| r.starts_with(ident))
+    })
+}
+
 /// Whether a `catch` clause of the `try` opening at line `k` of `lines` (indentation
 /// `ind`) rethrows its parameter (`throw e;` in its body).
 fn rethrows(lines: &[&str], k: usize, ind: usize) -> bool {
@@ -1514,6 +1525,44 @@ fn rethrows(lines: &[&str], k: usize, ind: usize) -> bool {
     false
 }
 
+/// Operand `text`, of declared type `have`, going where a `want` value goes, when one is
+/// boolean and the other integral: a boolean variable is `(x ? 1 : 0)` (cast to a
+/// narrower type), an integral one `x != 0`; the instructions hold both as the same
+/// 32-bit value, `false` as 0. None otherwise, and for literals (`0`, `false`: a constant
+/// is written as its use takes it).
+pub fn bool_int(want: &str, have: Option<&str>, text: &str) -> Option<String> {
+    let literal = text
+        .strip_prefix('-')
+        .unwrap_or(text)
+        .starts_with(|c: char| c.is_ascii_digit())
+        || matches!(text, "true" | "false" | "null");
+    let integral = |t: &str| matches!(t, "int" | "short" | "char" | "byte");
+    if literal {
+        return None;
+    }
+    let name = text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'));
+    let operand = if name {
+        text.to_string()
+    } else {
+        format!("({text})")
+    };
+    if integral(want) && have == Some("boolean") {
+        return Some(match want {
+            "int" => format!("({operand} ? 1 : 0)"),
+            _ => format!("({want}) ({operand} ? 1 : 0)"),
+        });
+    }
+    if want == "boolean" && have.is_some_and(integral) {
+        return Some(format!("{operand} != 0"));
+    }
+    None
+}
+
+/// The name of the static method [`sneaky_method`] writes.
+pub const SNEAKY: &str = "$sneakyThrow";
+
 /// The name of the exception [`checked_calls`] catches.
 const RETHROWN: &str = "$e";
 
@@ -1531,7 +1580,7 @@ pub fn checked_calls(
     checked: &dyn Fn(&str) -> bool,
     name: &str,
 ) -> Option<String> {
-    if thrown.is_empty() || body.contains(RETHROWN) {
+    if thrown.is_empty() || names_word(body, RETHROWN) {
         return None;
     }
     let throwing: std::collections::HashSet<&str> = thrown
@@ -1887,10 +1936,12 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
         })
     };
     // A method of the interface the block calls could read a field the block has set,
-    // which the interface's field holds only once the whole block has run.
+    // which the interface's field holds only once the whole block has run ([`SNEAKY`]
+    // reads none).
+    let sneaky_call = format!("{SNEAKY}(");
     let own_call = body.iter().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with("/*") && !t.starts_with("//") && calls_unqualified(t, qual)
+        let t = l.trim_start().replace(&sneaky_call, "(");
+        !t.starts_with("/*") && !t.starts_with("//") && calls_unqualified(&t, qual)
     });
     if own_call {
         return None;
@@ -4082,27 +4133,30 @@ pub fn write_body(
     // a passed value in range; a returned one it does not check, so code no Java compiler
     // made may return a value out of range, which the cast (needed to compile) cuts. A
     // literal is cast as a call argument (`call`) or out of range: elsewhere a constant
-    // in range converts by itself.
+    // in range converts by itself. Booleans and integral values: [`bool_int`].
     let narrow = |want: &str, offset: u32, reg: u32, text: String, call: bool| -> String {
-        if !matches!(want, "byte" | "short" | "char") {
-            return text;
+        let have = typed
+            .as_ref()
+            .and_then(|t| t.type_at(offset, reg))
+            .or_else(|| param_ty.get(text.as_str()).map(String::as_str));
+        if let Some(t) = bool_int(want, have, &text) {
+            return t;
         }
         let literal = text
             .strip_prefix('-')
             .unwrap_or(&text)
             .starts_with(|c: char| c.is_ascii_digit());
+        if !matches!(want, "byte" | "short" | "char") {
+            return text;
+        }
         let cast = if literal {
             call || !literal_fits(&text, want)
         } else {
-            typed
-                .as_ref()
-                .and_then(|t| t.type_at(offset, reg))
-                .or_else(|| param_ty.get(text.as_str()).map(String::as_str))
-                .is_some_and(|have| {
-                    matches!(have, "int" | "short" | "char" | "byte")
-                        && have != want
-                        && !(have == "byte" && want == "short")
-                })
+            have.is_some_and(|have| {
+                matches!(have, "int" | "short" | "char" | "byte")
+                    && have != want
+                    && !(have == "byte" && want == "short")
+            })
         };
         if cast {
             format!("({want}) {text}")
@@ -5303,13 +5357,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Called, Prologue, VarSlots, calls_unqualified, cast_returns, cast_uses, catchable,
-        checked_calls, ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
-        inline_ctor_prefix, interface_init, late_new, literal_fits, object_super_first,
-        outside_literals, prologue_call, prologue_method, quiet_super_first, raw_receivers,
-        raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
-        split_args, synchronized_block, unguard, without_last_return, without_literals,
-        without_vars,
+        Called, Prologue, VarSlots, bool_int, calls_unqualified, cast_returns, cast_uses,
+        catchable, checked_calls, ctor_call_split, declared_params, default_args, ends_abruptly,
+        inert_before, inline_ctor_prefix, interface_init, late_new, literal_fits, names_word,
+        object_super_first, outside_literals, prologue_call, prologue_method, quiet_super_first,
+        raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method,
+        sneaky_throws, split_args, synchronized_block, unguard, without_last_return,
+        without_literals, without_vars,
     };
 
     #[test]
@@ -6361,6 +6415,42 @@ mod tests {
         assert_eq!(interface_init(own, "b.I"), None);
         let own = "    public static final a.T x;\n    static {\n        x = b.I.g(r0);\n    }\n";
         assert_eq!(interface_init(own, "b.I"), None);
+        // The static method rethrowing unchecked reads no field: moved.
+        let sneaky = "    public static final a.T x;\n    static {\n        x = r0;\n        throw $sneakyThrow($e);\n    }\n";
+        assert!(interface_init(sneaky, "b.I").is_some());
+    }
+
+    #[test]
+    fn booleans_and_ints() {
+        assert_eq!(
+            bool_int("int", Some("boolean"), "v0").as_deref(),
+            Some("(v0 ? 1 : 0)")
+        );
+        assert_eq!(
+            bool_int("byte", Some("boolean"), "a == b").as_deref(),
+            Some("(byte) ((a == b) ? 1 : 0)")
+        );
+        assert_eq!(
+            bool_int("boolean", Some("int"), "r1").as_deref(),
+            Some("r1 != 0")
+        );
+        assert_eq!(
+            bool_int("boolean", Some("char"), "a & b").as_deref(),
+            Some("(a & b) != 0")
+        );
+        // Literals, as their use takes them; the same types; unknown ones.
+        assert_eq!(bool_int("boolean", Some("int"), "false"), None);
+        assert_eq!(bool_int("int", Some("boolean"), "1"), None);
+        assert_eq!(bool_int("int", Some("int"), "v0"), None);
+        assert_eq!(bool_int("long", Some("boolean"), "v0"), None);
+        assert_eq!(bool_int("boolean", None, "v0"), None);
+    }
+
+    #[test]
+    fn whole_words() {
+        assert!(names_word("throw $e;", "$e"));
+        assert!(names_word("$e = 1;", "$e"));
+        assert!(!names_word("this.$event = 1; a$e = 2;", "$e"));
     }
 
     #[test]

@@ -564,7 +564,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 (out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n", encoding="utf-8")
 cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
-              "added": ["t.smali.IfInit.$Init"],
+              "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
               "args": ["-m", "simple", "--mappings-path", "{OUT}/enum-mapping.txt"], "skip_bodies": True,
               "files": {"sources/t/smali/Obf.java": [
                   "public static final t.smali.Obf za;",
@@ -573,7 +573,7 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
 cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
-              "added": ["t.smali.IfInit.$Init"],
+              "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
               "args": ["-m", "simple"], "skip_bodies": True,
               "files": {"sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
@@ -681,7 +681,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                            "static final class AnonymousClass4<R> extends t.smali.GsupLambda<R> implements t.smali.GsupF0<R> {"],
               # A checked catch around a call declaring nothing: a throw Java counts, never run.
               "sources/t/smali/ThrowerIn.java": ["super(v1);", "~$sneakyThrow"],
-              "sources/t/smali/Thrower.java": ["2*} catch (java.lang.Throwable $e) {", "2*throw $sneakyThrow($e);",
+              "sources/t/smali/BoolArgs.java": ["t.smali.BoolArgs.take((v0 ? 1 : 0));", "t.smali.BoolArgs.takeByte((byte) (v0 ? 1 : 0));",
+                                             "t.smali.BoolArgs.flag(v0 != 0);", "f = v0 != 0;", "return (v0 ? 1 : 0);", "4*f = false;", "~false != 0", "f = r0 != 0;", "n = 0;"],
+              "sources/t/smali/ThrowerInit.java": ["final class $Init {", "r0 = new java.io.FileInputStream(r1);",
+                                                   "throw $sneakyThrow($e);", "1*static {"],
+              "sources/t/smali/Thrower.java": ["3*} catch (java.lang.Throwable $e) {", "3*throw $sneakyThrow($e);", "$event = 1;",
                                                "r0 = v1.read();", "r0 = v1.available();", "v1.close();", "v0.m();", "v0.n();", "public static int b(java.io.InputStream v1) throws java.io.IOException {",
                                                "private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
               "sources/t/smali/Catchy.java": ["1*if (false) throw (java.io.IOException) null;",

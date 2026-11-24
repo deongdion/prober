@@ -2329,11 +2329,24 @@ fn write_method(
         }
         // Checked exceptions thrown and not declared (a language not checking them wrote
         // the method): thrown through a static method that leaves them unchecked.
-        const SNEAKY: &str = "$sneakyThrow";
+        const SNEAKY: &str = simple::SNEAKY;
+        // A static initializer declares no parameter and nothing thrown.
+        let static_block = |o: &str| {
+            // The last line opening a block, past comments written after it.
+            let header = o
+                .trim_end()
+                .rsplit('\n')
+                .take(4)
+                .map(str::trim)
+                .find(|l| l.ends_with('{'));
+            (header == Some("static {")).then(|| (Vec::new(), Vec::new(), String::new()))
+        };
         if ctx.simple
             && failed.is_none()
             && !ctx.constant_body
-            && let Some((names, types, throws)) = out.get(..start).and_then(simple::declared_params)
+            && let Some((names, types, throws)) = out
+                .get(..start)
+                .and_then(|o| simple::declared_params(o).or_else(|| static_block(o)))
         {
             // The raw name of a class written `d` (nested at `$`, maybe renamed), as the
             // hierarchy knows it.
