@@ -2383,6 +2383,15 @@ fn write_method(
                     class.helpers.borrow_mut().push(method);
                 }
             }
+            // A `catch` of a checked type its `try` may not throw as Java sees it.
+            let caught = |t: &str| {
+                !matches!(t, "java.lang.Exception" | "java.lang.Throwable")
+                    && raw_of(t).is_some_and(|t| ctx.hierarchy.is_checked(&t) == Some(true))
+            };
+            if let Some(b) = out.get(start..).and_then(|b| simple::catchable(b, &caught)) {
+                out.truncate(start);
+                out.push_str(&b);
+            }
         }
         if let Some(e) = failed {
             body_failure(out, &e, stats);

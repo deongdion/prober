@@ -81,3 +81,19 @@
     invoke-static {p1}, Lt/smali/RawUse;->pick(Ljava/lang/Object;)V
     return-object p1
 .end method
+.method public static box(Ljava/util/List;)Lt/smali/RawBox;
+    .registers 2
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(",
+            "Ljava/util/List<",
+            "+",
+            "Ljava/lang/String;",
+            ">;)",
+            "Lt/smali/RawBox;"
+        }
+    .end annotation
+    new-instance v0, Lt/smali/RawBox;
+    invoke-direct {v0, p0}, Lt/smali/RawBox;-><init>(Ljava/util/List;)V
+    return-object v0
+.end method

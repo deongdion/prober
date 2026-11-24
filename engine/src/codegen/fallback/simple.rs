@@ -1093,8 +1093,6 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
     changed.then(|| lines.concat())
 }
 
-/// Records `value` for `key` in `map`, or nothing for it when `key` comes twice (the
-/// same text from two places: which one a later pass keeps is not known).
 /// The declared types of the temporaries of body `body` and of its parameters (names
 /// `names`, types `types`); None for a name declared twice.
 fn local_decls(body: &str, names: &[String], types: &[String]) -> HashMap<String, Option<String>> {
@@ -1119,6 +1117,8 @@ fn local_decls(body: &str, names: &[String], types: &[String]) -> HashMap<String
     decls
 }
 
+/// Records `value` for `key` in `map`, or nothing for it when `key` comes twice (the
+/// same text from two places: which one a later pass keeps is not known).
 fn record_once(
     map: &mut std::collections::HashMap<String, Option<String>>,
     key: String,
@@ -1472,16 +1472,17 @@ fn raw_receivers(body: &str, names: &[String], types: &[String]) -> Option<Strin
     changed.then_some(out)
 }
 
-/// One method the instructions call: its written name (`<init>` for a constructor), and
-/// its parameter and return types as written.
+/// One method the instructions call: its written name (`<init> C` for a constructor of
+/// class `C`), and its parameter and return types as written.
 pub type Called = (String, Vec<String>, String);
 
 /// Body `body` (after head `head`, which declares its temporaries) with each parameter
 /// (names `names`, declared types `types`) whose type has a wildcard argument used whole
-/// where a value of another parameterization goes written on a raw type: stored in a field (`a.f = (Function0) v1;`) or returned, on
-/// its own; an argument of a call that is the whole statement, alone or with its value
+/// where a value of another parameterization goes written on a raw type: stored in a
+/// field (`a.f = (Function0) v1;`) or returned, on its own; an argument of a call that is the whole statement, alone or with its value
 /// put in a temporary (`r0 = a.m((java.util.List) v2);`), on the type of that parameter
-/// of the method the instructions call there (`calls`). A captured wildcard takes none
+/// of the method the instructions call there (`calls`; `this(...)` and `super(...)`
+/// calling the constructors of classes `ctors`). A captured wildcard takes none
 /// of the types Kotlin's variance lets it pass; the raw value is the one the
 /// instructions pass, and goes where any parameterization of its class does.
 ///
@@ -1497,6 +1498,7 @@ fn raw_uses(
     names: &[String],
     types: &[String],
     calls: &[Called],
+    ctors: (&str, Option<&str>),
 ) -> Option<String> {
     let wild: HashMap<&str, String> = names
         .iter()
@@ -1551,9 +1553,12 @@ fn raw_uses(
             let head = call.get(..open)?;
             let made = head.strip_prefix("new ");
             let name = match made {
-                Some(c) if !c.is_empty() && c.chars().all(|c| ident(c) || c == '.') => "<init>",
+                Some(c) if !c.is_empty() && c.chars().all(|c| ident(c) || c == '.') => {
+                    format!("<init> {c}")
+                }
                 Some(_) => return None,
-                None if head == "super" || head == "this" => "<init>",
+                None if head == "this" => format!("<init> {}", ctors.0),
+                None if head == "super" => format!("<init> {}", ctors.1?),
                 None => {
                     let (recv, m) = head.rsplit_once('.').unwrap_or(("", head));
                     // A name, or a parameter cast to its raw type: `((a.F) v1)`.
@@ -1566,7 +1571,7 @@ fn raw_uses(
                     if m.is_empty() || !m.chars().all(ident) || !(path(recv) || cast_recv) {
                         return None;
                     }
-                    m
+                    m.to_string()
                 }
             };
             let args = split_args(call.get(open + 1..)?)?;
@@ -1580,7 +1585,7 @@ fn raw_uses(
             }
             let mut picked = calls
                 .iter()
-                .filter(|(n, ps, _)| n == name && ps.len() == args.len());
+                .filter(|(n, ps, _)| *n == name && ps.len() == args.len());
             let (_, ps, ret) = picked.next()?;
             if picked.any(|(_, qs, r)| qs.get(k) != ps.get(k) || r != ret) {
                 return None;
@@ -1620,6 +1625,97 @@ fn raw_uses(
         }
     }
     changed.then_some(out)
+}
+
+/// Line `l` with each `q` outside string and character literals, not part of a longer
+/// name (`ident` characters or a `.` before it, an `ident` one after it), written `n`.
+fn outside_literals(l: &str, q: &str, n: &str, ident: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut k = 0;
+    while let Some(rest) = l.get(k..) {
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if rest.starts_with(q)
+            && !l
+                .get(..k)
+                .and_then(|h| h.chars().next_back())
+                .is_some_and(|b| ident(b) || b == '.')
+            && !rest.get(q.len()..).is_some_and(|a| a.starts_with(&ident))
+        {
+            out.push_str(n);
+            k += q.len();
+            continue;
+        }
+        out.push(c);
+        k += c.len_utf8();
+    }
+    out
+}
+
+/// True if statement `t` calls a method by a bare name (`f(`, not `a.f(`, `new A(` or a
+/// keyword's parenthesis) or qualified by class `qual` (`qual.f(`), outside literals.
+fn calls_unqualified(t: &str, qual: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (k, c) in t.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            continue;
+        }
+        if c != '(' {
+            continue;
+        }
+        let head = t.get(..k).unwrap_or("");
+        let word_at = head.trim_end_matches(ident).len();
+        let word = head.get(word_at..).unwrap_or("");
+        if word.is_empty() || word.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let before = head.get(..word_at).unwrap_or("");
+        if let Some(r) = before.strip_suffix('.') {
+            // Not a nested class's constructor (`new qual.A(`).
+            if r.strip_suffix(qual).is_some_and(|r| {
+                !r.ends_with(|c: char| ident(c) || c == '.') && !r.ends_with("new ")
+            }) {
+                return true;
+            }
+            continue;
+        }
+        if before.ends_with("new ")
+            || matches!(
+                word,
+                "if" | "while" | "for" | "switch" | "synchronized" | "catch" | "return" | "throw"
+            )
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// The name of the class [`interface_init`] moves an interface's static block into.
@@ -1689,6 +1785,15 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
                 .is_some_and(|r| r.starts_with(" = "))
         })
     };
+    // A method of the interface the block calls could read a field the block has set,
+    // which the interface's field holds only once the whole block has run.
+    let own_call = body.iter().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with("/*") && !t.starts_with("//") && calls_unqualified(t, qual)
+    });
+    if own_call {
+        return None;
+    }
     let moved: Vec<&(usize, String, String)> =
         decls.iter().filter(|(_, _, n)| assigns(n)).collect();
     if moved.is_empty() {
@@ -1706,24 +1811,7 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
                 let mut b = b.to_string();
                 // A read the interface qualifies is of the nested class's field.
                 for (_, _, n) in &moved {
-                    let q = format!("{qual}.{n}");
-                    let mut s = String::with_capacity(b.len());
-                    let mut rest = b.as_str();
-                    while let Some(k) = rest.find(&q) {
-                        let (head, tail) = rest.split_at(k);
-                        let after = tail.get(q.len()..).unwrap_or("");
-                        let before = head.chars().next_back();
-                        s.push_str(head);
-                        if after.starts_with(ident) || before.is_some_and(|c| ident(c) || c == '.')
-                        {
-                            s.push_str(&q);
-                        } else {
-                            s.push_str(n);
-                        }
-                        rest = after;
-                    }
-                    s.push_str(rest);
-                    b = s;
+                    b = outside_literals(&b, &format!("{qual}.{n}"), n, ident);
                 }
                 if b.trim().is_empty() {
                     out.push_str(&b);
@@ -1749,6 +1837,64 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Body `body` with each `try` whose `catch` clauses take a checked exception type
+/// (`checked`) opening with `if (false) throw (T) null;` for each such type `T`. Java
+/// wants a `try` to be able to throw what its `catch` takes (JLS 11.2.3); the
+/// instructions' range may not (a compiler that does not check them split it, or the
+/// method it calls declares nothing), and a `throw` under a constant `false` condition
+/// is one Java counts and does not run (JLS 14.22). None when there is none.
+pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
+    if !body.contains("} catch (") {
+        return None;
+    }
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    // The checked types the clauses of the `try` opening at line `k` (indentation `ind`)
+    // take, in order.
+    let taken = |k: usize, ind: usize| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for l in lines.iter().skip(k + 1) {
+            let t = l.trim_start();
+            let i = l.len() - t.len();
+            if t.trim_end().is_empty() || i > ind {
+                continue;
+            }
+            if i < ind {
+                break;
+            }
+            let t = t.trim_end();
+            if let Some(c) = t
+                .strip_prefix("} catch (")
+                .and_then(|c| c.strip_suffix(") {"))
+                .and_then(|c| c.rsplit_once(' '))
+            {
+                for ty in c.0.split(" | ") {
+                    if checked(ty) && !out.iter().any(|o| o == ty) {
+                        out.push(ty.to_string());
+                    }
+                }
+            } else if t != "} finally {" {
+                break;
+            }
+        }
+        out
+    };
+    let mut out = String::with_capacity(body.len() + 64);
+    let mut changed = false;
+    for (k, l) in lines.iter().enumerate() {
+        out.push_str(l);
+        let t = l.trim_start();
+        if t.trim_end() != "try {" {
+            continue;
+        }
+        let ind = l.len() - t.len();
+        for ty in taken(k, ind) {
+            let _ = writeln!(out, "{}    if (false) throw ({ty}) null;", l.get(..ind)?);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
 }
 
 /// The arguments of argument list `t` (inside the parentheses), split at commas outside
@@ -4433,7 +4579,11 @@ pub fn write_body(
                         .type_list(p.parameters_off)
                         .map(|l| l.iter().map(|t| ctx.ty(*t).to_string()).collect())
                         .unwrap_or_default();
-                    calls.push((name.clone(), ps, ctx.ty(p.return_type).to_string()));
+                    let called = match name.as_str() {
+                        "<init>" => format!("<init> {}", ctx.ty(m.class)),
+                        _ => name.clone(),
+                    };
+                    calls.push((called, ps, ctx.ty(p.return_type).to_string()));
                 }
                 // Receiver, then one or two registers per parameter.
                 let mut it = regs.iter().enumerate();
@@ -4851,7 +5001,17 @@ pub fn write_body(
     }
     // Such a parameter stored, returned or passed: as its raw type.
     if let Some((names, types, _)) = declared_params(out)
-        && let Some(b) = raw_uses(&body, &head, &names, &types, &calls)
+        && let Some(b) = raw_uses(
+            &body,
+            &head,
+            &names,
+            &types,
+            &calls,
+            (
+                &ctx.names.display(class_raw),
+                super_raw.map(|r| ctx.names.display(r)).as_deref(),
+            ),
+        )
     {
         body = b;
     }
@@ -5011,12 +5171,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Called, Prologue, VarSlots, cast_returns, cast_uses, ctor_call_split, declared_params,
-        default_args, ends_abruptly, inert_before, inline_ctor_prefix, interface_init, late_new,
-        literal_fits, object_super_first, prologue_call, prologue_method, quiet_super_first,
-        raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method,
-        sneaky_throws, split_args, synchronized_block, unguard, without_last_return,
-        without_literals, without_vars,
+        Called, Prologue, VarSlots, calls_unqualified, cast_returns, cast_uses, catchable,
+        ctor_call_split, declared_params, default_args, ends_abruptly, inert_before,
+        inline_ctor_prefix, interface_init, late_new, literal_fits, object_super_first,
+        outside_literals, prologue_call, prologue_method, quiet_super_first, raw_receivers,
+        raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
+        split_args, synchronized_block, unguard, without_last_return, without_literals,
+        without_vars,
     };
 
     #[test]
@@ -5927,18 +6088,20 @@ mod tests {
             )
         };
         let calls = vec![
+            c("<init> b.Own", &["java.lang.Object"], "void"),
+            c("<init> b.Sup", &["a.F", "int"], "void"),
             c("m", &["a.F", "java.lang.Object", "java.util.List"], "void"),
             c("n", &["java.lang.Object", "java.util.Collection"], "void"),
             c("invoke", &["java.lang.Object"], "java.lang.Object"),
             c("k", &["a.F"], "a.Y"),
-            c("<init>", &["a.F", "int"], "void"),
-            c("<init>", &["java.lang.Object"], "void"),
+            c("<init> a.C", &["java.lang.Object"], "void"),
+            c("<init> a.D", &["a.F"], "void"),
             c("q", &["a.F"], "void"),
             c("q", &["java.lang.Object"], "void"),
             c("y", &["a.F"], "a.Z"),
             c("z", &["java.lang.Object"], "void"),
         ];
-        let f = |b: &str| raw_uses(b, "", &names, &types, &calls);
+        let f = |b: &str| raw_uses(b, "", &names, &types, &calls, ("b.Own", Some("b.Sup")));
         let decls =
             "        java.lang.Object r1;\n        a.C r2;\n        a.X r4;\n        a.Y r5;\n";
         let b = format!(
@@ -5957,7 +6120,24 @@ mod tests {
                 "",
                 &names[..1],
                 &["a.F".to_string()],
-                &calls
+                &calls,
+                ("b.Own", None)
+            ),
+            None
+        );
+        // Constructors by their class: `this`, `super` (none without a superclass), `new`.
+        assert_eq!(
+            f("        this(v1);\n        new a.D(v1);\n").as_deref(),
+            Some("        this((java.lang.Object) v1);\n        new a.D((a.F) v1);\n")
+        );
+        assert_eq!(
+            raw_uses(
+                "        super(v1, 0);\n",
+                "",
+                &names,
+                &types,
+                &calls,
+                ("b.Own", None)
             ),
             None
         );
@@ -5972,11 +6152,50 @@ mod tests {
                 "        a.Y r5;\n",
                 &names,
                 &types,
-                &calls
+                &calls,
+                ("b.Own", None)
             )
             .as_deref(),
             Some("        r5 = x.k((a.F) v1);\n")
         );
+    }
+
+    #[test]
+    fn literals_and_bare_calls() {
+        let id = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        assert_eq!(
+            outside_literals(
+                "r0 = b.I.x + \"b.I.x\" + 'b' + xb.I.x + b.I.xy + c.b.I.x;",
+                "b.I.x",
+                "x",
+                id
+            ),
+            "r0 = x + \"b.I.x\" + 'b' + xb.I.x + b.I.xy + c.b.I.x;"
+        );
+        assert_eq!(
+            outside_literals("r0 = \"a\\\"b.I.x\";", "b.I.x", "x", id),
+            "r0 = \"a\\\"b.I.x\";"
+        );
+        for t in [
+            "r0 = f();",
+            "f(r0);",
+            "r0 = b.I.g(r1);",
+            "if (r0 == null) g();",
+        ] {
+            assert!(calls_unqualified(t, "b.I"), "{t}");
+        }
+        for t in [
+            "r0 = a.f();",
+            "r0 = new a.T(r1);",
+            "if (r0 == null) break L1;",
+            "r0 = \"f()\";",
+            "r0 = (a.T) r1;",
+            "r0 = c.b.I.g();",
+            "r0 = new b.I.A();",
+            "while (true) {",
+        ] {
+            assert!(!calls_unqualified(t, "b.I"), "{t}");
+        }
     }
 
     #[test]
@@ -6002,6 +6221,40 @@ mod tests {
         assert_eq!(interface_init(named, "b.I"), None);
         assert_eq!(
             interface_init("    public static final a.T x;\n", "b.I"),
+            None
+        );
+        // A block calling the interface's own method, by a bare or its qualified name.
+        let own =
+            "    public static final a.T x;\n    static {\n        x = r0;\n        f();\n    }\n";
+        assert_eq!(interface_init(own, "b.I"), None);
+        let own = "    public static final a.T x;\n    static {\n        x = b.I.g(r0);\n    }\n";
+        assert_eq!(interface_init(own, "b.I"), None);
+    }
+
+    #[test]
+    fn catches_are_catchable() {
+        let checked = |t: &str| t.starts_with("c.");
+        let b = "        try {\n            f();\n        } catch (c.A | u.B e) {\n            g();\n        } catch (c.C e) {\n        } finally {\n        }\n        try {\n            try {\n\n                h();\n            } catch (c.A e) {\n            }\n        } catch (u.B e) {\n        }\n        try {\n        } catch (c.A e) {\n        } catch (c.A | c.D e) {\n        }\n        x = 1;\n        } catch (c.E e) {\n";
+        assert_eq!(
+            catchable(b, &checked).as_deref(),
+            Some(
+                "        try {\n            if (false) throw (c.A) null;\n            if (false) throw (c.C) null;\n            f();\n        } catch (c.A | u.B e) {\n            g();\n        } catch (c.C e) {\n        } finally {\n        }\n        try {\n            try {\n                if (false) throw (c.A) null;\n\n                h();\n            } catch (c.A e) {\n            }\n        } catch (u.B e) {\n        }\n        try {\n            if (false) throw (c.A) null;\n            if (false) throw (c.D) null;\n        } catch (c.A e) {\n        } catch (c.A | c.D e) {\n        }\n        x = 1;\n        } catch (c.E e) {\n"
+            )
+        );
+        assert_eq!(
+            catchable(
+                "        try {\n        } catch (u.B e) {\n        }\n",
+                &checked
+            ),
+            None
+        );
+        assert_eq!(catchable("        f();\n", &checked), None);
+        // Clauses past a statement of the same indentation are another `try`'s.
+        assert_eq!(
+            catchable(
+                "        try {\n        }\n        g();\n        } catch (c.A e) {\n",
+                &checked
+            ),
             None
         );
     }
