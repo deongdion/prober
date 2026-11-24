@@ -115,6 +115,20 @@ fn top_operators(e: &str) -> Option<Vec<&'static str>> {
         "||",
         "?",
         ":",
+        // Not binary operators of an expression to bracket by: an assignment, a lambda.
+        "=",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "&=",
+        "|=",
+        "^=",
+        "<<=",
+        ">>=",
+        ">>>=",
+        "->",
     ];
     let bare = without_literals(e)?;
     let mut flat = String::new();
@@ -147,6 +161,10 @@ fn bare_between(expr: &str, left: Option<&str>, right: Option<&str>) -> bool {
     let Some(ops) = top_operators(expr) else {
         return false;
     };
+    // An assignment or a lambda keeps its brackets.
+    if ops.iter().any(|o| binds(o).is_none()) {
+        return false;
+    }
     let Some(weakest) = ops.iter().filter_map(|o| binds(o)).min() else {
         return false;
     };
@@ -199,6 +217,28 @@ fn neighbours(text: &str, at: usize, end: usize) -> (Option<&str>, Option<&str>)
     (left, right)
 }
 
+/// Whether every bracket of `e` (outside its literals) closes one opened before it in
+/// `e`, and all close.
+fn balanced(e: &str) -> bool {
+    let Some(bare) = without_literals(e) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for c in bare.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 /// The two values a comparison written `e` compares and what it gives for a NaN: `a > b
 /// ? 1 : a == b ? 0 : -1` (-1), `a < b ? -1 : a == b ? 0 : 1` (1), `Long.compare(a, b)`
 /// (none: longs have no NaN); each may be in brackets.
@@ -206,6 +246,8 @@ fn compared(e: &str) -> Option<(String, String, Option<i8>)> {
     if let Some(args) = e
         .strip_prefix("java.lang.Long.compare(")
         .and_then(|r| r.strip_suffix(')'))
+        // The last `)` closes the call (not one after it: `compare(a, b) * f()`).
+        .filter(|a| balanced(a))
     {
         // The comma between the two arguments: outside brackets and literals.
         let bare = without_literals(args)?;
@@ -237,9 +279,11 @@ fn compared(e: &str) -> Option<(String, String, Option<i8>)> {
         };
         return Some((operand(a), operand(b), None));
     }
+    // Its brackets, when they hold it all.
     let e = e
         .strip_prefix('(')
         .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| balanced(r))
         .unwrap_or(e);
     let (test, rest, nan, op) = if let Some(r) = e.strip_suffix(" ? 0 : -1") {
         let (t, q) = r.split_once(" ? 1 : ")?;
@@ -9258,7 +9302,13 @@ mod tests {
             c("if (java.lang.Long.compare(a + 1, b) > 0)").as_deref(),
             Some("if (a + 1 > b)")
         );
-        // Others stay.
+        // Others stay: what follows the call or the brackets is not theirs.
+        assert_eq!(c("if (java.lang.Long.compare(a, b) * dir() < 0)"), None);
+        assert_eq!(c("if (java.lang.Long.compare(a, b) - g(c) < 0)"), None);
+        assert_eq!(
+            c("if ((k) + (u > v ? 1 : k) + (u == v ? 0 : -1) != 0)"),
+            None
+        );
         assert_eq!(c("if (x > 0)"), None);
         assert_eq!(c("if ((x > 1 ? 1 : y == 1 ? 0 : -1) != 0)"), None);
         assert_eq!(c(&format!("if ({l} != 1)")), None);
@@ -9275,6 +9325,12 @@ mod tests {
         assert!(!bare_between("a - b + c", None, Some("+")));
         // Even on both sides: the left one takes it.
         assert!(!bare_between("a + b", Some("+"), Some("+")));
+        // An assignment keeps its brackets.
+        assert!(!bare_between("a = b + c", Some("<"), None));
+        assert_eq!(
+            c("if (java.lang.Long.compare(x = y, b) < 0)").as_deref(),
+            Some("if ((x = y) < b)")
+        );
         assert!(bare_between("a | b", Some("|"), Some("|")));
         // Not other operators chained.
         assert!(!bare_between("a - b", None, Some("-")));
