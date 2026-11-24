@@ -1082,6 +1082,99 @@ pub fn declare_at_assign(text: &str) -> String {
     lines.concat()
 }
 
+/// What a line opening a block opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    Loop,
+    Switch,
+    Other,
+}
+
+/// What line `t` (trimmed, ending with `{`) opens, and the label it gives that.
+fn opened(t: &str) -> (Opened, Option<&str>) {
+    let (label, rest) = match t.split_once(": ") {
+        Some((l, r)) if is_name(l) => (Some(l), r),
+        _ => (None, t),
+    };
+    let kind = if rest.starts_with("while (") || rest.starts_with("for (") || rest == "do {" {
+        Opened::Loop
+    } else if rest.starts_with("switch (") {
+        Opened::Switch
+    } else {
+        Opened::Other
+    };
+    (kind, label)
+}
+
+/// `text` (restructure mode, a method's) with each `break X;` (`continue X;`) whose label
+/// `X` is the innermost loop's (with no `switch` between for a `break`) written bare, as
+/// Java reads a bare one so, and a loop's label no jump names any more taken away.
+pub fn unlabel_jumps(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // Each block open: its indent, what it is, its label.
+    let mut stack: Vec<(usize, Opened, Option<String>)> = Vec::new();
+    // Loops with a label: the line opening each, and the label.
+    let mut loops: Vec<(usize, String)> = Vec::new();
+    for k in 0..lines.len() {
+        let Some(line) = lines.get(k) else {
+            break;
+        };
+        let t = line.trim().to_string();
+        let ind = indent(line);
+        if t.starts_with('}') {
+            while stack.last().is_some_and(|top| top.0 >= ind) {
+                stack.pop();
+            }
+        }
+        // A jump naming a label ending the line (alone, after a label, or after a test
+        // with no block): bare where Java takes the same target so.
+        for kw in ["break", "continue"] {
+            let Some((before, label)) = t
+                .strip_suffix(';')
+                .and_then(|h| h.rsplit_once(&format!("{kw} ")))
+            else {
+                continue;
+            };
+            let alone = before.is_empty() || before.ends_with(": ") || before.ends_with(") ");
+            if !is_name(label) || !alone {
+                continue;
+            }
+            let target = stack
+                .iter()
+                .rev()
+                .find(|e| e.1 == Opened::Loop || (kw == "break" && e.1 == Opened::Switch));
+            if target.is_some_and(|e| e.1 == Opened::Loop && e.2.as_deref() == Some(label))
+                && let Some(l) = lines.get_mut(k)
+            {
+                *l = l.replacen(&format!("{kw} {label};"), &format!("{kw};"), 1);
+            }
+        }
+        if t.ends_with('{') {
+            let (kind, label) = opened(t.trim_start_matches("} "));
+            if let (Opened::Loop, Some(l)) = (kind, label) {
+                loops.push((k, l.to_string()));
+            }
+            stack.push((ind, kind, label.map(str::to_string)));
+        }
+    }
+    // A loop's label no jump names any more: taken away.
+    for (at, label) in loops {
+        let named = lines.iter().any(|l| {
+            let t = l.trim();
+            [format!("break {label};"), format!("continue {label};")]
+                .iter()
+                .any(|j| {
+                    t.strip_suffix(j.as_str())
+                        .is_some_and(|b| b.is_empty() || b.ends_with(' '))
+                })
+        });
+        if !named && let Some(l) = lines.get_mut(at) {
+            *l = l.replacen(&format!("{label}: "), "", 1);
+        }
+    }
+    lines.concat()
+}
+
 /// Words that start a statement opening a block rather than a method.
 const BLOCK_WORDS: &[&str] = &[
     "if ",
@@ -7747,7 +7840,7 @@ mod tests {
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, inline_single_use, label_line, literal,
         name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
-        renamed_keeping, return_type, unique_name, valid_name,
+        renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
 
@@ -10318,6 +10411,119 @@ mod tests {
         // A label indented less (a method keeping its jumps): kept.
         let text = "    int m() {\n        int a = f();\n        return a;\n    L1:\n        h(a);\n    }\n";
         assert_eq!(inline_single_use(text, &HashSet::new()), text);
+    }
+
+    #[test]
+    fn unlabeled_jumps() {
+        let m = |b: &[&str]| {
+            format!(
+                "    void m() {{\n{}    }}\n",
+                b.iter()
+                    .map(|l| format!("        {l}\n"))
+                    .collect::<String>()
+            )
+        };
+        // The innermost loop's: bare, its label taken away.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: while (true) {",
+                "    if (a) break C0001;",
+                "    if (b) {",
+                "        continue C0001;",
+                "    }",
+                "    C0002: break C0001;",
+                "}"
+            ])),
+            m(&[
+                "while (true) {",
+                "    if (a) break;",
+                "    if (b) {",
+                "        continue;",
+                "    }",
+                "    C0002: break;",
+                "}"
+            ])
+        );
+        // An outer loop's, a block's, past a switch (for a break), or not ending the
+        // line: kept with its label.
+        for body in [
+            &[
+                "C0001: while (a) {",
+                "    for (;;) {",
+                "        break C0001;",
+                "    }",
+                "}",
+            ][..],
+            &[
+                "while (a) {",
+                "    L0002: {",
+                "        break L0002;",
+                "    }",
+                "}",
+            ],
+            &[
+                "C0001: do {",
+                "    switch (x) {",
+                "        case 1:",
+                "            break C0001;",
+                "    }",
+                "} while (a);",
+            ],
+            &["C0001: while (a) {", "    x = y; break C0001;", "}"],
+        ] {
+            assert_eq!(unlabel_jumps(&m(body)), m(body), "{body:?}");
+        }
+        // A continue past a switch: the loop's; a loop after a closed inner one.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: while (a) {",
+                "    switch (x) {",
+                "        case 1:",
+                "            continue C0001;",
+                "    }",
+                "    while (b) {",
+                "    }",
+                "    break C0001;",
+                "}"
+            ])),
+            m(&[
+                "while (a) {",
+                "    switch (x) {",
+                "        case 1:",
+                "            continue;",
+                "    }",
+                "    while (b) {",
+                "    }",
+                "    break;",
+                "}"
+            ])
+        );
+        // Named in a string only: a label named nowhere, taken away.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: while (a) {",
+                "    if (b) f(\"break C0001;\");",
+                "}"
+            ])),
+            m(&["while (a) {", "    if (b) f(\"break C0001;\");", "}"])
+        );
+        // A label named in a jump still: kept; one named nowhere: taken away.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: while (a) {",
+                "    C0002: for (;;) {",
+                "        break C0001;",
+                "    }",
+                "}"
+            ])),
+            m(&[
+                "C0001: while (a) {",
+                "    for (;;) {",
+                "        break C0001;",
+                "    }",
+                "}"
+            ])
+        );
     }
 
     #[test]

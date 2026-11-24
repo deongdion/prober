@@ -2487,10 +2487,10 @@ fn write_method(
             // Named first: debug names are what tell kept variables.
             let (m, kept) = simple::renamed_keeping(m, &renames, &debug);
             let m = if ctx.inline {
-                simple::inline_single_use(
+                simple::unlabel_jumps(&simple::inline_single_use(
                     &simple::declare_at_assign(&simple::fold_booleans(&m)),
                     &kept,
-                )
+                ))
             } else {
                 m
             };
