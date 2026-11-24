@@ -49,6 +49,9 @@ struct AppCtor {
     quiet: bool,
     /// Every field of `this` it writes before that call is one its own class declares.
     own_sets: bool,
+    /// Quiet, and besides it only moves registers, loads numbers and strings and returns:
+    /// it reads and changes nothing outside `this`, and throws nothing.
+    pure: bool,
 }
 
 struct AppClass {
@@ -107,9 +110,9 @@ fn ctor_calls(
     sup: Option<&str>,
     own_fields: &[u32],
     code_off: u32,
-) -> (Option<(Box<str>, u128)>, bool, bool) {
+) -> (Option<(Box<str>, u128)>, bool, bool, bool) {
     use crate::dex::insn::Item;
-    let none = (None, false, false);
+    let none = (None, false, false, false);
     let Ok(code) = dex.code_item(code_off) else {
         return none;
     };
@@ -121,6 +124,7 @@ fn ctor_calls(
     let mut calls = 0usize;
     let mut quiet = true;
     let mut own_sets = true;
+    let mut pure = true;
     for item in code.insns.iter() {
         let i = match item {
             Ok(Item::Insn(i)) => i,
@@ -142,6 +146,10 @@ fn ctor_calls(
             quiet = false;
         }
         if !mentions {
+            // nop, register moves, return-void, number and string constants.
+            if !matches!(i.opcode, 0x00..=0x09 | 0x0e | 0x12..=0x1b) {
+                pure = false;
+            }
             continue;
         }
         let init = |idx: u32| {
@@ -181,7 +189,7 @@ fn ctor_calls(
             _ => quiet = false,
         }
     }
-    (call.filter(|_| calls == 1), quiet, own_sets)
+    (call.filter(|_| calls == 1), quiet, own_sets, pure && quiet)
 }
 
 /// Raw names of the classes the `dalvik.annotation.Throws` among `anns` lists (a type
@@ -286,7 +294,7 @@ impl Hierarchy {
                             }
                             if let Some((key, _)) = method_key(dex, types, m.method) {
                                 let sup = parents.first().filter(|_| def.superclass != NO_INDEX);
-                                let (call, quiet, own_sets) = ctor_calls(
+                                let (call, quiet, own_sets, pure) = ctor_calls(
                                     dex,
                                     types,
                                     &name,
@@ -299,6 +307,7 @@ impl Hierarchy {
                                     call,
                                     quiet,
                                     own_sets,
+                                    pure,
                                 });
                             }
                         }
@@ -366,6 +375,16 @@ impl Hierarchy {
     /// `Object`'s, never lets `this` be seen: what the class stores in its own fields
     /// before that call cannot be told from after it.
     pub fn quiet_super_call(&self, class: &str, key: &str) -> bool {
+        self.super_chain(class, key, false)
+    }
+
+    /// Like [`Self::quiet_super_call`], each constructor in turn also pure (see
+    /// [`AppCtor`]): the call changes and reads nothing but `this`, and throws nothing.
+    pub fn pure_super_call(&self, class: &str, key: &str) -> bool {
+        self.super_chain(class, key, true)
+    }
+
+    fn super_chain(&self, class: &str, key: &str, pure: bool) -> bool {
         let ctor = |cls: &str, k: u128| {
             let c = self.app.get(cls)?;
             let at = c.ctors.binary_search_by(|x| x.key.cmp(&k)).ok()?;
@@ -388,7 +407,7 @@ impl Hierarchy {
             let Some(c) = ctor(cls, *k) else {
                 return false;
             };
-            if !c.quiet {
+            if !c.quiet || (pure && !c.pure) {
                 return false;
             }
             let Some(n) = c.call.clone() else {

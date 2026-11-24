@@ -3199,9 +3199,12 @@ fn plain_value(e: &str) -> bool {
 /// only, comes after statements that only set fields of `this` to plain values, with it
 /// first. The caller knows the called constructor never lets `this` be seen, so nothing
 /// can read those fields before they are set (a superclass's constructor cannot name
-/// them). Not a `this(...)` call: a constructor of the same class may read or set them.
-/// None otherwise.
-fn quiet_super_first(body: &str) -> Option<String> {
+/// them). With `pure` (each constructor up to `Object`'s also reads and changes nothing
+/// but `this` and throws nothing), also after other statements of the body itself, one
+/// a line, that neither name `this` nor leave the body nor set what the call passes:
+/// neither side can see what the other does. Not a `this(...)` call: a constructor of
+/// the same class may read or set them. None otherwise.
+fn quiet_super_first(body: &str, pure: bool) -> Option<String> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let calls: Vec<usize> = (0..lines.len())
         .filter(|&k| {
@@ -3255,7 +3258,10 @@ fn quiet_super_first(body: &str) -> Option<String> {
         // and not assigning a variable the call passes: what it does the constructor
         // called cannot see, nor it what that constructor does (it only sets fields of
         // `this` and calls constructors).
-        let jumps = ["return", "throw", "break", "continue"]
+        if !pure {
+            return None;
+        }
+        let jumps = ["return", "throw", "break", "continue", "goto"]
             .iter()
             .any(|j| names_word(t, j));
         let names_this = names_word(t, "this") || names_word(t, "super");
@@ -5212,7 +5218,8 @@ pub fn write_body(
     }
     // `Object`'s constructor does nothing: its call goes first. So does a call of one
     // that, up to `Object`'s, never lets `this` be seen, before the class's own fields
-    // set: nothing can read them before.
+    // set: nothing can read them before; and, when each of those constructors does
+    // nothing else either (pure), before other statements not naming `this`.
     if is_ctor
         && super_raw == Some("java.lang.Object")
         && !ctx.hierarchy.may_finalize(class_raw)
@@ -5223,7 +5230,7 @@ pub fn write_body(
         && !ctx.hierarchy.may_finalize(class_raw)
         && let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
         && ctx.hierarchy.quiet_super_call(class_raw, &key)
-        && let Some(b) = quiet_super_first(&body)
+        && let Some(b) = quiet_super_first(&body, ctx.hierarchy.pure_super_call(class_raw, &key))
     {
         body = b;
     }
@@ -6505,7 +6512,12 @@ mod tests {
 
     #[test]
     fn quiet_super_goes_first() {
-        let f = |pre: &str, call: &str| quiet_super_first(&format!("{pre}        {call}\n"));
+        let f = |pre: &str, call: &str| quiet_super_first(&format!("{pre}        {call}\n"), true);
+        // Not pure: only fields set.
+        assert_eq!(
+            quiet_super_first("        a.B.check(v1);\n        super();\n", false),
+            None
+        );
         // Fields set and statements not naming `this`: after the call.
         assert_eq!(
             f(
@@ -6524,6 +6536,7 @@ mod tests {
             "        a.B.check(this);\n",
             "        throw r0;\n",
             "        return;\n",
+            "        goto L0004;\n",
             "        r3 = a.B.f(v3);\n",
             "        if (v1 == null) {\n            a.B.check(v1);\n        }\n",
             "            a.B.check(v1);\n",
@@ -6894,7 +6907,7 @@ mod tests {
 
     #[test]
     fn quiet_constructor_first() {
-        let f = quiet_super_first;
+        let f = |b: &str| quiet_super_first(b, false);
         assert_eq!(
             f("        this.$a = v1;\n        // line 3\n        this.b = 0;\n        super(4, v6);\n        x();\n").as_deref(),
             Some("        super(4, v6);\n        this.$a = v1;\n        // line 3\n        this.b = 0;\n        x();\n")
