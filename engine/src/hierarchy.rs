@@ -649,3 +649,56 @@ impl Overrides {
         self.owners.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(parents: &[&str], methods: &[(&str, u32, &[&str])]) -> AppClass {
+        let mut methods: Vec<AppMethod> = methods
+            .iter()
+            .map(|(k, flags, throws)| AppMethod {
+                key: hash128(k),
+                flags: *flags,
+                ret: RetKind::of("void"),
+                throws: throws.iter().map(|t| (*t).into()).collect(),
+            })
+            .collect();
+        methods.sort_by_key(|m| m.key);
+        AppClass {
+            parents: parents.iter().map(|p| (*p).into()).collect(),
+            ctors: Box::default(),
+            methods: methods.into(),
+            method_names: Box::default(),
+        }
+    }
+
+    #[test]
+    fn throws_resolved() {
+        let io: &[&str] = &["java.io.IOException"];
+        let mut app = HashMap::new();
+        app.insert(
+            "a.A".into(),
+            class(
+                &["java.lang.Object"],
+                &[("<init>(int)", 0, io), ("m()", 0, &[])],
+            ),
+        );
+        app.insert("a.B".into(), class(&["a.A", "a.I"], &[]));
+        app.insert(
+            "a.I".into(),
+            class(&["java.lang.Object"], &[("m()", F::ABSTRACT, io)]),
+        );
+        let h = Hierarchy {
+            app,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+        };
+        // A constructor is the class's own: B declares none.
+        assert_eq!(h.throws_of("a.B", "<init>(int)"), None);
+        assert_eq!(h.throws_of("a.A", "<init>(int)").map(|t| t.len()), Some(1));
+        // A's concrete m() implements I's: nothing thrown.
+        assert_eq!(h.throws_of("a.B", "m()"), Some(Vec::new()));
+        assert_eq!(h.throws_of("a.I", "m()").map(|t| t.len()), Some(1));
+    }
+}

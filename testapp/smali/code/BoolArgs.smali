@@ -77,3 +77,10 @@
     sput v1, Lt/smali/BoolArgs;->n:I
     return-void
 .end method
+.method public static m([I[ZZI)V
+    .registers 5
+    const/4 v0, 0x0
+    aput p2, p0, v0
+    aput-boolean p3, p1, v0
+    return-void
+.end method

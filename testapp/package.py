@@ -682,7 +682,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A checked catch around a call declaring nothing: a throw Java counts, never run.
               "sources/t/smali/ThrowerIn.java": ["super(v1);", "~$sneakyThrow"],
               "sources/t/smali/BoolArgs.java": ["t.smali.BoolArgs.take((v0 ? 1 : 0));", "t.smali.BoolArgs.takeByte((byte) (v0 ? 1 : 0));",
-                                             "t.smali.BoolArgs.flag(v0 != 0);", "f = v0 != 0;", "return (v0 ? 1 : 0);", "4*f = false;", "~false != 0", "f = r0 != 0;", "n = 0;"],
+                                             "t.smali.BoolArgs.flag(v0 != 0);", "f = (v0 & 0xff) != 0;", "return (v0 ? 1 : 0);", "4*f = false;", "~false != 0", "f = (r0 & 0xff) != 0;", "n = 0;", "v1[0] = (v3 ? 1 : 0);", "v2[0] = (v4 & 0xff) != 0;"],
               "sources/t/smali/ThrowerInit.java": ["final class $Init {", "r0 = new java.io.FileInputStream(r1);",
                                                    "throw $sneakyThrow($e);", "1*static {"],
               "sources/t/smali/Thrower.java": ["3*} catch (java.lang.Throwable $e) {", "3*throw $sneakyThrow($e);", "$event = 1;",

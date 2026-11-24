@@ -1525,12 +1525,24 @@ fn rethrows(lines: &[&str], k: usize, ind: usize) -> bool {
     false
 }
 
+/// Where a value goes, for [`bool_int`] and the casts written with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Site {
+    /// A call argument.
+    Call,
+    /// A field or array element.
+    Store,
+    /// The method's return value.
+    Return,
+}
+
 /// Operand `text`, of declared type `have`, going where a `want` value goes, when one is
 /// boolean and the other integral: a boolean variable is `(x ? 1 : 0)` (cast to a
 /// narrower type), an integral one `x != 0`; the instructions hold both as the same
-/// 32-bit value, `false` as 0. None otherwise, and for literals (`0`, `false`: a constant
-/// is written as its use takes it).
-pub fn bool_int(want: &str, have: Option<&str>, text: &str) -> Option<String> {
+/// 32-bit value, `false` as 0. A boolean field or array element keeps the low 8 bits of
+/// what is stored (`store`): `(x & 0xff) != 0`. None otherwise, and for literals (`0`,
+/// `false`: a constant is written as its use takes it).
+pub fn bool_int(want: &str, have: Option<&str>, text: &str, store: bool) -> Option<String> {
     let literal = text
         .strip_prefix('-')
         .unwrap_or(text)
@@ -1555,7 +1567,11 @@ pub fn bool_int(want: &str, have: Option<&str>, text: &str) -> Option<String> {
         });
     }
     if want == "boolean" && have.is_some_and(integral) {
-        return Some(format!("{operand} != 0"));
+        return Some(if store {
+            format!("({text} & 0xff) != 0")
+        } else {
+            format!("{operand} != 0")
+        });
     }
     None
 }
@@ -4134,12 +4150,13 @@ pub fn write_body(
     // made may return a value out of range, which the cast (needed to compile) cuts. A
     // literal is cast as a call argument (`call`) or out of range: elsewhere a constant
     // in range converts by itself. Booleans and integral values: [`bool_int`].
-    let narrow = |want: &str, offset: u32, reg: u32, text: String, call: bool| -> String {
+    let narrow = |want: &str, offset: u32, reg: u32, text: String, site: Site| -> String {
+        let call = site == Site::Call;
         let have = typed
             .as_ref()
             .and_then(|t| t.type_at(offset, reg))
             .or_else(|| param_ty.get(text.as_str()).map(String::as_str));
-        if let Some(t) = bool_int(want, have, &text) {
+        if let Some(t) = bool_int(want, have, &text, site == Site::Store) {
             return t;
         }
         let literal = text
@@ -4454,7 +4471,7 @@ pub fn write_body(
             }
             0x0e => s.push_str("return;"),
             0x0f..=0x11 => {
-                let v = narrow(&ret_raw, insn.offset, reg(0), u(0), false);
+                let v = narrow(&ret_raw, insn.offset, reg(0), u(0), Site::Return);
                 let _ = write!(s, "return {v};");
             }
             0x12..=0x19 => {
@@ -4677,12 +4694,14 @@ pub fn write_body(
             }
             0x4b..=0x51 => {
                 let want = match insn.opcode {
+                    0x4b => "int",
+                    0x4e => "boolean",
                     0x4f => "byte",
                     0x50 => "char",
                     0x51 => "short",
                     _ => "",
                 };
-                let v = narrow(want, insn.offset, reg(0), u(0), false);
+                let v = narrow(want, insn.offset, reg(0), u(0), Site::Store);
                 let _ = write!(s, "{}[{}] = {v};", u(1), u(2));
             }
             0x52..=0x58 => {
@@ -4694,7 +4713,7 @@ pub fn write_body(
                     insn.offset,
                     reg(0),
                     u(0),
-                    false,
+                    Site::Store,
                 );
                 let _ = write!(s, "{}.{} = {v};", u(1), field_name(ctx, insn.index));
             }
@@ -4730,7 +4749,7 @@ pub fn write_body(
                     insn.offset,
                     reg(0),
                     u(0),
-                    false,
+                    Site::Store,
                 );
                 let _ = write!(s, "{field} = {v};");
             }
@@ -4768,7 +4787,13 @@ pub fn write_body(
                 for (k, w) in wide.iter().enumerate() {
                     if let Some((j, x)) = it.next() {
                         let want = param_raw.get(k).map(String::as_str).unwrap_or("");
-                        a.push(narrow(want, insn.offset, *x, arg(insn.offset, *x, j), true));
+                        a.push(narrow(
+                            want,
+                            insn.offset,
+                            *x,
+                            arg(insn.offset, *x, j),
+                            Site::Call,
+                        ));
                     }
                     if *w {
                         it.next();
@@ -6423,27 +6448,32 @@ mod tests {
     #[test]
     fn booleans_and_ints() {
         assert_eq!(
-            bool_int("int", Some("boolean"), "v0").as_deref(),
+            bool_int("int", Some("boolean"), "v0", false).as_deref(),
             Some("(v0 ? 1 : 0)")
         );
         assert_eq!(
-            bool_int("byte", Some("boolean"), "a == b").as_deref(),
+            bool_int("byte", Some("boolean"), "a == b", false).as_deref(),
             Some("(byte) ((a == b) ? 1 : 0)")
         );
         assert_eq!(
-            bool_int("boolean", Some("int"), "r1").as_deref(),
+            bool_int("boolean", Some("int"), "r1", false).as_deref(),
             Some("r1 != 0")
         );
         assert_eq!(
-            bool_int("boolean", Some("char"), "a & b").as_deref(),
+            bool_int("boolean", Some("char"), "a & b", false).as_deref(),
             Some("(a & b) != 0")
         );
         // Literals, as their use takes them; the same types; unknown ones.
-        assert_eq!(bool_int("boolean", Some("int"), "false"), None);
-        assert_eq!(bool_int("int", Some("boolean"), "1"), None);
-        assert_eq!(bool_int("int", Some("int"), "v0"), None);
-        assert_eq!(bool_int("long", Some("boolean"), "v0"), None);
-        assert_eq!(bool_int("boolean", None, "v0"), None);
+        assert_eq!(bool_int("boolean", Some("int"), "false", false), None);
+        assert_eq!(bool_int("int", Some("boolean"), "1", false), None);
+        assert_eq!(bool_int("int", Some("int"), "v0", false), None);
+        assert_eq!(bool_int("long", Some("boolean"), "v0", false), None);
+        assert_eq!(bool_int("boolean", None, "v0", false), None);
+        // A field or array element keeps the low 8 bits.
+        assert_eq!(
+            bool_int("boolean", Some("int"), "r1", true).as_deref(),
+            Some("(r1 & 0xff) != 0")
+        );
     }
 
     #[test]
