@@ -963,7 +963,7 @@ fn negated(c: &str) -> String {
     match top_operators(c).as_deref() {
         Some([]) => {
             // `!x`: no operator binds it, so the `!` holds all of it.
-            if let Some(x) = c.strip_prefix('!').filter(|x| !x.starts_with('=')) {
+            if let Some(x) = c.strip_prefix('!') {
                 return x.to_string();
             }
             return format!("!{c}");
@@ -1000,17 +1000,44 @@ fn is_name(w: &str) -> bool {
 /// boolean nothing else uses) and `x ^ true` as `!x`.
 pub fn fold_booleans(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
-    // Each round folds one; past this many, the rest stay.
+    // Each round folds one, looking on from where the last one did (a fold changes
+    // nothing before it but a declaration it takes away); past this many, the rest stay.
+    let mut from = 0;
     for _ in 0..256 {
-        if !fold_boolean(&mut lines) {
-            break;
+        match fold_boolean(&mut lines, from) {
+            Some(at) => from = at,
+            None => break,
         }
     }
     lines.concat()
 }
 
-/// One fold of [`fold_booleans`] in `lines`; false when none is left.
-fn fold_boolean(lines: &mut Vec<String>) -> bool {
+/// Whether statement `s` (a line, trimmed) declares a variable: `T name;` or
+/// `T name = ..;`, `T` a type (no call, no keyword ahead of it but `final`).
+fn declares(s: &str) -> bool {
+    let Some(head) = s.strip_suffix(';') else {
+        return false;
+    };
+    let head = head.split_once(" = ").map_or(head, |(h, _)| h);
+    let Some((ty, name)) = head.rsplit_once(' ') else {
+        return false;
+    };
+    let ty = ty.strip_prefix("final ").unwrap_or(ty);
+    let first = ty.split(['<', '[', ' ', '.']).next().unwrap_or("");
+    is_name(name)
+        && is_name(first)
+        && ty
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_$.<>[], ?&".contains(c))
+        || matches!(
+            first,
+            "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double"
+        ) && is_name(name)
+}
+
+/// One fold of [`fold_booleans`] in `lines`, looking from line `from`; where to look on
+/// from, `None` when none is left.
+fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
     let joined = lines.concat();
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for (_, w, member) in identifiers(&joined) {
@@ -1021,7 +1048,7 @@ fn fold_boolean(lines: &mut Vec<String>) -> bool {
     let count = |w: &str| uses.get(w).copied().unwrap_or(0);
     let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
     let body = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
-    for k in 0..lines.len() {
+    for k in from..lines.len() {
         let Some(line) = lines.get(k).map(|l| body(l)) else {
             continue;
         };
@@ -1050,7 +1077,7 @@ fn fold_boolean(lines: &mut Vec<String>) -> bool {
                 if let Some(slot) = lines.get_mut(k) {
                     *slot = format!("{pad}{to}{n};\n");
                 }
-                return true;
+                return Some(k);
             }
         }
         // `L: { .. if (c) { z = a; break L; } z = b; }` (`a`, `b` the two booleans).
@@ -1095,12 +1122,20 @@ fn fold_boolean(lines: &mut Vec<String>) -> bool {
                 };
                 fits.then(|| format!("{pad}{z} = {value};\n"))
             })();
-            // What comes before the test, in the block or not, is the same code.
+            // What comes before the test, in the block or not, is the same code: none
+            // of it declares a name of the block (it would reach on past it).
+            let Some(f) = folded else {
+                continue;
+            };
             let before = (k + 1..tail)
                 .map(|j| lines.get(j).map(|l| body(l)))
                 .collect::<Option<Vec<_>>>();
-            if let (Some(f), Some(before)) = (folded, before)
-                && before.iter().all(|l| l.is_empty() || indent(l) >= ind + 4)
+            if let Some(before) = before
+                && before.iter().all(|l| {
+                    l.is_empty()
+                        || indent(l) > ind + 4
+                        || indent(l) == ind + 4 && !declares(l.trim_start())
+                })
             {
                 let mut new: Vec<String> = before
                     .iter()
@@ -1108,7 +1143,7 @@ fn fold_boolean(lines: &mut Vec<String>) -> bool {
                     .collect();
                 new.push(f);
                 lines.splice(k..=end, new);
-                return true;
+                return Some(k);
             }
         }
         // `z = e;` then `return z;`, with `z` a boolean used nowhere else.
@@ -1130,10 +1165,10 @@ fn fold_boolean(lines: &mut Vec<String>) -> bool {
             }
             lines.remove(k + 1);
             lines.remove(decl);
-            return true;
+            return Some(k.saturating_sub(1));
         }
     }
-    false
+    None
 }
 
 /// Method text `text` (its header and body) with its variables named as `renames`
@@ -7234,7 +7269,7 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        balanced, bare_between, compared_test, debug_locals, fold_booleans, identifiers,
+        balanced, bare_between, compared_test, debug_locals, declares, fold_booleans, identifiers,
         name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars, unique_name,
         valid_name,
     };
@@ -9434,6 +9469,34 @@ mod tests {
     }
 
     #[test]
+    fn declarations() {
+        for d in [
+            "int x;",
+            "int x = g();",
+            "final java.lang.String s = t;",
+            "java.util.Map<K, V> m;",
+            "int[] a = b;",
+            "T t;",
+        ] {
+            assert!(declares(d), "{d}");
+        }
+        for n in [
+            "return x;",
+            "x = y;",
+            "a.b(c, d);",
+            "throw e;",
+            "i++;",
+            "x.y = z;",
+            "new A();",
+            "return a = b;",
+            "a.f(x) b;",
+            "int x",
+        ] {
+            assert!(!declares(n), "{n}");
+        }
+    }
+
+    #[test]
     fn folded_booleans() {
         // Negated: brackets and `!` taken off, `==`/`!=` turned, an order kept.
         assert_eq!(negated("!(a > 3.0f)"), "a > 3.0f");
@@ -9478,6 +9541,9 @@ mod tests {
             label("", "true", "true", r),
             label("            if (q) break L0;\n", "false", "true", r),
             label("        e();\n", "false", "true", r),
+            // A declaration of the block's own would reach past it.
+            label("            int x = g();\n", "false", "true", r),
+            label("            java.util.Map<K, V> m;\n", "false", "true", r),
         ] {
             assert_eq!(fold_booleans(&t), t);
         }
