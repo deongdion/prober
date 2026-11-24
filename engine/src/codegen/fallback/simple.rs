@@ -1024,15 +1024,16 @@ fn declares(s: &str) -> bool {
     };
     let ty = ty.strip_prefix("final ").unwrap_or(ty);
     let first = ty.split(['<', '[', ' ', '.']).next().unwrap_or("");
-    is_name(name)
-        && is_name(first)
+    // A primitive type, or a class one (names, dots, type arguments, array brackets).
+    let primitive = matches!(
+        first,
+        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double"
+    );
+    let class = is_name(first)
         && ty
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_$.<>[], ?&".contains(c))
-        || matches!(
-            first,
-            "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double"
-        ) && is_name(name)
+            .all(|c| c.is_ascii_alphanumeric() || "_$.<>[], ?&".contains(c));
+    is_name(name) && (primitive || class)
 }
 
 /// One fold of [`fold_booleans`] in `lines`, looking from line `from`; where to look on
@@ -1143,7 +1144,11 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                     .collect();
                 new.push(f);
                 lines.splice(k..=end, new);
-                return Some(k);
+                // The block holding it (it may now end as one to fold) is looked at again.
+                let holder = (0..k)
+                    .rev()
+                    .find(|&j| lines.get(j).is_some_and(|l| indent(&body(l)) < ind));
+                return Some(holder.unwrap_or(0));
             }
         }
         // `z = e;` then `return z;`, with `z` a boolean used nowhere else.
@@ -9534,6 +9539,26 @@ mod tests {
         assert_eq!(
             fold_booleans(&label("", "false", "true", used)),
             "    boolean f() {\n        boolean z;\n        z = c == 1.0f;\n        h(z);\n        return z;\n    }\n"
+        );
+        // The block holding one folded, folded in turn when it now ends as one.
+        let nested = "        L1: {
+            if (d) {
+                y = false;
+                break L1;
+            }
+            L0: {
+                if (true) {
+                    y = true;
+                    break L0;
+                }
+                y = false;
+            }
+        }
+";
+        assert_eq!(
+            fold_booleans(nested),
+            "        y = !d;
+"
         );
         // Not two booleans, or the label left from elsewhere too: kept.
         for t in [
