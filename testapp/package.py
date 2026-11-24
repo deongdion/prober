@@ -806,6 +806,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # the call first; one that calls a method on it, or a class with finalize():
               # not moved.
               "sources/t/smali/Q.java": [">super(v2);" + chr(10) + "this.o = v1;"],
+              # Any statement not naming `this` too; not one setting what the call passes, nor
+              # a branch.
+              "sources/t/smali/Q2.java": [">super();" + chr(10) + "java.lang.String r0;"],
+              "sources/t/smali/Q3.java": [">java.util.Objects.requireNonNull(v2, r0);" + chr(10) + "super(r3);",
+                                          ">}" + chr(10) + "super();"],
               "sources/t/smali/L.java": [">this.o = v1;" + chr(10) + "super(v2);"],
               "sources/t/smali/Fz.java": [">this.o = v1;" + chr(10) + "super();"],
               "sources/t/smali/Dl.java": [">this.a = v1;" + chr(10) + "this();"],

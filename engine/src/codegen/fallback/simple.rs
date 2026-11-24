@@ -3232,15 +3232,38 @@ fn quiet_super_first(body: &str) -> Option<String> {
         if quiet(t) {
             continue;
         }
-        let (field, value) = t
+        // A statement of the body itself (not in a block), whole on its line.
+        if !l.starts_with("        ") || l.starts_with("         ") || !t.ends_with(';') {
+            return None;
+        }
+        if let Some((field, value)) = t
             .strip_prefix("this.")
             .and_then(|r| r.strip_suffix(';'))
-            .and_then(|r| r.split_once(" = "))?;
-        let field_ok = !field.is_empty()
-            && field
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-        if !l.starts_with("        this.") || !field_ok || !plain_value(value) {
+            .and_then(|r| r.split_once(" = "))
+        {
+            let field_ok = !field.is_empty()
+                && field
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            if !field_ok || !plain_value(value) {
+                return None;
+            }
+            sets += 1;
+            continue;
+        }
+        // Any other statement neither naming `this` (nor `super`) nor leaving the body,
+        // and not assigning a variable the call passes: what it does the constructor
+        // called cannot see, nor it what that constructor does (it only sets fields of
+        // `this` and calls constructors).
+        let jumps = ["return", "throw", "break", "continue"]
+            .iter()
+            .any(|j| names_word(t, j));
+        let names_this = names_word(t, "this") || names_word(t, "super");
+        let sets_arg = t.split_once(" = ").is_some_and(|(lhs, _)| {
+            !inner.is_empty() && inner.split(", ").any(|a| a == lhs.trim())
+        });
+        // A line closing a block (`} while (x);`) is no statement of its own.
+        if jumps || names_this || sets_arg || t.starts_with('}') {
             return None;
         }
         sets += 1;
@@ -6478,6 +6501,39 @@ mod tests {
             bool_int("boolean", Some("int"), "a | b", true).as_deref(),
             Some("((a | b) & 0xff) != 0")
         );
+    }
+
+    #[test]
+    fn quiet_super_goes_first() {
+        let f = |pre: &str, call: &str| quiet_super_first(&format!("{pre}        {call}\n"));
+        // Fields set and statements not naming `this`: after the call.
+        assert_eq!(
+            f(
+                "        this.o = v1;\n        r0 = \"o\";\n        a.B.check(v1, r0);\n",
+                "super(v2);"
+            )
+            .as_deref(),
+            Some(
+                "        super(v2);\n        this.o = v1;\n        r0 = \"o\";\n        a.B.check(v1, r0);\n"
+            )
+        );
+        // Not past a statement naming `this`, leaving the body, setting what is passed, in
+        // a block, or before `this(...)`.
+        for pre in [
+            "        r0 = this.o;\n",
+            "        a.B.check(this);\n",
+            "        throw r0;\n",
+            "        return;\n",
+            "        r3 = a.B.f(v3);\n",
+            "        if (v1 == null) {\n            a.B.check(v1);\n        }\n",
+            "            a.B.check(v1);\n",
+            "        do {\n            a.B.check(v1);\n        } while (v1 == null);\n",
+        ] {
+            assert_eq!(f(pre, "super(r3);"), None, "{pre}");
+        }
+        assert_eq!(f("        a.B.check(v1);\n", "this(v2);"), None);
+        // An array's elements given in braces.
+        assert!(f("        r0 = new int[]{1, 2};\n", "super();").is_some());
     }
 
     #[test]
