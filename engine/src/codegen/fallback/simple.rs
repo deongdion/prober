@@ -3256,8 +3256,8 @@ fn quiet_super_first(body: &str, pure: bool) -> Option<String> {
         }
         // Any other statement neither naming `this` (nor `super`) nor leaving the body,
         // and not assigning a variable the call passes: what it does the constructor
-        // called cannot see, nor it what that constructor does (it only sets fields of
-        // `this` and calls constructors).
+        // called cannot see, nor it what that constructor does (each constructor up to
+        // `Object`'s is pure: it reads and changes nothing but `this`, throws nothing).
         if !pure {
             return None;
         }

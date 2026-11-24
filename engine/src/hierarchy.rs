@@ -720,4 +720,50 @@ mod tests {
         assert_eq!(h.throws_of("a.B", "m()"), Some(Vec::new()));
         assert_eq!(h.throws_of("a.I", "m()").map(|t| t.len()), Some(1));
     }
+
+    #[test]
+    fn super_chains() {
+        // (class, ctor key, call (class, key), quiet, pure)
+        type Ctor<'a> = (&'a str, &'a str, (&'a str, &'a str), bool, bool);
+        let ctors: &[Ctor] = &[
+            (
+                "a.A",
+                "<init>()",
+                ("java.lang.Object", "<init>()"),
+                true,
+                true,
+            ),
+            // Counts in a static: quiet, not pure.
+            ("a.B", "<init>()", ("a.A", "<init>()"), true, false),
+            ("a.B", "<init>(int)", ("a.B", "<init>()"), true, true),
+            ("a.C", "<init>()", ("a.B", "<init>(int)"), true, true),
+            ("a.D", "<init>()", ("a.A", "<init>()"), true, true),
+            ("a.E", "<init>()", ("a.D", "<init>()"), true, true),
+        ];
+        let mut app: HashMap<Box<str>, AppClass> = HashMap::new();
+        for (cls, key, (to, to_key), quiet, pure) in ctors {
+            let c = app.entry((*cls).into()).or_insert_with(|| class(&[], &[]));
+            let mut list: Vec<AppCtor> = std::mem::take(&mut c.ctors).into();
+            list.push(AppCtor {
+                key: hash128(key),
+                call: Some(((*to).into(), hash128(to_key))),
+                quiet: *quiet,
+                own_sets: true,
+                pure: *pure,
+            });
+            list.sort_by_key(|c| c.key);
+            c.ctors = list.into();
+        }
+        let h = Hierarchy {
+            app,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+        };
+        // Two steps up, all pure.
+        assert!(h.pure_super_call("a.E", "<init>()"));
+        // A pure constructor whose `this(...)` reaches one that is not, two steps up.
+        assert!(h.quiet_super_call("a.C", "<init>()"));
+        assert!(!h.pure_super_call("a.C", "<init>()"));
+        assert!(!h.pure_super_call("a.B", "<init>(int)"));
+    }
 }
