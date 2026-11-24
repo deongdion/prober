@@ -5731,6 +5731,14 @@ pub fn write_body(
             if insns.get(start as usize).is_some_and(generic) {
                 return false;
             }
+            // `Object` as the instructions know it may be a type variable Java resolves
+            // (a library's generic member read through a parameterized receiver): no
+            // call takes it, so none picks another overload.
+            if matches!(read_by, Some(0x6e..=0x72 | 0x74..=0x78))
+                && natural(start, def).as_deref() == Some("java.lang.Object")
+            {
+                return false;
+            }
             if let Some(n) = natural(start, def)
                 && !plain(&n)
                 && (read_by == Some(0x1f)

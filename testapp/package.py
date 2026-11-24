@@ -592,6 +592,17 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "return v2[0];",
                   # Also read where branches meet; an element read past a field set.
                   ">r0 = v2 + 1;" + chr(10) + "n = r0;",
+                  # A call not moved past a field set, though a later value goes in.
+                  ">r0 = t.smali.Inl.a();" + chr(10) + "this.fld = v3;" + chr(10) + "t.smali.Inl.f(r0, v3 + 1);",
+                  # A set evaluates the array and index first.
+                  ">r0 = t.smali.Inl.idx();" + chr(10) + "t.smali.Inl.arr[t.smali.Inl.idx()] = r0;",
+                  # Read again in another block; a loop variable written between.
+                  ">r0 = v1.toString();" + chr(10) + "t.smali.Inl.take(r0);",
+                  ">r0 = v2 + 1;" + chr(10) + "v2 = v2 * 2;" + chr(10) + "r1 = r1 + r0;",
+                  # Maybe a type variable: not where overloads choose.
+                  ">r0 = v1.get(0);" + chr(10) + "t.smali.Inl.pick(r0);",
+                  # The later operand written first goes in; the earlier, written after it, not.
+                  ">r0 = t.smali.Inl.a();" + chr(10) + "t.smali.Inl.f(r0, v2 + 1);",
               ],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(v3), v4);", "super($prologue$0(v3), 0);"]}})

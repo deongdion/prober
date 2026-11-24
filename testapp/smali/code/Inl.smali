@@ -88,3 +88,92 @@
     :x
     return v0
 .end method
+.field fld:I
+.field static arr:[I
+.method public static a()Ljava/lang/String;
+    .registers 1
+    const/4 v0, 0x0
+    return-object v0
+.end method
+.method public static idx()I
+    .registers 1
+    const/4 v0, 0x0
+    return v0
+.end method
+.method public static f(Ljava/lang/String;I)V
+    .registers 2
+    return-void
+.end method
+.method public static take(Ljava/lang/String;)V
+    .registers 1
+    return-void
+.end method
+.method public static pick(Ljava/lang/Object;)V
+    .registers 1
+    return-void
+.end method
+.method public static pick(Ljava/lang/String;)V
+    .registers 1
+    return-void
+.end method
+# A call not moved past a field set though a value after it goes in.
+.method public order(I)V
+    .registers 4
+    invoke-static {}, Lt/smali/Inl;->a()Ljava/lang/String;
+    move-result-object v0
+    add-int/lit8 v1, p1, 0x1
+    iput p1, p0, Lt/smali/Inl;->fld:I
+    invoke-static {v0, v1}, Lt/smali/Inl;->f(Ljava/lang/String;I)V
+    return-void
+.end method
+# A set: the array and index before the value.
+.method public static put()V
+    .registers 3
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v0
+    sget-object v1, Lt/smali/Inl;->arr:[I
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v2
+    aput v0, v1, v2
+    return-void
+.end method
+# Read again in another block.
+.method public static again(Ljava/lang/Object;Z)V
+    .registers 3
+    invoke-virtual {p0}, Ljava/lang/Object;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-static {v0}, Lt/smali/Inl;->take(Ljava/lang/String;)V
+    if-eqz p1, :e
+    invoke-static {v0}, Lt/smali/Inl;->take(Ljava/lang/String;)V
+    :e
+    return-void
+.end method
+# A loop variable written between.
+.method public static loop(I)I
+    .registers 3
+    const/4 v1, 0x0
+    :top
+    add-int/lit8 v0, p0, 0x1
+    mul-int/lit8 p0, p0, 0x2
+    add-int/2addr v1, v0
+    if-lez p0, :top
+    return v1
+.end method
+# An element of a list: maybe a type variable, so not where overloads choose.
+.method public static listed(Ljava/util/List;)V
+    .registers 2
+    const/4 v0, 0x0
+    invoke-interface {p0, v0}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v0
+    invoke-static {v0}, Lt/smali/Inl;->pick(Ljava/lang/Object;)V
+    return-void
+.end method
+# The later operand written first: it goes in, the earlier one (written after it) not.
+.method public static later(I)V
+    .registers 3
+    add-int/lit8 v1, p0, 0x1
+    invoke-static {}, Lt/smali/Inl;->a()Ljava/lang/String;
+    move-result-object v0
+    invoke-static {v0, v1}, Lt/smali/Inl;->f(Ljava/lang/String;I)V
+    return-void
+.end method

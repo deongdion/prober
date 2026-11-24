@@ -228,15 +228,16 @@ impl Typed {
     }
 
     /// Values written where they are read instead of through their variable (restructure
-    /// mode, after jadx's `CodeShrinkVisitor`): each read once, by an instruction of the
+    /// mode): each read once, by an instruction of the
     /// block writing it (not a phi), its variable holding it alone and named by the
     /// body (`rN`, not a name the code had). For each instruction, its reads are taken
-    /// last first: a value written before the ones taken so far (the border) goes into
-    /// it when every instruction between it and the border, not taken into the reader
-    /// already, writes no variable it (or what went into it) reads, and, where any of
-    /// those may throw or change something, could change places with it (throws
-    /// nothing and changes nothing); a throwing one also needs the same `try` ranges as
-    /// the reader. So what runs keeps its order. `allowed(start, def, reader)` says
+    /// last first, in the order Java evaluates them (a field or element set: the object,
+    /// array and index before the value): a value written before the ones taken so far
+    /// (the border) goes into it when every instruction between it and the reader, not
+    /// taken into the reader already, writes no variable it (or what went into it)
+    /// reads, and, where any of those may throw or change something, could change
+    /// places with it (throws nothing and changes nothing); a throwing one also needs
+    /// the same `try` ranges as the reader. So what runs keeps its order. `allowed(start, def, reader)` says
     /// whether the instructions from `start` to `def` (a call and the move of its
     /// result, or one) may be written as an expression in instruction `reader`;
     /// `refused` values are left out.
@@ -296,7 +297,16 @@ impl Typed {
             for u in block.insns.clone() {
                 let mut border = u;
                 let mut taken: Vec<u32> = vec![u];
-                let uses: Vec<u32> = self.operands(u, false).unwrap_or(&[]).to_vec();
+                let mut uses: Vec<u32> = self.operands(u, false).unwrap_or(&[]).to_vec();
+                // A set reads its value first; Java evaluates it last.
+                let value_width = match op_at(u) {
+                    Some(0x4c | 0x5a) => 2,
+                    Some(0x4b..=0x51 | 0x59..=0x5f) => 1,
+                    _ => 0,
+                };
+                if value_width > 0 && uses.len() > value_width {
+                    uses.rotate_left(value_width);
+                }
                 for &v in uses.iter().rev() {
                     let Some(Def::Insn(d)) = self.ssa.values.get(v as usize).map(|x| x.def) else {
                         continue;
@@ -336,7 +346,7 @@ impl Typed {
                     }
                     let read: Vec<u32> = moved.iter().flat_map(|&i| vars_of(i, false)).collect();
                     let movable = moved.iter().all(|&i| quiet(i));
-                    let between_ok = (start + 1..border)
+                    let between_ok = (start + 1..u)
                         .filter(|i| !taken.contains(i) && !moved.contains(i))
                         .all(|i| {
                             vars_of(i, true).iter().all(|x| !read.contains(x))
