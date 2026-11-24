@@ -217,26 +217,27 @@ fn neighbours(text: &str, at: usize, end: usize) -> (Option<&str>, Option<&str>)
     (left, right)
 }
 
-/// Whether every bracket of `e` (outside its literals) closes one opened before it in
-/// `e`, and all close.
+/// Whether every bracket of `e` (outside its literals) closes one of its kind opened
+/// before it in `e`, and all close.
 fn balanced(e: &str) -> bool {
     let Some(bare) = without_literals(e) else {
         return false;
     };
-    let mut depth = 0i32;
+    let mut open = Vec::new();
     for c in bare.chars() {
         match c {
-            '(' | '[' | '{' => depth += 1,
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
             ')' | ']' | '}' => {
-                depth -= 1;
-                if depth < 0 {
+                if open.pop() != Some(c) {
                     return false;
                 }
             }
             _ => {}
         }
     }
-    depth == 0
+    open.is_empty()
 }
 
 /// The two values a comparison written `e` compares and what it gives for a NaN: `a > b
@@ -297,7 +298,9 @@ fn compared(e: &str) -> Option<(String, String, Option<i8>)> {
     test.match_indices(op).find_map(|(k, _)| {
         let a = test.get(..k)?;
         let b = test.get(k + op.len()..)?;
-        (rest == format!("{a} == {b}")).then(|| (a.to_string(), b.to_string(), Some(nan)))
+        // Each a whole value (not `f(x` and `y)` of `f(x > y)`).
+        (balanced(a) && balanced(b) && rest == format!("{a} == {b}"))
+            .then(|| (a.to_string(), b.to_string(), Some(nan)))
     })
 }
 
@@ -7048,8 +7051,8 @@ mod tests {
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
-        bare_between, compared_test, debug_locals, identifiers, name_for_call, name_for_new,
-        name_for_type, param_name, rename_vars, unique_name, valid_name,
+        balanced, bare_between, compared_test, debug_locals, identifiers, name_for_call,
+        name_for_new, name_for_type, param_name, rename_vars, unique_name, valid_name,
     };
     use std::collections::HashSet;
 
@@ -9310,6 +9313,8 @@ mod tests {
             None
         );
         assert_eq!(c("if (x > 0)"), None);
+        assert_eq!(c("if (f(x > y) ? 1 : f(x == y) ? 0 : -1 < 0)"), None);
+        assert!(!balanced("(a]") && !balanced(")(") && balanced("f(a[1], {b})"));
         assert_eq!(c("if ((x > 1 ? 1 : y == 1 ? 0 : -1) != 0)"), None);
         assert_eq!(c(&format!("if ({l} != 1)")), None);
         // Brackets: not around an operand of the same operator on its right but `&`, `|`.
