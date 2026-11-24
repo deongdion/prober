@@ -262,15 +262,17 @@ fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-/// The local variable table from debug events `events` (`local` reads a local's name and
-/// type from their indexes): each local's register and the code units it covers. A
-/// local runs from its start to the unit before its end (or the next local started in its
-/// register), or to the end of the code; a restart brings back the last local its
-/// register started. Locals without a valid Java name are left out.
+/// Whether a local of type `ty` takes two registers.
 fn is_wide(ty: Option<&str>) -> bool {
     matches!(ty, Some("long" | "double"))
 }
 
+/// The local variable table from debug events `events` (`local` reads a local's name and
+/// type from their indexes): each local's register and the code units it covers. A
+/// local runs from its start to the unit before its end (or before the next local
+/// started, or restarted, in a register it holds: a `long` or `double` one holds the
+/// register above too), or to the end of the code; a restart brings back the last local
+/// its register started. Locals without a valid Java name are left out.
 fn debug_locals(
     events: &[(u32, Event)],
     local: &dyn Fn(Option<u32>, Option<u32>) -> (Option<String>, Option<String>),
@@ -295,24 +297,35 @@ fn debug_locals(
             }
         }
     };
+    // Ends what a local (wide or not) starting in `reg` at `at` takes the place of: the
+    // register's own, a wide one below holding it too, and (when wide) the one above.
+    let take = |locals: &mut Vec<super::typed::DebugLocal>,
+                open: &mut HashMap<u32, usize>,
+                reg: u32,
+                wide: bool,
+                at: u32| {
+        close(locals, open, reg, at);
+        if let Some(below) = reg.checked_sub(1)
+            && open
+                .get(&below)
+                .and_then(|&k| locals.get(k))
+                .is_some_and(|l| is_wide(l.ty.as_deref()))
+        {
+            close(locals, open, below, at);
+        }
+        if wide {
+            close(locals, open, reg.saturating_add(1), at);
+        }
+    };
+    // Whether the last local each register started was wide (named or not).
+    let mut last_wide: HashMap<u32, bool> = HashMap::new();
     for (at, ev) in events {
         match ev {
             Event::StartLocal { reg, name, ty, .. } => {
-                close(&mut locals, &mut open, *reg, *at);
-                // A wide local below holding this register too ends.
-                if let Some(below) = reg.checked_sub(1)
-                    && open
-                        .get(&below)
-                        .and_then(|&k| locals.get(k))
-                        .is_some_and(|l| is_wide(l.ty.as_deref()))
-                {
-                    close(&mut locals, &mut open, below, *at);
-                }
                 let (name, ty) = local(*name, *ty);
-                // A wide local takes the register above too.
-                if is_wide(ty.as_deref()) {
-                    close(&mut locals, &mut open, reg.saturating_add(1), *at);
-                }
+                let wide = is_wide(ty.as_deref());
+                take(&mut locals, &mut open, *reg, wide, *at);
+                last_wide.insert(*reg, wide);
                 match name.filter(|n| valid_name(n)) {
                     Some(name) => {
                         last.insert(*reg, Some(locals.len()));
@@ -332,7 +345,8 @@ fn debug_locals(
             }
             Event::EndLocal(reg) => close(&mut locals, &mut open, *reg, *at),
             Event::RestartLocal(reg) => {
-                close(&mut locals, &mut open, *reg, *at);
+                let wide = last_wide.get(reg).copied().unwrap_or(false);
+                take(&mut locals, &mut open, *reg, wide, *at);
                 if let Some(&Some(k)) = last.get(reg)
                     && let Some(l) = locals.get(k).cloned()
                 {
@@ -350,11 +364,22 @@ fn debug_locals(
     locals
 }
 
+/// A number sign Java does not take in names: superscripts, subscripts, fractions and
+/// enclosed numbers (the common ones).
+fn other_number(c: char) -> bool {
+    matches!(c,
+        '\u{b2}' | '\u{b3}' | '\u{b9}' | '\u{bc}'..='\u{be}' | '\u{2070}'..='\u{209f}'
+        | '\u{2150}'..='\u{215f}' | '\u{2189}' | '\u{2460}'..='\u{24ff}'
+        | '\u{2776}'..='\u{2793}' | '\u{3251}'..='\u{325f}' | '\u{3280}'..='\u{3289}'
+        | '\u{32b1}'..='\u{32bf}')
+}
+
 /// A currency sign or connecting mark past ASCII (Java takes them in names).
 fn java_mark(c: char) -> bool {
     matches!(c,
-        '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20c0}' | '\u{58f}' | '\u{60b}' | '\u{9f2}'
-        | '\u{9f3}' | '\u{e3f}' | '\u{17db}' | '\u{fdfc}' | '\u{fe69}' | '\u{ff04}'
+        '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20c0}' | '\u{58f}' | '\u{60b}' | '\u{7fe}'
+        | '\u{7ff}' | '\u{9f2}' | '\u{9f3}' | '\u{9fb}' | '\u{af1}' | '\u{bf9}' | '\u{a838}'
+        | '\u{11fdd}'..='\u{11fe0}' | '\u{1e2ff}' | '\u{1ecb0}' | '\u{e3f}' | '\u{17db}' | '\u{fdfc}' | '\u{fe69}' | '\u{ff04}'
         | '\u{ffe0}' | '\u{ffe1}' | '\u{ffe5}' | '\u{ffe6}' | '\u{203f}' | '\u{2040}'
         | '\u{2054}' | '\u{fe33}' | '\u{fe34}' | '\u{fe4d}'..='\u{fe4f}' | '\u{ff3f}')
 }
@@ -555,7 +580,9 @@ fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
     // Letters, `_` and `$`, currency signs and connecting marks start a name; digits and
     // combining marks also go on one (as Java allows).
     let start = |c: char| c.is_alphabetic() || c == '_' || c == '$' || java_mark(c);
-    let part = |c: char| start(c) || c.is_numeric() || ('\u{300}'..='\u{36f}').contains(&c);
+    let part = |c: char| {
+        start(c) || (c.is_numeric() && !other_number(c)) || ('\u{300}'..='\u{36f}').contains(&c)
+    };
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -8887,6 +8914,19 @@ mod tests {
             .map(|l| (l.reg, l.start, l.end))
             .collect();
         assert_eq!(got, [(2, 2, 5), (1, 6, u32::MAX)]);
+        // A restarted wide local ends the one above; a restart above ends the wide one.
+        let events = [
+            (2, start_t(1, 0, 0)),
+            (4, Event::EndLocal(1)),
+            (5, start_t(2, 1, 1)),
+            (7, Event::RestartLocal(1)),
+            (9, Event::RestartLocal(2)),
+        ];
+        let got: Vec<(u32, u32, u32)> = debug_locals(&events, &typed)
+            .into_iter()
+            .map(|l| (l.reg, l.start, l.end))
+            .collect();
+        assert_eq!(got, [(1, 2, 3), (2, 5, 6), (1, 7, 8), (2, 9, u32::MAX)]);
     }
 
     #[test]
@@ -8980,6 +9020,11 @@ mod tests {
             .map(|(_, w, _)| w)
             .collect();
         assert_eq!(ids, ["r0", "r1"]);
+        let ids: Vec<&str> = identifiers("r0\u{b2} r1\u{661} \u{a838}r2")
+            .into_iter()
+            .map(|(_, w, _)| w)
+            .collect();
+        assert_eq!(ids, ["r0", "r1\u{661}", "\u{a838}r2"]);
         // Order by the first use as a name (a member of the same spelling does not count).
         let renames = [
             ("r0".to_string(), "i".to_string()),
