@@ -404,6 +404,24 @@
     return v0
 .end method
 
+# Named by debug information as a register is: kept, under that name.
+.method public static same()I
+    .registers 1
+    invoke-static {}, Lt/smali/Inl;->idx()I
+    move-result v0
+    .local v0, "r0":I
+    return v0
+.end method
+
+# Covered by a local of another type: kept (named by what writes it).
+.method public static wider(Ljava/lang/String;)Ljava/lang/Object;
+    .registers 2
+    invoke-virtual {p0}, Ljava/lang/String;->trim()Ljava/lang/String;
+    move-result-object v0
+    .local v0, "o":Ljava/lang/Object;
+    return-object v0
+.end method
+
 # Named again (its register restarted): kept too.
 .method public static again([I)I
     .registers 2

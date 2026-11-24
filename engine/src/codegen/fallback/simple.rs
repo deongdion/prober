@@ -1136,7 +1136,7 @@ pub fn unlabel_jumps(text: &str) -> String {
                 continue;
             };
             let alone = before.is_empty() || before.ends_with(": ") || before.ends_with(") ");
-            if !is_name(label) || !alone {
+            if !alone {
                 continue;
             }
             let target = stack
@@ -1150,7 +1150,7 @@ pub fn unlabel_jumps(text: &str) -> String {
             }
         }
         if t.ends_with('{') {
-            let (kind, label) = opened(t.trim_start_matches("} "));
+            let (kind, label) = opened(&t);
             if let (Opened::Loop, Some(l)) = (kind, label) {
                 loops.push((k, l.to_string()));
             }
@@ -1737,7 +1737,7 @@ pub fn renamed_keeping(
     of: &HashSet<String>,
 ) -> (String, HashSet<String>) {
     if renames.is_empty() {
-        return (text.to_string(), HashSet::new());
+        return (text.to_string(), of.clone());
     }
     let ids = identifiers(text);
     let old: HashMap<&str, &str> = renames
@@ -1778,10 +1778,10 @@ pub fn renamed_keeping(
     if let Some(t) = text.get(k..) {
         out.push_str(t);
     }
-    let kept = map
+    // Those renamed, by their new names; the others keep theirs.
+    let kept = of
         .iter()
-        .filter(|(o, _)| of.contains(**o))
-        .map(|(_, n)| n.clone())
+        .map(|o| map.get(o.as_str()).unwrap_or(o).clone())
         .collect();
     (out, kept)
 }
@@ -7352,10 +7352,13 @@ pub fn write_body(
                 ty.map(|t| ctx.ty(t).to_string()),
             )
         });
-        *renames = t.debug_names(&locals);
+        let (named, covered) = t.debug_names(&locals);
+        *renames = named;
         // The others named by their type and what writes them (parameters by type).
         let by_debug: HashSet<String> = renames.iter().map(|(o, _)| o.clone()).collect();
         debug.clone_from(&by_debug);
+        // Covered by a local of another type: not named by it, but its author's still.
+        debug.extend(covered);
         for (r, n) in params {
             if Some(*r) != this_reg
                 && let Some(ty) = param_ty.get(n.as_str())
@@ -7406,7 +7409,7 @@ pub fn write_body(
             }
         }
         // A variable the code named stays (as its author wrote it).
-        let mut refused: HashSet<u32> = t.values_of(&by_debug);
+        let mut refused: HashSet<u32> = t.values_of(debug);
         // Each failed value leaves the plan; past this many, nothing is written so.
         for _ in 0..64 {
             let plan = t.inline_plan(&code.tries, &allowed, &refused);
@@ -10507,6 +10510,23 @@ mod tests {
             ])),
             m(&["while (a) {", "    if (b) f(\"break C0001;\");", "}"])
         );
+        // A do loop's own; past a loop whose test holds `: ` in a string, the outer kept.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "C0001: do {",
+                "    if (a) break C0001;",
+                "} while (b);"
+            ])),
+            m(&["do {", "    if (a) break;", "} while (b);"])
+        );
+        let body = [
+            "C0001: while (a) {",
+            "    while (f(\": \")) {",
+            "        break C0001;",
+            "    }",
+            "}",
+        ];
+        assert_eq!(unlabel_jumps(&m(&body)), m(&body));
         // A label named in a jump still: kept; one named nowhere: taken away.
         assert_eq!(
             unlabel_jumps(&m(&[
@@ -10949,6 +10969,13 @@ mod tests {
                 HashSet::from(["i3".to_string()])
             )
         );
+        // One not renamed keeps its name; nothing renamed, the same.
+        let of = HashSet::from(["r1".to_string(), "r2".to_string()]);
+        assert_eq!(
+            renamed_keeping("f(r0, r1, r2);", &renames, &of).1,
+            HashSet::from(["i2".to_string(), "r2".to_string()])
+        );
+        assert_eq!(renamed_keeping("f(r2);", &[], &of).1, of);
         // Renamed in the order first seen, header too; members, calls and literals kept.
         let text = "void m(int p0) {
     r0 = p0 + this.r0;

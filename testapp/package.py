@@ -658,8 +658,10 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # Named by debug information: kept (named before values are put in).
                   "int named = Inl.idx();",
                   "return count;",
+                  "int r0 = Inl.idx();",
+                  "String strTrim = str.trim();",
                   # A loop's own label named by its jumps: written bare, the label gone.
-                  "if (i <= 0) continue;" + chr(10) + "break;",
+                  ">if (i <= 0) continue;" + chr(10) + "break;",
                   # Nested tests with nothing between: one; a boolean tested: itself.
                   "if (i >= 0 && i < iArr.length) {",
                   "if (z) {",

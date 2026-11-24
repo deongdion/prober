@@ -434,11 +434,14 @@ impl Typed {
     /// (unless it also reads the register), else one reading it, else one overlapping the
     /// span from its write to its last read; a variable takes the first name its values
     /// take, where the local's type (when given) is the variable's own. Only variables
-    /// named by the body (`rN`); (old name, new name) pairs, names not yet made unique.
-    pub fn debug_names(&self, locals: &[DebugLocal]) -> Vec<(String, String)> {
+    /// named by the body (`rN`); (old name, new name) pairs, names not yet made unique
+    /// (a name the same as the old one too); and the old names of the variables a local
+    /// of another type covers.
+    pub fn debug_names(&self, locals: &[DebugLocal]) -> (Vec<(String, String)>, Vec<String>) {
         if locals.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        let mut covered = Vec::new();
         let n = self.ssa.values.len();
         // Offsets of the instructions reading each value.
         let mut reads: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -498,22 +501,27 @@ impl Typed {
                 None => t.as_str(),
             });
             if local.ty.as_deref().is_some_and(|t| Some(t) != own) {
+                if let Some(old) = self.names.get(var as usize)
+                    && !covered.contains(old)
+                {
+                    covered.push(old.clone());
+                }
                 continue;
             }
             if let Some(slot) = named.get_mut(var as usize) {
                 *slot = Some(local);
             }
         }
-        named
+        let names = named
             .iter()
             .enumerate()
             .filter_map(|(var, l)| {
                 let old = self.names.get(var)?;
                 let l = (*l)?;
-                (super::simple::is_temp(old) && *old != l.name)
-                    .then(|| (old.clone(), l.name.clone()))
+                super::simple::is_temp(old).then(|| (old.clone(), l.name.clone()))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        (names, covered)
     }
 }
 
