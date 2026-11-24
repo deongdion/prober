@@ -664,6 +664,19 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                               "public static final java.lang.Object N = $Init.N;",
                                               "final class $Init {", "static java.lang.String D;",
                                               "1*static {"],
+              # An interface block calling the interface's own method: left.
+              "sources/t/smali/IfInit2.java": ["1*static {", "~$Init"],
+              # Constructors called with a wildcard parameter: on the called one's type.
+              "sources/t/smali/RawBox.java": ["this((java.util.List) v1);"],
+              "sources/t/smali/RawSub.java": ["super((java.util.List) v1);"],
+              # A local class using its enclosing method's type variable: written erased.
+              "sources/t/smali/Gen.java": ["final java.util.List list;", "AnonymousClass1(java.util.List v1) {",
+                                           "public java.lang.Object get() {", "~<R> list",
+                                           "public static <R> java.lang.Object run(java.util.List<R> v1) {",
+                                           # A method's and a supertype's in place; own variables of that name kept.
+                                           "public java.util.List<java.lang.Object> all() {",
+                                           "static final class AnonymousClass1 implements java.util.function.Supplier<java.lang.Object> {",
+                                           "public <R> R id(R v1) {", "java.util.List<R> own;"],
               # A checked catch around a call declaring nothing: a throw Java counts, never run.
               "sources/t/smali/Catchy.java": ["1*if (false) throw (java.io.IOException) null;",
                                               "~throw (java.lang.IllegalStateException) null",

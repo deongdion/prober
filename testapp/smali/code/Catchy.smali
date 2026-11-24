@@ -38,3 +38,14 @@
     const/4 v0, 0x2
     return v0
 .end method
+.method public static k()V
+    .registers 1
+    :try_start
+    invoke-static {}, Lt/smali/Catchy;->f()V
+    :try_end
+    .catch Ljava/io/IOException; {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v0
+    throw v0
+.end method

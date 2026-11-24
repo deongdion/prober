@@ -451,6 +451,21 @@ pub fn write_params(params: &[TypeParam], out: &mut String, display: &dyn Fn(&st
 }
 
 /// Type `t` with the type variables `map` names replaced.
+/// The erasure of type variable `p` as a type: its first bound without type arguments
+/// (a class or interface), or `java.lang.Object`.
+pub fn bound_erasure(p: &TypeParam) -> Type {
+    match p.bounds.first() {
+        Some(Type::Class { package, parts }) => Type::Class {
+            package: package.clone(),
+            parts: parts.iter().map(|(n, _)| (n.clone(), Vec::new())).collect(),
+        },
+        _ => Type::Class {
+            package: "java.lang".to_string(),
+            parts: vec![("Object".to_string(), Vec::new())],
+        },
+    }
+}
+
 pub fn substitute(t: &Type, map: &std::collections::HashMap<&str, &Type>) -> Type {
     match t {
         Type::Var(v) => map

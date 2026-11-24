@@ -37,6 +37,9 @@ pub struct Ctx<'a> {
     pub members: &'a crate::members::MemberNames,
     /// Type variables of enclosing classes with their erasures (raw names), outermost first.
     pub outer_scope: &'a [(String, String)],
+    /// Type variables of methods enclosing the class Java does not see where it is
+    /// written (simple mode), with the types written for them.
+    pub hidden: &'a [(String, sig::Type)],
     /// Dex name and source file of the enclosing class; equal values are not repeated.
     pub outer_origin: Option<(&'a str, Option<&'a str>)>,
     /// Use debug info: parameter names, source lines, local variables.
@@ -880,6 +883,7 @@ pub fn write_class(
         .signature
         .as_deref()
         .and_then(|s| sig::parse_class(s).ok())
+        .map(|cs| unhide_class(ctx, cs))
         .filter(|cs| fits(cs));
     // The superclass with the type arguments it needs, when that fits as well.
     let class_sig = written_sig.map(|cs| {
@@ -1100,6 +1104,7 @@ pub fn write_class(
             Some(s) => {
                 let g = sig::parse_field(s)
                     .ok()
+                    .map(|t| unhide(ctx, &t, &[], true))
                     .and_then(|t| checked(ctx, &t, raw_fty, &scope_refs(&scope)));
                 if g.is_none() {
                     let _ = writeln!(out, "    {}", Note::Signature(&comment_text(s)));
@@ -2009,7 +2014,7 @@ fn write_method(
     if let Some(s) = sys.signature.as_deref() {
         let mut complete = false;
         own_vars = None;
-        if let Ok(ms) = sig::parse_method(s) {
+        if let Ok(ms) = sig::parse_method(s).map(|ms| unhide_method(ctx, ms, name == "<init>")) {
             own_vars = Some(ms.params.iter().map(|p| p.name.clone()).collect());
             let mut mscope = scope.clone();
             push_type_params(&mut mscope, &ms.params);
@@ -2683,6 +2688,135 @@ pub fn class_signature(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Optio
     joined_signature(dex, types, &dir.class)
 }
 
+/// Type `t` with the type variables `ctx.hidden` names (not one of `own`, declared
+/// nearer) written as their erasure, and with `raw` a parameterized type mentioning one
+/// written raw: a raw type takes every parameterization of its class (with no other
+/// one could the enclosing method still pass its values, of its own variables, to a
+/// field or constructor). A method keeps the erasure in place: what it overrides is
+/// declared so in the class's supertypes.
+fn unhide(ctx: &Ctx, t: &sig::Type, own: &[sig::TypeParam], raw: bool) -> sig::Type {
+    if ctx.hidden.is_empty() {
+        return t.clone();
+    }
+    let map: std::collections::HashMap<&str, &sig::Type> = ctx
+        .hidden
+        .iter()
+        .filter(|(n, _)| own.iter().all(|p| p.name != *n))
+        .map(|(n, t)| (n.as_str(), t))
+        .collect();
+    if raw {
+        hide_in(t, &map)
+    } else {
+        sig::substitute(t, &map)
+    }
+}
+
+/// Type `t` with the variables of `map` as their values, a class type whose type
+/// arguments mention one raw.
+fn hide_in(t: &sig::Type, map: &std::collections::HashMap<&str, &sig::Type>) -> sig::Type {
+    match t {
+        sig::Type::Var(v) => map
+            .get(v.as_str())
+            .map_or_else(|| t.clone(), |x| (*x).clone()),
+        sig::Type::Array(e) => sig::Type::Array(Box::new(hide_in(e, map))),
+        sig::Type::Primitive(_) => t.clone(),
+        sig::Type::Class { package, parts } => {
+            if parts
+                .iter()
+                .any(|(_, args)| args.iter().any(|a| arg_mentions(a, map)))
+            {
+                sig::Type::Class {
+                    package: package.clone(),
+                    parts: parts.iter().map(|(n, _)| (n.clone(), Vec::new())).collect(),
+                }
+            } else {
+                t.clone()
+            }
+        }
+    }
+}
+
+/// True if type argument `a` mentions a variable of `map`.
+fn arg_mentions(a: &sig::Arg, map: &std::collections::HashMap<&str, &sig::Type>) -> bool {
+    match a {
+        sig::Arg::Any => false,
+        sig::Arg::Exact(t) | sig::Arg::Extends(t) | sig::Arg::Super(t) => mentions_var(t, map),
+    }
+}
+
+/// True if type `t` mentions a variable of `map`.
+fn mentions_var(t: &sig::Type, map: &std::collections::HashMap<&str, &sig::Type>) -> bool {
+    match t {
+        sig::Type::Var(v) => map.contains_key(v.as_str()),
+        sig::Type::Array(e) => mentions_var(e, map),
+        sig::Type::Primitive(_) => false,
+        sig::Type::Class { parts, .. } => parts
+            .iter()
+            .any(|(_, args)| args.iter().any(|a| arg_mentions(a, map))),
+    }
+}
+
+/// The type parameters `params` with their bounds through [`unhide`] (`own` declared
+/// nearer).
+fn unhide_params(
+    ctx: &Ctx,
+    params: Vec<sig::TypeParam>,
+    own: &[sig::TypeParam],
+    raw: bool,
+) -> Vec<sig::TypeParam> {
+    params
+        .into_iter()
+        .map(|p| sig::TypeParam {
+            bounds: p.bounds.iter().map(|b| unhide(ctx, b, own, raw)).collect(),
+            name: p.name,
+        })
+        .collect()
+}
+
+/// Class signature `cs` with the variables `ctx.hidden` names as their erasure.
+fn unhide_class(ctx: &Ctx, cs: sig::ClassSig) -> sig::ClassSig {
+    if ctx.hidden.is_empty() {
+        return cs;
+    }
+    // The supertypes as their erasure in place, not raw: a raw one and a parameterized
+    // one of the same interface cannot both be inherited.
+    let map: std::collections::HashMap<&str, &sig::Type> = ctx
+        .hidden
+        .iter()
+        .filter(|(n, _)| cs.params.iter().all(|p| p.name != *n))
+        .map(|(n, t)| (n.as_str(), t))
+        .collect();
+    let own = cs.params.clone();
+    sig::ClassSig {
+        superclass: sig::substitute(&cs.superclass, &map),
+        interfaces: cs
+            .interfaces
+            .iter()
+            .map(|t| sig::substitute(t, &map))
+            .collect(),
+        params: unhide_params(ctx, cs.params, &own, false),
+    }
+}
+
+/// Method signature `ms` through [`unhide`] (its own type variables hide those of the
+/// same name; `raw` for a constructor).
+fn unhide_method(ctx: &Ctx, ms: sig::MethodSig, raw: bool) -> sig::MethodSig {
+    if ctx.hidden.is_empty() {
+        return ms;
+    }
+    let own = ms.params.clone();
+    sig::MethodSig {
+        args: ms.args.iter().map(|t| unhide(ctx, t, &own, raw)).collect(),
+        ret: unhide(ctx, &ms.ret, &own, raw),
+        throws: ms
+            .throws
+            .iter()
+            .map(|t| unhide(ctx, t, &own, raw))
+            .collect(),
+        params: unhide_params(ctx, ms.params, &own, raw),
+    }
+}
+
 /// Method index from the class's `dalvik.annotation.EnclosingMethod`, if any.
 pub fn enclosing_method(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Option<u32> {
     let def = dex.class_def(def_idx).ok()?;
@@ -2819,7 +2953,7 @@ fn var_uses(
                     return None;
                 }
                 let s = joined_signature(dex, ctx.orig_types, annotations.method(m.method))?;
-                let ms = sig::parse_method(&s).ok()?;
+                let ms = unhide_method(ctx, sig::parse_method(&s).ok()?, false);
                 Some(
                     ms.args
                         .iter()
@@ -2854,6 +2988,7 @@ fn var_uses(
             let written = ctx.members.field(raw, &orig, raw_fty).to_string();
             let var = joined_signature(dex, ctx.orig_types, annotations.field(f.field))
                 .and_then(|s| sig::parse_field(&s).ok())
+                .map(|t| unhide(ctx, &t, &[], true))
                 // Written with it: a variable in scope.
                 .filter(|t| checked(ctx, t, raw_fty, &scope_refs(scope)).is_some())
                 .and_then(|t| match t {
@@ -2881,7 +3016,7 @@ fn written_generic(
     let Some(s) = joined_signature(ctx.dex, ctx.orig_types, annotations.method(idx)) else {
         return true;
     };
-    let Ok(ms) = sig::parse_method(&s) else {
+    let Ok(ms) = sig::parse_method(&s).map(|ms| unhide_method(ctx, ms, false)) else {
         return false;
     };
     let Ok(mid) = ctx.dex.method(idx) else {

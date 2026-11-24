@@ -1479,8 +1479,9 @@ pub type Called = (String, Vec<String>, String);
 /// Body `body` (after head `head`, which declares its temporaries) with each parameter
 /// (names `names`, declared types `types`) whose type has a wildcard argument used whole
 /// where a value of another parameterization goes written on a raw type: stored in a
-/// field (`a.f = (Function0) v1;`) or returned, on its own; an argument of a call that is the whole statement, alone or with its value
-/// put in a temporary (`r0 = a.m((java.util.List) v2);`), on the type of that parameter
+/// field (`a.f = (Function0) v1;`) or returned, on its own; an argument of a call that
+/// is the whole statement, alone or with its value put in a temporary
+/// (`r0 = a.m((java.util.List) v2);`), on the type of that parameter
 /// of the method the instructions call there (`calls`; `this(...)` and `super(...)`
 /// calling the constructors of classes `ctors`). A captured wildcard takes none
 /// of the types Kotlin's variance lets it pass; the raw value is the one the
@@ -1844,7 +1845,8 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
 /// wants a `try` to be able to throw what its `catch` takes (JLS 11.2.3); the
 /// instructions' range may not (a compiler that does not check them split it, or the
 /// method it calls declares nothing), and a `throw` under a constant `false` condition
-/// is one Java counts and does not run (JLS 14.22). None when there is none.
+/// is one Java counts and does not run (JLS 14.22). A clause rethrowing its parameter
+/// gets none (Java rethrows it as what the `try` throws). None when there is none.
 pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
     if !body.contains("} catch (") {
         return None;
@@ -1854,7 +1856,7 @@ pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
     // take, in order.
     let taken = |k: usize, ind: usize| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for l in lines.iter().skip(k + 1) {
+        for (j, l) in lines.iter().enumerate().skip(k + 1) {
             let t = l.trim_start();
             let i = l.len() - t.len();
             if t.trim_end().is_empty() || i > ind {
@@ -1869,6 +1871,20 @@ pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
                 .and_then(|c| c.strip_suffix(") {"))
                 .and_then(|c| c.rsplit_once(' '))
             {
+                // A clause rethrowing its parameter throws what the `try` can (Java's
+                // precise rethrow, JLS 11.2.2): one more type there would be thrown too.
+                let rethrow = format!("throw {};", c.1);
+                let rethrows = lines
+                    .iter()
+                    .skip(j + 1)
+                    .take_while(|b| {
+                        let bt = b.trim_start();
+                        bt.trim_end().is_empty() || b.len() - bt.len() > ind
+                    })
+                    .any(|b| b.trim() == rethrow);
+                if rethrows {
+                    continue;
+                }
                 for ty in c.0.split(" | ") {
                     if checked(ty) && !out.iter().any(|o| o == ty) {
                         out.push(ty.to_string());
@@ -6249,6 +6265,14 @@ mod tests {
             None
         );
         assert_eq!(catchable("        f();\n", &checked), None);
+        // A clause rethrowing its parameter: its types left; another clause's taken.
+        let b = "        try {\n        } catch (c.A e) {\n            if (x) {\n                throw e;\n            }\n        } catch (c.B e) {\n            throw f;\n        }\n";
+        assert_eq!(
+            catchable(b, &checked).as_deref(),
+            Some(
+                "        try {\n            if (false) throw (c.B) null;\n        } catch (c.A e) {\n            if (x) {\n                throw e;\n            }\n        } catch (c.B e) {\n            throw f;\n        }\n"
+            )
+        );
         // Clauses past a statement of the same indentation are another `try`'s.
         assert_eq!(
             catchable(

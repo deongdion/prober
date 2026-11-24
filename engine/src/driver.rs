@@ -1344,14 +1344,27 @@ impl Program<'_> {
             cur = o;
         }
         let mut outer_scope: Vec<(String, String)> = Vec::new();
+        let mut hidden: Vec<(String, crate::signature::Type)> = Vec::new();
         for &c in chain.iter().rev() {
+            // Java sees a method's type variables only in a class declared in its body;
+            // simple mode writes local and anonymous classes as member classes, where
+            // they are not in scope: their uses are written as their erasure.
             if let Some(p) = self.method_tparams.get(c) {
-                fallback::push_type_params(&mut outer_scope, p);
+                if self.simple {
+                    for t in p {
+                        hidden.retain(|(n, _)| *n != t.name);
+                        hidden.push((t.name.clone(), crate::signature::bound_erasure(t)));
+                    }
+                } else {
+                    fallback::push_type_params(&mut outer_scope, p);
+                }
             }
-            if c != raw
-                && let Some(p) = self.class_tparams.get(c)
-            {
-                fallback::push_type_params(&mut outer_scope, p);
+            // A class's own type variables hide those of the same name.
+            if let Some(p) = self.class_tparams.get(c) {
+                hidden.retain(|(n, _)| p.iter().all(|t| t.name != *n));
+                if c != raw {
+                    fallback::push_type_params(&mut outer_scope, p);
+                }
             }
         }
         let outer_origin = self.names.outer.get(raw).and_then(|o| {
@@ -1395,6 +1408,7 @@ impl Program<'_> {
         });
         loop {
             let mut ctx = self.ctx(di, dex, &outer_scope, &outer_origin);
+            ctx.hidden = &hidden;
             ctx.limit = limit;
             ctx.constant_body = body;
             if let Some(t) = &body_types {
@@ -1458,6 +1472,7 @@ impl Program<'_> {
             outer_this: self.outer_this,
             shared_enums: self.shared_enums,
             generic_supers: self.generic_supers,
+            hidden: &[],
         }
     }
 }
