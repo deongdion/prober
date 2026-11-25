@@ -9,8 +9,8 @@ static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 /// One platform class: direct parents (erased, superclass first) and methods by key
 /// `name(param,types)` with their access flags, the exceptions those declaring any
 /// declare thrown (a type variable as its erasure), and for those taking a type variable
-/// (of the class or the method, or an array of one) which parameters do (bit `k` for
-/// parameter `k`, the first 64).
+/// of the class (or an array of one; see [`class_vars`]) which parameters do (bit `k`
+/// for parameter `k`, the first 64).
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
@@ -42,6 +42,10 @@ enum Ty {
     Null,
     Name(String),
 }
+
+/// A type variable read (or an array of one): its name and that of the type variable
+/// its first bound is, if one; `None` for another type.
+type VarAt = Option<(String, Option<String>)>;
 
 struct R<'a> {
     d: &'a [u8],
@@ -147,30 +151,35 @@ impl R<'_> {
         })
     }
 
-    /// Whether the type at the reader is a type variable or an array of one.
-    fn at_var(&self) -> bool {
-        let mut p = self.p;
-        loop {
-            match self.d.get(p).map(|&b| b as i8) {
-                Some(2) => return true,
-                Some(5) => p += 1,
-                _ => return false,
+    /// The type at the reader, read: for a type variable (or an array of one) its name
+    /// and the name of the type variable its first bound is, if one.
+    fn arg_var(&mut self, names: &[Box<str>]) -> Result<VarAt> {
+        match self.d.get(self.p).map(|&b| b as i8) {
+            Some(2) => {
+                self.p += 1;
+                let name = self.string()?;
+                let n = self.i8()?;
+                let mut first = None;
+                for j in 0..n.max(0) {
+                    let v = self.arg_var(names)?;
+                    if j == 0 {
+                        first = v.map(|(b, _)| b);
+                    }
+                }
+                Ok(Some((name, first)))
             }
+            Some(5) => {
+                self.p += 1;
+                self.arg_var(names)
+            }
+            _ => self.arg_type(names).map(|_| None),
         }
     }
 
-    /// A list of types as [`Self::arg_list`] reads it: which are type variables (or
-    /// arrays of ones), bit `k` for entry `k`.
-    fn var_list(&mut self, names: &[Box<str>]) -> Result<u64> {
+    /// A list of types as [`Self::arg_list`] reads it, each as [`Self::arg_var`] gives.
+    fn var_list(&mut self, names: &[Box<str>]) -> Result<Vec<VarAt>> {
         let n = self.i8()?;
-        let mut vars = 0u64;
-        for k in 0..n.max(0) {
-            if self.at_var() && k < 64 {
-                vars |= 1 << k;
-            }
-            self.arg_type(names)?;
-        }
-        Ok(vars)
+        (0..n.max(0)).map(|_| self.arg_var(names)).collect()
     }
 
     fn arg_list(&mut self, names: &[Box<str>]) -> Result<Vec<String>> {
@@ -183,6 +192,38 @@ impl R<'_> {
         }
         Ok(v)
     }
+}
+
+/// Which of a method's parameters (`generic`, as [`R::var_list`] reads them) take a type
+/// variable of its class, bit `k` for parameter `k` (the first 64): one not among the
+/// method's own (`own`), or one of those whose first bound is such (directly or by way
+/// of others). One of its own bounded otherwise is erased as the method's type is.
+fn class_vars(generic: &[VarAt], own: &[VarAt]) -> u64 {
+    let bound = |v: &str| {
+        own.iter()
+            .flatten()
+            .find(|(n, _)| n == v)
+            .map(|(_, b)| b.as_deref())
+    };
+    let mut vars = 0u64;
+    for (k, g) in generic.iter().enumerate().take(64) {
+        let Some((v, _)) = g else {
+            continue;
+        };
+        let mut v = v.as_str();
+        for _ in 0..=own.len() {
+            match bound(v) {
+                // The class's.
+                None => {
+                    vars |= 1 << k;
+                    break;
+                }
+                Some(Some(b)) => v = b,
+                Some(None) => break,
+            }
+        }
+    }
+    vars
 }
 
 fn parse(d: &[u8]) -> Result<Classpath> {
@@ -225,9 +266,10 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             let mname = r.string()?;
             let args = r.arg_list(&names)?;
             r.arg_type(&names)?; // return
-            let vars = r.var_list(&names)?; // generic args
+            let generic = r.var_list(&names)?; // generic args
             r.arg_type(&names)?; // generic return
-            r.arg_list(&names)?; // type parameters
+            let own = r.var_list(&names)?; // type parameters
+            let vars = class_vars(&generic, &own);
             let flags = r.i32()? as u32;
             // A type variable thrown is stored erased (as Java counts it on a raw type).
             let thrown = r.arg_list(&names)?;
@@ -284,8 +326,8 @@ mod tests {
         );
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
-        // Parameters taking a type variable: of the class (`K`, `V`, `E`, `T`), of the
-        // method (`<T> T[] toArray(T[])`, an array of one); none in a class without.
+        // Parameters taking a type variable of the class (`K`, `V`, `E`, `T`); not one
+        // of the method's own (`<T> T[] toArray(T[])`); none in a class without.
         let em = cp.get("java.util.EnumMap").unwrap();
         assert_eq!(
             em.var_params.get("put(java.lang.Enum,java.lang.Object)"),
@@ -295,9 +337,53 @@ mod tests {
         assert_eq!(en.var_params.get("compareTo(java.lang.Enum)"), Some(&1));
         let cmp = cp.get("java.lang.Comparable").unwrap();
         assert_eq!(cmp.var_params.get("compareTo(java.lang.Object)"), Some(&1));
-        assert_eq!(al.var_params.get("toArray(java.lang.Object[])"), Some(&1));
+        assert_eq!(al.var_params.get("toArray(java.lang.Object[])"), None);
         assert_eq!(al.var_params.get("get(int)"), None);
         let file = cp.get("java.io.File").unwrap();
         assert!(file.var_params.is_empty());
+    }
+
+    #[test]
+    fn arg_vars() {
+        let names: Vec<Box<str>> = vec!["java.lang.Number".into()];
+        let read = |d: &[u8]| {
+            let mut r = super::R { d, p: 0 };
+            let v = r.arg_var(&names).unwrap();
+            assert_eq!(r.p, d.len(), "{d:?}");
+            v
+        };
+        let some = |n: &str, b: Option<&str>| Some((n.to_string(), b.map(str::to_string)));
+        // `T extends E & Number`: its first bound a type variable.
+        assert_eq!(
+            read(&[2, 1, b'T', 2, 2, 1, b'E', 0, 4, 0, 0, 0, 0]),
+            some("T", Some("E"))
+        );
+        // `T extends Number & E`: its first bound a class.
+        assert_eq!(
+            read(&[2, 1, b'T', 2, 4, 0, 0, 0, 0, 2, 1, b'E', 0]),
+            some("T", None)
+        );
+        // `E[][]`, and a class.
+        assert_eq!(read(&[5, 5, 2, 1, b'E', 0]), some("E", None));
+        assert_eq!(read(&[4, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn class_vars() {
+        let v = |n: &str, b: Option<&str>| Some((n.to_string(), b.map(str::to_string)));
+        // `<T extends E, U extends T, X extends Number> m(E, T, U, X, int, X[])`
+        let own = [v("T", Some("E")), v("U", Some("T")), v("X", None)];
+        let generic = [
+            v("E", None),
+            v("T", Some("E")),
+            v("U", Some("T")),
+            v("X", None),
+            None,
+            v("X", None),
+        ];
+        assert_eq!(super::class_vars(&generic, &own), 0b111);
+        // Bounds in a cycle: not the class's.
+        let own = [v("A", Some("B")), v("B", Some("A"))];
+        assert_eq!(super::class_vars(&[v("A", Some("B"))], &own), 0);
     }
 }

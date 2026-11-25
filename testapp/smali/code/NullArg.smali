@@ -98,7 +98,8 @@
 .end method
 
 # Cast to: an `Object` of the app's own method, a platform one's taking no type variable
-# there (`remove(Object)` of `ArrayList<E>`, `append(String)`, a class with none).
+# there (`remove(Object)` of `ArrayList<E>`, `append(String)`, a class with none, a type
+# variable of the method's own: `<T> T[] toArray(T[])`).
 .method public static objects(Ljava/util/ArrayList;Ljava/lang/StringBuilder;Ljava/io/File;)I
     .registers 6
     const/4 v0, 0x0
@@ -107,6 +108,7 @@
     invoke-virtual {p0, v0}, Ljava/util/ArrayList;->remove(Ljava/lang/Object;)Z
     invoke-virtual {p1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
     invoke-virtual {p2, v0}, Ljava/io/File;->listFiles(Ljava/io/FileFilter;)[Ljava/io/File;
+    invoke-virtual {p0, v0}, Ljava/util/ArrayList;->toArray([Ljava/lang/Object;)[Ljava/lang/Object;
     return v1
 .end method
 
