@@ -15,6 +15,8 @@ use crate::{
 #[derive(Clone)]
 struct AppMethod {
     key: u128,
+    /// The key itself.
+    text: Box<str>,
     /// Hash of its name and its number of parameters.
     shape: (u128, usize),
     flags: u32,
@@ -261,6 +263,14 @@ fn key_shape(key: &str) -> (u128, usize) {
     (hash128(name), arity)
 }
 
+/// Whether `t` is a primitive type's name.
+pub fn is_primitive(t: &str) -> bool {
+    matches!(
+        t,
+        "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
+    )
+}
+
 fn package_of(name: &str) -> &str {
     name.rfind('.').and_then(|i| name.get(..i)).unwrap_or("")
 }
@@ -358,6 +368,7 @@ impl Hierarchy {
                                 };
                                 methods.push(AppMethod {
                                     key: hash128(&key),
+                                    text: key.as_str().into(),
                                     shape: key_shape(&key),
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
@@ -660,6 +671,90 @@ impl Hierarchy {
         keys.len()
     }
 
+    /// The keys (`name(param,types)`, raw) of the methods called `name` with `arity`
+    /// parameters that class `class` and its supertypes declare, as [`Self::overloads`]
+    /// counts them: each once, in no particular order.
+    pub fn overload_keys(&self, class: &str, name: &str, arity: usize) -> Vec<Box<str>> {
+        let want = (hash128(name), arity);
+        let mut keys: Vec<Box<str>> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::from([class]);
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) || seen.len() > 256 {
+                continue;
+            }
+            let found: Vec<&str> = match self.app.get(c) {
+                Some(a) => a
+                    .methods
+                    .iter()
+                    .filter(|m| m.shape == want)
+                    .map(|m| &*m.text)
+                    .collect(),
+                None => self
+                    .clsp
+                    .get(c)
+                    .map(|p| {
+                        p.methods
+                            .keys()
+                            .filter(|k| key_shape(k) == want)
+                            .map(|k| &**k)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            for k in found {
+                if !keys.iter().any(|x| **x == *k) {
+                    keys.push(k.into());
+                }
+            }
+            if name != "<init>" {
+                queue.extend(self.parents_of(c).iter().map(|p| &**p));
+            }
+        }
+        keys
+    }
+
+    /// Whether a value of reference type `from` (raw, `[]` for arrays) can be assigned to
+    /// reference type `to` without a cast (a widening reference conversion, or the same
+    /// type): None when a class on the way is unknown.
+    pub fn assignable(&self, from: &str, to: &str) -> Option<bool> {
+        if from == to || to == "java.lang.Object" {
+            return Some(true);
+        }
+        match (from.strip_suffix("[]"), to.strip_suffix("[]")) {
+            (Some(f), Some(t)) => {
+                if is_primitive(f) || is_primitive(t) {
+                    return Some(f == t);
+                }
+                return self.assignable(f, t);
+            }
+            (Some(_), None) => {
+                return Some(matches!(to, "java.lang.Cloneable" | "java.io.Serializable"));
+            }
+            (None, Some(_)) => return Some(false),
+            (None, None) => {}
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::from([from]);
+        let mut unknown = false;
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) || seen.len() > 256 {
+                continue;
+            }
+            if c == to {
+                return Some(true);
+            }
+            if c == "java.lang.Object" {
+                continue;
+            }
+            match self.parents(c) {
+                Some(ps) => queue.extend(ps.iter().map(|p| &**p)),
+                None => unknown = true,
+            }
+        }
+        if unknown { None } else { Some(false) }
+    }
+
     fn parents_of(&self, c: &str) -> &[Box<str>] {
         match self.app.get(c) {
             Some(a) => &a.parents,
@@ -825,6 +920,7 @@ mod tests {
             .iter()
             .map(|(k, flags, throws)| AppMethod {
                 key: hash128(k),
+                text: (*k).into(),
                 shape: key_shape(k),
                 flags: *flags,
                 ret: RetKind::of("void"),
@@ -911,6 +1007,27 @@ mod tests {
         assert_eq!(h.overloads("a.A", "<init>", 1), 2);
         assert_eq!(h.overloads("a.B", "<init>", 1), 0);
         assert_eq!(h.overloads("x.Unknown", "m", 1), 0);
+        // Their keys, each once.
+        let mut keys = h.overload_keys("a.B", "m", 1);
+        keys.sort();
+        assert_eq!(
+            keys.iter().map(|k| &**k).collect::<Vec<_>>(),
+            ["m(byte)", "m(char)", "m(int)", "m(long)"]
+        );
+        assert!(h.overload_keys("a.B", "<init>", 1).is_empty());
+        // Assignable: by superclass or interface; arrays by element; unknown: None.
+        assert_eq!(h.assignable("a.B", "a.I"), Some(true));
+        assert_eq!(h.assignable("a.B", "a.A"), Some(true));
+        assert_eq!(h.assignable("a.A", "a.B"), Some(false));
+        assert_eq!(h.assignable("a.A", "java.lang.Object"), Some(true));
+        assert_eq!(h.assignable("x.Unknown", "a.A"), None);
+        assert_eq!(h.assignable("a.B[]", "a.I[]"), Some(true));
+        assert_eq!(h.assignable("a.A[]", "a.B[]"), Some(false));
+        assert_eq!(h.assignable("int[]", "long[]"), Some(false));
+        assert_eq!(h.assignable("int[]", "int[]"), Some(true));
+        assert_eq!(h.assignable("a.B[]", "java.io.Serializable"), Some(true));
+        assert_eq!(h.assignable("a.B[]", "a.A"), Some(false));
+        assert_eq!(h.assignable("a.B", "a.A[]"), Some(false));
     }
 
     #[test]

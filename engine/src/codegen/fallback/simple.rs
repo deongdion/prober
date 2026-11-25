@@ -4255,6 +4255,112 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     }
 }
 
+/// The arguments of a call of method `method` from class `from` (raw) to cast so that
+/// Java picks that method: none when, by the arguments' types (`args`, raw, per argument;
+/// None for `null`, "" where unknown), no other method of its name and number of
+/// parameters on its class `owner` (raw) or a supertype fits them (as Java's first phase
+/// finds: no boxing, no variable arity) unless the called one is more specific than it;
+/// otherwise reference arguments of another type
+/// than their parameters', first to last, each with the type [`null_cast`] gives (where
+/// none, not cast), until none other fits.
+fn overload_casts(
+    ctx: &Ctx,
+    from: &str,
+    method: u32,
+    owner: &str,
+    name: &str,
+    args: &[Option<String>],
+) -> Vec<(usize, String)> {
+    use crate::hierarchy::is_primitive;
+    let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method) else {
+        return Vec::new();
+    };
+    let params = |k: &str| -> Vec<String> {
+        let inner = k
+            .split_once('(')
+            .map(|(_, r)| r.strip_suffix(')').unwrap_or(r))
+            .unwrap_or("");
+        if inner.is_empty() {
+            Vec::new()
+        } else {
+            inner.split(',').map(str::to_string).collect()
+        }
+    };
+    let called = params(&key);
+    // An unknown argument fits as its parameter does.
+    let fits = |ps: &[String], args: &[Option<String>]| {
+        ps.len() == args.len()
+            && ps.iter().zip(args).zip(&called).all(|((p, a), c)| match a {
+                None => !is_primitive(p),
+                Some(a) => {
+                    let a = if a.is_empty() { c.as_str() } else { a.as_str() };
+                    if is_primitive(a) || is_primitive(p) {
+                        widens(a, p)
+                    } else {
+                        ctx.hierarchy.assignable(a, p) != Some(false)
+                    }
+                }
+            })
+    };
+    let others: Vec<Vec<String>> = ctx
+        .hierarchy
+        .overload_keys(owner, name, args.len())
+        .iter()
+        .filter(|k| ***k != *key)
+        .map(|k| params(k))
+        .collect();
+    let mut now = args.to_vec();
+    // Java picks, of the methods that fit, the one whose every parameter's type goes
+    // where the other's does: the called one, when so for each other that fits.
+    let under = |a: &[String], b: &[String]| {
+        a.iter().zip(b).all(|(x, y)| {
+            if is_primitive(x) || is_primitive(y) {
+                widens(x, y)
+            } else {
+                ctx.hierarchy.assignable(x, y) == Some(true)
+            }
+        })
+    };
+    let ambiguous =
+        |now: &[Option<String>]| others.iter().any(|ps| fits(ps, now) && !under(&called, ps));
+    let mut casts = Vec::new();
+    for (k, c) in called.iter().enumerate() {
+        if !ambiguous(&now) {
+            break;
+        }
+        let Some(a) = now
+            .get(k)
+            .and_then(|a| a.as_deref())
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        if a != c
+            && !is_primitive(a)
+            && let Some(t) = null_cast(ctx, from, method, k)
+        {
+            casts.push((k, t));
+            if let Some(x) = now.get_mut(k) {
+                *x = Some(c.clone());
+            }
+        }
+    }
+    casts
+}
+
+/// Whether a value of primitive type `from` goes where type `to` goes as it is (the same
+/// type, or a widening primitive conversion).
+fn widens(from: &str, to: &str) -> bool {
+    const ORDER: [&str; 6] = ["byte", "short", "int", "long", "float", "double"];
+    let rank = |t: &str| ORDER.iter().position(|o| *o == t);
+    from == to
+        || match (from, rank(to)) {
+            ("char", Some(r)) => r >= 2,
+            (_, Some(r)) => rank(from).is_some_and(|f| f < r),
+            _ => false,
+        }
+}
+
 /// Whether class `from` (raw) can name type `raw` (no array): a primitive, a platform
 /// class, or an app class that it and every class enclosing it are visible from `from`
 /// (public; private only within the same outermost class; otherwise the same package).
@@ -7291,9 +7397,12 @@ pub fn write_body(
                     it.next().map(|(_, &x)| x)
                 };
                 let mut a = Vec::new();
+                // Each argument's register.
+                let mut arg_regs: Vec<u32> = Vec::new();
                 let param_raw = param_types(ctx, insn.index);
                 for (k, w) in wide.iter().enumerate() {
                     if let Some((j, x)) = it.next() {
+                        arg_regs.push(*x);
                         let want = param_raw.get(k).map(String::as_str).unwrap_or("");
                         a.push(narrow(
                             want,
@@ -7324,6 +7433,48 @@ pub fn write_body(
                             && let Some(t) = null_cast(ctx, class_raw, insn.index, k)
                         {
                             *x = format!("({t}) null");
+                        }
+                    }
+                }
+                // Restructure mode: other arguments whose types fit more than one such
+                // overload (Java would find the call ambiguous, or pick another): each of
+                // another type than the parameter's cast to it, as `null` is.
+                if ctx.inline
+                    && !a.is_empty()
+                    && arg_regs.len() == a.len()
+                    && let Ok(raw_name) = ctx
+                        .dex
+                        .method(insn.index)
+                        .and_then(|m| ctx.dex.string(m.name))
+                    && ctx.hierarchy.overloads(&owner.0, &raw_name, wide.len()) > 1
+                {
+                    let types: Vec<Option<String>> = a
+                        .iter()
+                        .zip(&arg_regs)
+                        .enumerate()
+                        .map(|(k, (x, &r))| {
+                            if x == "null" {
+                                return None;
+                            }
+                            // A `null` cast to its parameter's type is of that type.
+                            if x.ends_with(") null") {
+                                return param_raw.get(k).cloned();
+                            }
+                            Some(
+                                typed
+                                    .as_ref()
+                                    .and_then(|t| t.raw_type_at(insn.offset, r))
+                                    .or_else(|| param_raw.get(k).map(String::as_str))
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        })
+                        .collect();
+                    for (k, t) in
+                        overload_casts(ctx, class_raw, insn.index, &owner.0, &raw_name, &types)
+                    {
+                        if let Some(x) = a.get_mut(k) {
+                            *x = format!("({t}) {x}");
                         }
                     }
                 }
@@ -8218,6 +8369,34 @@ mod tests {
         rename_vars, renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn widening() {
+        for (from, to) in [
+            ("int", "int"),
+            ("byte", "short"),
+            ("byte", "double"),
+            ("char", "int"),
+            ("char", "long"),
+            ("int", "long"),
+            ("long", "float"),
+            ("float", "double"),
+        ] {
+            assert!(super::widens(from, to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            ("int", "short"),
+            ("byte", "char"),
+            ("short", "char"),
+            ("char", "short"),
+            ("double", "float"),
+            ("boolean", "int"),
+            ("int", "boolean"),
+            ("int", "java.lang.Integer"),
+        ] {
+            assert!(!super::widens(from, to), "{from} -> {to}");
+        }
+    }
 
     #[test]
     fn literals_in_range_are_seen() {

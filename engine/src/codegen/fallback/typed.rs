@@ -50,6 +50,8 @@ pub struct Typed {
     pub decls: Vec<String>,
     /// Per variable, its declared type (empty if not declared).
     types: Vec<String>,
+    /// Per variable, its type raw (erased; empty where unknown).
+    raw: Vec<String>,
     /// Copies before and after the statement at an offset, and before the first one.
     pub before: HashMap<u32, Vec<String>>,
     pub after: HashMap<u32, Vec<String>>,
@@ -134,6 +136,17 @@ impl Typed {
 
     /// The declared type of register `reg` as instruction `offset` reads it (`def`
     /// false) or writes it.
+    /// The type of register `reg` as instruction `offset` reads it, raw (erased): a
+    /// primitive's name, or a class's (`[]` for arrays).
+    pub fn raw_type_at(&self, offset: u32, reg: u32) -> Option<&str> {
+        let (_, _, v) = self.value(offset, reg, false, None)?;
+        let var = *self.vars.of.get(v as usize)?;
+        self.raw
+            .get(var as usize)
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
+    }
+
     pub fn type_of(&self, offset: u32, reg: u32, def: bool) -> Option<&str> {
         let (_, _, v) = self.value(offset, reg, def, None)?;
         let var = *self.vars.of.get(v as usize)?;
@@ -677,6 +690,7 @@ pub fn build(
     let mut size = vec![0u32; n];
     let mut only_lits = vec![true; n];
     let mut ty: Vec<Option<String>> = vec![None; n];
+    let mut raw: Vec<String> = vec![String::new(); n];
     let mut var_kind = vec![0u8; n];
     let mut lit_kinds = vec![u8::MAX; n];
     // The kinds' and variables' vectors are per SSA value, and variable numbers are below
@@ -709,6 +723,16 @@ pub fn build(
         }
         let k = kinds.kind[v];
         var_kind[x] = k;
+        if let Some(slot) = raw.get_mut(x) {
+            *slot = match primitive(k) {
+                Some(p) => p.to_string(),
+                None if k == L => match refs.get(v as u32) {
+                    Some(d) => crate::dex::descriptor_to_java(d).into_owned(),
+                    None => "java.lang.Object".to_string(),
+                },
+                None => String::new(),
+            };
+        }
         ty[x] = match primitive(k) {
             Some(p) => Some(p.to_string()),
             None if k == L => Some(match refs.get(v as u32) {
@@ -789,6 +813,7 @@ pub fn build(
         var_kind,
         decls: Vec::new(),
         types: vec![String::new(); ty.len()],
+        raw,
         before: HashMap::new(),
         after: HashMap::new(),
         entry: Vec::new(),

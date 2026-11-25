@@ -529,6 +529,23 @@ cases.append({"name": "-m restructure null to overloads, members", "input": "jav
                   "return e.m((Number & Runnable) null);",
               ]}})
 
+cases.append({"name": "-m restructure arguments to overloads", "input": "java-api26.apk", "ref": None,
+              **J26, "args": ["-m", "restructure", "--class", "t.code.ArgOver"],
+              "only": ["t.code.ArgOver"], "skip_bodies": True,
+              "files": {"sources/t/code/ArgOver.java": [
+                  # Fits two overloads: cast to the called one's type; fits one: as it is;
+                  # one cast enough: the rest as they are; a primitive as the conversion writes it.
+                  r"^int t\d* = take\(\(F1\) b\);",
+                  "int o = one(b);",
+                  "int p = pair((F2) b, s);",
+                  "int w = wide((long) i);",
+                  # Fits more than one, the called one the most specific: as it is.
+                  "int sp = spec(b);",
+                  # An argument of its parameter's type as it is, the next cast.
+                  "int tw = two(f, (F1) b);",
+                  "int ar = arr(bothArr);",
+              ]}})
+
 # Debug info: parameter and local names, source lines; and without it.
 cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
@@ -731,6 +748,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
                                                   "return NullAcc.n((NullAcc.Pub) null);",
                                                   "return NullAcc.d(null);"],
+              # An argument of a class the called method's interface parameter does not
+              # take (unchecked) cast to it where another overload takes it.
+              "sources/t/smali/IfaceArg.java": ["return m((IfA) onlyB);"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
