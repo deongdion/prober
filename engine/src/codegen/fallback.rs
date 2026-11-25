@@ -3475,13 +3475,14 @@ fn written_generic(
 /// Declaration kinds `kinds` with `TYPE_USE` where an annotation written before a type of
 /// raw name `raw` is one of that type: not `void`, and written without a qualifier (Java
 /// takes a type annotation on a qualified name only before its last part): a primitive,
-/// or in restructure mode (names written short, a class of the default package imported
-/// from the package it is moved to) a top-level class.
+/// or in restructure mode (names written short) a top-level class outside the default
+/// package (one of it is written qualified where its short name is taken, which is
+/// common: obfuscated names).
 fn type_use<'a>(ctx: &Ctx, kinds: &[&'a str], raw: &str) -> Vec<&'a str> {
     let mut v = kinds.to_vec();
     let element = raw.trim_end_matches("[]");
     let primitive = crate::hierarchy::is_primitive(element);
-    let short = ctx.inline && element != "void" && !primitive && !element.contains('$');
+    let short = ctx.inline && element.contains('.') && !element.contains('$');
     if primitive || short {
         v.push("TYPE_USE");
     }

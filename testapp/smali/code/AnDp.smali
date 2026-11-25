@@ -1,4 +1,5 @@
-# (review 194) A class of the default package: written short in restructure mode.
+# (reviews 194, 195) A class of the default package: written qualified where its short
+# name is taken, so a type annotation before it is a comment.
 .class public LAnDp;
 .super Ljava/lang/Object;
 .method public constructor <init>()V
