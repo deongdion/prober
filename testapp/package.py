@@ -550,7 +550,18 @@ cases.append({"name": "-m restructure arguments to overloads", "input": "java-ap
                   "int pq = pSub.q(s);",
                   "int is = impl.si(s);",
                   "int nu = nul(b, (String) null);",
+                  # `super.m`: the superclass's members only.
+                  "return super.m(s);",
                   "int ar = arr(bothArr);",
+              ]}})
+
+cases.append({"name": "-m restructure arguments to overloads, nested", "input": "java-api26.apk", "ref": None,
+              **J26, "args": ["-m", "restructure", "--class", "t.code.pkgb.PrB"],
+              "only": ["t.code.pkgb.PrB"], "skip_bodies": True,
+              "files": {"sources/t/code/pkgb/PrB.java": [
+                  # Within a nested class of a subclass of another package, a protected
+                  # overload is a candidate too.
+                  "this.got = PrB.this.m((Object) null) + PrB.this.m((Object) this.val$s);",
               ]}})
 
 # Debug info: parameter and local names, source lines; and without it.

@@ -9,6 +9,11 @@ public class ArgOver {
     // An overload of a subtype the receiver's variable has.
     public static class Base { public int m(Object o) { return 20; } }
     public static class Sub extends Base { public int m(String s) { return 21; } }
+    // `super.m`: of the superclass's members, not the class's own overload.
+    public static class SupSub extends Base {
+        public int m(String s) { return 26; }
+        public int up(String s) { return super.m(s); }
+    }
     // Ones the receiver does not have as members: a superclass's private one, an
     // interface's static one.
     public static class PBase {

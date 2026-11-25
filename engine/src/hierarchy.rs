@@ -263,6 +263,17 @@ fn key_shape(key: &str) -> (u128, usize) {
     (hash128(name), arity)
 }
 
+/// Class `name` (raw) and the classes enclosing it by name: each part before a `$`, the
+/// nearest first.
+fn enclosing(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(
+        name.char_indices()
+            .rev()
+            .filter(|&(i, c)| c == '$' && i > 0)
+            .filter_map(move |(i, _)| name.get(..i)),
+    )
+}
+
 /// Whether `t` is a primitive type's name.
 pub fn is_primitive(t: &str) -> bool {
     matches!(
@@ -523,7 +534,7 @@ impl Hierarchy {
     /// unless every class on the superclass chain from `start` to `class` is in its
     /// package. Accessible: a public one; a private one from within the same top-level
     /// class; a package-private one from its package; a protected one from its package or
-    /// a subclass.
+    /// within a subclass (`from` or a class enclosing it, by name before a `$`).
     pub fn declares(&self, class: &str, key: &str, start: &str, from: &str) -> bool {
         const PUBLIC: u32 = 0x1;
         const PRIVATE: u32 = 0x2;
@@ -556,7 +567,8 @@ impl Hierarchy {
             top(from) == top(class)
         } else {
             package_of(from) == package
-                || flags & PROTECTED != 0 && self.extends(from, class) == Some(true)
+                || flags & PROTECTED != 0
+                    && enclosing(from).any(|c| self.extends(c, class) == Some(true))
         };
         member && accessible
     }
@@ -971,6 +983,14 @@ mod tests {
         // A's concrete m() implements I's: nothing thrown.
         assert_eq!(h.throws_of("a.B", "m()"), Some(Vec::new()));
         assert_eq!(h.throws_of("a.I", "m()").map(|t| t.len()), Some(1));
+    }
+
+    #[test]
+    fn enclosing_classes() {
+        let all = |n| enclosing(n).collect::<Vec<_>>();
+        assert_eq!(all("a.B$C$1"), ["a.B$C$1", "a.B$C", "a.B"]);
+        assert_eq!(all("a.B"), ["a.B"]);
+        assert_eq!(all("$a"), ["$a"]);
     }
 
     #[test]
