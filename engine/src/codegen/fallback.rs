@@ -3381,7 +3381,11 @@ fn var_names(t: &sig::Type, lower: bool, out: &mut Vec<crate::clsp::Named>) {
     }
 }
 
-fn joined_signature(dex: &DexFile, types: &[Box<str>], anns: &[Annotation]) -> Option<String> {
+pub(crate) fn joined_signature(
+    dex: &DexFile,
+    types: &[Box<str>],
+    anns: &[Annotation],
+) -> Option<String> {
     let a = anns.iter().find(|a| {
         a.visibility == VISIBILITY_SYSTEM
             && types.get(a.type_ as usize).map(|s| &**s) == Some(SIGNATURE)

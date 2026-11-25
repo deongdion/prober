@@ -708,10 +708,12 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         // Classes written nested by their name alone (no InnerClass) that must be written
         // static: made where no instance of the class they are written in is at hand (a
         // static method, or a class not within it by a chain of classes each holding its
-        // outer instance), or in a generic class (whose inner classes' types take its type
-        // arguments) unless they carry generic signatures, which may name its type
-        // variables (or classes within them do). Static is the safe side for them
-        // otherwise: they take no outer instance.
+        // outer instance or being a subclass of it), or in a generic class (whose inner
+        // classes' types take its type arguments). Only those not naming in generic
+        // signatures type variables they do not declare (nor classes within them): the
+        // outer class's, which a static class cannot; written as declared, as before.
+        // Static is the safe side for the others: they take no outer instance and name
+        // none of its type variables.
         let bare_static: std::collections::HashSet<Box<str>> = {
             const STATIC: u32 = 0x8;
             // Java's implicitly static kinds too: interface (0x200), annotation (0x2000),
@@ -754,13 +756,14 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                         .then_some(raw)
                     })
                     .collect();
-                // Classes with a generic signature, or written around one that has.
+                // Classes naming in a generic signature a type variable they do not declare,
+                // or written around one that does.
                 let mut signed: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for &(raw, di, d) in &first_list {
                     if !dexes
                         .get(di)
                         .zip(orig_types.get(di))
-                        .is_some_and(|(x, t)| fallback::outer::signed(x, t, d))
+                        .is_some_and(|(x, t)| fallback::outer::names_outer_vars(x, t, d))
                     {
                         continue;
                     }
@@ -785,7 +788,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 let reaches = |me: &str, o: &str, st: &std::collections::HashSet<&str>| {
                     let mut p = me;
                     for _ in 0..64 {
-                        if p == o {
+                        if p == o || hierarchy.extends(p, o) == Some(true) {
                             return true;
                         }
                         let has = match hierarchy.access(p) {
@@ -811,6 +814,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     for (me, v) in &made {
                         for &(x, from_static) in v {
                             if !st.contains(x)
+                                && !signed.contains(x)
                                 && bare
                                     .get(x)
                                     .is_some_and(|o| from_static || !reaches(me, o, &st))

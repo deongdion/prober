@@ -266,22 +266,90 @@ pub fn holds_outer(dex: &DexFile, types: &[Box<str>], def_idx: u32, outer: &str)
     })
 }
 
-/// Whether class `def_idx`, or a field or method of it, has a generic signature (a
-/// `dalvik.annotation.Signature` annotation), which may name its outer class's type
-/// variables.
-pub fn signed(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> bool {
+/// Whether class `def_idx` names, in a generic signature of itself, a field or a method,
+/// a type variable it does not declare (one of a class it is written in, which a static
+/// class could not name), or has one that does not parse.
+pub fn names_outer_vars(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> bool {
+    use crate::signature as sig;
     let Ok(def) = dex.class_def(def_idx) else {
         return false;
     };
     let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
         return false;
     };
-    let is_sig = |a: &crate::dex::Annotation| {
-        types.get(a.type_ as usize).map(|t| &**t) == Some("dalvik.annotation.Signature")
+    let free = |t: &sig::Type, own: &[&str]| {
+        let mut found = false;
+        each_var(t, &mut |v| found |= !own.contains(&v));
+        found
     };
-    dir.class.iter().any(is_sig)
-        || dir.fields.iter().any(|(_, a)| a.iter().any(is_sig))
-        || dir.methods.iter().any(|(_, a)| a.iter().any(is_sig))
+    let joined = |anns: &[crate::dex::Annotation]| super::joined_signature(dex, types, anns);
+    let mut own: Vec<String> = Vec::new();
+    if let Some(s) = joined(&dir.class) {
+        let Ok(cs) = sig::parse_class(&s) else {
+            return true;
+        };
+        own = cs.params.iter().map(|p| p.name.clone()).collect();
+        let names: Vec<&str> = own.iter().map(String::as_str).collect();
+        if cs
+            .params
+            .iter()
+            .flat_map(|p| &p.bounds)
+            .chain(std::iter::once(&cs.superclass))
+            .chain(&cs.interfaces)
+            .any(|t| free(t, &names))
+        {
+            return true;
+        }
+    }
+    let names: Vec<&str> = own.iter().map(String::as_str).collect();
+    for (_, a) in &dir.fields {
+        if let Some(s) = joined(a) {
+            match sig::parse_field(&s) {
+                Ok(t) if !free(&t, &names) => {}
+                _ => return true,
+            }
+        }
+    }
+    for (_, a) in &dir.methods {
+        if let Some(s) = joined(a) {
+            let Ok(m) = sig::parse_method(&s) else {
+                return true;
+            };
+            let mut all = names.clone();
+            all.extend(m.params.iter().map(|p| p.name.as_str()));
+            if m.params
+                .iter()
+                .flat_map(|p| &p.bounds)
+                .chain(&m.args)
+                .chain(std::iter::once(&m.ret))
+                .chain(&m.throws)
+                .any(|t| free(t, &all))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Calls `f` with each type variable type `t` names.
+fn each_var(t: &crate::signature::Type, f: &mut dyn FnMut(&str)) {
+    use crate::signature::{Arg, Type};
+    match t {
+        Type::Var(v) => f(v),
+        Type::Array(x) => each_var(x, f),
+        Type::Class { parts, .. } => {
+            for (_, args) in parts {
+                for a in args {
+                    match a {
+                        Arg::Any => {}
+                        Arg::Extends(x) | Arg::Super(x) | Arg::Exact(x) => each_var(x, f),
+                    }
+                }
+            }
+        }
+        Type::Primitive(_) => {}
+    }
 }
 
 /// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written

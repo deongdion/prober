@@ -799,6 +799,13 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BnQ.java": ["static class X {"],
               # A class within it with a generic signature: as declared.
               "sources/t/smali/BnN.java": ["class X {", "~static class X {"],
+              # Made in a subclass of the outer class: its `this` the outer instance; a class
+              # naming its outer class's type variable: as declared; one naming only its own
+              # and its methods': static where made from a static method.
+              "sources/t/smali/BnW.java": ["class X {", "~static class X {"],
+              "sources/t/smali/BnU.java": ["class X {", "~static class X {"],
+              "sources/t/smali/BnV.java": ["static class X<U> {"],
+              "sources/t/smali/BnM.java": ["class X {", "~static class X {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
