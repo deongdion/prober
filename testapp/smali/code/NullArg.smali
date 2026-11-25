@@ -160,3 +160,16 @@
     const/4 v0, 0x3
     return v0
 .end method
+
+# A keyword name before one a mapping names as its cleaned form: it takes another.
+.method public static for(Ljava/lang/String;)I
+    .registers 2
+    const/4 v0, 0x2
+    return v0
+.end method
+
+.method public static z(Ljava/lang/Character;)I
+    .registers 2
+    const/4 v0, 0x1
+    return v0
+.end method

@@ -702,16 +702,21 @@ impl MemberNames {
                 self.groups.name[g] = Some(m.name.to_string());
             }
         }
-        // Per name of the class's methods so far, the name in the dex of one having it: a
-        // name made for another (not from hints) takes none of another dex name, which
-        // calls would then choose among as overloads.
-        let mut named_from: HashMap<String, Box<str>> = c
-            .methods
-            .iter()
-            .zip(&keep)
-            .filter(|(_, k)| **k)
-            .map(|(m, _)| (m.name.to_string(), m.name.clone()))
-            .collect();
+        // Per name of the class's methods (kept, given by a hint or another class, then
+        // made), the names in the dex of those having it: a name made for another (not
+        // from hints) takes none of another dex name, which calls would then choose among
+        // as overloads, whatever the order of the methods.
+        let mut named_from: HashMap<String, HashSet<Box<str>>> = HashMap::new();
+        for (i, m) in c.methods.iter().enumerate() {
+            let given = if keep[i] {
+                Some(m.name.to_string())
+            } else {
+                alias[i].clone().or_else(|| method_hint[i].clone())
+            };
+            if let Some(n) = given {
+                named_from.entry(n).or_default().insert(m.name.clone());
+            }
+        }
         for (i, m) in c.methods.iter().enumerate() {
             if keep[i] {
                 continue;
@@ -730,7 +735,10 @@ impl MemberNames {
                     let params = &m.sig[..m.params_len];
                     let taken = |cand: &str| {
                         seen.contains(&format!("{cand}{params}"))
-                            || !hinted && named_from.get(cand).is_some_and(|o| *o != m.name)
+                            || !hinted
+                                && named_from
+                                    .get(cand)
+                                    .is_some_and(|o| o.iter().any(|o| *o != m.name))
                     };
                     let mut cand = base.clone();
                     if taken(&cand) {
@@ -744,7 +752,8 @@ impl MemberNames {
             };
             named_from
                 .entry(chosen.clone())
-                .or_insert_with(|| m.name.clone());
+                .or_default()
+                .insert(m.name.clone());
             if let Some(g) = group[i]
                 && self.groups.name[g].is_none()
             {
