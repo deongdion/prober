@@ -4192,21 +4192,19 @@ fn static_type(t: &str) -> Option<String> {
 
 /// The type to cast `null` to when passed as parameter `k` of method `method` from class
 /// `from` (raw), so that Java picks that method among its overloads: the parameter's
-/// type as written. None when Java could not take that cast there, or that cannot be
-/// told: a method of that name on the receiver's class or a supertype takes a type
-/// variable of its class (its erasure is not the type a parameterized receiver takes;
-/// platform methods: assumed unless the type is final, see [`final_type`]); the type is
-/// one `from` cannot name (see [`nameable_from`]).
+/// type as written. None when Java could not take that cast there: a method of that name
+/// on the receiver's class or a supertype takes a type variable of its class (its
+/// erasure is not the type a parameterized receiver takes), or a platform class among
+/// them declares the method taking a type variable there; the type is one `from` cannot
+/// name (see [`nameable_from`]).
 fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let m = ctx.dex.method(method).ok()?;
     let p = ctx.dex.proto(m.proto).ok()?;
     let t = *ctx.dex.type_list(p.parameters_off).ok()?.get(k)?;
     let element = ctx.raw_ty(t).trim_end_matches("[]");
     let name = ctx.dex.string(m.name).ok()?;
-    // The app's own method: its signature is known (`var_params`), whatever platform
-    // methods of that name take.
-    let own = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
-        .is_some_and(|(key, _)| ctx.hierarchy.app_own(ctx.raw_ty(m.class), &key));
+    let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)?;
+    let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;
     let mut todo = vec![ctx.raw_ty(m.class).to_string()];
     let mut seen: HashSet<String> = HashSet::new();
     while let Some(c) = todo.pop() {
@@ -4216,16 +4214,12 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         if ctx.var_params.contains(format!("{c}.{name}").as_str()) {
             return None;
         }
-        // A platform class's signatures are not known: one of that name of it may take
-        // a type variable where it takes its bound (`Object`, `Enum`, `Comparable`, ..),
-        // which no final class nor primitive is.
-        if !own
-            && !final_type(element)
-            && ctx.hierarchy.platform().get(&c).is_some_and(|pc| {
-                pc.methods
-                    .keys()
-                    .any(|key| key.strip_prefix(&*name).is_some_and(|r| r.starts_with('(')))
-            })
+        if ctx
+            .hierarchy
+            .platform()
+            .get(&c)
+            .and_then(|pc| pc.var_params.get(key.as_str()))
+            .is_some_and(|vars| vars & bit != 0)
         {
             return None;
         }
@@ -4238,31 +4232,6 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         );
     }
     nameable_from(ctx, from, element).then(|| ctx.ty(t).to_string())
-}
-
-/// Whether raw type `t` (no array) is a primitive or a final platform class no type
-/// variable is bounded by (`String`, the boxes).
-fn final_type(t: &str) -> bool {
-    matches!(
-        t,
-        "boolean"
-            | "byte"
-            | "short"
-            | "char"
-            | "int"
-            | "long"
-            | "float"
-            | "double"
-            | "java.lang.String"
-            | "java.lang.Boolean"
-            | "java.lang.Byte"
-            | "java.lang.Short"
-            | "java.lang.Character"
-            | "java.lang.Integer"
-            | "java.lang.Long"
-            | "java.lang.Float"
-            | "java.lang.Double"
-    )
 }
 
 /// Whether class `from` (raw) can name type `raw` (no array): a primitive, a platform

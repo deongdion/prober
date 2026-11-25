@@ -562,35 +562,6 @@ impl Hierarchy {
         }
     }
 
-    /// Whether method `key` (`name(param,types)`) a call referring to `class` calls is the
-    /// app's own: an app class among `class` and its supertypes declares it, not as a
-    /// bridge (one stands for a method of another signature), and no platform class
-    /// among them does (it does not override one whose signature the platform knows
-    /// otherwise).
-    pub fn app_own(&self, class: &str, key: &str) -> bool {
-        let key_hash = hash128(key);
-        let mut own = false;
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::from([class]);
-        while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) || seen.len() > 256 {
-                continue;
-            }
-            match self.declared(c, key, key_hash) {
-                Ok(Some((flags, _))) if self.app.contains_key(c) => {
-                    if flags & F::BRIDGE != 0 {
-                        return false;
-                    }
-                    own = true;
-                }
-                Ok(Some(_)) => return false,
-                _ => {}
-            }
-            queue.extend(self.parents_of(c).iter().map(|p| &**p));
-        }
-        own
-    }
-
     /// The number of methods named `name` taking `arity` parameters a call referring to
     /// `class` chooses among: those of `class` and of its supertypes, each signature once
     /// (constructors: those of `class`). Classes neither the app nor the platform has add
@@ -867,8 +838,6 @@ mod tests {
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
         };
-        // A bridge: not the app's own.
-        assert!(!h.app_own("a.B", "m(byte)"));
         assert_eq!(h.overloads("a.A", "m", 1), 1);
         assert_eq!(h.overloads("a.B", "m", 1), 4);
         assert_eq!(h.overloads("a.B", "m", 0), 1);
@@ -877,10 +846,6 @@ mod tests {
         assert_eq!(h.overloads("a.A", "<init>", 1), 2);
         assert_eq!(h.overloads("a.B", "<init>", 1), 0);
         assert_eq!(h.overloads("x.Unknown", "m", 1), 0);
-        // B's own m(long); m(int) of A (inherited), m(char) of I: the app's own too.
-        assert!(h.app_own("a.B", "m(long)"));
-        assert!(h.app_own("a.B", "m(char)"));
-        assert!(!h.app_own("a.B", "m(short)"));
     }
 
     #[test]

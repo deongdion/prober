@@ -7,14 +7,17 @@ use crate::{Error, Result};
 static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 
 /// One platform class: direct parents (erased, superclass first) and methods by key
-/// `name(param,types)` with their access flags, and the exceptions those declaring any
-/// declare thrown (a type variable as its erasure).
+/// `name(param,types)` with their access flags, the exceptions those declaring any
+/// declare thrown (a type variable as its erasure), and for those taking a type variable
+/// (of the class or the method, or an array of one) which parameters do (bit `k` for
+/// parameter `k`, the first 64).
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
     pub parents: Vec<Box<str>>,
     pub methods: HashMap<Box<str>, u32>,
     pub throws: HashMap<Box<str>, Box<[Box<str>]>>,
+    pub var_params: HashMap<Box<str>, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -144,6 +147,32 @@ impl R<'_> {
         })
     }
 
+    /// Whether the type at the reader is a type variable or an array of one.
+    fn at_var(&self) -> bool {
+        let mut p = self.p;
+        loop {
+            match self.d.get(p).map(|&b| b as i8) {
+                Some(2) => return true,
+                Some(5) => p += 1,
+                _ => return false,
+            }
+        }
+    }
+
+    /// A list of types as [`Self::arg_list`] reads it: which are type variables (or
+    /// arrays of ones), bit `k` for entry `k`.
+    fn var_list(&mut self, names: &[Box<str>]) -> Result<u64> {
+        let n = self.i8()?;
+        let mut vars = 0u64;
+        for k in 0..n.max(0) {
+            if self.at_var() && k < 64 {
+                vars |= 1 << k;
+            }
+            self.arg_type(names)?;
+        }
+        Ok(vars)
+    }
+
     fn arg_list(&mut self, names: &[Box<str>]) -> Result<Vec<String>> {
         let n = self.i8()?;
         let mut v = Vec::new();
@@ -191,11 +220,12 @@ fn parse(d: &[u8]) -> Result<Classpath> {
         let mcount = r.i16()?.max(0);
         let mut methods = HashMap::with_capacity(mcount as usize);
         let mut throws = HashMap::new();
+        let mut var_params = HashMap::new();
         for _ in 0..mcount {
             let mname = r.string()?;
             let args = r.arg_list(&names)?;
             r.arg_type(&names)?; // return
-            r.arg_list(&names)?; // generic args
+            let vars = r.var_list(&names)?; // generic args
             r.arg_type(&names)?; // generic return
             r.arg_list(&names)?; // type parameters
             let flags = r.i32()? as u32;
@@ -205,6 +235,9 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             if !thrown.is_empty() {
                 throws.insert(key.clone(), thrown.into_iter().map(Into::into).collect());
             }
+            if vars != 0 {
+                var_params.insert(key.clone(), vars);
+            }
             methods.insert(key, flags);
         }
         classes.push(ClspClass {
@@ -212,6 +245,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             parents,
             methods,
             throws,
+            var_params,
         });
     }
     let by_name = classes
@@ -250,5 +284,20 @@ mod tests {
         );
         let al = cp.get("java.util.ArrayList").unwrap();
         assert!(al.parents.iter().any(|p| &**p == "java.util.AbstractList"));
+        // Parameters taking a type variable: of the class (`K`, `V`, `E`, `T`), of the
+        // method (`<T> T[] toArray(T[])`, an array of one); none in a class without.
+        let em = cp.get("java.util.EnumMap").unwrap();
+        assert_eq!(
+            em.var_params.get("put(java.lang.Enum,java.lang.Object)"),
+            Some(&0b11)
+        );
+        let en = cp.get("java.lang.Enum").unwrap();
+        assert_eq!(en.var_params.get("compareTo(java.lang.Enum)"), Some(&1));
+        let cmp = cp.get("java.lang.Comparable").unwrap();
+        assert_eq!(cmp.var_params.get("compareTo(java.lang.Object)"), Some(&1));
+        assert_eq!(al.var_params.get("toArray(java.lang.Object[])"), Some(&1));
+        assert_eq!(al.var_params.get("get(int)"), None);
+        let file = cp.get("java.io.File").unwrap();
+        assert!(file.var_params.is_empty());
     }
 }

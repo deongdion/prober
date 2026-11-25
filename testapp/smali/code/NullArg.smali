@@ -97,19 +97,20 @@
     return v0
 .end method
 
-# An `Object` of the app's own method: cast to; one of a platform method taking `Object`
-# (it may stand for a type variable): bare; a platform one of another type: cast to.
-.method public static objects(Ljava/util/ArrayList;Ljava/lang/StringBuilder;)I
-    .registers 5
+# Cast to: an `Object` of the app's own method, a platform one's taking no type variable
+# there (`remove(Object)` of `ArrayList<E>`, `append(String)`, a class with none).
+.method public static objects(Ljava/util/ArrayList;Ljava/lang/StringBuilder;Ljava/io/File;)I
+    .registers 6
     const/4 v0, 0x0
     invoke-static {v0}, Lt/smali/NullArg;->q(Ljava/lang/Object;)I
     move-result v1
     invoke-virtual {p0, v0}, Ljava/util/ArrayList;->remove(Ljava/lang/Object;)Z
     invoke-virtual {p1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {p2, v0}, Ljava/io/File;->listFiles(Ljava/io/FileFilter;)[Ljava/io/File;
     return v1
 .end method
 
-# A platform method taking a type variable bounded by `Enum`: bare.
+# A platform method taking a type variable (bounded by `Enum`) there: bare.
 .method public static enums(Ljava/util/EnumMap;)V
     .registers 3
     const/4 v0, 0x0

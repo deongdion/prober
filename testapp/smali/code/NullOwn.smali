@@ -1,6 +1,5 @@
 # `null` to overloads of an app class whose superclass is a platform one (restructure
-# mode): its own methods cast to whatever the platform has of their name; one
-# overriding a platform method (signature unknown) left bare.
+# mode): cast, its own methods and the platform's taking no type variable there alike.
 .class public Lt/smali/NullOwn;
 .super Ljava/lang/Thread;
 
