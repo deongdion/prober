@@ -4255,20 +4255,58 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     }
 }
 
+/// The keys of the methods other than method `method` (called from class `from`, raw,
+/// by an instruction of `kind`: 0 virtual, 1 super, 2 direct, 3 static, 4 interface;
+/// its receiver's type `recv`, raw, where known) Java could take for the call: of its
+/// name and number of parameters, members of its class `owner` (raw) that `from` can
+/// access; for a virtual or interface call whose receiver has a subtype of `owner`,
+/// members of that subtype.
+fn other_overloads(
+    ctx: &Ctx,
+    from: &str,
+    method: u32,
+    owner: &str,
+    kind: u8,
+    recv: Option<&str>,
+) -> Vec<Box<str>> {
+    let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method) else {
+        return Vec::new();
+    };
+    let name = key.split('(').next().unwrap_or("");
+    let arity = key
+        .split_once('(')
+        .map(|(_, r)| r.trim_end_matches(')'))
+        .filter(|r| !r.is_empty())
+        .map_or(0, |r| r.matches(',').count() + 1);
+    let class = match (kind, recv) {
+        (0 | 4, Some(r)) => Some(r)
+            .filter(|t| {
+                *t != owner
+                    && !t.ends_with("[]")
+                    && ctx.hierarchy.assignable(t, owner) == Some(true)
+            })
+            .unwrap_or(owner),
+        _ => owner,
+    };
+    ctx.hierarchy
+        .overload_keys(class, name, arity, from)
+        .into_iter()
+        .filter(|k| **k != *key)
+        .collect()
+}
+
 /// The arguments of a call of method `method` from class `from` (raw) to cast so that
 /// Java picks that method: none when, by the arguments' types (`args`, raw, per argument;
-/// None for `null`, "" where unknown), no other method of its name and number of
-/// parameters on its class `owner` (raw) or a supertype fits them (as Java's first phase
-/// finds: no boxing, no variable arity) unless the called one is more specific than it;
-/// otherwise reference arguments of another type
+/// None for `null`, "" where unknown), none of the other methods Java could take (`others`,
+/// their keys: [`other_overloads`]) fits them (as Java's first phase finds: no boxing, no
+/// variable arity) unless the called one is more specific than it; otherwise reference arguments of another type
 /// than their parameters', first to last, each with the type [`null_cast`] gives (where
 /// none, not cast), until none other fits.
 fn overload_casts(
     ctx: &Ctx,
     from: &str,
     method: u32,
-    owner: &str,
-    name: &str,
+    others: &[Box<str>],
     args: &[Option<String>],
 ) -> Vec<(usize, String)> {
     use crate::hierarchy::is_primitive;
@@ -4302,13 +4340,7 @@ fn overload_casts(
                 }
             })
     };
-    let others: Vec<Vec<String>> = ctx
-        .hierarchy
-        .overload_keys(owner, name, args.len())
-        .iter()
-        .filter(|k| ***k != *key)
-        .map(|k| params(k))
-        .collect();
+    let others: Vec<Vec<String>> = others.iter().map(|k| params(k)).collect();
     let mut now = args.to_vec();
     // Java picks, of the methods that fit, the one whose every parameter's type goes
     // where the other's does: the called one, when so for each other that fits.
@@ -7416,18 +7448,29 @@ pub fn write_body(
                         it.next();
                     }
                 }
+                // Restructure mode: the other methods Java could take for this call: of
+                // its name and number of parameters, members of the receiver's type as
+                // written (the class the instruction names, or a subtype of it the
+                // receiver's variable has) the calling class can access.
+                let others: Vec<Box<str>> = if ctx.inline && !a.is_empty() {
+                    other_overloads(
+                        ctx,
+                        class_raw,
+                        insn.index,
+                        &owner.0,
+                        kind,
+                        recv.and_then(|r| {
+                            typed.as_ref().and_then(|t| t.raw_type_at(insn.offset, r))
+                        }),
+                    )
+                } else {
+                    Vec::new()
+                };
                 // Restructure mode: `null` passed where the method has overloads of as many
                 // parameters, cast to the type of the one the instructions call, which Java
                 // then picks (a bare `null` fits each, so the call may be ambiguous or
                 // pick another).
-                if ctx.inline
-                    && a.iter().any(|x| x == "null")
-                    && ctx
-                        .dex
-                        .method(insn.index)
-                        .and_then(|m| ctx.dex.string(m.name))
-                        .is_ok_and(|raw| ctx.hierarchy.overloads(&owner.0, &raw, wide.len()) > 1)
-                {
+                if !others.is_empty() && a.iter().any(|x| x == "null") {
                     for (k, x) in a.iter_mut().enumerate() {
                         if x == "null"
                             && let Some(t) = null_cast(ctx, class_raw, insn.index, k)
@@ -7439,15 +7482,7 @@ pub fn write_body(
                 // Restructure mode: other arguments whose types fit more than one such
                 // overload (Java would find the call ambiguous, or pick another): each of
                 // another type than the parameter's cast to it, as `null` is.
-                if ctx.inline
-                    && !a.is_empty()
-                    && arg_regs.len() == a.len()
-                    && let Ok(raw_name) = ctx
-                        .dex
-                        .method(insn.index)
-                        .and_then(|m| ctx.dex.string(m.name))
-                    && ctx.hierarchy.overloads(&owner.0, &raw_name, wide.len()) > 1
-                {
+                if !others.is_empty() && arg_regs.len() == a.len() {
                     let types: Vec<Option<String>> = a
                         .iter()
                         .zip(&arg_regs)
@@ -7470,9 +7505,7 @@ pub fn write_body(
                             )
                         })
                         .collect();
-                    for (k, t) in
-                        overload_casts(ctx, class_raw, insn.index, &owner.0, &raw_name, &types)
-                    {
+                    for (k, t) in overload_casts(ctx, class_raw, insn.index, &others, &types) {
                         if let Some(x) = a.get_mut(k) {
                             *x = format!("({t}) {x}");
                         }

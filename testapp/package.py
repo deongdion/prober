@@ -543,6 +543,13 @@ cases.append({"name": "-m restructure arguments to overloads", "input": "java-ap
                   "int sp = spec(b);",
                   # An argument of its parameter's type as it is, the next cast.
                   "int tw = two(f, (F1) b);",
+                  # The receiver's subtype's overload (a call Java would take); not a
+                  # superclass's private one, nor an interface's static one; a `null` cast
+                  # to its parameter's type counts as of that type.
+                  "int bs = sub.m((Object) s);",
+                  "int pq = pSub.q(s);",
+                  "int is = impl.si(s);",
+                  "int nu = nul(b, (String) null);",
                   "int ar = arr(bothArr);",
               ]}})
 

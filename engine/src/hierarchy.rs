@@ -672,9 +672,16 @@ impl Hierarchy {
     }
 
     /// The keys (`name(param,types)`, raw) of the methods called `name` with `arity`
-    /// parameters that class `class` and its supertypes declare, as [`Self::overloads`]
-    /// counts them: each once, in no particular order.
-    pub fn overload_keys(&self, class: &str, name: &str, arity: usize) -> Vec<Box<str>> {
+    /// parameters that class `class` and its supertypes declare (constructors: the class
+    /// alone) as members of `class` that class `from` (raw, the caller) can access (see
+    /// [`Self::declares`]): each once, in no particular order.
+    pub fn overload_keys(
+        &self,
+        class: &str,
+        name: &str,
+        arity: usize,
+        from: &str,
+    ) -> Vec<Box<str>> {
         let want = (hash128(name), arity);
         let mut keys: Vec<Box<str>> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -703,7 +710,7 @@ impl Hierarchy {
                     .unwrap_or_default(),
             };
             for k in found {
-                if !keys.iter().any(|x| **x == *k) {
+                if !keys.iter().any(|x| **x == *k) && self.declares(c, k, class, from) {
                     keys.push(k.into());
                 }
             }
@@ -979,6 +986,7 @@ mod tests {
                     ("m(int)", 0, &[]),
                     ("m()", 0, &[]),
                     ("m(int,int)", 0, &[]),
+                    ("m(short)", F::PRIVATE, &[]),
                 ],
             ),
         );
@@ -991,7 +999,10 @@ mod tests {
             "a.I".into(),
             class(
                 &["java.lang.Object"],
-                &[("m(char)", F::ABSTRACT, &[]), ("m(byte)", F::BRIDGE, &[])],
+                &[
+                    ("m(char)", F::ABSTRACT | F::PUBLIC, &[]),
+                    ("m(byte)", F::BRIDGE | F::PUBLIC, &[]),
+                ],
             ),
         );
         let h = Hierarchy {
@@ -999,22 +1010,36 @@ mod tests {
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
         };
-        assert_eq!(h.overloads("a.A", "m", 1), 1);
-        assert_eq!(h.overloads("a.B", "m", 1), 4);
+        assert_eq!(h.overloads("a.A", "m", 1), 2);
+        assert_eq!(h.overloads("a.B", "m", 1), 5);
         assert_eq!(h.overloads("a.B", "m", 0), 1);
         assert_eq!(h.overloads("a.B", "m", 2), 1);
         // Constructors: the class's own only.
         assert_eq!(h.overloads("a.A", "<init>", 1), 2);
         assert_eq!(h.overloads("a.B", "<init>", 1), 0);
         assert_eq!(h.overloads("x.Unknown", "m", 1), 0);
-        // Their keys, each once.
-        let mut keys = h.overload_keys("a.B", "m", 1);
+        // Their keys, each once, of the members the caller can access (not A's private
+        // one as B's, nor package-private ones from another package).
+        let mut keys = h.overload_keys("a.B", "m", 1, "a.Z");
         keys.sort();
         assert_eq!(
             keys.iter().map(|k| &**k).collect::<Vec<_>>(),
             ["m(byte)", "m(char)", "m(int)", "m(long)"]
         );
-        assert!(h.overload_keys("a.B", "<init>", 1).is_empty());
+        assert!(h.overload_keys("a.B", "<init>", 1, "a.Z").is_empty());
+        let mut keys = h.overload_keys("a.B", "m", 1, "b.Z");
+        keys.sort();
+        assert_eq!(
+            keys.iter().map(|k| &**k).collect::<Vec<_>>(),
+            ["m(byte)", "m(char)"]
+        );
+        let mut keys = h.overload_keys("a.A", "m", 1, "a.A");
+        keys.sort();
+        assert_eq!(
+            keys.iter().map(|k| &**k).collect::<Vec<_>>(),
+            ["m(int)", "m(short)"]
+        );
+        assert_eq!(h.overload_keys("a.A", "m", 1, "a.Z").len(), 1);
         // Assignable: by superclass or interface; arrays by element; unknown: None.
         assert_eq!(h.assignable("a.B", "a.I"), Some(true));
         assert_eq!(h.assignable("a.B", "a.A"), Some(true));
