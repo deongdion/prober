@@ -259,13 +259,19 @@ impl R<'_> {
         }
     }
 
-    /// The class of the type at the reader (raw), not read: a class, or a generic one.
+    /// The class of the type at the reader (raw), not read: a class, a generic one, or an
+    /// inner one of a generic one.
     fn class_at(&self, names: &[Box<str>]) -> Option<Box<str>> {
         match self.d.get(self.p) {
-            Some(1 | 4) => {
-                let b = self.d.get(self.p + 1..self.p + 5)?;
-                let i = i32::from_be_bytes(b.try_into().ok()?);
-                names.get(usize::try_from(i).ok()?).cloned()
+            Some(1 | 3 | 4) => {
+                let mut r = R {
+                    d: self.d,
+                    p: self.p,
+                };
+                match r.arg_type(names).ok()? {
+                    Ty::Name(n) if !n.is_empty() && !n.ends_with("[]") => Some(n.into()),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -340,8 +346,9 @@ pub(crate) fn inferred<'a>(
 /// among the method's own, `own`, as [`R::var_list`] reads them with their bounds), or
 /// one of those whose first bound is such (directly or by way of others), or one of those
 /// Java infers from another argument (see [`inferred`]). One of its own otherwise is
-/// erased as the method's type is, unless it has more than one bound (see
-/// [`ParamVars::bounds`]; not an array of one: no cast names one).
+/// erased as the method's type is, unless it (or the type variable its first bound is, by
+/// way of others) has more than one bound (see [`ParamVars::bounds`]; not an array of
+/// one: no cast names one).
 fn class_vars(generic: &[VarArg], own: &[VarArg]) -> ParamVars {
     let param = |v: &str| {
         own.iter()
@@ -380,9 +387,20 @@ fn class_vars(generic: &[VarArg], own: &[VarArg]) -> ParamVars {
                 _ => break,
             }
         }
+        // Erased as the type variable its first bound is, by way of others.
+        let mut o = param(first);
+        for _ in 0..own.len() {
+            match o
+                .and_then(|o| o.at.as_ref())
+                .and_then(|(_, b)| b.as_deref())
+            {
+                Some(next) => o = param(next),
+                None => break,
+            }
+        }
         if vars.bits & 1 << k == 0
             && !g.array
-            && let Some(o) = param(first)
+            && let Some(o) = o
             && o.classes.len() > 1
             && let Some(cs) = o.classes.iter().cloned().collect::<Option<Box<[_]>>>()
         {
@@ -646,6 +664,15 @@ mod tests {
             read_with(&[2, 1, b'T', 2, 4, 0, 0, 0, 0, 2, 1, b'E', 0], true).2,
             vec![Some("java.lang.Number".into()), None]
         );
+        // `T extends Number.Number<?>`: an inner one of a generic class.
+        assert_eq!(
+            read_with(
+                &[2, 1, b'T', 1, 3, 4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
+                true
+            )
+            .2,
+            vec![Some("java.lang.Number".into())]
+        );
         // `T extends Number<E>`: a generic class.
         assert_eq!(
             read_with(&[2, 1, b'T', 1, 1, 0, 0, 0, 0, 1, 2, 1, b'E', 0], true).2,
@@ -785,6 +812,19 @@ mod tests {
             ..t
         };
         assert!(super::class_vars(&[v("T", None, &[("T", true)])], &[t]).is_empty());
+        // `<U extends Number & Runnable, T extends U> m(T)`: `U`'s bounds.
+        let u = super::VarArg {
+            classes: classes(&[Some("java.lang.Number"), Some("java.lang.Runnable")]),
+            ..v("U", None, &[("U", true)])
+        };
+        let own = [u, v("T", Some("U"), &[("T", true), ("U", true)])];
+        assert_eq!(
+            super::class_vars(&[v("T", Some("U"), &[("T", true)])], &own).bounds,
+            vec![(
+                0,
+                ["java.lang.Number".into(), "java.lang.Runnable".into()].into()
+            )]
+        );
         // One bound: its erasure.
         let t = super::VarArg {
             classes: classes(&[Some("java.lang.Number")]),

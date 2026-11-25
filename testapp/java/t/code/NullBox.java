@@ -46,6 +46,14 @@ public class NullBox<E> {
     static int both(String s, Object o) { return 32; }
     static <T extends Number & Runnable> int both1(T x) { return 33; }
     static int both1(String s) { return 34; }
+    static <U extends Number & Runnable, T extends U> int chain2(T x) { return 35; }
+    static int chain2(String s) { return 36; }
+    public static class Sup2 { public <T extends Number & Runnable> int m(T x) { return 37; } }
+    public static class Sub2 extends Sup2 {
+        @Override public int m(Number x) { return 38; }
+        public int m(Runnable r) { return 39; }
+    }
+    public static class Sub3 extends Sup2 { public int m(String s) { return 40; } }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -73,7 +81,11 @@ public class NullBox<E> {
     // others; cast to them all.
     public static <N extends Number & Runnable> int bounded2(N n) {
         N n0 = null;
-        return both(n0, n) + both1(n0);
+        // Bounded first by one (by way of others): its bounds; an override taking the
+        // erasure: the erasure.
+        // Not declared by the receiver's class: the nearest declaration's.
+        return both(n0, n) + both1(n0) + chain2(n0) + new Sub2().m((Number) null)
+                + new Sub3().m(n0);
     }
     // An array of one: bare too.
     public int arrays() { return many(null); }

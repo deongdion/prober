@@ -505,6 +505,21 @@ impl Hierarchy {
         }
     }
 
+    /// Whether class `class` (app or platform) declares method `key` (`name(param,types)`,
+    /// raw).
+    pub fn declares(&self, class: &str, key: &str) -> bool {
+        match self.app.get(class) {
+            Some(c) => {
+                let h = hash128(key);
+                c.methods.iter().any(|m| m.key == h)
+            }
+            None => self
+                .clsp
+                .get(class)
+                .is_some_and(|c| c.methods.contains_key(key)),
+        }
+    }
+
     /// True if app class `class` declares a method called `name`.
     pub fn has_method_named(&self, class: &str, name: &str) -> bool {
         self.app

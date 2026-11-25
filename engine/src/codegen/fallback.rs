@@ -3230,8 +3230,9 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
 /// of others), or one of their own another parameter's type names too, or the bounds of
 /// one of their own it names (Java infers it from that argument: the erasure may not fit
 /// it). Java cannot be made to pick them by casting `null` there to the parameter's
-/// erasure. Also, those taking one of their own with more than one bound, each a class
-/// (not an array of one): `null` is cast to them all (see [`crate::clsp::ParamVars`]).
+/// erasure. Also, those taking one of their own with more than one bound (or bounded
+/// first by one, by way of others), each a class (not an array of one): `null` is cast
+/// to them all (see [`crate::clsp::ParamVars`]).
 pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, crate::clsp::ParamVars)> {
     let mut out = Vec::new();
     for d in 0..dex.class_def_count() {
@@ -3304,7 +3305,7 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, crate::cl
                 if taken(k, t) {
                     vars.bits |= 1 << k;
                 } else if let sig::Type::Var(v) = t
-                    && let Some(p) = ms.params.iter().find(|p| p.name == *v)
+                    && let Some(p) = own_erased(&ms.params, v)
                     && p.bounds.len() > 1
                     && let Some(cs) = p
                         .bounds
@@ -3328,6 +3329,19 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, crate::cl
         }
     }
     out
+}
+
+/// Type parameter `v` of `params`, or the one its first bound is, by way of others: the
+/// one whose bounds give its erasure. None when not among them.
+fn own_erased<'a>(params: &'a [sig::TypeParam], v: &str) -> Option<&'a sig::TypeParam> {
+    let mut p = params.iter().find(|p| p.name == v)?;
+    for _ in 0..params.len() {
+        match p.bounds.first() {
+            Some(sig::Type::Var(next)) => p = params.iter().find(|p| p.name == *next)?,
+            _ => break,
+        }
+    }
+    Some(p)
 }
 
 /// Pushes to `out` the type variables type `t` names (in its type arguments too), each
