@@ -335,9 +335,9 @@ pub fn names_outer_vars(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> bool
 /// The raw names of the classes class `def_idx`'s generic signatures (of itself, its fields
 /// and methods) name after a parameterized class (`Outer<T>.Inner`): such a type selects
 /// an inner class, which a static one cannot be.
-pub fn qualified_inners(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Vec<String> {
+pub fn qualified_inners(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> HashSet<String> {
     use crate::signature as sig;
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     let Ok(def) = dex.class_def(def_idx) else {
         return out;
     };
@@ -374,8 +374,8 @@ pub fn qualified_inners(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Vec<
             for (k, (n, a)) in parts.iter().enumerate() {
                 if k > 0 {
                     name.push('$');
-                    if args && !out.contains(&format!("{name}{n}")) {
-                        out.push(format!("{name}{n}"));
+                    if args {
+                        out.insert(format!("{name}{n}"));
                     }
                 } else if !name.is_empty() {
                     name.push('.');
