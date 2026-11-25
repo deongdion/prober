@@ -5859,11 +5859,13 @@ fn ends_abruptly_at(
     false
 }
 
-/// Constructor body `body` whose one `super();` right in it (a call of `Object`'s
-/// constructor, which does nothing) comes after other statements, with it first, for
-/// a class whose objects have no `finalize()` (some machines register an object for it
-/// when that call returns, and the statements before it may throw): nothing can see
-/// the difference, and a compiler wants it first. None otherwise.
+/// Constructor body `body` whose one `super();` right in it or in labeled blocks only
+/// (`L0010: {`, left only by breaks: the call, which every way to the end runs, runs
+/// once) (a call of `Object`'s constructor, which does nothing) comes after other
+/// statements, with it first, for a class whose objects have no `finalize()` (some
+/// machines register an object for it when that call returns, and the statements
+/// before it may throw): nothing can see the difference, and a compiler wants it first.
+/// None otherwise.
 fn object_super_first(body: &str) -> Option<String> {
     const CALL: &str = "        super();\n";
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
@@ -5877,7 +5879,7 @@ fn object_super_first(body: &str) -> Option<String> {
         let t = l.trim();
         t.is_empty() || t.starts_with("//") || t.starts_with("/*")
     };
-    if lines.get(*at) != Some(&CALL)
+    if !in_labeled_blocks(&lines, *at)
         || (0..*at).all(|k| lines.get(k).is_none_or(|l| quiet(l)))
         || lines.iter().any(|l| l.trim().starts_with("this("))
     {
@@ -5891,6 +5893,43 @@ fn object_super_first(body: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Whether line `at` of a body's `lines` is a statement right in it (eight spaces in) or
+/// in labeled blocks only (`L0010: {`, each four spaces deeper), nothing between their
+/// opening and the line closing one.
+fn in_labeled_blocks(lines: &[&str], at: usize) -> bool {
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let Some(mut depth) = lines.get(at).map(|l| indent(l)) else {
+        return false;
+    };
+    if depth < 8 || depth % 4 != 0 {
+        return false;
+    }
+    let mut k = at;
+    while depth > 8 {
+        // The block opening at the depth above: the nearest line before less deep.
+        let Some(open) = (0..k).rev().find(|&j| {
+            lines
+                .get(j)
+                .is_some_and(|l| !l.trim().is_empty() && indent(l) < depth)
+        }) else {
+            return false;
+        };
+        let Some(l) = lines.get(open) else {
+            return false;
+        };
+        let label = l.trim().strip_suffix(": {").is_some_and(|n| {
+            n.strip_prefix('L')
+                .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+        });
+        if !label || indent(l) != depth - 4 {
+            return false;
+        }
+        depth -= 4;
+        k = open;
+    }
+    true
 }
 
 /// Whether `e` is a plain local name or a number, `true`, `false` or `null`: read by
@@ -8301,8 +8340,11 @@ pub fn write_body(
         && let Some(helpers) = helpers
         && let Some(sup) = super_raw
         // Not an enum's (Java calls no constructor in one), nor one of a subclass of a
-        // class written inner (its constructors take the outer instance, called on it) or
-        // of a platform's nested class (it may be one).
+        // class written with its outer instance implicit (its constructors take one
+        // parameter fewer than their keys, the outer instance they are called on) or of
+        // a platform's nested class (it may be one). A class written inner otherwise
+        // takes every parameter: its subclass's call needs an outer instance as Java's
+        // implicit `super()` did.
         && [class_raw, sup].iter().all(|c| {
             ctx.hierarchy
                 .access(c)
@@ -9006,6 +9048,23 @@ mod tests {
             .unwrap()
             .contains("(java.lang.String v1) throws a.E {")
         );
+    }
+
+    #[test]
+    fn object_super_first_in_labels() {
+        let body = "        L0010: {\n            r0 = \"path\";\n            kotlin.jvm.internal.Intrinsics.checkNotNullParameter(v1, r0);\n            super();\n            if (v2 == 0) {\n                break L0010;\n            }\n        }\n        return;\n";
+        assert_eq!(
+            object_super_first(body).as_deref(),
+            Some(
+                "        super();\n        L0010: {\n            r0 = \"path\";\n            kotlin.jvm.internal.Intrinsics.checkNotNullParameter(v1, r0);\n            if (v2 == 0) {\n                break L0010;\n            }\n        }\n        return;\n"
+            )
+        );
+        // In another block: not every way runs it.
+        let branch = body.replace("        L0010: {", "        if (v2 != 0) {");
+        assert_eq!(object_super_first(&branch), None);
+        // A label not right above it.
+        let deeper = body.replace("            super();", "                super();");
+        assert_eq!(object_super_first(&deeper), None);
     }
 
     #[test]
