@@ -835,6 +835,14 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "super($prologue$1(runtimeException), 0L, '\\0');",
                   "private static <T> T $prologue$0() {",
                   "private static <T> T $prologue$1(RuntimeException v1) {"],
+              # (review 197) An enum's, one whose superclass is an inner class: as they are.
+              "sources/t/smali/ThrEn.java": ["~$prologue$", "throw null;"],
+              "sources/t/smali/ThrO.java": ["~$prologue$", "throw null;"],
+              # A nested superclass without InnerClass, written static: one of it called.
+              "sources/t/smali/ThrNs.java": ["super($prologue$0());"],
+              # The first helper name taken by a superclass's method: the next one.
+              "sources/t/smali/ThrNm2.java": ["super($prologue$1());", "private static <T> T $prologue$1() {",
+                                              "super($prologue$2());", "private static <T> T $prologue$2() {"],
               "sources/t/smali/ThrObj.java": ["~super(", "~$prologue$", "throw null;"],
               "sources/t/smali/ThrGen.java": ["~super(", "^throw \\w+;"],
               # Annotations their type's @Target does not take there: comments.

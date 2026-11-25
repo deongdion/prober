@@ -2688,6 +2688,19 @@ fn sets_of(lines: &[&str], name: &str) -> usize {
         .count()
 }
 
+/// Whether a static method of class `class_raw` may be called `name`: no method of the
+/// class or of its supertypes is, nor one of `helpers` (those it gets).
+fn helper_free(
+    ctx: &Ctx,
+    class_raw: &str,
+    helpers: &std::cell::RefCell<Vec<String>>,
+    name: &str,
+) -> bool {
+    let call = format!(" {name}(");
+    !ctx.hierarchy.has_method_named_up(class_raw, name)
+        && !helpers.borrow().iter().any(|h| h.contains(&call))
+}
+
 /// What [`throw_only`] finds: the body's comments and blank lines, the expression
 /// thrown, and the parameters it names, as arguments and as declared.
 struct ThrowOnly {
@@ -8259,7 +8272,7 @@ pub fn write_body(
             .collect();
         let declared: Vec<(String, String)> = names.into_iter().zip(types).collect();
         let name = format!("$prologue${}", helpers.borrow().len());
-        if !ctx.hierarchy.has_method_named(class_raw, &name)
+        if helper_free(ctx, class_raw, helpers, &name)
             && let Some(p) = prologue_call(&body, &declared, &hidden, &name, &is_class)
             && let Some(m) = prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
         {
@@ -8272,7 +8285,7 @@ pub fn write_body(
         let base = helpers.borrow().len();
         let name = |k: usize| {
             let n = format!("$prologue${}", base + k);
-            (!ctx.hierarchy.has_method_named(class_raw, &n)).then_some(n)
+            helper_free(ctx, class_raw, helpers, &n).then_some(n)
         };
         if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws) {
             body = p.body;
@@ -8287,6 +8300,16 @@ pub fn write_body(
     if is_ctor
         && let Some(helpers) = helpers
         && let Some(sup) = super_raw
+        // Not an enum's (Java calls no constructor in one), nor one of a subclass of a
+        // class written inner (its constructors take the outer instance, called on it) or
+        // of a platform's nested class (it may be one).
+        && [class_raw, sup].iter().all(|c| {
+            ctx.hierarchy
+                .access(c)
+                .is_none_or(|(f, _)| f & crate::codegen::writer::flags::ENUM == 0)
+        })
+        && !ctx.outer_this.contains_key(sup)
+        && (!sup.contains('$') || ctx.hierarchy.access(sup).is_some())
         && let Some((names, types, throws)) = declared_params(out)
         && static_throws(&throws)
         && let Some(t) = throw_only(&body, &param_names, &names, &types)
@@ -8295,7 +8318,11 @@ pub fn write_body(
             .overload_keys(sup, "<init>", 0, class_raw)
             .is_empty()
     {
-        let name = format!("$prologue${}", helpers.borrow().len());
+        // The first name free (helpers of the class, its methods and its supertypes').
+        let first = helpers.borrow().len();
+        let name = (first..first + 256)
+            .map(|k| format!("$prologue${k}"))
+            .find(|n| helper_free(ctx, class_raw, helpers, n));
         let key = (1..=255).find_map(|n| {
             let keys = ctx.hierarchy.overload_keys(sup, "<init>", n, class_raw);
             match keys.as_slice() {
@@ -8303,7 +8330,7 @@ pub fn write_body(
                 _ => None,
             }
         });
-        if !ctx.hierarchy.has_method_named(class_raw, &name)
+        if let Some(name) = name
             && let Some(key) = key
             && let Some(args) = throwing_args(&key, &name, &t.args.join(", "))
         {

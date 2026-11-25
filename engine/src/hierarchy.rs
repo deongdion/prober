@@ -630,6 +630,28 @@ impl Hierarchy {
             .is_some_and(|c| c.method_names.binary_search(&hash128(name)).is_ok())
     }
 
+    /// True if app class `class` or an app class among its supertypes declares a method
+    /// called `name` (one a method of `class` so named may clash with or hide).
+    pub fn has_method_named_up(&self, class: &str, name: &str) -> bool {
+        let key = hash128(name);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::from([class]);
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) || seen.len() > 256 {
+                continue;
+            }
+            if self
+                .app
+                .get(c)
+                .is_some_and(|a| a.method_names.binary_search(&key).is_ok())
+            {
+                return true;
+            }
+            queue.extend(self.parents_of(c).iter().map(|p| &**p));
+        }
+        false
+    }
+
     /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
     /// superclass chain is known and ends elsewhere, `None` if a class on the way is unknown.
     pub fn is_throwable(&self, class: &str) -> Option<bool> {
