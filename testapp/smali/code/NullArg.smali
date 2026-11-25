@@ -108,3 +108,12 @@
     invoke-virtual {p1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
     return v1
 .end method
+
+# A platform method taking a type variable bounded by `Enum`: bare.
+.method public static enums(Ljava/util/EnumMap;)V
+    .registers 3
+    const/4 v0, 0x0
+    const-string v1, "x"
+    invoke-virtual {p0, v0, v1}, Ljava/util/EnumMap;->put(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;
+    return-void
+.end method

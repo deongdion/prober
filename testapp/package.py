@@ -693,6 +693,10 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/RecvIf.java": ["RecvIf.three();"],
               # `null` to an overloaded method cast to the type of the one called; bare
               # where no overload has as many parameters.
+              # The app's own methods cast to whatever a platform superclass has of their
+              # name; an override of a platform method left bare.
+              "sources/t/smali/NullOwn.java": ["NullOwn.start((CharSequence) null);", "return equals(null);",
+                                               "return pass((CharSequence) null);"],
               # Cast only to a type the calling class can name.
               "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
                                                   "return NullAcc.n((NullAcc.Pub) null);",
@@ -700,7 +704,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove(null);",
-                                               "sb.append((String) null);"],
+                                               "sb.append((String) null);", "enumMap.put(null, \"x\");"],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
