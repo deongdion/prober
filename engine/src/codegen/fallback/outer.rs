@@ -209,20 +209,18 @@ pub fn candidate(
     })
 }
 
-/// Classes of `bare` (raw name to the class it is written in) class `def_idx` makes, or
-/// whose constructor it calls, where no instance of that class is at hand: from a static
-/// method, or from a class outside it (one not written in it, by name).
-pub fn made_outside<'a>(
+/// Classes of `bare` (raw names) class `def_idx` makes, or whose constructor it calls,
+/// each with whether from a static method.
+pub fn made_by<'a>(
     bare: &HashMap<&'a str, &str>,
     dex: &DexFile,
     types: &[Box<str>],
     def_idx: u32,
-) -> HashSet<&'a str> {
-    let mut out = HashSet::new();
+) -> Vec<(&'a str, bool)> {
+    let mut out = Vec::new();
     let Ok(def) = dex.class_def(def_idx) else {
         return out;
     };
-    let me = ty(types, def.class);
     let Ok(data) = dex.class_data(def.class_data_off) else {
         return out;
     };
@@ -241,19 +239,49 @@ pub fn made_outside<'a>(
             if n != "<init>" {
                 continue;
             }
-            let Some((&key, &outer)) = bare.get_key_value(c.as_str()) else {
-                continue;
-            };
-            let within = me == outer
-                || me
-                    .strip_prefix(outer)
-                    .is_some_and(|rest| rest.starts_with('$'));
-            if is_static || !within {
-                out.insert(key);
+            if let Some((&key, _)) = bare.get_key_value(c.as_str())
+                && !out.contains(&(key, is_static))
+            {
+                out.push((key, is_static));
             }
         }
     }
     out
+}
+
+/// Whether class `def_idx` keeps an instance of class `outer` (raw) as a compiler keeps
+/// an inner class's outer instance: in a synthetic instance field of that type.
+pub fn holds_outer(dex: &DexFile, types: &[Box<str>], def_idx: u32, outer: &str) -> bool {
+    let Ok(def) = dex.class_def(def_idx) else {
+        return false;
+    };
+    let Ok(data) = dex.class_data(def.class_data_off) else {
+        return false;
+    };
+    data.instance_fields.iter().any(|f| {
+        f.access_flags & F::SYNTHETIC != 0
+            && dex
+                .field(f.field)
+                .is_ok_and(|x| ty(types, x.type_) == outer)
+    })
+}
+
+/// Whether class `def_idx`, or a field or method of it, has a generic signature (a
+/// `dalvik.annotation.Signature` annotation), which may name its outer class's type
+/// variables.
+pub fn signed(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> bool {
+    let Ok(def) = dex.class_def(def_idx) else {
+        return false;
+    };
+    let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
+        return false;
+    };
+    let is_sig = |a: &crate::dex::Annotation| {
+        types.get(a.type_ as usize).map(|t| &**t) == Some("dalvik.annotation.Signature")
+    };
+    dir.class.iter().any(is_sig)
+        || dir.fields.iter().any(|(_, a)| a.iter().any(is_sig))
+        || dir.methods.iter().any(|(_, a)| a.iter().any(is_sig))
 }
 
 /// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written

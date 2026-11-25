@@ -778,6 +778,21 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BareMk.java": [">/* access modified from: top-level */" + chr(10) + "static class S {",
                                               "class I {", "~static class I {", "static class X {"],
               "sources/t/smali/BareGen.java": ["static class N {"],
+              # Made without an outer instance at hand by the chain of classes up to the
+              # outer one: from a class turned static, a static member class, a synthesized
+              # lambda class, or super() of a class turned static (review 180).
+              "sources/t/smali/BnO.java": ["static class X {", "static class Y {"],
+              "sources/t/smali/BnP.java": ["static class X {"],
+              "sources/t/smali/BnR.java": ["static class X {"],
+              "sources/t/smali/BnS.java": ["static class X {", "static class Z extends X {"],
+              # Generic signatures (that may name the outer type variables): as declared.
+              "sources/t/smali/BnG.java": ["class X {", "~static class X {"],
+              # Made within a member class holding its outer instance: as declared.
+              "sources/t/smali/BnH.java": ["class X {", "~static class X {"],
+              # Within a member class not holding one (no outer field): static.
+              "sources/t/smali/BnK.java": ["static class X {"],
+              # A field's generic signature alone: as declared.
+              "sources/t/smali/BnF.java": ["class X {", "~static class X {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",

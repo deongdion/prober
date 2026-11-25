@@ -706,9 +706,13 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             HashMap::new()
         };
         // Classes written nested by their name alone (no InnerClass) that must be written
-        // static: made where no instance of the class they are written in is at hand, or in
-        // a generic class (whose inner classes' types take its type arguments).
+        // static: made where no instance of the class they are written in is at hand (a
+        // static method, or a class not within it by a chain of classes each holding its
+        // outer instance), or in a generic class (whose inner classes' types take its type
+        // arguments) unless they carry generic signatures, which may name its type
+        // variables. Static is the safe side for them otherwise: they take no outer instance.
         let bare_static: std::collections::HashSet<Box<str>> = {
+            const STATIC: u32 = 0x8;
             let bare: HashMap<&str, &str> = first_list
                 .iter()
                 .filter_map(|&(raw, _, _)| {
@@ -721,24 +725,89 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             if bare.is_empty() {
                 Default::default()
             } else {
-                let made: std::collections::HashSet<&str> = first_list
+                let made: Vec<(&str, Vec<(&str, bool)>)> = first_list
                     .par_iter()
-                    .filter_map(|&(_, di, d)| {
-                        Some(fallback::outer::made_outside(
-                            &bare,
-                            dexes.get(di)?,
-                            orig_types.get(di)?,
-                            d,
-                        ))
+                    .filter_map(|&(raw, di, d)| {
+                        let v =
+                            fallback::outer::made_by(&bare, dexes.get(di)?, orig_types.get(di)?, d);
+                        (!v.is_empty()).then_some((raw, v))
                     })
-                    .reduce(Default::default, |mut a, b| {
-                        a.extend(b);
-                        a
-                    });
-                bare.iter()
-                    .filter(|(k, o)| made.contains(*k) || class_tparams.contains_key(**o))
-                    .map(|(k, _)| (*k).into())
-                    .collect()
+                    .collect();
+                // Member classes (InnerClass) holding their outer instance.
+                let holds: std::collections::HashSet<&str> = first_list
+                    .par_iter()
+                    .filter_map(|&(raw, di, d)| {
+                        let o = names.outer.get(raw)?;
+                        (hierarchy
+                            .access(raw)
+                            .is_some_and(|(f, member)| member && f & STATIC == 0)
+                            && fallback::outer::holds_outer(
+                                dexes.get(di)?,
+                                orig_types.get(di)?,
+                                d,
+                                o,
+                            ))
+                        .then_some(raw)
+                    })
+                    .collect();
+                let mut st: std::collections::HashSet<&str> = bare
+                    .iter()
+                    .filter(|&(k, o)| {
+                        class_tparams.contains_key(*o)
+                            && first.get(*k).is_some_and(|&(di, d)| {
+                                dexes
+                                    .get(di)
+                                    .zip(orig_types.get(di))
+                                    .is_some_and(|(x, t)| !fallback::outer::signed(x, t, d))
+                            })
+                    })
+                    .map(|(k, _)| *k)
+                    .collect();
+                // Whether an instance of `p`'s outer classes up to `o` is at hand in an
+                // instance method of `p`.
+                let reaches = |me: &str, o: &str, st: &std::collections::HashSet<&str>| {
+                    let mut p = me;
+                    for _ in 0..64 {
+                        if p == o {
+                            return true;
+                        }
+                        let has = match hierarchy.access(p) {
+                            Some((f, true)) => f & STATIC == 0 && holds.contains(p),
+                            Some((f, false)) => {
+                                f & STATIC == 0
+                                    && !st.contains(p)
+                                    && (bare.contains_key(p) || outer_this.contains_key(p))
+                            }
+                            None => false,
+                        };
+                        match names.outer.get(p) {
+                            Some(q) if has => p = q,
+                            _ => return false,
+                        }
+                    }
+                    false
+                };
+                // Until no class turns static (each turning one may leave another without
+                // an outer instance).
+                loop {
+                    let mut turned = Vec::new();
+                    for (me, v) in &made {
+                        for &(x, from_static) in v {
+                            if !st.contains(x)
+                                && bare
+                                    .get(x)
+                                    .is_some_and(|o| from_static || !reaches(me, o, &st))
+                            {
+                                turned.push(x);
+                            }
+                        }
+                    }
+                    if turned.is_empty() {
+                        break;
+                    }
+                    st.extend(turned);
+                }
+                st.into_iter().map(Box::from).collect()
             }
         };
         report.renamed_fields = members.renamed_fields;
