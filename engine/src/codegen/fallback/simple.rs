@@ -3266,6 +3266,17 @@ pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Argument `a` as a choice `c ? t : f` (one ` : `; not another choice inside): its
+/// parts. A branch the caller reads as a name is one.
+fn choice(a: &str) -> Option<(&str, &str, &str)> {
+    if a.matches(" : ").count() != 1 {
+        return None;
+    }
+    let (c, rest) = a.split_once(" ? ")?;
+    let (t, f) = rest.split_once(" : ")?;
+    Some((c, t, f))
+}
+
 /// Methods of a class by name and number of parameters (None when two share them), each
 /// with the class type variable erased to `Object` that each parameter takes, if any.
 pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
@@ -3277,7 +3288,10 @@ pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
 /// the name `this`; `methods`) or stored in a field of it
 /// (`this.f = x;`; `fields`, by name) whose type is a class type variable (for a
 /// parameter, one of type `Object`, so the method chosen stays) written `(T) x`: the
-/// unchecked cast a compiler leaves out, as jadx inserts at such a use. The method's own
+/// unchecked cast a compiler leaves out, as jadx inserts at such a use (a branch of a
+/// choice with `null` too). Two methods (or constructors) of a name and number of
+/// parameters: none, even at a place only one takes a type variable, as the cast could
+/// make that one apply where another applied before (one boxing an argument). The method's own
 /// type variables `shadowed` name other types there: not cast to. None when there is none.
 pub fn cast_uses(
     body: &str,
@@ -3357,12 +3371,31 @@ pub fn cast_uses(
                 .zip(slots)
                 .map(|(a, v)| {
                     let a = a.trim();
-                    match v.as_deref().filter(|v| usable(v) && erased(a)) {
-                        Some(v) => {
+                    let Some(v) = v.as_deref().filter(|v| usable(v)) else {
+                        return a.to_string();
+                    };
+                    if erased(a) {
+                        any = true;
+                        return format!("({v}) {a}");
+                    }
+                    // A choice between such locals and `null` (as Kotlin's default
+                    // arguments write): each local cast.
+                    match choice(a) {
+                        Some((c, t, f))
+                            if [t, f].iter().all(|b| *b == "null" || erased(b))
+                                && (erased(t) || erased(f)) =>
+                        {
                             any = true;
-                            format!("({v}) {a}")
+                            let cast = |b: &str| {
+                                if erased(b) {
+                                    format!("({v}) {b}")
+                                } else {
+                                    b.to_string()
+                                }
+                            };
+                            format!("{c} ? {} : {}", cast(t), cast(f))
                         }
-                        None => a.to_string(),
+                        _ => a.to_string(),
                     }
                 })
                 .collect();
@@ -9842,6 +9875,38 @@ mod tests {
         }
         let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n";
         assert_eq!(f(twice, &[]), None);
+        // A choice with `null`: each local cast; with a call, ` : ` in a literal, two
+        // choices, or `null` alone: left.
+        assert_eq!(
+            f(
+                "        java.lang.Object r1;\n        this(r1, (v2 & 2) != 0 ? null : r1);\n",
+                &[]
+            )
+            .as_deref(),
+            Some(
+                "        java.lang.Object r1;\n        this((T) r1, (v2 & 2) != 0 ? null : r1);\n"
+            )
+        );
+        assert_eq!(
+            f(
+                "        java.lang.Object r1;\n        this.put(r1, v2 != null ? r1 : null);\n",
+                &[]
+            )
+            .as_deref(),
+            Some(
+                "        java.lang.Object r1;\n        this.put((K) r1, v2 != null ? (V) r1 : null);\n"
+            )
+        );
+        for other in [
+            "        this.put(v2, x ? r1.a() : null);\n",
+            "        this.put(v2, x ? null : null);\n",
+            "        this.put(v2, x.equals(\" : \") ? r1 : null);\n",
+            "        this.put(v2, x ? y ? r1 : null : null);\n",
+            "        this.put(v2, x ? v2 : r1);\n",
+        ] {
+            let b = format!("        java.lang.Object r1;\n{other}");
+            assert_eq!(f(&b, &[]), None, "{other}");
+        }
         // A constructor call `this(..)`: cast; not alone, or `this.this(..)`: left.
         let ctor = "        java.lang.Object r1;\n        this(r1, r1);\n";
         assert_eq!(
@@ -9861,11 +9926,11 @@ mod tests {
     #[test]
     fn this_aliases_written_this() {
         let head = "        a.B r0;\n        int r1;\n";
-        let body = "        r0 = this;\n        r0.f(\"r0\");\n        r1 = r0.n;\n";
+        let body = "        r0 = this;\n        r0.f(\"r0\");\n        r1 = r0.r0;\n";
         assert_eq!(
             this_alias(body, head, "a.B"),
             Some((
-                "        this.f(\"r0\");\n        r1 = this.n;\n".to_string(),
+                "        this.f(\"r0\");\n        r1 = this.r0;\n".to_string(),
                 "r0".to_string()
             ))
         );

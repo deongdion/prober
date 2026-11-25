@@ -935,6 +935,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # variable: cast, unless the method's own type variable hides the name.
               # A constructor call `this(..)` with it: cast; two constructors of the number: left.
               "sources/t/smali/Gctor.java": ["this((T) v2, \"x\");"],
+              "sources/t/smali/Gctor3.java": ["this((T) v2, (v4 & 2) != 0 ? null : (T) v3);"],
               "sources/t/smali/Gctor2.java": ["this(v2, \"x\");", "~(T) v2"],
               "sources/t/smali/GctorO.java": ["this(v2, v3);", "~(T)"],
               # A local of the class's type set to `this` once: `this`; set twice, or in a
