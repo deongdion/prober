@@ -506,18 +506,26 @@ impl Hierarchy {
     }
 
     /// Whether class `class` (app or platform) declares method `key` (`name(param,types)`,
-    /// raw).
-    pub fn declares(&self, class: &str, key: &str) -> bool {
-        match self.app.get(class) {
-            Some(c) => {
-                let h = hash128(key);
-                c.methods.iter().any(|m| m.key == h)
-            }
-            None => self
-                .clsp
-                .get(class)
-                .is_some_and(|c| c.methods.contains_key(key)),
-        }
+    /// raw) as one of its subtypes' members too, or `own`: as one of its own (a private
+    /// one, or an interface's static one, is not a subtype's).
+    pub fn declares(&self, class: &str, key: &str, own: bool) -> bool {
+        const PRIVATE: u32 = 0x2;
+        const STATIC: u32 = 0x8;
+        const INTERFACE: u32 = 0x200;
+        let (class_flags, flags) = match self.app.get(class) {
+            Some(c) => match c.method(hash128(key)) {
+                Some(m) => (c.access.0, m.flags),
+                None => return false,
+            },
+            None => match self.clsp.get(class) {
+                Some(c) => match c.methods.get(key) {
+                    Some(&f) => (c.flags, f),
+                    None => return false,
+                },
+                None => return false,
+            },
+        };
+        own || flags & PRIVATE == 0 && (flags & STATIC == 0 || class_flags & INTERFACE == 0)
     }
 
     /// True if app class `class` declares a method called `name`.

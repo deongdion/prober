@@ -14,6 +14,8 @@ static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
+    /// Access flags.
+    pub flags: u32,
     pub parents: Vec<Box<str>>,
     pub methods: HashMap<Box<str>, u32>,
     pub throws: HashMap<Box<str>, Box<[Box<str>]>>,
@@ -421,13 +423,14 @@ fn parse(d: &[u8]) -> Result<Classpath> {
     r.i32()?; // android api level
     let count = r.i32()?.max(0) as usize;
     let mut names = Vec::with_capacity(count);
+    let mut class_flags = Vec::with_capacity(count);
     for _ in 0..count {
-        r.i32()?; // access flags
+        class_flags.push(r.i32()? as u32);
         r.u8()?; // source
         names.push(r.string()?.into_boxed_str());
     }
     let mut classes = Vec::with_capacity(count);
-    for name in &names {
+    for (name, &flags) in names.iter().zip(&class_flags) {
         let parents = match r.i8()? {
             -1 => Vec::new(),
             -2 => vec!["java.lang.Object".into()],
@@ -468,6 +471,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
         }
         classes.push(ClspClass {
             name: name.clone(),
+            flags,
             parents,
             methods,
             throws,
@@ -527,6 +531,8 @@ mod tests {
             Some(1)
         );
         let cmp = cp.get("java.lang.Comparable").unwrap();
+        assert_ne!(cmp.flags & 0x200, 0, "Comparable is an interface");
+        assert_eq!(al.flags & 0x200, 0);
         assert_eq!(
             cmp.var_params
                 .get("compareTo(java.lang.Object)")

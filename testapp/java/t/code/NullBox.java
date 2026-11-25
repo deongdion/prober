@@ -54,6 +54,16 @@ public class NullBox<E> {
         public int m(Runnable r) { return 39; }
     }
     public static class Sub3 extends Sup2 { public int m(String s) { return 40; } }
+    public static class SA { public static <X extends Number & Runnable> int sm(X x) { return 41; }
+        public static int sm(Runnable r) { return 42; } }
+    public static class BA extends SA { }
+    public interface IA { static int sm(Number n) { return 43; } }
+    public static class CA extends BA implements IA { }
+    public interface IP { private int m(Number n) { return 44; } default int k() { return m((Number) null); } }
+    public static class BP extends Sup2 { }
+    public static class CP extends BP implements IP { public int m(Runnable r) { return 45; } }
+    public interface IS { static <X extends Number & Runnable> int sm(X x) { return 46; }
+        static int sm(Runnable r) { return 47; } }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -85,7 +95,11 @@ public class NullBox<E> {
         // erasure: the erasure.
         // Not declared by the receiver's class: the nearest declaration's.
         return both(n0, n) + both1(n0) + chain2(n0) + new Sub2().m((Number) null)
-                + new Sub3().m(n0);
+                + new Sub3().m(n0)
+                // Not a member: an interface's static one, a private one.
+                + CA.sm(n0) + new CP().m(n0)
+                // The receiver's own: an interface's static one too.
+                + IS.sm(n0);
     }
     // An array of one: bare too.
     public int arrays() { return many(null); }
