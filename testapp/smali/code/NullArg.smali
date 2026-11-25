@@ -173,3 +173,24 @@
     const/4 v0, 0x1
     return v0
 .end method
+
+# Mapped to the name of a valid one of the same parameters (so suffixed), next to a
+# valid one of that suffixed name: each name of one dex name.
+.method public static y(Ljava/lang/Long;)I
+    .registers 2
+    const/4 v0, 0x1
+    return v0
+.end method
+
+.method public static mdo_1(Ljava/lang/Byte;)I
+    .registers 2
+    const/4 v0, 0x1
+    return v0
+.end method
+
+# Mapped, after it, to the name the one before would be suffixed to: that one takes another.
+.method public static zz(Ljava/lang/Float;)I
+    .registers 2
+    const/4 v0, 0x1
+    return v0
+.end method

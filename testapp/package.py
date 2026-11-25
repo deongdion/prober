@@ -601,7 +601,7 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
 # A mapping file naming an enum constant's field unchanged (the field keeps its name) and
 # a method as another dex name's methods are named.
 (out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n"
-                                      "t.smali.NullArg -> t.smali.NullArg:\n    int mdo(java.lang.Integer) -> do\n    int mfor(java.lang.Character) -> z\n",
+                                      "t.smali.NullArg -> t.smali.NullArg:\n    int mdo(java.lang.Integer) -> do\n    int mfor(java.lang.Character) -> z\n    int mdo(java.lang.Long) -> y\n    int mdo_2(java.lang.Float) -> zz\n",
                                       encoding="utf-8")
 cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
@@ -613,7 +613,8 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
               ],
               # A name from the mapping is the one given, overloads of another dex name or not.
               "sources/t/smali/NullArg.java": ["public static int mdo(java.lang.Integer v1) {",
-                                               "public static int mdo_1(java.lang.String v1) {",
+                                               "public static int mdo_4(java.lang.String v1) {", "public static int mdo_3(java.lang.Long v1) {",
+                                               "public static int mdo_2(java.lang.Float v1) {",
                                                "public static int mfor(java.lang.Character v1) {",
                                                "public static int mfor_1(java.lang.String v1) {"]}})
 # Values read once written where they are read (restructure mode).
@@ -710,7 +711,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
                                                   "return NullAcc.n((NullAcc.Pub) null);",
                                                   "return NullAcc.d(null);"],
-              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_1((String) null);", "return mdo(null);", "public static int mdo_2(Short sh) {",
+              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove(null);",
                                                "sb.append((String) null);", "enumMap.put(null, \"x\");"],

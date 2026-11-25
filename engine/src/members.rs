@@ -717,7 +717,17 @@ impl MemberNames {
                 named_from.entry(n).or_default().insert(m.name.clone());
             }
         }
-        for (i, m) in c.methods.iter().enumerate() {
+        // Names given (by another class or a hint) first: a made one then avoids what
+        // they become, suffixed or not.
+        let given = |i: &usize| alias[*i].is_some() || method_hint[*i].is_some();
+        let order: Vec<usize> = (0..c.methods.len())
+            .filter(given)
+            .chain((0..c.methods.len()).filter(|i| !given(i)))
+            .collect();
+        for i in order {
+            let Some(m) = c.methods.get(i) else {
+                continue;
+            };
             if keep[i] {
                 continue;
             }
@@ -733,9 +743,10 @@ impl MemberNames {
                         fix_member(&m.name, 'm')
                     };
                     let params = &m.sig[..m.params_len];
+                    // A hint's own name is taken as given; one suffixed is made.
                     let taken = |cand: &str| {
                         seen.contains(&format!("{cand}{params}"))
-                            || !hinted
+                            || !(hinted && cand == base)
                                 && named_from
                                     .get(cand)
                                     .is_some_and(|o| o.iter().any(|o| *o != m.name))
