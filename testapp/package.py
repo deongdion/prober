@@ -939,12 +939,16 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # Checked exceptions thrown and not declared: through a static method leaving
               # them unchecked; declared and unchecked ones as they are.
               # A nested class's name, a type variable declared, a `try` whose catch takes a
-              # checked type (left) or `Exception` (written), a catch parameter rethrown.
+              # checked type (written, the try then seen to throw it) or `Exception`
+              # (written), a catch parameter rethrown.
               "sources/t/smali/Sneaky.java": ["3*throw $sneakyThrow(v0);", "throw v0;", "1*throw $sneakyThrow(r0);", "3*throw r0;",
-                                             "2*throw $sneakyThrow(v1);", "throw v1;", "throw e;",
+                                             "3*throw $sneakyThrow(v1);", "~throw v1;", "throw e;",
+                                             "if (false) throw (java.io.IOException) null;",
                                              "2*private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
               # A superclass with a method of the helper's name: left; an unknown class
               # declared thrown: may cover it, left; an app class written under another name.
+              # A catch of an unknown class: left.
+              "sources/t/smali/SneakyU.java": ["throw v1;", "~throw $sneakyThrow("],
               "sources/t/smali/Sneaky3.java": ["throw v0;", "~throw $sneakyThrow("],
               # A supertype interface with a method of the helper's name: left.
               "sources/t/smali/Sneaky5.java": ["throw v0;", "~throw $sneakyThrow("],
