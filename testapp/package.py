@@ -828,6 +828,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BrDS2P.java": ["public class BrDS2P extends BrDS2M<String> {"],
               "sources/t/smali/BrDV1P.java": ["public class BrDV1P extends BrDV1M {"],
               "sources/t/smali/BrDN1P.java": ["public class BrDN1P extends BrDN1M<String> {"],
+              # A this(...) call's arguments computed in and at the start of a labeled block:
+              # each by a static method.
+              "sources/t/smali/ArgLab.java": ["this($prologue$0(str), $prologue$1(str));"],
               # Constructors that only throw: a constructor of the superclass called, the
               # exception thrown in computing its first argument.
               "sources/t/smali/ThrStub.java": [

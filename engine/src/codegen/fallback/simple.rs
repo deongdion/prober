@@ -4555,6 +4555,72 @@ fn cast_null(a: &str) -> Option<&'static str> {
     .then_some("null")
 }
 
+/// Body `body` with the statements opening each labeled block right in it (`L0010: {`,
+/// then one-line statements that neither jump nor close a block, and comments)
+/// written before the block instead: the label only matters to the breaks after them.
+/// None when there are none.
+fn label_heads_out(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(body.len());
+    let mut moved = false;
+    let mut k = 0;
+    while let Some(&l) = lines.get(k) {
+        k += 1;
+        let t = l.trim();
+        let label = l.starts_with("        L")
+            && t.strip_suffix(": {").is_some_and(|n| {
+                n.strip_prefix('L')
+                    .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+            });
+        if !label {
+            out.push_str(l);
+            continue;
+        }
+        // The lines opening it, one level in, written out.
+        let mut last_statement = k;
+        let mut j = k;
+        while let Some(&h) = lines.get(j) {
+            let ht = h.trim();
+            if h.strip_prefix("            ")
+                .filter(|r| !r.starts_with(' '))
+                .is_none()
+            {
+                break;
+            }
+            let comment = ht.starts_with("//")
+                || (ht.starts_with("/*")
+                    && ht.ends_with("*/")
+                    && ht.find("*/").is_some_and(|e| e + 2 == ht.len()));
+            let jumps = ["return", "throw", "break", "continue"]
+                .iter()
+                .any(|w| names_word(ht, w));
+            let statement = ht.ends_with(';')
+                && !jumps
+                && !ht.contains('}')
+                && !ht.contains("->")
+                && !ht.starts_with("L");
+            if !(comment || statement) {
+                break;
+            }
+            j += 1;
+            if statement {
+                last_statement = j;
+            }
+        }
+        // Up to its last statement (comments after it stay with the block).
+        if last_statement > k {
+            for h in lines.get(k..last_statement).unwrap_or_default() {
+                out.push_str("        ");
+                out.push_str(h.get(12..).unwrap_or(""));
+            }
+            moved = true;
+            k = last_statement;
+        }
+        out.push_str(l);
+    }
+    moved.then_some(out)
+}
+
 /// What [`argument_prologues`] makes: the body, the variables gone and the methods.
 #[derive(Debug, PartialEq)]
 struct ArgPrologues {
@@ -8326,7 +8392,14 @@ pub fn write_body(
             let n = format!("$prologue${}", base + k);
             helper_free(ctx, class_raw, helpers, &n).then_some(n)
         };
-        if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws) {
+        // (Statements opening a labeled block taken out of it first, where that is what
+        // keeps them apart from the block.)
+        if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws)
+            .or_else(|| {
+                let b = label_heads_out(&body)?;
+                argument_prologues(&b, &head, &declared, &hidden, &name, &throws)
+            })
+        {
             body = p.body;
             head = without_vars(&head, &p.gone);
             helpers.borrow_mut().extend(p.methods);
@@ -8582,11 +8655,11 @@ mod tests {
     use super::{
         Called, Prologue, VarSlots, argument_prologues, bool_int, calls_unqualified, cast_returns,
         cast_uses, catchable, checked_calls, ctor_call_split, declared_params, default_args,
-        ends_abruptly, inert_before, inline_ctor_prefix, interface_init, late_new, literal_fits,
-        names_word, object_super_first, outside_literals, prologue_call, prologue_method,
-        quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch,
-        rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block, unguard,
-        without_last_return, without_literals, without_vars,
+        ends_abruptly, inert_before, inline_ctor_prefix, interface_init, label_heads_out, late_new,
+        literal_fits, names_word, object_super_first, outside_literals, prologue_call,
+        prologue_method, quiet_super_first, raw_receivers, raw_type, raw_uses, record_once,
+        rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block,
+        unguard, without_last_return, without_literals, without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
@@ -9047,6 +9120,30 @@ mod tests {
             .first()
             .unwrap()
             .contains("(java.lang.String v1) throws a.E {")
+        );
+    }
+
+    #[test]
+    fn label_heads_taken_out() {
+        let body = "        L0019: {\n            r0 = \"p\";\n            // line 41\n            r1 = v3.readInt();\n            // line 42\n            if (r2 != 0) {\n                break L0019;\n            }\n            r2 = null;\n        }\n        this(r1, r2);\n";
+        assert_eq!(
+            label_heads_out(body).as_deref(),
+            Some(
+                "        r0 = \"p\";\n        // line 41\n        r1 = v3.readInt();\n        L0019: {\n            // line 42\n            if (r2 != 0) {\n                break L0019;\n            }\n            r2 = null;\n        }\n        this(r1, r2);\n"
+            )
+        );
+        // A jump, a block or a nested label first: nothing taken out.
+        for first in ["return;", "break L0019;", "if (r2 != 0) {", "L0020: {"] {
+            let b = body.replace(
+                "            r0 = \"p\";\n            // line 41\n            r1 = v3.readInt();\n",
+                &format!("            {first}\n"),
+            );
+            assert_eq!(label_heads_out(&b), None, "{first}");
+        }
+        // Not right in the body.
+        assert_eq!(
+            label_heads_out(&body.replace("        L0019: {", "         L0019: {")),
+            None
         );
     }
 
