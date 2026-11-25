@@ -4559,7 +4559,8 @@ fn cast_null(a: &str) -> Option<&'static str> {
 /// `super(...)` or `this(...)` call (`L0010: {`,
 /// then one-line statements that neither jump nor close a block, and comments)
 /// written before the block instead: the label only matters to the breaks after them.
-/// None when there are none.
+/// The call among those statements is taken out with them, all after it as it is. None
+/// when there are none.
 fn label_heads_out(body: &str) -> Option<String> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let mut out = String::with_capacity(body.len());
@@ -9184,7 +9185,12 @@ mod tests {
         );
         // A block after it: as it is.
         let later = format!("{inside}        L0020: {{\n            r1 = v1;\n        }}\n");
-        assert!(label_heads_out(&later).is_some_and(|b| b.ends_with("        L0020: {\n            r1 = v1;\n        }\n")));
+        assert_eq!(
+            label_heads_out(&later).as_deref(),
+            Some(
+                "        r0 = v1;\n        super(r0);\n        L0019: {\n            if (v2 == 0) {\n                break L0019;\n            }\n        }\n        L0020: {\n            r1 = v1;\n        }\n"
+            )
+        );
     }
 
     #[test]
