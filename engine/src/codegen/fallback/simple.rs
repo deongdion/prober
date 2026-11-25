@@ -3291,7 +3291,8 @@ pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
 /// unchecked cast a compiler leaves out, as jadx inserts at such a use (a branch of a
 /// choice with `null` too). Two methods (or constructors) of a name and number of
 /// parameters: none, even at a place only one takes a type variable, as the cast could
-/// make that one apply where another applied before (one boxing an argument). The method's own
+/// make that one apply where another applied before (it may then be chosen, or the call
+/// be ambiguous: `m(T, Object)` and `m(Object, String)` for `m((T) o, s)`). The method's own
 /// type variables `shadowed` name other types there: not cast to. None when there is none.
 pub fn cast_uses(
     body: &str,
