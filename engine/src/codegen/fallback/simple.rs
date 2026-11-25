@@ -10792,13 +10792,20 @@ mod tests {
         );
         // A cast `null` named nowhere after: gone.
         assert_eq!(
-            inlined("void", &["String s = (String) null;", "this((String) null, 1);"]),
+            inlined(
+                "void",
+                &["String s = (String) null;", "this((String) null, 1);"]
+            ),
             ["this((String) null, 1);"]
         );
         // Named after, by a debug note, after a label, or not a cast `null`: kept.
         for body in [
             &["String s = (String) null;", "h(1);", "h(s);"][..],
-            &["String s = (String) null;", "h(1);", "// local v0: String s"],
+            &[
+                "String s = (String) null;",
+                "h(1);",
+                "// local v0: String s",
+            ],
             &["String s = (String) null;", "L1:", "h(1);"],
             &["String s = (String) f();", "h(1);"],
             &["String s = null;", "h(1);"],

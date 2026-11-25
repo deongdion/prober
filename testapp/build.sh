@@ -57,6 +57,7 @@ done
 smali 28 "$WORK/names.dex" "$HERE/smali/names"
 smali 28 "$WORK/code.dex" "$HERE/smali/code"
 smali 28 "$WORK/decl.dex" "$HERE/smali/decl"
+smali 28 "$WORK/deobf.dex" "$HERE/smali/deobf"
 for m in md1 md2 md10; do smali 28 "$WORK/$m.dex" "$HERE/smali/$m"; done
 smali 28 "$WORK/kotlin.dex" "$HERE/smali/kotlin"
 

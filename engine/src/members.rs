@@ -655,6 +655,8 @@ impl MemberNames {
         // Hinted names, for methods without a group name. Methods that override a platform
         // method keep their name.
         let mut method_hint: Vec<Option<String>> = vec![None; c.methods.len()];
+        // Per method, whether its hint is a mapping's name (not one made by deobfuscation).
+        let mut mapped = vec![false; c.methods.len()];
         for (i, m) in c.methods.iter().enumerate() {
             if alias[i].is_some() || keep[i] || is_special(m) {
                 continue;
@@ -663,15 +665,16 @@ impl MemberNames {
             if bound {
                 continue;
             }
-            method_hint[i] = hints
-                .method(raw, m)
-                .filter(|h| is_valid_identifier(h))
-                .or_else(|| {
-                    hints.deobf_method(raw, m).then(|| {
-                        self.deobf_counter += 1;
-                        format!("m{}{}", self.deobf_counter, clean(&m.name))
-                    })
-                });
+            let from_map = hints.method(raw, m).filter(|h| is_valid_identifier(h));
+            if let Some(slot) = mapped.get_mut(i) {
+                *slot = from_map.is_some();
+            }
+            method_hint[i] = from_map.or_else(|| {
+                hints.deobf_method(raw, m).then(|| {
+                    self.deobf_counter += 1;
+                    format!("m{}{}", self.deobf_counter, clean(&m.name))
+                })
+            });
         }
         // Then valid names: non-synthetic methods before synthetic ones (bridges get renamed).
         for synthetic_pass in [false, true] {
@@ -734,7 +737,7 @@ impl MemberNames {
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
-                    let hinted = method_hint[i].is_some();
+                    let hinted = mapped.get(i).copied().unwrap_or(false);
                     let base = if let Some(h) = method_hint[i].take() {
                         h
                     } else if is_valid_identifier(&m.name) {
@@ -743,7 +746,8 @@ impl MemberNames {
                         fix_member(&m.name, 'm')
                     };
                     let params = &m.sig[..m.params_len];
-                    // A hint's own name is taken as given; one suffixed is made.
+                    // A mapping's own name is taken as given (it may be an overload of
+                    // the source); one suffixed, or made by deobfuscation, is made.
                     let taken = |cand: &str| {
                         seen.contains(&format!("{cand}{params}"))
                             || !(hinted && cand == base)

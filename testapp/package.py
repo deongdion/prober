@@ -445,6 +445,14 @@ cases.append({
         "public static final defpackage.C0009d.C0010a f49a;",
     ]},
 })
+# --deobf: a made name takes none of a method of another dex name (unlike a mapping's).
+raw("deobf.dex", read("deobf.dex"), {
+    "name": "deobf.dex --deobf", **LOAD, "dexes": ["deobf.dex"], "args": ["--deobf"],
+    "files": {"sources/p001t/deobf/Clash.java": [
+        "public static int m1a_1(java.lang.Integer v1) {",
+        "public static int m1a(java.lang.String v1) {",
+    ]},
+})
 apk("kotlin.apk", [("classes.dex", read("kotlin.dex"))], {
     **LOAD, "dexes": ["classes.dex"],
     "files": {"sources/x/User.java": [
