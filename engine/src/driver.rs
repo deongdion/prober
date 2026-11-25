@@ -710,9 +710,13 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         // static method, or a class not within it by a chain of classes each holding its
         // outer instance), or in a generic class (whose inner classes' types take its type
         // arguments) unless they carry generic signatures, which may name its type
-        // variables. Static is the safe side for them otherwise: they take no outer instance.
+        // variables (or classes within them do). Static is the safe side for them
+        // otherwise: they take no outer instance.
         let bare_static: std::collections::HashSet<Box<str>> = {
             const STATIC: u32 = 0x8;
+            // Java's implicitly static kinds too: interface (0x200), annotation (0x2000),
+            // enum (0x4000).
+            const NO_OUTER: u32 = STATIC | 0x200 | 0x2000 | 0x4000;
             let bare: HashMap<&str, &str> = first_list
                 .iter()
                 .filter_map(|&(raw, _, _)| {
@@ -750,17 +754,30 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                         .then_some(raw)
                     })
                     .collect();
+                // Classes with a generic signature, or written around one that has.
+                let mut signed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for &(raw, di, d) in &first_list {
+                    if !dexes
+                        .get(di)
+                        .zip(orig_types.get(di))
+                        .is_some_and(|(x, t)| fallback::outer::signed(x, t, d))
+                    {
+                        continue;
+                    }
+                    let mut c = raw;
+                    for _ in 0..64 {
+                        if !signed.insert(c) {
+                            break;
+                        }
+                        match names.outer.get(c) {
+                            Some(o) => c = o,
+                            None => break,
+                        }
+                    }
+                }
                 let mut st: std::collections::HashSet<&str> = bare
                     .iter()
-                    .filter(|&(k, o)| {
-                        class_tparams.contains_key(*o)
-                            && first.get(*k).is_some_and(|&(di, d)| {
-                                dexes
-                                    .get(di)
-                                    .zip(orig_types.get(di))
-                                    .is_some_and(|(x, t)| !fallback::outer::signed(x, t, d))
-                            })
-                    })
+                    .filter(|&(k, o)| class_tparams.contains_key(*o) && !signed.contains(*k))
                     .map(|(k, _)| *k)
                     .collect();
                 // Whether an instance of `p`'s outer classes up to `o` is at hand in an
@@ -774,7 +791,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                         let has = match hierarchy.access(p) {
                             Some((f, true)) => f & STATIC == 0 && holds.contains(p),
                             Some((f, false)) => {
-                                f & STATIC == 0
+                                f & NO_OUTER == 0
                                     && !st.contains(p)
                                     && (bare.contains_key(p) || outer_this.contains_key(p))
                             }

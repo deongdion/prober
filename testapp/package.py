@@ -793,6 +793,12 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BnK.java": ["static class X {"],
               # A field's generic signature alone: as declared.
               "sources/t/smali/BnF.java": ["class X {", "~static class X {"],
+              # Within an interface nested by name alone (implicitly static): static.
+              "sources/t/smali/BnJ.java": ["static class X {"],
+              # Made by invoke-direct/range from a static method: static.
+              "sources/t/smali/BnQ.java": ["static class X {"],
+              # A class within it with a generic signature: as declared.
+              "sources/t/smali/BnN.java": ["class X {", "~static class X {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
