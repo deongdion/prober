@@ -3201,28 +3201,47 @@ fn bridged_supers<'a>(
 }
 
 /// Whether bridge `m` only makes an inherited method visible where no type argument
-/// changes its types: its code calls (`invoke-super`) a method an app class declares
-/// without a generic signature (the nearest declaration up from the class called).
-/// Not known where members' signatures are not gathered (outside restructure mode), the
-/// method is declared by a class the app does not have, or the code is unreadable.
+/// changes its types: its code's one call is an `invoke-super` of the method of its own
+/// descriptor, with no cast, and the nearest app class declaring that method up from the
+/// class called (by its key) declares it without a generic signature. Not known where
+/// members' signatures are not gathered (outside restructure mode), the method is
+/// declared by a class the app does not have, or the code is unreadable.
 fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
     if !ctx.inline {
         return false;
     }
-    let Ok(code) = ctx.dex.code_item(m.code_off) else {
+    let (Ok(own), Ok(code)) = (ctx.dex.method(m.method), ctx.dex.code_item(m.code_off)) else {
         return false;
     };
     let mut callee = None;
+    let mut calls = 0;
     for item in code.insns.iter() {
-        match item {
-            Ok(crate::dex::insn::Item::Insn(i)) if matches!(i.opcode, 0x6f | 0x75) => {
-                callee = Some(i.index);
-            }
-            Ok(_) => {}
+        let insn = match item {
+            Ok(crate::dex::insn::Item::Insn(i)) => i,
+            Ok(crate::dex::insn::Item::Payload(..)) => continue,
             Err(_) => return false,
+        };
+        match insn.opcode {
+            // A cast: the bridge takes another type than the method it calls.
+            0x1f => return false,
+            0x6f | 0x75 => {
+                calls += 1;
+                callee = Some(insn.index);
+            }
+            0x6e..=0x72 | 0x74..=0x78 | 0xfa..=0xfd => calls += 1,
+            _ => {}
         }
     }
-    let Some(mid) = callee.and_then(|i| ctx.dex.method(i).ok()) else {
+    let Some((idx, mid)) = callee
+        .filter(|_| calls == 1)
+        .and_then(|i| Some((i, ctx.dex.method(i).ok()?)))
+    else {
+        return false;
+    };
+    if mid.proto != own.proto || mid.name != own.name {
+        return false;
+    }
+    let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, idx) else {
         return false;
     };
     let Ok(name) = ctx.dex.string(mid.name) else {
@@ -3233,7 +3252,7 @@ fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
         if ctx.hierarchy.access(&c).is_none() {
             return false;
         }
-        if ctx.hierarchy.has_method_named(&c, &name) {
+        if ctx.hierarchy.declares_instance(&c, &key) {
             return !ctx.generic_members.contains(format!("{c}.{name}").as_str());
         }
         match ctx

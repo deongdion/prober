@@ -593,6 +593,16 @@ impl Hierarchy {
         false
     }
 
+    /// True if app class `class` declares an instance method (not private) of key `key`
+    /// (`name(params)`).
+    pub fn declares_instance(&self, class: &str, key: &str) -> bool {
+        const PRIVATE_STATIC: u32 = 0x2 | 0x8;
+        self.app
+            .get(class)
+            .and_then(|c| c.method(hash128(key)))
+            .is_some_and(|m| m.flags & PRIVATE_STATIC == 0)
+    }
+
     /// True if app class `class` declares a method called `name`.
     pub fn has_method_named(&self, class: &str, name: &str) -> bool {
         self.app
