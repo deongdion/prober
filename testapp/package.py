@@ -438,11 +438,12 @@ cases.append({
 cases.append({
     "name": "obf.apk --deobf", "input": "obf.apk", "ref": None, **LOAD, "dexes": ["classes.dex"],
     "args": ["--deobf"],
-    "files": {"sources/defpackage/C0010d.java": [
-        "/* renamed from: d */",
-        "public class C0010d {",
-        "static final enum C0011a {",
-        "public static final defpackage.C0010d.C0011a f49a;",
+    # Which class R8 names so, and the numbers made names take, follow the other classes:
+    # one class of a nested enum `a` whose constant `a` is named back `f<n>a`.
+    "files": {"sources/defpackage/C*.java": [
+        r"^/\* renamed from: [a-z]+ \*/",
+        r"^static final enum C\d+a \{",
+        r"^public static final defpackage\.C\d+[a-z]+\.C\d+a f\d+a;",
     ]},
 })
 # --deobf: a made name takes none of a method of another dex name (unlike a mapping's).
@@ -511,10 +512,20 @@ cases.append({"name": "-m restructure null to overloads", "input": "java-api26.a
                   # of the class: nameable.
                   "return put(null);",
                   "return b.put(null);",
-                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);", "return infer(null, l);", "return fade(i, (Runnable) null, \"a\");", "return mix((String) null, null, l);", "return bnd(null, l);", "int iLow = low((Object) null, s);", "int iLowExt = lowExt((Object) null, l);", "int iLowArg = lowArg((Object) null, l);", "int iSame = same((Object) null, s);", "int iLowArr = lowArr((Object) null, strArr);", "int iBoth = both((Number & Runnable) null, n);", "int iBoth1 = both1((Number & Runnable) null);", "int iChain2 = chain2((Number & Runnable) null);", "int i = iBoth + iBoth1 + iChain2 + sub2.m((Number) null);", "int i2 = i + sub3.m((Number & Runnable) null) + t.code.NullBox.CA.sm((Number & Runnable) null);", "int i3 = i2 + cp.m((Number & Runnable) null);", "int iSm = t.code.NullBox.IS.sm((Number & Runnable) null);", "return b.m((Number & Runnable) null);", "return c.m((Number) null);",
+                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);", "return infer(null, l);", "return fade(i, (Runnable) null, \"a\");", "return mix((String) null, null, l);", "return bnd(null, l);", "int iLow = low((Object) null, s);", "int iLowExt = lowExt((Object) null, l);", "int iLowArg = lowArg((Object) null, l);", "int iSame = same((Object) null, s);", "int iLowArr = lowArr((Object) null, strArr);", "int iBoth = both((Number & Runnable) null, n);", "int iBoth1 = both1((Number & Runnable) null);", "int iChain2 = chain2((Number & Runnable) null);", "int i = iBoth + iBoth1 + iChain2 + sub2.m((Number) null);", "int i2 = i + sub3.m((Number & Runnable) null) + t.code.NullBox.CA.sm((Number & Runnable) null);", "int i3 = i2 + cp.m((Number & Runnable) null);", "int iSm = t.code.NullBox.IS.sm((Number & Runnable) null);", "return b.m((Number & Runnable) null);", "return c.m((Number) null);", "return q.m((Number) null);", "return r.m((Number) null);", "return m((Number & Runnable) null);", "return pm((Number & Runnable) null);",
                   "return pick((Object) null);",
                   "return hide((t.code.NullBox.Hidden) null);",
                   "this((String) null, 1);", "!String str = (String) null;",
+              ]}})
+
+cases.append({"name": "-m restructure null to overloads, members", "input": "java-api26.apk", "ref": None,
+              **J26, "args": ["-m", "restructure", "--class", "t.code.pkga.ChUse"],
+              "only": ["t.code.pkga.ChUse"], "skip_bodies": True,
+              "files": {"sources/t/code/pkga/ChUse.java": [
+                  # A package-private method not inherited past a class of another package;
+                  # inherited within it.
+                  "return b.m((Number) null);",
+                  "return e.m((Number & Runnable) null);",
               ]}})
 
 # Debug info: parameter and local names, source lines; and without it.

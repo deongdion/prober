@@ -4194,7 +4194,7 @@ fn static_type(t: &str) -> Option<String> {
 /// `from` (raw), so that Java picks that method among its overloads: the parameter's
 /// type as written, or where it is a type variable of the method's own with more than
 /// one bound, their intersection (as the declaration nearest the receiver's class has
-/// it, among its members: an override may take the erasure). None when Java could not take that cast there: the
+/// it, among its members `from` can access: an override may take the erasure). None when Java could not take that cast there: the
 /// receiver's class or a supertype declares the method taking there a type variable
 /// Java does not take the erasure of (the app's: [`super::var_params`]; the platform's:
 /// `ClspClass::var_params`); a type is one `from` cannot name (see [`nameable_from`]).
@@ -4229,7 +4229,7 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         {
             return None;
         }
-        if bounds.is_none() && ctx.hierarchy.declares(&c, &key, start) {
+        if bounds.is_none() && ctx.hierarchy.declares(&c, &key, start, from) {
             bounds = Some(app.into_iter().chain(platform).find_map(|vars| {
                 vars.bounds
                     .iter()

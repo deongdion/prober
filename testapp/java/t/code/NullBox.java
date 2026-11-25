@@ -71,6 +71,21 @@ public class NullBox<E> {
     public abstract static class PkgC extends t.code.pkga.PkgPub implements IPk { }
     // A public one is: its erasure.
     public static int pkgPub(PkgC c) { return c.m((Number) null); }
+    // Package-private in another package: not accessible here, the interface's.
+    public static int pkgHidden(t.code.pkga.ChQB q) { return q.m((Number) null); }
+    // Protected in another package, here no subclass: not accessible, the interface's.
+    public static int protHidden(t.code.pkga.ChPB r) { return r.m((Number) null); }
+    // Protected, from a subclass in another package: accessible, its bounds.
+    public abstract static class ChPSub extends t.code.pkga.ChP {
+        int m(String s) { return 54; }
+        int call() { return m((Number & Runnable) null); }
+    }
+    public static class PrivBox {
+        private <T extends Number & Runnable> int pm(T t) { return 52; }
+        private int pm(String s) { return 53; }
+        // Private, from within its class: its bounds.
+        int self() { return pm((Number & Runnable) null); }
+    }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }

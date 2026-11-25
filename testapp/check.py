@@ -288,12 +288,10 @@ def check_case(case, failures):
         if report["failed_classes"] or report["method_decode_errors"]:
             failures.append(f"{name}: {report['failed_classes']} failed classes, {report['method_decode_errors']} undecodable bodies")
         # Output files (relative to the output directory) must contain these lines; a line
-        # starting with "!" must not appear.
-        for rel, lines in case.get("files", {}).items():
-            f = dst / "o" / rel
-            if not f.is_file():
-                failures.append(f"{name}: missing output file {rel}")
-                continue
+        # starting with "!" must not appear. A name with "*" is a pattern: one file it
+        # matches must pass.
+        def file_errors(f, rel, lines):
+            errs = []
             raw_lines = f.read_text(encoding="utf-8", errors="replace").split(chr(10))
             all_lines = [l.strip() for l in raw_lines]
             text = set(all_lines)
@@ -302,32 +300,53 @@ def check_case(case, failures):
             text |= {re.sub(r"/?>$", "", l) for l in text if not l.startswith("<")}
             # Each expected line: "line" must appear, "!line" must not, "N*line" exactly N
             # times (lines compared stripped); "=line" must appear with its indentation;
-            # "~text" must not be in any line; ">a<newline>b": lines a and b follow each other.
+            # "~text" must not be in any line; ">a<newline>b": lines a and b follow each other;
+            # "^re" a line must match regular expression re whole.
             for want_line in lines:
                 if want_line.startswith(">"):
                     seq = want_line[1:].split(chr(10))
                     if not any(all_lines[i:i + len(seq)] == seq for i in range(len(all_lines))):
-                        failures.append(f"{name}: {rel}: missing lines in a row: {seq!r}")
+                        errs.append(f"{name}: {rel}: missing lines in a row: {seq!r}")
+                    continue
+                if want_line.startswith("^"):
+                    if not any(re.fullmatch(want_line[1:], l) for l in all_lines):
+                        errs.append(f"{name}: {rel}: no line matching: {want_line[1:]!r}")
                     continue
                 if want_line.startswith("~"):
                     hit = next((l for l in all_lines if want_line[1:] in l), None)
                     if hit is not None:
-                        failures.append(f"{name}: {rel}: unexpected text {want_line[1:]!r} in: {hit}")
+                        errs.append(f"{name}: {rel}: unexpected text {want_line[1:]!r} in: {hit}")
                     continue
                 if want_line.startswith("="):
                     if want_line[1:] not in indented:
-                        failures.append(f"{name}: {rel}: missing indented line: {want_line[1:]!r}")
+                        errs.append(f"{name}: {rel}: missing indented line: {want_line[1:]!r}")
                     continue
                 counted = re.match(r"^(\d+)\*(.*)$", want_line)
                 if counted:
                     n, l = int(counted.group(1)), counted.group(2)
                     if all_lines.count(l) != n:
-                        failures.append(f"{name}: {rel}: {all_lines.count(l)} times, not {n}: {l}")
+                        errs.append(f"{name}: {rel}: {all_lines.count(l)} times, not {n}: {l}")
                 elif want_line.startswith("!"):
                     if want_line[1:] in text:
-                        failures.append(f"{name}: {rel}: unexpected line: {want_line[1:]}")
+                        errs.append(f"{name}: {rel}: unexpected line: {want_line[1:]}")
                 elif want_line not in text:
-                    failures.append(f"{name}: {rel}: missing line: {want_line}")
+                    errs.append(f"{name}: {rel}: missing line: {want_line}")
+            return errs
+
+        for rel, lines in case.get("files", {}).items():
+            paths = sorted((dst / "o").glob(rel)) if "*" in rel else [dst / "o" / rel]
+            paths = [f for f in paths if f.is_file()]
+            if not paths:
+                failures.append(f"{name}: missing output file {rel}")
+                continue
+            errs = None
+            for f in paths:
+                e = file_errors(f, rel, lines)
+                if not e or errs is None:
+                    errs = e
+                if not e:
+                    break
+            failures.extend(errs)
         for rel in case.get("absent", []):
             if (dst / "o" / rel).exists():
                 failures.append(f"{name}: unexpected output file {rel}")

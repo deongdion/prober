@@ -506,10 +506,14 @@ impl Hierarchy {
     }
 
     /// Whether class `class` (app or platform) declares method `key` (`name(param,types)`,
-    /// raw) as a member of class `start` (raw; a subtype, or itself): any of its own; of
-    /// another, not a private one, an interface's static one, or one package-private from
-    /// another package.
-    pub fn declares(&self, class: &str, key: &str, start: &str) -> bool {
+    /// raw) as a member of class `start` (raw; a subtype, or itself) that class `from`
+    /// (raw, the caller) can access, as Java sees one. A member: any of its own; of
+    /// another, not a private one, an interface's static one, or a package-private one
+    /// unless every class on the superclass chain from `start` to `class` is in its
+    /// package. Accessible: a public one; a private one from within the same top-level
+    /// class; a package-private one from its package; a protected one from its package or
+    /// a subclass.
+    pub fn declares(&self, class: &str, key: &str, start: &str, from: &str) -> bool {
         const PUBLIC: u32 = 0x1;
         const PRIVATE: u32 = 0x2;
         const PROTECTED: u32 = 0x4;
@@ -528,10 +532,42 @@ impl Hierarchy {
                 None => return false,
             },
         };
-        class == start
+        let package = package_of(class);
+        let package_private = flags & (PUBLIC | PROTECTED | PRIVATE) == 0;
+        let member = class == start
             || flags & PRIVATE == 0
                 && (flags & STATIC == 0 || class_flags & INTERFACE == 0)
-                && (flags & (PUBLIC | PROTECTED) != 0 || package_of(class) == package_of(start))
+                && (!package_private || self.chain_in(start, class, package));
+        let top = |c: &str| c.split('$').next().unwrap_or(c).to_string();
+        let accessible = if flags & PUBLIC != 0 {
+            true
+        } else if flags & PRIVATE != 0 {
+            top(from) == top(class)
+        } else {
+            package_of(from) == package
+                || flags & PROTECTED != 0 && self.extends(from, class) == Some(true)
+        };
+        member && accessible
+    }
+
+    /// Whether every class on the superclass chain from `start` up to `class` is in
+    /// package `package`: false when `class` is not on it, or the chain is unknown or
+    /// longer than 256.
+    fn chain_in(&self, start: &str, class: &str, package: &str) -> bool {
+        let mut cur = start;
+        for _ in 0..256 {
+            if package_of(cur) != package {
+                return false;
+            }
+            if cur == class {
+                return true;
+            }
+            match self.parents_of(cur).first() {
+                Some(next) => cur = next,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// True if app class `class` declares a method called `name`.
