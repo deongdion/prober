@@ -4192,10 +4192,11 @@ fn static_type(t: &str) -> Option<String> {
 
 /// The type to cast `null` to when passed as parameter `k` of method `method` from class
 /// `from` (raw), so that Java picks that method among its overloads: the parameter's
-/// type as written. None when Java could not take that cast there: the receiver's class
-/// or a supertype declares the method taking there a type variable Java does not take
-/// the erasure of (the app's: [`super::var_params`]; the platform's:
-/// `ClspClass::var_params`); the type is one `from` cannot name (see [`nameable_from`]).
+/// type as written, or where it is a type variable of the method's own with more than
+/// one bound, their intersection. None when Java could not take that cast there: the
+/// receiver's class or a supertype declares the method taking there a type variable
+/// Java does not take the erasure of (the app's: [`super::var_params`]; the platform's:
+/// `ClspClass::var_params`); a type is one `from` cannot name (see [`nameable_from`]).
 fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let m = ctx.dex.method(method).ok()?;
     let p = ctx.dex.proto(m.proto).ok()?;
@@ -4205,25 +4206,28 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;
     let mut todo = vec![ctx.raw_ty(m.class).to_string()];
     let mut seen: HashSet<String> = HashSet::new();
+    let mut bounds: Option<&[Box<str>]> = None;
     while let Some(c) = todo.pop() {
         if seen.len() > 256 || !seen.insert(c.clone()) {
             continue;
         }
-        if ctx
-            .var_params
-            .get(format!("{c}.{key}").as_str())
-            .is_some_and(|vars| vars & bit != 0)
-        {
-            return None;
-        }
-        if ctx
+        let app = ctx.var_params.get(format!("{c}.{key}").as_str());
+        let platform = ctx
             .hierarchy
             .platform()
             .get(&c)
-            .and_then(|pc| pc.var_params.get(key.as_str()))
-            .is_some_and(|vars| vars & bit != 0)
-        {
-            return None;
+            .and_then(|pc| pc.var_params.get(key.as_str()));
+        for vars in app.into_iter().chain(platform) {
+            if vars.bits & bit != 0 {
+                return None;
+            }
+            if bounds.is_none() {
+                bounds = vars
+                    .bounds
+                    .iter()
+                    .find(|(j, _)| *j == k)
+                    .map(|(_, cs)| &cs[..]);
+            }
         }
         todo.extend(
             ctx.hierarchy
@@ -4233,7 +4237,14 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
                 .map(|p| p.to_string()),
         );
     }
-    nameable_from(ctx, from, element).then(|| ctx.ty(t).to_string())
+    match bounds {
+        Some(cs) => cs
+            .iter()
+            .map(|c| nameable_from(ctx, from, c).then(|| ctx.names.display(c).into_owned()))
+            .collect::<Option<Vec<_>>>()
+            .map(|v| v.join(" & ")),
+        None => nameable_from(ctx, from, element).then(|| ctx.ty(t).to_string()),
+    }
 }
 
 /// Whether class `from` (raw) can name type `raw` (no array): a primitive, a platform

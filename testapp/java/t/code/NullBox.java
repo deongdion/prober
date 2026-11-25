@@ -42,6 +42,10 @@ public class NullBox<E> {
     static int same(String s, Object o) { return 28; }
     static <T> int lowArr(T t, T[] a) { return 29; }
     static int lowArr(String s, Object o) { return 30; }
+    static <T extends Number & Runnable> int both(T x, T y) { return 31; }
+    static int both(String s, Object o) { return 32; }
+    static <T extends Number & Runnable> int both1(T x) { return 33; }
+    static int both1(String s) { return 34; }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -64,6 +68,12 @@ public class NullBox<E> {
     public static int lowered(String s, java.util.ArrayList<Integer> l) {
         return low((Object) null, s) + lowExt((Object) null, l) + lowArg((Object) null, l)
                 + same((Object) null, s) + lowArr((Object) null, new String[0]);
+    }
+    // A type variable of more than one bound: its erasure (the first) does not meet the
+    // others; cast to them all.
+    public static <N extends Number & Runnable> int bounded2(N n) {
+        N n0 = null;
+        return both(n0, n) + both1(n0);
     }
     // An array of one: bare too.
     public int arrays() { return many(null); }

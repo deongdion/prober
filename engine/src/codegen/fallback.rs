@@ -73,7 +73,7 @@ pub struct Ctx<'a> {
     pub generic_members: &'a std::collections::HashSet<Box<str>>,
     /// Per method, the parameters a cast `null` does not fit (restructure mode, see
     /// [`var_params`]).
-    pub var_params: &'a std::collections::HashMap<Box<str>, u64>,
+    pub var_params: &'a std::collections::HashMap<Box<str>, crate::clsp::ParamVars>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -3229,9 +3229,10 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
 /// class (or an array of one, or one of their own bounded first by one, directly or by way
 /// of others), or one of their own another parameter's type names too, or the bounds of
 /// one of their own it names (Java infers it from that argument: the erasure may not fit
-/// it). Java cannot be made to pick them by
-/// casting `null` there to the parameter's erasure.
-pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
+/// it). Java cannot be made to pick them by casting `null` there to the parameter's
+/// erasure. Also, those taking one of their own with more than one bound, each a class
+/// (not an array of one): `null` is cast to them all (see [`crate::clsp::ParamVars`]).
+pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, crate::clsp::ParamVars)> {
     let mut out = Vec::new();
     for d in 0..dex.class_def_count() {
         let Ok(def) = dex.class_def(d) else {
@@ -3298,19 +3299,31 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
                 }
                 false
             };
-            let bits = ms
-                .args
-                .iter()
-                .enumerate()
-                .take(64)
-                .filter(|&(k, t)| taken(k, t))
-                .fold(0u64, |b, (k, _)| b | 1 << k);
-            if bits != 0
+            let mut vars = crate::clsp::ParamVars::default();
+            for (k, t) in ms.args.iter().enumerate().take(64) {
+                if taken(k, t) {
+                    vars.bits |= 1 << k;
+                } else if let sig::Type::Var(v) = t
+                    && let Some(p) = ms.params.iter().find(|p| p.name == *v)
+                    && p.bounds.len() > 1
+                    && let Some(cs) = p
+                        .bounds
+                        .iter()
+                        .map(|b| match b {
+                            sig::Type::Class { .. } => b.raw_class().map(Into::into),
+                            _ => None,
+                        })
+                        .collect::<Option<Box<[_]>>>()
+                {
+                    vars.bounds.push((k, cs));
+                }
+            }
+            if !vars.is_empty()
                 && let Ok(m) = dex.method(*idx)
                 && let Some(owner) = types.get(m.class as usize)
                 && let Some((key, _)) = crate::hierarchy::method_key(dex, types, *idx)
             {
-                out.push((format!("{owner}.{key}").into(), bits));
+                out.push((format!("{owner}.{key}").into(), vars));
             }
         }
     }

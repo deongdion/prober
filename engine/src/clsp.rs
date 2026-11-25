@@ -9,15 +9,34 @@ static CORE_JCST: &[u8] = include_bytes!("../data/core.jcst");
 /// One platform class: direct parents (erased, superclass first) and methods by key
 /// `name(param,types)` with their access flags, the exceptions those declaring any
 /// declare thrown (a type variable as its erasure), and for those taking a type variable
-/// of the class (or an array of one; see [`class_vars`]) which parameters do (bit `k`
-/// for parameter `k`, the first 64).
+/// whose erasure a cast `null` cannot take there, which parameters do (see
+/// [`class_vars`]).
 #[derive(Debug, Default)]
 pub struct ClspClass {
     pub name: Box<str>,
     pub parents: Vec<Box<str>>,
     pub methods: HashMap<Box<str>, u32>,
     pub throws: HashMap<Box<str>, Box<[Box<str>]>>,
-    pub var_params: HashMap<Box<str>, u64>,
+    pub var_params: HashMap<Box<str>, ParamVars>,
+}
+
+/// A method's parameters taking a type variable whose erasure a cast `null` cannot take
+/// there (so that Java picks the method among its overloads).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParamVars {
+    /// Those Java does not take the erasure of at all (bit `k` for parameter `k`, the
+    /// first 64): a bare `null` there.
+    pub bits: u64,
+    /// Those taking one of the method's own with more than one bound, each a class: the
+    /// erasure is the first, which may not meet the others; the bounds' classes (raw)
+    /// together (an intersection) do.
+    pub bounds: Vec<(usize, Box<[Box<str>]>)>,
+}
+
+impl ParamVars {
+    pub fn is_empty(&self) -> bool {
+        self.bits == 0 && self.bounds.is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +65,20 @@ enum Ty {
 /// A type variable read (or an array of one): its name and that of the type variable
 /// its first bound is, if one; `None` for another type.
 type VarAt = Option<(String, Option<String>)>;
+
+/// A type as [`R::var_list`] reads it.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct VarArg {
+    /// As [`R::arg_var`] gives.
+    at: VarAt,
+    /// The type variables it names.
+    named: Vec<Named>,
+    /// An array.
+    array: bool,
+    /// A type parameter read with its bounds: each bound's class (raw; None for another
+    /// kind of type).
+    classes: Vec<Option<Box<str>>>,
+}
 
 /// A type variable a type names, and whether only as a lower bound of what Java infers
 /// for it there (the type itself, an array of it, `? extends` it: the erasure of it
@@ -161,13 +194,14 @@ impl R<'_> {
     /// is, if one. Pushes to `named` the type variables it names (in its type arguments
     /// too; in a type variable's bounds only where `bounds`, for the type variable
     /// itself), each with whether only as a lower bound (`lower`: the type at the reader
-    /// is in such a place).
+    /// is in such a place). Where `bounds`, pushes to `classes` each bound's class.
     fn arg_var(
         &mut self,
         names: &[Box<str>],
         named: &mut Vec<Named>,
         bounds: bool,
         lower: bool,
+        classes: &mut Vec<Option<Box<str>>>,
     ) -> Result<VarAt> {
         match self.d.get(self.p).map(|&b| b as i8) {
             // TYPE_VARIABLE: name + bounds.
@@ -179,8 +213,11 @@ impl R<'_> {
                 let mut first = None;
                 let mut skipped = Vec::new();
                 for j in 0..n.max(0) {
+                    if bounds {
+                        classes.push(self.class_at(names));
+                    }
                     let into = if bounds { &mut *named } else { &mut skipped };
-                    let v = self.arg_var(names, into, false, true)?;
+                    let v = self.arg_var(names, into, false, true, &mut Vec::new())?;
                     if j == 0 {
                         first = v.map(|(b, _)| b);
                     }
@@ -190,14 +227,14 @@ impl R<'_> {
             // ARRAY: element.
             Some(5) => {
                 self.p += 1;
-                self.arg_var(names, named, false, lower)
+                self.arg_var(names, named, false, lower, &mut Vec::new())
             }
             // WILDCARD: bound (1 `extends`, -1 `super`), then bound type unless unbound.
             Some(0) => {
                 self.p += 1;
                 let bound = self.i8()?;
                 if bound != 0 {
-                    self.arg_var(names, named, false, bound == 1)?;
+                    self.arg_var(names, named, false, bound == 1, &mut Vec::new())?;
                 }
                 Ok(None)
             }
@@ -207,30 +244,46 @@ impl R<'_> {
                 self.i32()?;
                 let n = self.i8()?;
                 for _ in 0..n.max(0) {
-                    self.arg_var(names, named, false, false)?;
+                    self.arg_var(names, named, false, false, &mut Vec::new())?;
                 }
                 Ok(None)
             }
             // OUTER_GENERIC: outer, inner.
             Some(3) => {
                 self.p += 1;
-                self.arg_var(names, named, false, false)?;
-                self.arg_var(names, named, false, false)?;
+                self.arg_var(names, named, false, false, &mut Vec::new())?;
+                self.arg_var(names, named, false, false, &mut Vec::new())?;
                 Ok(None)
             }
             _ => self.arg_type(names).map(|_| None),
         }
     }
 
+    /// The class of the type at the reader (raw), not read: a class, or a generic one.
+    fn class_at(&self, names: &[Box<str>]) -> Option<Box<str>> {
+        match self.d.get(self.p) {
+            Some(1 | 4) => {
+                let b = self.d.get(self.p + 1..self.p + 5)?;
+                let i = i32::from_be_bytes(b.try_into().ok()?);
+                names.get(usize::try_from(i).ok()?).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// A list of types as [`Self::arg_list`] reads it, each as [`Self::arg_var`] gives,
-    /// with the type variables it names (`bounds`: a type variable's bounds' too).
-    fn var_list(&mut self, names: &[Box<str>], bounds: bool) -> Result<Vec<(VarAt, Vec<Named>)>> {
+    /// with the type variables it names (`bounds`: a type variable's bounds' too, and
+    /// their classes).
+    fn var_list(&mut self, names: &[Box<str>], bounds: bool) -> Result<Vec<VarArg>> {
         let n = self.i8()?;
         (0..n.max(0))
             .map(|_| {
-                let mut named = Vec::new();
-                self.arg_var(names, &mut named, bounds, true)
-                    .map(|v| (v, named))
+                let mut v = VarArg {
+                    array: self.d.get(self.p) == Some(&5),
+                    ..VarArg::default()
+                };
+                v.at = self.arg_var(names, &mut v.named, bounds, true, &mut v.classes)?;
+                Ok(v)
             })
             .collect()
     }
@@ -283,45 +336,57 @@ pub(crate) fn inferred<'a>(
 }
 
 /// Which of a method's parameters (`generic`, as [`R::var_list`] reads them) take a type
-/// variable Java does not take the erasure of there, bit `k` for parameter `k` (the
-/// first 64): one of its class (not among the method's own, `own`, as [`R::var_list`]
-/// reads them with their bounds), or one of those whose first bound is such (directly or
-/// by way of others), or one of those Java infers from another argument (see
-/// [`inferred`]). One of its own otherwise is erased as the method's type is.
-fn class_vars(generic: &[(VarAt, Vec<Named>)], own: &[(VarAt, Vec<Named>)]) -> u64 {
-    let bound = |v: &str| {
+/// variable Java does not take the erasure of there (the first 64): one of its class (not
+/// among the method's own, `own`, as [`R::var_list`] reads them with their bounds), or
+/// one of those whose first bound is such (directly or by way of others), or one of those
+/// Java infers from another argument (see [`inferred`]). One of its own otherwise is
+/// erased as the method's type is, unless it has more than one bound (see
+/// [`ParamVars::bounds`]; not an array of one: no cast names one).
+fn class_vars(generic: &[VarArg], own: &[VarArg]) -> ParamVars {
+    let param = |v: &str| {
         own.iter()
-            .filter_map(|(o, _)| o.as_ref())
-            .find(|(n, _)| n == v)
+            .find(|o| o.at.as_ref().is_some_and(|(n, _)| n == v))
+    };
+    let bound = |v: &str| {
+        param(v)
+            .and_then(|o| o.at.as_ref())
             .map(|(_, b)| b.as_deref())
     };
-    let args: Vec<&[Named]> = generic.iter().map(|(_, n)| n.as_slice()).collect();
+    let args: Vec<&[Named]> = generic.iter().map(|g| g.named.as_slice()).collect();
     // Each type parameter's names: itself first, then its bounds'.
     let bounds: Vec<(&str, &[Named])> = own
         .iter()
-        .filter_map(|(o, n)| {
-            let (w, _) = o.as_ref()?;
-            Some((w.as_str(), n.get(1..).unwrap_or_default()))
+        .filter_map(|o| {
+            let (w, _) = o.at.as_ref()?;
+            Some((w.as_str(), o.named.get(1..).unwrap_or_default()))
         })
         .collect();
     let elsewhere = |k: usize, v: &str| inferred(k, v, &args, &bounds);
-    let mut vars = 0u64;
-    for (k, (g, _)) in generic.iter().enumerate().take(64) {
-        let Some((v, _)) = g else {
+    let mut vars = ParamVars::default();
+    for (k, g) in generic.iter().enumerate().take(64) {
+        let Some((first, _)) = &g.at else {
             continue;
         };
-        let mut v = v.as_str();
+        let mut v = first.as_str();
         for _ in 0..=own.len() {
             let b = bound(v);
             // The class's, or inferred from another argument.
             if b.is_none() || elsewhere(k, v) {
-                vars |= 1 << k;
+                vars.bits |= 1 << k;
                 break;
             }
             match b {
                 Some(Some(next)) => v = next,
                 _ => break,
             }
+        }
+        if vars.bits & 1 << k == 0
+            && !g.array
+            && let Some(o) = param(first)
+            && o.classes.len() > 1
+            && let Some(cs) = o.classes.iter().cloned().collect::<Option<Box<[_]>>>()
+        {
+            vars.bounds.push((k, cs));
         }
     }
     vars
@@ -378,7 +443,7 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             if !thrown.is_empty() {
                 throws.insert(key.clone(), thrown.into_iter().map(Into::into).collect());
             }
-            if vars != 0 {
+            if !vars.is_empty() {
                 var_params.insert(key.clone(), vars);
             }
             methods.insert(key, flags);
@@ -431,45 +496,73 @@ mod tests {
         // of the method's own (`<T> T[] toArray(T[])`); none in a class without.
         let em = cp.get("java.util.EnumMap").unwrap();
         assert_eq!(
-            em.var_params.get("put(java.lang.Enum,java.lang.Object)"),
-            Some(&0b11)
+            em.var_params
+                .get("put(java.lang.Enum,java.lang.Object)")
+                .map(|p| p.bits),
+            Some(0b11)
         );
         let en = cp.get("java.lang.Enum").unwrap();
-        assert_eq!(en.var_params.get("compareTo(java.lang.Enum)"), Some(&1));
+        assert_eq!(
+            en.var_params
+                .get("compareTo(java.lang.Enum)")
+                .map(|p| p.bits),
+            Some(1)
+        );
         let cmp = cp.get("java.lang.Comparable").unwrap();
-        assert_eq!(cmp.var_params.get("compareTo(java.lang.Object)"), Some(&1));
-        assert_eq!(al.var_params.get("toArray(java.lang.Object[])"), None);
-        assert_eq!(al.var_params.get("get(int)"), None);
+        assert_eq!(
+            cmp.var_params
+                .get("compareTo(java.lang.Object)")
+                .map(|p| p.bits),
+            Some(1)
+        );
+        assert_eq!(
+            al.var_params
+                .get("toArray(java.lang.Object[])")
+                .map(|p| p.bits),
+            None
+        );
+        assert_eq!(al.var_params.get("get(int)").map(|p| p.bits), None);
         // Inferred from another argument too: `<E extends Enum<E>> of(E, E...)`,
         // `<T extends Comparable<? super T>> compare(T[], T[])`; `<T> of(T)` erased.
         let es = cp.get("java.util.EnumSet").unwrap();
         assert_eq!(
-            es.var_params.get("of(java.lang.Enum,java.lang.Enum[])"),
-            Some(&0b11)
+            es.var_params
+                .get("of(java.lang.Enum,java.lang.Enum[])")
+                .map(|p| p.bits),
+            Some(0b11)
         );
         let arrays = cp.get("java.util.Arrays").unwrap();
         assert_eq!(
             arrays
                 .var_params
-                .get("compare(java.lang.Comparable[],java.lang.Comparable[])"),
-            Some(&0b11)
+                .get("compare(java.lang.Comparable[],java.lang.Comparable[])")
+                .map(|p| p.bits),
+            Some(0b11)
         );
         let stream = cp.get("java.util.stream.Stream").unwrap();
-        assert_eq!(stream.var_params.get("of(java.lang.Object)"), None);
+        assert_eq!(
+            stream
+                .var_params
+                .get("of(java.lang.Object)")
+                .map(|p| p.bits),
+            None
+        );
         // `<T> addAll(Collection<? super T>, T...)`: `T` inferred from the collection;
         // `<T> requireNonNullElse(T, T)`: a lower bound only, its erasure fits.
         let colls = cp.get("java.util.Collections").unwrap();
         assert_eq!(
             colls
                 .var_params
-                .get("addAll(java.util.Collection,java.lang.Object[])"),
-            Some(&0b10)
+                .get("addAll(java.util.Collection,java.lang.Object[])")
+                .map(|p| p.bits),
+            Some(0b10)
         );
         let objects = cp.get("java.util.Objects").unwrap();
         assert_eq!(
             objects
                 .var_params
-                .get("requireNonNullElse(java.lang.Object,java.lang.Object)"),
+                .get("requireNonNullElse(java.lang.Object,java.lang.Object)")
+                .map(|p| p.bits),
             None
         );
         assert!(
@@ -488,11 +581,18 @@ mod tests {
         let read_with = |d: &[u8], bounds: bool| {
             let mut r = super::R { d, p: 0 };
             let mut named = Vec::new();
-            let v = r.arg_var(&names, &mut named, bounds, true).unwrap();
+            let mut classes = Vec::new();
+            let v = r
+                .arg_var(&names, &mut named, bounds, true, &mut classes)
+                .unwrap();
             assert_eq!(r.p, d.len(), "{d:?}");
-            (v, named)
+            assert!(bounds || classes.is_empty());
+            (v, named, classes)
         };
-        let read = |d: &[u8]| read_with(d, false);
+        let read = |d: &[u8]| {
+            let (v, n, _) = read_with(d, false);
+            (v, n)
+        };
         let some = |n: &str, b: Option<&str>| Some((n.to_string(), b.map(str::to_string)));
         let t = |n: &[(&str, bool)]| {
             n.iter()
@@ -541,6 +641,16 @@ mod tests {
             read_with(&[2, 1, b'T', 1, 2, 1, b'E', 0], true).1,
             t(&[("T", true), ("E", true)])
         );
+        // `T extends Number & E`, with its bounds: the first a class, the second not.
+        assert_eq!(
+            read_with(&[2, 1, b'T', 2, 4, 0, 0, 0, 0, 2, 1, b'E', 0], true).2,
+            vec![Some("java.lang.Number".into()), None]
+        );
+        // `T extends Number<E>`: a generic class.
+        assert_eq!(
+            read_with(&[2, 1, b'T', 1, 1, 0, 0, 0, 0, 1, 2, 1, b'E', 0], true).2,
+            vec![Some("java.lang.Number".into())]
+        );
         // Read without: the bounds name none.
         assert_eq!(
             read_with(&[2, 1, b'T', 1, 1, 0, 0, 0, 0, 1, 2, 1, b'E', 0], false).1,
@@ -555,10 +665,16 @@ mod tests {
                 .map(|&(x, l)| (x.to_string(), l))
                 .collect::<Vec<_>>()
         };
-        let v = |n: &str, b: Option<&str>, ns: &[(&str, bool)]| {
-            (Some((n.to_string(), b.map(str::to_string))), named(ns))
+        let v = |n: &str, b: Option<&str>, ns: &[(&str, bool)]| super::VarArg {
+            at: Some((n.to_string(), b.map(str::to_string))),
+            named: named(ns),
+            ..super::VarArg::default()
         };
-        let other = |ns: &[(&str, bool)]| (None, named(ns));
+        let other = |ns: &[(&str, bool)]| super::VarArg {
+            named: named(ns),
+            ..super::VarArg::default()
+        };
+        let cv = |g: &[super::VarArg], o: &[super::VarArg]| super::class_vars(g, o).bits;
         // `<T extends E, U extends T, X extends Number> m(E, T, U, X, int, X[])`: `X` in
         // two parameters only as a lower bound (its erasure fits).
         let own = [
@@ -574,34 +690,31 @@ mod tests {
             other(&[]),
             v("X", None, &[("X", true)]),
         ];
-        assert_eq!(super::class_vars(&generic, &own), 0b111);
+        assert_eq!(cv(&generic, &own), 0b111);
         // `X extends Comparable<X>` instead: its erasure does not meet its bound.
         let own = [
             v("T", Some("E"), &[("T", true), ("E", true)]),
             v("U", Some("T"), &[("U", true), ("T", true)]),
             v("X", None, &[("X", true), ("X", false)]),
         ];
-        assert_eq!(super::class_vars(&generic, &own), 0b101111);
+        assert_eq!(cv(&generic, &own), 0b101111);
         // `<T> m(T, List<T>)`: inferred; `<T> m(T, int)`: its erasure; `<T, U extends T>
         // m(U, List<T>)`: by way of its bound.
         let own = [v("T", None, &[("T", true)])];
         assert_eq!(
-            super::class_vars(
+            cv(
                 &[v("T", None, &[("T", true)]), other(&[("T", false)])],
                 &own
             ),
             0b1
         );
-        assert_eq!(
-            super::class_vars(&[v("T", None, &[("T", true)]), other(&[])], &own),
-            0
-        );
+        assert_eq!(cv(&[v("T", None, &[("T", true)]), other(&[])], &own), 0);
         let own = [
             v("T", None, &[("T", true)]),
             v("U", Some("T"), &[("U", true), ("T", true)]),
         ];
         assert_eq!(
-            super::class_vars(
+            cv(
                 &[v("U", Some("T"), &[("U", true)]), other(&[("T", false)])],
                 &own
             ),
@@ -609,7 +722,7 @@ mod tests {
         );
         // `<T, U extends T> m(T, U)`: `U` gives `T` a lower bound only: its erasure.
         assert_eq!(
-            super::class_vars(
+            cv(
                 &[
                     v("T", None, &[("T", true)]),
                     v("U", Some("T"), &[("U", true)])
@@ -625,17 +738,69 @@ mod tests {
             v("T", None, &[("T", true)]),
             v("U", None, &[("U", true), ("T", false)]),
         ];
-        assert_eq!(super::class_vars(&generic, &own), 0b1);
+        assert_eq!(cv(&generic, &own), 0b1);
         let own = [
             v("T", None, &[("T", true)]),
             v("U", None, &[("U", true), ("T", true)]),
         ];
-        assert_eq!(super::class_vars(&generic, &own), 0);
+        assert_eq!(cv(&generic, &own), 0);
         // Bounds in a cycle: not the class's.
         let own = [v("A", Some("B"), &[]), v("B", Some("A"), &[])];
+        assert_eq!(cv(&[v("A", Some("B"), &[("A", true)])], &own), 0);
+        // `<T extends Number & Runnable> m(T, T[], T)`: erased to `Number`, which does not
+        // meet `Runnable`: both (not for the array); none once inferred, or where a bound
+        // is not a class.
+        let classes = |c: &[Option<&str>]| c.iter().map(|x| x.map(Into::into)).collect();
+        let t = super::VarArg {
+            classes: classes(&[Some("java.lang.Number"), Some("java.lang.Runnable")]),
+            ..v("T", None, &[("T", true)])
+        };
+        let array = super::VarArg {
+            array: true,
+            ..v("T", None, &[("T", true)])
+        };
+        let generic = [
+            v("T", None, &[("T", true)]),
+            array,
+            v("T", None, &[("T", true)]),
+        ];
+        let both: Box<[Box<str>]> = ["java.lang.Number".into(), "java.lang.Runnable".into()].into();
         assert_eq!(
-            super::class_vars(&[v("A", Some("B"), &[("A", true)])], &own),
-            0
+            super::class_vars(&generic, std::slice::from_ref(&t)),
+            super::ParamVars {
+                bits: 0,
+                bounds: vec![(0, both.clone()), (2, both)],
+            }
+        );
+        let generic = [v("T", None, &[("T", true)]), other(&[("T", false)])];
+        assert_eq!(
+            super::class_vars(&generic, std::slice::from_ref(&t)),
+            super::ParamVars {
+                bits: 0b1,
+                bounds: Vec::new(),
+            }
+        );
+        let t = super::VarArg {
+            classes: classes(&[Some("java.lang.Number"), None]),
+            ..t
+        };
+        assert!(super::class_vars(&[v("T", None, &[("T", true)])], &[t]).is_empty());
+        // One bound: its erasure.
+        let t = super::VarArg {
+            classes: classes(&[Some("java.lang.Number")]),
+            ..v("T", None, &[("T", true)])
+        };
+        assert!(super::class_vars(&[v("T", None, &[("T", true)])], &[t]).is_empty());
+        // Read: `(T[], T)`, the first an array.
+        let names: Vec<Box<str>> = Vec::new();
+        let mut r = super::R {
+            d: &[2, 5, 2, 1, b'T', 0, 2, 1, b'T', 0],
+            p: 0,
+        };
+        let read = r.var_list(&names, false).unwrap();
+        assert_eq!(
+            read.iter().map(|a| a.array).collect::<Vec<_>>(),
+            [true, false]
         );
     }
 }
