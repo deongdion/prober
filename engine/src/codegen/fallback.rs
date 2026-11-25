@@ -71,9 +71,9 @@ pub struct Ctx<'a> {
     pub generic_supers: &'a std::collections::HashMap<Box<str>, sig::Type>,
     /// Members with a generic signature (restructure mode, see [`generic_members`]).
     pub generic_members: &'a std::collections::HashSet<Box<str>>,
-    /// Methods taking a type variable of their class (restructure mode, see
+    /// Per method, the parameters a cast `null` does not fit (restructure mode, see
     /// [`var_params`]).
-    pub var_params: &'a std::collections::HashSet<Box<str>>,
+    pub var_params: &'a std::collections::HashMap<Box<str>, u64>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -3223,11 +3223,14 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
     out
 }
 
-/// Methods of dex `dex` taking a type variable of their class (or an array of one, or one
-/// of their own bounded first by one, directly or by way of others), each
-/// as `owner.name` (its class as written in the dex, raw): ones Java cannot be made to
-/// pick by casting an argument to the parameter's erasure.
-pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
+/// The methods of dex `dex` taking a type variable Java does not take the erasure of,
+/// each as `owner.name(param,types)` (its class and parameters as written in the dex,
+/// raw) with which parameters do (bit `k` for parameter `k`, the first 64): one of their
+/// class (or an array of one, or one of their own bounded first by one, directly or by way
+/// of others), or one of their own another parameter's type names too (Java infers it
+/// from that argument: the erasure may not fit it). Java cannot be made to pick them by
+/// casting `null` there to the parameter's erasure.
+pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
     let mut out = Vec::new();
     for d in 0..dex.class_def_count() {
         let Ok(def) = dex.class_def(d) else {
@@ -3242,7 +3245,17 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
             else {
                 continue;
             };
-            let class_var = |t: &sig::Type| {
+            // The type variables each parameter's type names.
+            let named: Vec<Vec<String>> = ms
+                .args
+                .iter()
+                .map(|t| {
+                    let mut v = Vec::new();
+                    var_names(t, &mut v);
+                    v
+                })
+                .collect();
+            let taken = |k: usize, t: &sig::Type| {
                 let mut t = t;
                 while let sig::Type::Array(e) = t {
                     t = e;
@@ -3256,6 +3269,13 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
                     let Some(p) = ms.params.iter().find(|p| p.name == *v) else {
                         return true;
                     };
+                    if named
+                        .iter()
+                        .enumerate()
+                        .any(|(j, n)| j != k && n.contains(v))
+                    {
+                        return true;
+                    }
                     match p.bounds.first() {
                         Some(b) => t = b,
                         None => return false,
@@ -3263,15 +3283,42 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
                 }
                 false
             };
-            if ms.args.iter().any(class_var)
+            let bits = ms
+                .args
+                .iter()
+                .enumerate()
+                .take(64)
+                .filter(|&(k, t)| taken(k, t))
+                .fold(0u64, |b, (k, _)| b | 1 << k);
+            if bits != 0
                 && let Ok(m) = dex.method(*idx)
-                && let (Some(owner), Ok(name)) = (types.get(m.class as usize), dex.string(m.name))
+                && let Some(owner) = types.get(m.class as usize)
+                && let Some((key, _)) = crate::hierarchy::method_key(dex, types, *idx)
             {
-                out.push(format!("{owner}.{name}").into());
+                out.push((format!("{owner}.{key}").into(), bits));
             }
         }
     }
     out
+}
+
+/// Pushes to `out` the names of the type variables type `t` names (in its type
+/// arguments too).
+fn var_names(t: &sig::Type, out: &mut Vec<String>) {
+    match t {
+        sig::Type::Var(v) => out.push(v.clone()),
+        sig::Type::Array(e) => var_names(e, out),
+        sig::Type::Class { parts, .. } => {
+            for (_, args) in parts {
+                for a in args {
+                    if let sig::Arg::Extends(x) | sig::Arg::Super(x) | sig::Arg::Exact(x) = a {
+                        var_names(x, out);
+                    }
+                }
+            }
+        }
+        sig::Type::Primitive(_) => {}
+    }
 }
 
 fn joined_signature(dex: &DexFile, types: &[Box<str>], anns: &[Annotation]) -> Option<String> {

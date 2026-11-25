@@ -562,15 +562,15 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         } else {
             std::collections::HashSet::new()
         };
-        // Methods taking a type variable of their class (restructure mode).
-        let var_params: std::collections::HashSet<Box<str>> = if opts.inline {
+        // Methods' parameters a cast `null` does not fit (restructure mode).
+        let var_params: std::collections::HashMap<Box<str>, u64> = if opts.inline {
             dexes
                 .par_iter()
                 .zip(orig_types.par_iter())
                 .flat_map_iter(|(d, t)| fallback::var_params(d, t))
                 .collect()
         } else {
-            std::collections::HashSet::new()
+            std::collections::HashMap::new()
         };
         // Enums other classes rely on in a way their constant list would break (simple
         // mode, see `enums::shared`).
@@ -1270,7 +1270,7 @@ struct Program<'a> {
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
     generic_members: &'a std::collections::HashSet<Box<str>>,
-    var_params: &'a std::collections::HashSet<Box<str>>,
+    var_params: &'a std::collections::HashMap<Box<str>, u64>,
     /// Classes by the names written (restructure mode: names written short).
     class_index: Option<&'a fallback::imports::ClassIndex>,
     /// Text of the run's classes, and of each dex's.

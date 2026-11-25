@@ -4192,17 +4192,15 @@ fn static_type(t: &str) -> Option<String> {
 
 /// The type to cast `null` to when passed as parameter `k` of method `method` from class
 /// `from` (raw), so that Java picks that method among its overloads: the parameter's
-/// type as written. None when Java could not take that cast there: a method of that name
-/// on the receiver's class or a supertype takes a type variable of its class (its
-/// erasure is not the type a parameterized receiver takes), or a platform class among
-/// them declares the method taking a type variable there; the type is one `from` cannot
-/// name (see [`nameable_from`]).
+/// type as written. None when Java could not take that cast there: the receiver's class
+/// or a supertype declares the method taking there a type variable Java does not take
+/// the erasure of (the app's: [`super::var_params`]; the platform's:
+/// `ClspClass::var_params`); the type is one `from` cannot name (see [`nameable_from`]).
 fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let m = ctx.dex.method(method).ok()?;
     let p = ctx.dex.proto(m.proto).ok()?;
     let t = *ctx.dex.type_list(p.parameters_off).ok()?.get(k)?;
     let element = ctx.raw_ty(t).trim_end_matches("[]");
-    let name = ctx.dex.string(m.name).ok()?;
     let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)?;
     let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;
     let mut todo = vec![ctx.raw_ty(m.class).to_string()];
@@ -4211,7 +4209,11 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         if seen.len() > 256 || !seen.insert(c.clone()) {
             continue;
         }
-        if ctx.var_params.contains(format!("{c}.{name}").as_str()) {
+        if ctx
+            .var_params
+            .get(format!("{c}.{key}").as_str())
+            .is_some_and(|vars| vars & bit != 0)
+        {
             return None;
         }
         if ctx

@@ -112,6 +112,16 @@
     return v1
 .end method
 
+# A platform method's own type variable another parameter names too
+# (`<E extends Enum<E>> of(E, E...)`): bare.
+.method public static enumSet([Ljava/lang/Enum;)Ljava/util/EnumSet;
+    .registers 2
+    const/4 v0, 0x0
+    invoke-static {v0, p0}, Ljava/util/EnumSet;->of(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;
+    move-result-object v0
+    return-object v0
+.end method
+
 # A platform method taking a type variable (bounded by `Enum`) there: bare.
 .method public static enums(Ljava/util/EnumMap;)V
     .registers 3

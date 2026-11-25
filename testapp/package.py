@@ -511,7 +511,7 @@ cases.append({"name": "-m restructure null to overloads", "input": "java-api26.a
                   # of the class: nameable.
                   "return put(null);",
                   "return b.put(null);",
-                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);",
+                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);", "return infer(null, l);", "return fade(i, (Runnable) null, \"a\");", "return mix((String) null, null, l);",
                   "return pick((Object) null);",
                   "return hide((t.code.NullBox.Hidden) null);",
                   "this((String) null, 1);", "!String str = (String) null;",
@@ -721,7 +721,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                                                   "return NullAcc.d(null);"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
-                                               "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);",
+                                               "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
                                                "sb.append((String) null);", "enumMap.put(null, \"x\");"],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})

@@ -24,6 +24,12 @@ public class NullBox<E> {
     public int bound(int n) { return 10; }
     public <T extends E, U extends T> int chain(U u) { return 11; }
     public int chain(int n) { return 12; }
+    static <T> int infer(T t, java.util.List<T> l) { return 13; }
+    static int infer(String s, java.util.Set<String> l) { return 14; }
+    static <T> int fade(T t, java.util.function.Consumer<? super T> c, String s) { return 15; }
+    static int fade(Integer i, Runnable r, String s) { return 16; }
+    static <T> int mix(String s, T t, java.util.List<T> l) { return 17; }
+    static int mix(String s, Integer i, java.util.Set<String> l) { return 18; }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -31,6 +37,14 @@ public class NullBox<E> {
     // A type variable of the method bounded by one of the class (directly or by way of
     // another): bare too.
     public static int bounded(NullBox<String> b) { return b.bound(null) + b.chain(null); }
+    // A type variable of the method another parameter names too (inferred from it):
+    // bare.
+    public static int inferred(java.util.List<String> l) { return infer(null, l); }
+    // Where the method called takes no type variable: cast, whatever another of its
+    // name takes.
+    public static int faded(Integer i) { return fade(i, (Runnable) null, "a"); }
+    // Of one method, a parameter taking none cast, one taking one bare.
+    public static int mixed(java.util.List<String> l) { return mix(null, null, l); }
     // An array of one: bare too.
     public int arrays() { return many(null); }
     // A type variable of the method: cast to its erasure.
