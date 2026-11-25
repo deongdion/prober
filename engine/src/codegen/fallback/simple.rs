@@ -3391,8 +3391,9 @@ pub fn sneaky_method(name: &str) -> String {
 /// exceptions. In a `try` body only when each `catch` of it (and of the ones around it)
 /// takes types `free` takes, or types `guarded` takes and does not rethrow its parameter
 /// ([`catchable`] then has the `try` seen to throw them; the object thrown is the same):
-/// a `catch` of another checked type would then catch nothing Java sees thrown. A catch parameter (not declared at the top) is left: Java lets it
-/// rethrow what its `try` throws. None when there is none.
+/// a `catch` of another checked type would then catch nothing Java sees thrown. A catch
+/// parameter (not declared at the top) is left: Java lets it rethrow what its `try`
+/// throws. None when there is none.
 pub fn sneaky_throws(
     body: &str,
     names: &[String],
@@ -9782,6 +9783,26 @@ mod tests {
         }
         let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n";
         assert_eq!(f(twice, &[]), None);
+    }
+
+    #[test]
+    fn sneaky_throws_guarded_catches() {
+        let checked = |t: &str| t == "java.lang.Throwable";
+        let guarded = |t: &str| t == "java.io.IOException";
+        let f = |b: &str| sneaky_throws(b, &[], &[], &checked, &|_| false, &guarded, "$s");
+        // A catch of a guarded type not rethrowing: written.
+        let plain = "        java.lang.Throwable r0;\n        try {\n            throw r0;\n        } catch (java.io.IOException e) {\n            x(e);\n        }\n";
+        assert!(f(plain).is_some_and(|b| b.contains("            throw $s(r0);")));
+        // Rethrowing its parameter, also in a deeper block: left.
+        let rethrow = plain.replace("            x(e);", "            throw e;");
+        assert_eq!(f(&rethrow), None);
+        let deep = plain.replace(
+            "            x(e);",
+            "            if (y) {\n                throw e;\n            }",
+        );
+        assert_eq!(f(&deep), None);
+        // A type neither free nor guarded: left.
+        assert_eq!(f(&plain.replace("java.io.IOException", "a.Other")), None);
     }
 
     #[test]
