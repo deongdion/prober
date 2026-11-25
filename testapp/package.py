@@ -826,6 +826,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BrD1P.java": ["public class BrD1P extends BrD1M<String> {"],
               "sources/t/smali/BrDS1P.java": ["public class BrDS1P extends BrDS1M<String> {"],
               "sources/t/smali/BrDS2P.java": ["public class BrDS2P extends BrDS2M<String> {"],
+              "sources/t/smali/BrDV1P.java": ["public class BrDV1P extends BrDV1M {"],
+              "sources/t/smali/BrDN1P.java": ["public class BrDN1P extends BrDN1M<String> {"],
               "sources/t/smali/BrTwo.java": ["public class BrTwo implements BrTA<String>, BrTB<String> {"],
               "sources/t/smali/BrSig.java": ["public class BrSig<S> implements BrFn<S, Integer> {"],
               "sources/t/smali/BrBoth.java": ["public class BrBoth implements BrFn<String, Integer>, BrSub {"],

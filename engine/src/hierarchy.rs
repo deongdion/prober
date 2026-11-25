@@ -21,12 +21,10 @@ struct AppMethod {
     shape: (u128, usize),
     flags: u32,
     ret: RetKind,
-    /// The class declares another method of the key with another kind of return type
-    /// (a shrinker's overloading by return type alone): its kind is not known by the key.
-    mixed: bool,
-    /// One of the methods of the key the class declares is an instance method, not
-    /// private (with `mixed`, perhaps not the one kept).
-    instance: bool,
+    /// The kinds of return type (bit `RetKind` for each) of the instance methods (not
+    /// private) of the key the class declares: a shrinker may overload by return type
+    /// alone, and only the first method of a key is kept.
+    instance_rets: u16,
     /// Raw names of the classes `dalvik.annotation.Throws` lists.
     throws: Box<[Box<str>]>,
 }
@@ -37,6 +35,11 @@ struct AppMethod {
 struct RetKind(u8);
 
 impl RetKind {
+    /// Its bit in a set of kinds.
+    fn bit(self) -> u16 {
+        1u16.checked_shl(u32::from(self.0)).unwrap_or(0)
+    }
+
     fn of(ty: &str) -> Self {
         const PRIMS: [&str; 9] = [
             "boolean", "byte", "short", "char", "int", "long", "float", "double", "void",
@@ -389,8 +392,12 @@ impl Hierarchy {
                                     shape: key_shape(&key),
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
-                                    mixed: false,
-                                    instance: m.access_flags & (F::PRIVATE | F::STATIC) == 0,
+                                    instance_rets: if m.access_flags & (F::PRIVATE | F::STATIC) == 0
+                                    {
+                                        RetKind::of(&ret).bit()
+                                    } else {
+                                        0
+                                    },
                                     throws,
                                 });
                             }
@@ -399,8 +406,9 @@ impl Hierarchy {
                         methods.sort_by_key(|m| m.key);
                         methods.dedup_by(|later, kept| {
                             let same = later.key == kept.key;
-                            kept.mixed |= same && later.ret != kept.ret;
-                            kept.instance |= same && later.instance;
+                            if same {
+                                kept.instance_rets |= later.instance_rets;
+                            }
                             same
                         });
                         method_names.sort_unstable();
@@ -607,21 +615,12 @@ impl Hierarchy {
     }
 
     /// True if app class `class` declares an instance method (not private) of key `key`
-    /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike), or
-    /// of that key with several kinds of return type (which one is not kept), one of them
-    /// an instance method.
+    /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike).
     pub fn declares_instance(&self, class: &str, key: &str, ret: &str) -> bool {
-        const PRIVATE_STATIC: u32 = 0x2 | 0x8;
         self.app
             .get(class)
             .and_then(|c| c.method(hash128(key)))
-            .is_some_and(|m| {
-                if m.mixed {
-                    m.instance
-                } else {
-                    m.flags & PRIVATE_STATIC == 0 && m.ret == RetKind::of(ret)
-                }
-            })
+            .is_some_and(|m| m.instance_rets & RetKind::of(ret).bit() != 0)
     }
 
     /// True if app class `class` declares a method called `name`.
@@ -974,8 +973,11 @@ mod tests {
                 shape: key_shape(k),
                 flags: *flags,
                 ret: RetKind::of("void"),
-                mixed: false,
-                instance: true,
+                instance_rets: if *flags & (F::PRIVATE | F::STATIC) == 0 {
+                    RetKind::of("void").bit()
+                } else {
+                    0
+                },
                 throws: throws.iter().map(|t| (*t).into()).collect(),
             })
             .collect();
