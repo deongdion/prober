@@ -594,13 +594,13 @@ impl Hierarchy {
     }
 
     /// True if app class `class` declares an instance method (not private) of key `key`
-    /// (`name(params)`).
-    pub fn declares_instance(&self, class: &str, key: &str) -> bool {
+    /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike).
+    pub fn declares_instance(&self, class: &str, key: &str, ret: &str) -> bool {
         const PRIVATE_STATIC: u32 = 0x2 | 0x8;
         self.app
             .get(class)
             .and_then(|c| c.method(hash128(key)))
-            .is_some_and(|m| m.flags & PRIVATE_STATIC == 0)
+            .is_some_and(|m| m.flags & PRIVATE_STATIC == 0 && m.ret == RetKind::of(ret))
     }
 
     /// True if app class `class` declares a method called `name`.
