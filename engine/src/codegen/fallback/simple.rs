@@ -1443,12 +1443,23 @@ fn locals_before(lines: &[String], a: usize) -> Vec<&str> {
 /// element of `new T[]{..}` after only literals and the method's variables. A variable
 /// named by debug
 /// information (in `kept`, or with a `// local` note in its block) is kept, and so is
-/// one where control may come back (a line indented less closing no block).
+/// one where control may come back (a line indented less closing no block). A variable
+/// declared with a cast `null` and named nowhere after goes ([`dead_null`]).
 pub fn inline_single_use(text: &str, kept: &HashSet<String>) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
     let mut a = 0;
     while a < lines.len() {
+        // A cast `null` no statement after reads (left by a cast the compiler kept on a
+        // copy): it cannot fail, so it does nothing.
+        if dead_null(&lines, &named, a, kept) {
+            lines.remove(a);
+            if a < named.len() {
+                named.remove(a);
+            }
+            a = a.saturating_sub(1);
+            continue;
+        }
         match inlined_at(&lines, &named, a, kept) {
             Some((b, new)) => {
                 if let Some(n) = named.get_mut(b) {
@@ -1468,6 +1479,43 @@ pub fn inline_single_use(text: &str, kept: &HashSet<String>) -> String {
         }
     }
     lines.concat()
+}
+
+/// Whether line `a` of `lines` (`named`: the names each line names) declares a variable
+/// not in `kept` with a cast `null` (`T x = (T) null;`) that no line after it in its
+/// block names (control coming back to it nowhere: no label nor line indented less but
+/// the block's end).
+fn dead_null(lines: &[String], named: &[Vec<String>], a: usize, kept: &HashSet<String>) -> bool {
+    let Some(line) = lines.get(a) else {
+        return false;
+    };
+    let t = line.trim();
+    let Some((_, e)) = t.strip_suffix(';').and_then(|r| r.split_once(" = ")) else {
+        return false;
+    };
+    let Some(x) = declared_name(t).filter(|x| !kept.contains(*x)) else {
+        return false;
+    };
+    if cast_null(e).is_none() {
+        return false;
+    }
+    let pad = indent(line);
+    for (k, l) in lines.iter().enumerate().skip(a + 1) {
+        let lt = l.trim();
+        if !lt.is_empty() && indent(l) < pad {
+            if lt.starts_with('}') {
+                break;
+            }
+            return false;
+        }
+        if label_line(lt) || lt.starts_with("// local ") && lt.ends_with(&format!(" {x}")) {
+            return false;
+        }
+        if named.get(k).is_some_and(|n| n.iter().any(|w| w == x)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// For the declaration with a value at line `a` of `lines` (`named`: the names each
@@ -7275,7 +7323,11 @@ pub fn write_body(
                 // pick another).
                 if ctx.inline
                     && a.iter().any(|x| x == "null")
-                    && ctx.hierarchy.overloads(&owner.0, &name, wide.len()) > 1
+                    && ctx
+                        .dex
+                        .method(insn.index)
+                        .and_then(|m| ctx.dex.string(m.name))
+                        .is_ok_and(|raw| ctx.hierarchy.overloads(&owner.0, &raw, wide.len()) > 1)
                 {
                     for (k, x) in a.iter_mut().enumerate() {
                         if x == "null"
@@ -10738,6 +10790,21 @@ mod tests {
             inlined("int", &["int a = f();", "// line 3", "return a;"]),
             ["// line 3", "return f();"]
         );
+        // A cast `null` named nowhere after: gone.
+        assert_eq!(
+            inlined("void", &["String s = (String) null;", "this((String) null, 1);"]),
+            ["this((String) null, 1);"]
+        );
+        // Named after, by a debug note, after a label, or not a cast `null`: kept.
+        for body in [
+            &["String s = (String) null;", "h(1);", "h(s);"][..],
+            &["String s = (String) null;", "h(1);", "// local v0: String s"],
+            &["String s = (String) null;", "L1:", "h(1);"],
+            &["String s = (String) f();", "h(1);"],
+            &["String s = null;", "h(1);"],
+        ] {
+            assert_eq!(inlined("void", body), body, "{body:?}");
+        }
         // Kept: another return type, another variable type, used twice, used later,
         // named by debug information, something called before it in the array, another
         // statement, a label after, the next statement in another block.

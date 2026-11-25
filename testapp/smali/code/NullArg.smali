@@ -117,3 +117,24 @@
     invoke-virtual {p0, v0, v1}, Ljava/util/EnumMap;->put(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;
     return-void
 .end method
+
+# Named with a keyword, so written under another name: its overloads still counted.
+.method public static do(Ljava/lang/String;)I
+    .registers 2
+    const/4 v0, 0x5
+    return v0
+.end method
+
+.method public static do(Ljava/lang/Integer;)I
+    .registers 2
+    const/4 v0, 0x6
+    return v0
+.end method
+
+.method public static renamed()I
+    .registers 2
+    const/4 v0, 0x0
+    invoke-static {v0}, Lt/smali/NullArg;->do(Ljava/lang/String;)I
+    move-result v1
+    return v1
+.end method

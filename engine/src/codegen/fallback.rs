@@ -3223,7 +3223,8 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
     out
 }
 
-/// Methods of dex `dex` taking a type variable of their class (or an array of one), each
+/// Methods of dex `dex` taking a type variable of their class (or an array of one, or one
+/// of their own bounded first by one, directly or by way of others), each
 /// as `owner.name` (its class as written in the dex, raw): ones Java cannot be made to
 /// pick by casting an argument to the parameter's erasure.
 pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
@@ -3246,7 +3247,21 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
                 while let sig::Type::Array(e) = t {
                     t = e;
                 }
-                matches!(t, sig::Type::Var(v) if !ms.params.iter().any(|p| p.name == *v))
+                // A method type variable is erased to its first bound: one that is (by
+                // way of others) a class type variable stands for it.
+                for _ in 0..=ms.params.len() {
+                    let sig::Type::Var(v) = t else {
+                        return false;
+                    };
+                    let Some(p) = ms.params.iter().find(|p| p.name == *v) else {
+                        return true;
+                    };
+                    match p.bounds.first() {
+                        Some(b) => t = b,
+                        None => return false,
+                    }
+                }
+                false
             };
             if ms.args.iter().any(class_var)
                 && let Ok(m) = dex.method(*idx)

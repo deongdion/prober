@@ -503,9 +503,10 @@ cases.append({"name": "-m restructure null to overloads", "input": "java-api26.a
                   # of the class: nameable.
                   "return put(null);",
                   "return b.put(null);",
-                  "return many(null);",
+                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);",
                   "return pick((Object) null);",
                   "return hide((t.code.NullBox.Hidden) null);",
+                  "this((String) null, 1);", "!String str = (String) null;",
               ]}})
 
 # Debug info: parameter and local names, source lines; and without it.
@@ -701,7 +702,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
                                                   "return NullAcc.n((NullAcc.Pub) null);",
                                                   "return NullAcc.d(null);"],
-              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);",
+              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo((String) null);",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove(null);",
                                                "sb.append((String) null);", "enumMap.put(null, \"x\");"],
