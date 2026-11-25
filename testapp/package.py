@@ -442,6 +442,7 @@ cases.append({
     # one class of a nested enum `a` whose constant `a` is named back `f<n>a`.
     "files": {"sources/defpackage/C*.java": [
         r"^/\* renamed from: [a-z]+ \*/",
+        r"^public class C\d+[a-z]+ \{",
         r"^static final enum C\d+a \{",
         r"^public static final defpackage\.C\d+[a-z]+\.C\d+a f\d+a;",
     ]},

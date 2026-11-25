@@ -334,6 +334,10 @@ def check_case(case, failures):
             return errs
 
         for rel, lines in case.get("files", {}).items():
+            # A pattern's lines must say what one file has, not only what none may.
+            if "*" in rel and all(l[:1] in ("!", "~") for l in lines):
+                failures.append(f"{name}: {rel}: a pattern with no line a file must have")
+                continue
             paths = sorted((dst / "o").glob(rel)) if "*" in rel else [dst / "o" / rel]
             paths = [f for f in paths if f.is_file()]
             if not paths:
