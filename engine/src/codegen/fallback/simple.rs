@@ -4205,7 +4205,8 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let element = ctx.raw_ty(t).trim_end_matches("[]");
     let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)?;
     let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;
-    let mut todo = std::collections::VecDeque::from([ctx.raw_ty(m.class).to_string()]);
+    let start = ctx.raw_ty(m.class);
+    let mut todo = std::collections::VecDeque::from([start.to_string()]);
     let mut seen: HashSet<String> = HashSet::new();
     // The bounds the nearest declaration gives parameter `k`, once found.
     let mut bounds: Option<Option<&[Box<str>]>> = None;
@@ -4228,7 +4229,7 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         {
             return None;
         }
-        if bounds.is_none() && ctx.hierarchy.declares(&c, &key, seen.len() == 1) {
+        if bounds.is_none() && ctx.hierarchy.declares(&c, &key, start) {
             bounds = Some(app.into_iter().chain(platform).find_map(|vars| {
                 vars.bounds
                     .iter()

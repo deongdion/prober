@@ -64,6 +64,13 @@ public class NullBox<E> {
     public static class CP extends BP implements IP { public int m(Runnable r) { return 45; } }
     public interface IS { static <X extends Number & Runnable> int sm(X x) { return 46; }
         static int sm(Runnable r) { return 47; } }
+    public interface IPk { <T extends Number & Runnable> int m(T t); int m(Runnable r); }
+    public abstract static class PkgB extends t.code.pkga.PkgA implements IPk { }
+    // A superclass's package-private one from another package is not the receiver's.
+    public static int pkg(PkgB b) { return b.m((Number & Runnable) null); }
+    public abstract static class PkgC extends t.code.pkga.PkgPub implements IPk { }
+    // A public one is: its erasure.
+    public static int pkgPub(PkgC c) { return c.m((Number) null); }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }

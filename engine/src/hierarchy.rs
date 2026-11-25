@@ -262,7 +262,7 @@ fn key_shape(key: &str) -> (u128, usize) {
 }
 
 fn package_of(name: &str) -> &str {
-    name.rfind('.').map(|i| &name[..i]).unwrap_or("")
+    name.rfind('.').and_then(|i| name.get(..i)).unwrap_or("")
 }
 
 /// Method key `name(param,types)` in Java names.
@@ -506,10 +506,13 @@ impl Hierarchy {
     }
 
     /// Whether class `class` (app or platform) declares method `key` (`name(param,types)`,
-    /// raw) as one of its subtypes' members too, or `own`: as one of its own (a private
-    /// one, or an interface's static one, is not a subtype's).
-    pub fn declares(&self, class: &str, key: &str, own: bool) -> bool {
+    /// raw) as a member of class `start` (raw; a subtype, or itself): any of its own; of
+    /// another, not a private one, an interface's static one, or one package-private from
+    /// another package.
+    pub fn declares(&self, class: &str, key: &str, start: &str) -> bool {
+        const PUBLIC: u32 = 0x1;
         const PRIVATE: u32 = 0x2;
+        const PROTECTED: u32 = 0x4;
         const STATIC: u32 = 0x8;
         const INTERFACE: u32 = 0x200;
         let (class_flags, flags) = match self.app.get(class) {
@@ -525,7 +528,10 @@ impl Hierarchy {
                 None => return false,
             },
         };
-        own || flags & PRIVATE == 0 && (flags & STATIC == 0 || class_flags & INTERFACE == 0)
+        class == start
+            || flags & PRIVATE == 0
+                && (flags & STATIC == 0 || class_flags & INTERFACE == 0)
+                && (flags & (PUBLIC | PROTECTED) != 0 || package_of(class) == package_of(start))
     }
 
     /// True if app class `class` declares a method called `name`.
