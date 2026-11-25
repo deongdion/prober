@@ -138,3 +138,25 @@
     move-result v1
     return v1
 .end method
+
+# Valid, and the name the keyword ones would be given: they take another.
+.method public static mdo(Ljava/lang/Long;)I
+    .registers 2
+    const/4 v0, 0x4
+    return v0
+.end method
+
+.method public static valid()I
+    .registers 2
+    const/4 v0, 0x0
+    invoke-static {v0}, Lt/smali/NullArg;->mdo(Ljava/lang/Long;)I
+    move-result v1
+    return v1
+.end method
+
+# Cleaned to the name the keyword ones are given too: yet another.
+.method public static m-do(Ljava/lang/Short;)I
+    .registers 2
+    const/4 v0, 0x3
+    return v0
+.end method

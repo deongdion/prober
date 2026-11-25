@@ -702,6 +702,16 @@ impl MemberNames {
                 self.groups.name[g] = Some(m.name.to_string());
             }
         }
+        // Per name of the class's methods so far, the name in the dex of one having it: a
+        // name made for another (not from hints) takes none of another dex name, which
+        // calls would then choose among as overloads.
+        let mut named_from: HashMap<String, Box<str>> = c
+            .methods
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(m, _)| (m.name.to_string(), m.name.clone()))
+            .collect();
         for (i, m) in c.methods.iter().enumerate() {
             if keep[i] {
                 continue;
@@ -709,6 +719,7 @@ impl MemberNames {
             let chosen = match alias[i].take() {
                 Some(a) => a,
                 None => {
+                    let hinted = method_hint[i].is_some();
                     let base = if let Some(h) = method_hint[i].take() {
                         h
                     } else if is_valid_identifier(&m.name) {
@@ -717,17 +728,23 @@ impl MemberNames {
                         fix_member(&m.name, 'm')
                     };
                     let params = &m.sig[..m.params_len];
+                    let taken = |cand: &str| {
+                        seen.contains(&format!("{cand}{params}"))
+                            || !hinted && named_from.get(cand).is_some_and(|o| *o != m.name)
+                    };
                     let mut cand = base.clone();
-                    if seen.contains(&format!("{cand}{params}")) {
+                    if taken(&cand) {
                         let key = format!("{base}{params}");
-                        let n = suffixes
-                            .first_free(&key, |n| seen.contains(&format!("{base}_{n}{params}")));
+                        let n = suffixes.first_free(&key, |n| taken(&format!("{base}_{n}")));
                         cand = format!("{base}_{n}");
                     }
                     seen.insert(format!("{cand}{params}"));
                     cand
                 }
             };
+            named_from
+                .entry(chosen.clone())
+                .or_insert_with(|| m.name.clone());
             if let Some(g) = group[i]
                 && self.groups.name[g].is_none()
             {

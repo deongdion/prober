@@ -598,8 +598,11 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
               "sources/t/nest/Nesting.java": [
                   "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",
               ]}})
-# A mapping file naming an enum constant's field unchanged: the field keeps its name.
-(out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n", encoding="utf-8")
+# A mapping file naming an enum constant's field unchanged (the field keeps its name) and
+# a method as another dex name's methods are named.
+(out / "enum-mapping.txt").write_text("t.smali.Obf -> t.smali.Obf:\n    t.smali.Obf za -> za\n"
+                                      "t.smali.NullArg -> t.smali.NullArg:\n    int mdo(java.lang.Integer) -> do\n",
+                                      encoding="utf-8")
 cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
               "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
@@ -607,7 +610,10 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
               "files": {"sources/t/smali/Obf.java": [
                   "public static final t.smali.Obf za;",
                   "public static final t.smali.Obf BLUE;",
-              ]}})
+              ],
+              # A name from the mapping is the one given, overloads of another dex name or not.
+              "sources/t/smali/NullArg.java": ["public static int mdo(java.lang.Integer v1) {",
+                                               "public static int mdo_1(java.lang.String v1) {"]}})
 # Values read once written where they are read (restructure mode).
 cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
@@ -702,7 +708,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
                                                   "return NullAcc.n((NullAcc.Pub) null);",
                                                   "return NullAcc.d(null);"],
-              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo((String) null);",
+              "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_1((String) null);", "return mdo(null);", "public static int mdo_2(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove(null);",
                                                "sb.append((String) null);", "enumMap.put(null, \"x\");"],
