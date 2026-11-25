@@ -4602,6 +4602,8 @@ fn label_heads_out(body: &str) -> Option<String> {
             let jumps = ["return", "throw", "break", "continue", "goto"]
                 .iter()
                 .any(|w| names_word(ht, w));
+            // (A call of a constructor among them too: it is one more statement, and
+            // right in the body after, the blocks after it stay.)
             let statement = ht.ends_with(';') && !jumps && !ht.contains('}') && !ht.contains("->");
             if !(comment || statement) {
                 break;
@@ -9160,6 +9162,16 @@ mod tests {
             body.replace("        this(r1, r2);\n", "")
         );
         assert_eq!(label_heads_out(&after), None);
+        let after_super = after.replace("this(", "super(");
+        assert_eq!(label_heads_out(&after_super), None);
+        // The call at the start of a block: taken out with the others.
+        let inside = "        L0019: {\n            r0 = v1;\n            super(r0);\n            if (v2 == 0) {\n                break L0019;\n            }\n        }\n";
+        assert_eq!(
+            label_heads_out(inside).as_deref(),
+            Some(
+                "        r0 = v1;\n        super(r0);\n        L0019: {\n            if (v2 == 0) {\n                break L0019;\n            }\n        }\n"
+            )
+        );
     }
 
     #[test]
