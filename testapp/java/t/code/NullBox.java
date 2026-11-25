@@ -32,6 +32,16 @@ public class NullBox<E> {
     static int mix(String s, Integer i, java.util.Set<String> l) { return 18; }
     static <T, U extends java.util.List<T>> int bnd(T t, U u) { return 19; }
     static int bnd(int i, java.util.ArrayList<String> l) { return 20; }
+    static <T, U extends T> int low(T t, U u) { return 21; }
+    static int low(String s, Object o) { return 22; }
+    static <T, U extends java.util.List<? extends T>> int lowExt(T t, U u) { return 23; }
+    static int lowExt(String s, Object o) { return 24; }
+    static <T> int lowArg(T t, java.util.List<? extends T> l) { return 25; }
+    static int lowArg(String s, Object o) { return 26; }
+    static <T> int same(T a, T b) { return 27; }
+    static int same(String s, Object o) { return 28; }
+    static <T> int lowArr(T t, T[] a) { return 29; }
+    static int lowArr(String s, Object o) { return 30; }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -49,6 +59,12 @@ public class NullBox<E> {
     public static int mixed(java.util.List<String> l) { return mix(null, null, l); }
     // Named by the bound of another parameter's type variable: inferred, bare.
     public static int bounded(java.util.ArrayList<String> l) { return bnd(null, l); }
+    // Named elsewhere only as a lower bound (the type itself, `? extends` it, in a
+    // bound or a parameter's type): its erasure fits, cast.
+    public static int lowered(String s, java.util.ArrayList<Integer> l) {
+        return low((Object) null, s) + lowExt((Object) null, l) + lowArg((Object) null, l)
+                + same((Object) null, s) + lowArr((Object) null, new String[0]);
+    }
     // An array of one: bare too.
     public int arrays() { return many(null); }
     // A type variable of the method: cast to its erasure.

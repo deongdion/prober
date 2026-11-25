@@ -3246,51 +3246,34 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
             else {
                 continue;
             };
-            // The type variables each parameter's type names.
-            let named: Vec<Vec<String>> = ms
+            // The type variables each parameter's type names, and each type variable
+            // of the method's bounds.
+            let named: Vec<Vec<crate::clsp::Named>> = ms
                 .args
                 .iter()
                 .map(|t| {
                     let mut v = Vec::new();
-                    var_names(t, &mut v);
+                    var_names(t, true, &mut v);
                     v
                 })
                 .collect();
-            // Per type variable of the method, those its bounds name.
-            let bound_names: Vec<(&str, Vec<String>)> = ms
+            let bound_names: Vec<(&str, Vec<crate::clsp::Named>)> = ms
                 .params
                 .iter()
                 .map(|p| {
                     let mut v = Vec::new();
                     for b in &p.bounds {
-                        var_names(b, &mut v);
+                        var_names(b, true, &mut v);
                     }
                     (p.name.as_str(), v)
                 })
                 .collect();
-            // Named by another parameter's type, or by the bounds of a type variable of
-            // the method one names (by way of others).
-            let elsewhere = |k: usize, v: &str| {
-                let mut reach: Vec<&str> = named
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != k)
-                    .flat_map(|(_, n)| n.iter().map(String::as_str))
-                    .collect();
-                for _ in 0..bound_names.len() {
-                    let more: Vec<&str> = bound_names
-                        .iter()
-                        .filter(|(w, _)| reach.contains(w))
-                        .flat_map(|(_, n)| n.iter().map(String::as_str))
-                        .filter(|x| !reach.contains(x))
-                        .collect();
-                    if more.is_empty() {
-                        break;
-                    }
-                    reach.extend(more);
-                }
-                reach.contains(&v)
-            };
+            let args: Vec<&[crate::clsp::Named]> = named.iter().map(Vec::as_slice).collect();
+            let bounds: Vec<(&str, &[crate::clsp::Named])> = bound_names
+                .iter()
+                .map(|(w, n)| (*w, n.as_slice()))
+                .collect();
+            let elsewhere = |k: usize, v: &str| crate::clsp::inferred(k, v, &args, &bounds);
             let taken = |k: usize, t: &sig::Type| {
                 let mut t = t;
                 while let sig::Type::Array(e) = t {
@@ -3334,17 +3317,20 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
     out
 }
 
-/// Pushes to `out` the names of the type variables type `t` names (in its type
-/// arguments too).
-fn var_names(t: &sig::Type, out: &mut Vec<String>) {
+/// Pushes to `out` the type variables type `t` names (in its type arguments too), each
+/// with whether only as a lower bound of what Java infers for it (`lower`: `t` is in
+/// such a place; see [`crate::clsp::Named`]).
+fn var_names(t: &sig::Type, lower: bool, out: &mut Vec<crate::clsp::Named>) {
     match t {
-        sig::Type::Var(v) => out.push(v.clone()),
-        sig::Type::Array(e) => var_names(e, out),
+        sig::Type::Var(v) => out.push((v.clone(), lower)),
+        sig::Type::Array(e) => var_names(e, lower, out),
         sig::Type::Class { parts, .. } => {
             for (_, args) in parts {
                 for a in args {
-                    if let sig::Arg::Extends(x) | sig::Arg::Super(x) | sig::Arg::Exact(x) = a {
-                        var_names(x, out);
+                    match a {
+                        sig::Arg::Extends(x) => var_names(x, true, out),
+                        sig::Arg::Super(x) | sig::Arg::Exact(x) => var_names(x, false, out),
+                        sig::Arg::Any => {}
                     }
                 }
             }

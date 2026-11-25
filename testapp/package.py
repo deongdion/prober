@@ -511,7 +511,7 @@ cases.append({"name": "-m restructure null to overloads", "input": "java-api26.a
                   # of the class: nameable.
                   "return put(null);",
                   "return b.put(null);",
-                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);", "return infer(null, l);", "return fade(i, (Runnable) null, \"a\");", "return mix((String) null, null, l);", "return bnd(null, l);",
+                  "return many(null);", "int iBound = b.bound(null);", "int iChain = b.chain(null);", "return infer(null, l);", "return fade(i, (Runnable) null, \"a\");", "return mix((String) null, null, l);", "return bnd(null, l);", "int iLow = low((Object) null, s);", "int iLowExt = lowExt((Object) null, l);", "int iLowArg = lowArg((Object) null, l);", "int iSame = same((Object) null, s);", "int iLowArr = lowArr((Object) null, strArr);",
                   "return pick((Object) null);",
                   "return hide((t.code.NullBox.Hidden) null);",
                   "this((String) null, 1);", "!String str = (String) null;",
