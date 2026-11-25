@@ -5291,6 +5291,38 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
     Some((out, gone))
 }
 
+/// Body `body` (declarations `head`) with a local declared of type `own` (the class as
+/// written, no type variable in scope), set once, to `this` (a statement alone), and
+/// nowhere else (not in `head` past its declaration), read as `this` and its setting
+/// left out: `this` is the same object everywhere, of the same type. The text and the
+/// local; None when there is none.
+fn this_alias(body: &str, head: &str, own: &str) -> Option<(String, String)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let lines: Vec<&str> = body.lines().collect();
+    let heads: Vec<&str> = head.lines().collect();
+    let name = heads.iter().find_map(|l| {
+        let n = l
+            .strip_prefix("        ")?
+            .strip_suffix(';')?
+            .strip_prefix(own)?
+            .strip_prefix(' ')?;
+        (is_temp(n)
+            && heads.iter().filter(|h| mentions(h, n)).count() == 1
+            && sets_of(&lines, n) == 1
+            && lines.iter().any(|l| l.trim() == format!("{n} = this;")))
+        .then_some(n)
+    })?;
+    let set = format!("{name} = this;");
+    let mut out = String::with_capacity(body.len());
+    for l in body.split_inclusive('\n') {
+        if l.trim() == set {
+            continue;
+        }
+        out.push_str(&outside_literals(l, name, "this", ident));
+    }
+    Some((out, name.to_string()))
+}
+
 /// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a
 /// `break` or `continue` of another label, and that only catches `catch (T x) { v = x; break L; }` leave (up to 8, the same `v`; the statements copied into each), followed by statements to the
 /// end of the enclosing block ending in `throw v;` (`v` read nowhere else, `x` not
@@ -6951,7 +6983,8 @@ pub struct Edit {
 /// error, if decoding stopped early. `generic_ret`: the method's return type is generic.
 /// `renames` gets the names (old, wanted) its variables take from the local variable
 /// table (restructure mode), for [`renamed_keeping`] once the body is final; `debug` the old
-/// names of those named by that table.
+/// names of those named by that table. `own`: the class as written when no type
+/// variable is in scope there (`this` is of that type).
 #[allow(clippy::too_many_arguments)]
 pub fn write_body(
     ctx: &Ctx,
@@ -6960,6 +6993,7 @@ pub fn write_body(
     params: &[(u32, String)],
     this_reg: Option<u32>,
     class_raw: &str,
+    own: Option<&str>,
     super_raw: Option<&str>,
     events: &[(u32, Event)],
     edit: Option<&Edit>,
@@ -8348,6 +8382,20 @@ pub fn write_body(
         body = b;
         copies.push(v);
     }
+    // A local of the class's type set to `this` alone: `this` (none in a static method).
+    if let Some(own) = own {
+        while copies.len() < 256
+            && let Some((b, v)) = this_alias(&body, &head, own)
+        {
+            body = b;
+            // The statements calls throwing checked exceptions are known by: as written.
+            let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+            for (t, _) in thrown.iter_mut() {
+                *t = outside_literals(t, &v, "this", ident);
+            }
+            copies.push(v);
+        }
+    }
     if !copies.is_empty() {
         head = without_vars(&head, &copies);
     }
@@ -8694,7 +8742,7 @@ mod tests {
         literal_fits, names_word, object_super_first, outside_literals, prologue_call,
         prologue_method, quiet_super_first, raw_receivers, raw_type, raw_uses, record_once,
         rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block,
-        unguard, without_last_return, without_literals, without_vars,
+        this_alias, unguard, without_last_return, without_literals, without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
@@ -9808,6 +9856,29 @@ mod tests {
             let b = format!("        java.lang.Object r1;\n{other}");
             assert_eq!(f(&b, &[]), None, "{other}");
         }
+    }
+
+    #[test]
+    fn this_aliases_written_this() {
+        let head = "        a.B r0;\n        int r1;\n";
+        let body = "        r0 = this;\n        r0.f(\"r0\");\n        r1 = r0.n;\n";
+        assert_eq!(
+            this_alias(body, head, "a.B"),
+            Some((
+                "        this.f(\"r0\");\n        r1 = this.n;\n".to_string(),
+                "r0".to_string()
+            ))
+        );
+        // Another type; set twice, or set otherwise too; named in the head again; set to
+        // something else.
+        assert_eq!(this_alias(body, head, "a.C"), None);
+        let twice = format!("{body}        r0 = this;\n");
+        assert_eq!(this_alias(&twice, head, "a.B"), None);
+        let other = format!("{body}        r0 = r2;\n");
+        assert_eq!(this_alias(&other, head, "a.B"), None);
+        let entry = format!("{head}        r0 = v1;\n");
+        assert_eq!(this_alias(body, &entry, "a.B"), None);
+        assert_eq!(this_alias("        r0 = x(this);\n", head, "a.B"), None);
     }
 
     #[test]

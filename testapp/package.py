@@ -937,6 +937,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Gctor.java": ["this((T) v2, \"x\");"],
               "sources/t/smali/Gctor2.java": ["this(v2, \"x\");", "~(T) v2"],
               "sources/t/smali/GctorO.java": ["this(v2, v3);", "~(T)"],
+              # A local of the class's type set to `this` once: `this`; set twice, or in a
+              # generic class: left.
+              "sources/t/smali/Alias.java": ["this.g();", "this.n = 1;", "2*r0 = this;", "r0.g();"],
+              "sources/t/smali/AliasT.java": ["this.boom();", "throw $sneakyThrow($e);"],
+              "sources/t/smali/AliasG.java": ["3*r0 = this;", "r0.n = 1;"],
               "sources/t/smali/Guse.java": ["this.put((K) r0, (V) r0);", "this.value = (K) r0;", "this.put(r0, (V) r0);",
                                            "this.own(r0);", "this.two(r0);", "this.lost = r0;",
                                            "this.cmp(r0);", "this.num(r0);"],

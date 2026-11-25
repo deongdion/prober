@@ -2522,6 +2522,11 @@ fn write_method(
             &names,
             this_reg,
             class.raw,
+            // `this` of the class as written: no type variable in scope.
+            scope
+                .is_empty()
+                .then(|| ctx.dex.method(m.method).ok().map(|mid| ctx.ty(mid.class)))
+                .flatten(),
             class.super_raw,
             events,
             edit.as_ref(),
