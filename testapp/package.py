@@ -828,6 +828,15 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BrDS2P.java": ["public class BrDS2P extends BrDS2M<String> {"],
               "sources/t/smali/BrDV1P.java": ["public class BrDV1P extends BrDV1M {"],
               "sources/t/smali/BrDN1P.java": ["public class BrDN1P extends BrDN1M<String> {"],
+              # Constructors that only throw: a constructor of the superclass called, the
+              # exception thrown in computing its first argument.
+              "sources/t/smali/ThrStub.java": [
+                  "super($prologue$0(), 0L, '\\0');",
+                  "super($prologue$1(runtimeException), 0L, '\\0');",
+                  "private static <T> T $prologue$0() {",
+                  "private static <T> T $prologue$1(RuntimeException v1) {"],
+              "sources/t/smali/ThrObj.java": ["~super(", "~$prologue$", "throw null;"],
+              "sources/t/smali/ThrGen.java": ["~super(", "^throw \\w+;"],
               # Annotations their type's @Target does not take there: comments.
               "sources/t/smali/AnUse.java": [
                   ">/* @t.smali.AnM */\npublic class AnUse {",

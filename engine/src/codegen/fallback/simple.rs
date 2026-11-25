@@ -2688,6 +2688,92 @@ fn sets_of(lines: &[&str], name: &str) -> usize {
         .count()
 }
 
+/// What [`throw_only`] finds: the body's comments and blank lines, the expression
+/// thrown, and the parameters it names, as arguments and as declared.
+struct ThrowOnly {
+    kept: String,
+    thrown: String,
+    args: Vec<String>,
+    params: Vec<String>,
+}
+
+/// A constructor body (no constructor called) that is one statement, `throw e;`, `e`
+/// naming no parameter among `params` but those the header declares (`names`, of types
+/// `types`, none naming a type variable: a static method writes them), nor `this`, nor
+/// `T` (the type variable of the method it goes to, see [`throwing_args`]).
+fn throw_only(
+    body: &str,
+    params: &[String],
+    names: &[String],
+    types: &[String],
+) -> Option<ThrowOnly> {
+    let mut kept = String::new();
+    let mut thrown = None;
+    for line in body.split_inclusive('\n') {
+        let t = line.trim();
+        let block_comment = t.starts_with("/*")
+            && t.ends_with("*/")
+            && t.find("*/").is_some_and(|e| e + 2 == t.len());
+        if t.is_empty() || t.starts_with("//") || block_comment {
+            kept.push_str(line);
+            continue;
+        }
+        let e = line
+            .strip_prefix("        throw ")
+            .and_then(|r| r.trim_end().strip_suffix(';'))
+            .filter(|_| thrown.is_none())?;
+        thrown = Some(e.to_string());
+    }
+    let thrown = thrown?;
+    let named = |n: &str| mentions(&thrown, n);
+    if named("this") || named("T") || params.iter().any(|p| named(p) && !names.contains(p)) {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut declared = Vec::new();
+    for (n, t) in names.iter().zip(types) {
+        if named(n) {
+            args.push(n.clone());
+            declared.push(format!("{} {n}", static_type(t)?));
+        }
+    }
+    Some(ThrowOnly {
+        kept,
+        thrown,
+        args,
+        params: declared,
+    })
+}
+
+/// The arguments of a call of constructor `key` (`<init>(params)`, raw) whose first is a
+/// call of static method `name` (generic, its type inferred: see [`throw_only`]) with
+/// arguments `pass`, which throws, the others never computed: each a default value of
+/// its type. None without parameters.
+fn throwing_args(key: &str, name: &str, pass: &str) -> Option<String> {
+    let inner = key.strip_prefix("<init>(")?.strip_suffix(')')?;
+    if inner.is_empty() {
+        return None;
+    }
+    let mut args = vec![format!("{name}({pass})")];
+    for t in inner.split(',').skip(1) {
+        args.push(
+            match t {
+                "boolean" => "false",
+                "char" => "'\\0'",
+                "byte" => "(byte) 0",
+                "short" => "(short) 0",
+                "int" => "0",
+                "long" => "0L",
+                "float" => "0.0f",
+                "double" => "0.0",
+                _ => "null",
+            }
+            .to_string(),
+        );
+    }
+    Some(args.join(", "))
+}
+
 /// What [`prologue_call`] makes: the body, the variables gone, and the method's
 /// statements, parameters (indexes) and the one it returns.
 #[derive(Debug, PartialEq)]
@@ -4138,12 +4224,7 @@ fn prologue_method(
         let (n, t) = params.get(i)?;
         static_type(t).map(|t| (n.clone(), t))
     };
-    // A `throws` clause naming a type variable: not either.
-    let thrown_ok = !throws.contains("/*")
-        && throws
-            .strip_prefix(" throws ")
-            .is_none_or(|l| l.split(", ").all(|t| t.contains('.')));
-    if !thrown_ok {
+    if !static_throws(throws) {
         return None;
     }
     let (rn, rt) = typed(ret)?;
@@ -4160,6 +4241,15 @@ fn prologue_method(
     }
     m.push_str(&format!("        return {rn};\n    }}\n"));
     Some(m)
+}
+
+/// Whether a static method may have `throws` clause `throws` (empty or ` throws ...`):
+/// it names no type variable.
+fn static_throws(throws: &str) -> bool {
+    !throws.contains("/*")
+        && throws
+            .strip_prefix(" throws ")
+            .is_none_or(|l| l.split(", ").all(|t| t.contains('.')))
 }
 
 /// Type `t` as a static method may write it (`T...` as `T[]`): each name in it qualified
@@ -8188,6 +8278,41 @@ pub fn write_body(
             body = p.body;
             head = without_vars(&head, &p.gone);
             helpers.borrow_mut().extend(p.methods);
+        }
+    }
+    // A body that only throws, calling no constructor (a stub): Java calls the
+    // superclass's constructor taking nothing first, so where it has none (none this
+    // class can call), one it can is called with the exception thrown in computing its
+    // first argument: still before any constructor runs.
+    if is_ctor
+        && let Some(helpers) = helpers
+        && let Some(sup) = super_raw
+        && let Some((names, types, throws)) = declared_params(out)
+        && static_throws(&throws)
+        && let Some(t) = throw_only(&body, &param_names, &names, &types)
+        && ctx
+            .hierarchy
+            .overload_keys(sup, "<init>", 0, class_raw)
+            .is_empty()
+    {
+        let name = format!("$prologue${}", helpers.borrow().len());
+        let key = (1..=255).find_map(|n| {
+            let keys = ctx.hierarchy.overload_keys(sup, "<init>", n, class_raw);
+            match keys.as_slice() {
+                [k] => Some(k.clone()),
+                _ => None,
+            }
+        });
+        if !ctx.hierarchy.has_method_named(class_raw, &name)
+            && let Some(key) = key
+            && let Some(args) = throwing_args(&key, &name, &t.args.join(", "))
+        {
+            body = format!("{}        super({args});\n", t.kept);
+            helpers.borrow_mut().push(format!(
+                "    private static <T> T {name}({}){throws} {{\n        throw {};\n    }}\n",
+                t.params.join(", "),
+                t.thrown
+            ));
         }
     }
     // `Object`'s constructor does nothing: its call goes first. So does a call of one
