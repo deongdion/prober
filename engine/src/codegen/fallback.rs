@@ -64,6 +64,10 @@ pub struct Ctx<'a> {
     /// Inner classes written with their outer instance implicit (see `outer`), by raw
     /// name.
     pub outer_this: &'a std::collections::HashMap<Box<str>, outer::OuterThis>,
+    /// Classes written nested by their name alone (no InnerClass) to write static, by raw
+    /// name: made where no instance of the class they are written in is at hand, or in a
+    /// generic class.
+    pub bare_static: &'a std::collections::HashSet<Box<str>>,
     /// Enums other classes rely on in a way their constant list would break (see
     /// `enums::shared`), by raw name.
     pub shared_enums: &'a std::collections::HashSet<Box<str>>,
@@ -951,6 +955,17 @@ pub fn write_class(
             );
             acc |= F::STATIC;
         }
+    }
+    // A class written nested by its name alone (no InnerClass) is a class of its own,
+    // taking no outer instance: static where Java would need one otherwise (see
+    // `bare_static`); elsewhere as the class declares itself.
+    if nested
+        && sys.inner_flags.is_none()
+        && acc & (F::STATIC | F::INTERFACE | F::ENUM | F::ANNOTATION) == 0
+        && ctx.bare_static.contains(orig)
+    {
+        let _ = writeln!(out, "{}", Note::AccessModifiedFrom("top-level"));
+        acc |= F::STATIC;
     }
     let class_acc = if acc & F::INTERFACE != 0 {
         acc & !F::ABSTRACT

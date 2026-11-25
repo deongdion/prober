@@ -769,6 +769,15 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               # An argument of a class the called method's interface parameter does not
               # take (unchecked) cast to it where another overload takes it.
               "sources/t/smali/IfaceArg.java": ["return m((IfA) onlyB);"],
+              # An inner class of no InnerClass annotation keeps its outer instance
+              # implicit: not static, no note.
+              "sources/t/smali/BareOut.java": ["class In {", "return BareOut.this.n;",
+                                               "~access modified from: top-level"],
+              # Nested by name alone, no outer instance: static where made from a static
+              # method or another class, or in a generic class; else as declared.
+              "sources/t/smali/BareMk.java": [">/* access modified from: top-level */" + chr(10) + "static class S {",
+                                              "class I {", "~static class I {", "static class X {"],
+              "sources/t/smali/BareGen.java": ["static class N {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",

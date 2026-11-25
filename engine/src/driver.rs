@@ -705,6 +705,42 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         } else {
             HashMap::new()
         };
+        // Classes written nested by their name alone (no InnerClass) that must be written
+        // static: made where no instance of the class they are written in is at hand, or in
+        // a generic class (whose inner classes' types take its type arguments).
+        let bare_static: std::collections::HashSet<Box<str>> = {
+            let bare: HashMap<&str, &str> = first_list
+                .iter()
+                .filter_map(|&(raw, _, _)| {
+                    let o = names.outer.get(raw)?;
+                    (hierarchy.access(raw).is_some_and(|(_, member)| !member)
+                        && !outer_this.contains_key(raw))
+                    .then_some((raw, &**o))
+                })
+                .collect();
+            if bare.is_empty() {
+                Default::default()
+            } else {
+                let made: std::collections::HashSet<&str> = first_list
+                    .par_iter()
+                    .filter_map(|&(_, di, d)| {
+                        Some(fallback::outer::made_outside(
+                            &bare,
+                            dexes.get(di)?,
+                            orig_types.get(di)?,
+                            d,
+                        ))
+                    })
+                    .reduce(Default::default, |mut a, b| {
+                        a.extend(b);
+                        a
+                    });
+                bare.iter()
+                    .filter(|(k, o)| made.contains(*k) || class_tparams.contains_key(**o))
+                    .map(|(k, _)| (*k).into())
+                    .collect()
+            }
+        };
         report.renamed_fields = members.renamed_fields;
         report.renamed_methods = members.renamed_methods;
         let types: Vec<Vec<Box<str>>> = orig_types
@@ -1003,6 +1039,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             inline: opts.inline,
             mapping: opts.mapping.as_ref(),
             outer_this: &outer_this,
+            bare_static: &bare_static,
             shared_enums: &shared_enums,
             generic_supers: &generic_supers,
             generic_members: &generic_members,
@@ -1267,6 +1304,8 @@ struct Program<'a> {
     mapping: Option<&'a crate::mapping::Mapping>,
     /// Inner classes written with their outer instance implicit.
     outer_this: &'a HashMap<Box<str>, fallback::outer::OuterThis>,
+    /// Classes nested by name alone written static.
+    bare_static: &'a std::collections::HashSet<Box<str>>,
     /// Enums whose constant list other classes would break.
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
@@ -1540,6 +1579,7 @@ impl Program<'_> {
             mapping: self.mapping,
             constant_body: false,
             outer_this: self.outer_this,
+            bare_static: self.bare_static,
             shared_enums: self.shared_enums,
             generic_supers: self.generic_supers,
             generic_members: self.generic_members,

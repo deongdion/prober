@@ -209,6 +209,53 @@ pub fn candidate(
     })
 }
 
+/// Classes of `bare` (raw name to the class it is written in) class `def_idx` makes, or
+/// whose constructor it calls, where no instance of that class is at hand: from a static
+/// method, or from a class outside it (one not written in it, by name).
+pub fn made_outside<'a>(
+    bare: &HashMap<&'a str, &str>,
+    dex: &DexFile,
+    types: &[Box<str>],
+    def_idx: u32,
+) -> HashSet<&'a str> {
+    let mut out = HashSet::new();
+    let Ok(def) = dex.class_def(def_idx) else {
+        return out;
+    };
+    let me = ty(types, def.class);
+    let Ok(data) = dex.class_data(def.class_data_off) else {
+        return out;
+    };
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        let Some((ins, ..)) = insns(dex, m.code_off) else {
+            continue;
+        };
+        let is_static = m.access_flags & F::STATIC != 0;
+        for i in &ins {
+            if !matches!(i.opcode, 0x70 | 0x76) {
+                continue;
+            }
+            let Some((n, c, _)) = method_ref(dex, types, i.index) else {
+                continue;
+            };
+            if n != "<init>" {
+                continue;
+            }
+            let Some((&key, &outer)) = bare.get_key_value(c.as_str()) else {
+                continue;
+            };
+            let within = me == outer
+                || me
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.starts_with('$'));
+            if is_static || !within {
+                out.insert(key);
+            }
+        }
+    }
+    out
+}
+
 /// Classes of `found` (raw name to candidate) class `def_idx` keeps from being written
 /// so: it reads or writes the outer instance field from outside them, or through
 /// another class's name (`supers` maps a class to its superclass; `declares` gives the

@@ -991,6 +991,8 @@ mod tests {
         assert_eq!(all("a.B$C$1"), ["a.B$C$1", "a.B$C", "a.B"]);
         assert_eq!(all("a.B"), ["a.B"]);
         assert_eq!(all("$a"), ["$a"]);
+        // A synthesized class's empty part: up to its class all the same.
+        assert_eq!(all("a.B$$L0"), ["a.B$$L0", "a.B$", "a.B"]);
     }
 
     #[test]
