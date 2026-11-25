@@ -4555,7 +4555,8 @@ fn cast_null(a: &str) -> Option<&'static str> {
     .then_some("null")
 }
 
-/// Body `body` with the statements opening each labeled block right in it (`L0010: {`,
+/// Body `body` with the statements opening each labeled block right in it before its
+/// `super(...)` or `this(...)` call (`L0010: {`,
 /// then one-line statements that neither jump nor close a block, and comments)
 /// written before the block instead: the label only matters to the breaks after them.
 /// None when there are none.
@@ -4567,6 +4568,13 @@ fn label_heads_out(body: &str) -> Option<String> {
     while let Some(&l) = lines.get(k) {
         k += 1;
         let t = l.trim();
+        // Only before the call: the blocks after it stay as they are.
+        if l.starts_with("        super(") || l.starts_with("        this(") {
+            for rest in lines.get(k - 1..).unwrap_or_default() {
+                out.push_str(rest);
+            }
+            break;
+        }
         let label = l.starts_with("        L")
             && t.strip_suffix(": {").is_some_and(|n| {
                 n.strip_prefix('L')
@@ -4591,14 +4599,10 @@ fn label_heads_out(body: &str) -> Option<String> {
                 || (ht.starts_with("/*")
                     && ht.ends_with("*/")
                     && ht.find("*/").is_some_and(|e| e + 2 == ht.len()));
-            let jumps = ["return", "throw", "break", "continue"]
+            let jumps = ["return", "throw", "break", "continue", "goto"]
                 .iter()
                 .any(|w| names_word(ht, w));
-            let statement = ht.ends_with(';')
-                && !jumps
-                && !ht.contains('}')
-                && !ht.contains("->")
-                && !ht.starts_with("L");
+            let statement = ht.ends_with(';') && !jumps && !ht.contains('}') && !ht.contains("->");
             if !(comment || statement) {
                 break;
             }
@@ -9145,6 +9149,17 @@ mod tests {
             label_heads_out(&body.replace("        L0019: {", "         L0019: {")),
             None
         );
+        // A jump by goto stops it; a statement starting with `L` does not.
+        let goto = body.replace("            r0 = \"p\";", "            goto L0030;");
+        assert_eq!(label_heads_out(&goto), None);
+        let log = body.replace("            r0 = \"p\";", "            Log.d(r0);");
+        assert!(label_heads_out(&log).is_some_and(|b| b.starts_with("        Log.d(r0);\n")));
+        // Blocks after the call stay as they are.
+        let after = format!(
+            "        this(r1, r2);\n{}",
+            body.replace("        this(r1, r2);\n", "")
+        );
+        assert_eq!(label_heads_out(&after), None);
     }
 
     #[test]
