@@ -956,6 +956,7 @@ pub fn write_class(
             .filter(|m| {
                 m.access_flags & (F::BRIDGE | F::SYNTHETIC) == F::BRIDGE | F::SYNTHETIC
                     && m.access_flags & (F::STATIC | F::PRIVATE) == 0
+                    && !calls_super(ctx, m)
             })
             .collect();
         // Supertypes sharing a supertype are written raw together (Java inherits a type
@@ -3197,6 +3198,54 @@ fn bridged_supers<'a>(
         .copied()
         .filter(|g| owners.iter().any(|o| subtype_or_same(ctx, g, o)))
         .collect()
+}
+
+/// Whether bridge `m` only makes an inherited method visible where no type argument
+/// changes its types: its code calls (`invoke-super`) a method an app class declares
+/// without a generic signature (the nearest declaration up from the class called).
+/// Not known where members' signatures are not gathered (outside restructure mode), the
+/// method is declared by a class the app does not have, or the code is unreadable.
+fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
+    if !ctx.inline {
+        return false;
+    }
+    let Ok(code) = ctx.dex.code_item(m.code_off) else {
+        return false;
+    };
+    let mut callee = None;
+    for item in code.insns.iter() {
+        match item {
+            Ok(crate::dex::insn::Item::Insn(i)) if matches!(i.opcode, 0x6f | 0x75) => {
+                callee = Some(i.index);
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    let Some(mid) = callee.and_then(|i| ctx.dex.method(i).ok()) else {
+        return false;
+    };
+    let Ok(name) = ctx.dex.string(mid.name) else {
+        return false;
+    };
+    let mut c = ctx.raw_ty(mid.class).to_string();
+    for _ in 0..64 {
+        if ctx.hierarchy.access(&c).is_none() {
+            return false;
+        }
+        if ctx.hierarchy.has_method_named(&c, &name) {
+            return !ctx.generic_members.contains(format!("{c}.{name}").as_str());
+        }
+        match ctx
+            .hierarchy
+            .parents(&c)
+            .and_then(|ps| ps.first().map(|p| p.to_string()))
+        {
+            Some(p) => c = p,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Whether class `g` is class `o` or one of its subtypes (as far as 4096 classes go).
