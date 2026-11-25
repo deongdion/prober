@@ -4142,6 +4142,98 @@ fn static_type(t: &str) -> Option<String> {
     ok.then_some(t)
 }
 
+/// The type to cast `null` to when passed as parameter `k` of method `method` from class
+/// `from` (raw), so that Java picks that method among its overloads: the parameter's
+/// type as written. None when Java could not take that cast there, or that cannot be
+/// told: a method of that name on the receiver's class or a supertype takes a type
+/// variable of its class (its erasure is not the type a parameterized receiver takes;
+/// platform methods: assumed of a parameter of type `Object`); the type is one `from`
+/// cannot name (see [`nameable_from`]).
+fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
+    let m = ctx.dex.method(method).ok()?;
+    let p = ctx.dex.proto(m.proto).ok()?;
+    let t = *ctx.dex.type_list(p.parameters_off).ok()?.get(k)?;
+    let element = ctx.raw_ty(t).trim_end_matches("[]");
+    let name = ctx.dex.string(m.name).ok()?;
+    let mut todo = vec![ctx.raw_ty(m.class).to_string()];
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(c) = todo.pop() {
+        if seen.len() > 256 || !seen.insert(c.clone()) {
+            continue;
+        }
+        if ctx.var_params.contains(format!("{c}.{name}").as_str()) {
+            return None;
+        }
+        // A platform class's signatures are not known: one of that name of it may take
+        // a type variable where it takes `Object`.
+        if element == "java.lang.Object"
+            && ctx.hierarchy.platform().get(&c).is_some_and(|pc| {
+                pc.methods
+                    .keys()
+                    .any(|key| key.strip_prefix(&*name).is_some_and(|r| r.starts_with('(')))
+            })
+        {
+            return None;
+        }
+        todo.extend(
+            ctx.hierarchy
+                .parents(&c)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.to_string()),
+        );
+    }
+    nameable_from(ctx, from, element).then(|| ctx.ty(t).to_string())
+}
+
+/// Whether class `from` (raw) can name type `raw` (no array): a primitive, a platform
+/// class, or an app class that it and every class enclosing it are visible from `from`
+/// (public; private only within the same outermost class; otherwise the same package).
+fn nameable_from(ctx: &Ctx, from: &str, raw: &str) -> bool {
+    const PRIMS: [&str; 8] = [
+        "boolean", "byte", "short", "char", "int", "long", "float", "double",
+    ];
+    if PRIMS.contains(&raw) {
+        return true;
+    }
+    let package = |n: &str| {
+        n.rfind('.')
+            .and_then(|i| n.get(..i))
+            .unwrap_or("")
+            .to_string()
+    };
+    let outermost = |n: &str| {
+        let simple_at = n.rfind('.').map_or(0, |i| i + 1);
+        n.get(simple_at..)
+            .and_then(|s| s.find('$'))
+            .and_then(|d| n.get(..simple_at + d))
+            .unwrap_or(n)
+            .to_string()
+    };
+    let mut cur = raw.to_string();
+    for _ in 0..64 {
+        let Some((flags, inner)) = ctx.hierarchy.access(&cur) else {
+            return cur == raw && ctx.hierarchy.platform().get(raw).is_some();
+        };
+        let ok = if flags & crate::codegen::flags::PUBLIC != 0 {
+            true
+        } else if flags & crate::codegen::flags::PRIVATE != 0 {
+            outermost(&cur) == outermost(from)
+        } else {
+            package(&cur) == package(from)
+        };
+        if !ok {
+            return false;
+        }
+        // The class enclosing a member class.
+        match (inner, cur.rfind('$')) {
+            (true, Some(d)) if d > cur.rfind('.').map_or(0, |i| i + 1) => cur.truncate(d),
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// `null` when `a` is `null` cast to a type (`(T) null`, `(a.b.T[]) null`), as a call
 /// argument picking an overload is written.
 fn cast_null(a: &str) -> Option<&'static str> {
@@ -7154,15 +7246,11 @@ pub fn write_body(
                     && a.iter().any(|x| x == "null")
                     && ctx.hierarchy.overloads(&owner.0, &name, wide.len()) > 1
                 {
-                    let ps = ctx
-                        .dex
-                        .method(insn.index)
-                        .and_then(|m| ctx.dex.proto(m.proto))
-                        .and_then(|p| ctx.dex.type_list(p.parameters_off))
-                        .unwrap_or_default();
-                    for (x, t) in a.iter_mut().zip(ps.iter()) {
-                        if x == "null" {
-                            *x = format!("({}) null", ctx.ty(*t));
+                    for (k, x) in a.iter_mut().enumerate() {
+                        if x == "null"
+                            && let Some(t) = null_cast(ctx, class_raw, insn.index, k)
+                        {
+                            *x = format!("({t}) null");
                         }
                     }
                 }

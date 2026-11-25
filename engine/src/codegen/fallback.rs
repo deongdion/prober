@@ -71,6 +71,9 @@ pub struct Ctx<'a> {
     pub generic_supers: &'a std::collections::HashMap<Box<str>, sig::Type>,
     /// Members with a generic signature (restructure mode, see [`generic_members`]).
     pub generic_members: &'a std::collections::HashSet<Box<str>>,
+    /// Methods taking a type variable of their class (restructure mode, see
+    /// [`var_params`]).
+    pub var_params: &'a std::collections::HashSet<Box<str>>,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -3214,6 +3217,42 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
                 && let Some(k) = key(m.class, m.name)
             {
                 out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// Methods of dex `dex` taking a type variable of their class (or an array of one), each
+/// as `owner.name` (its class as written in the dex, raw): ones Java cannot be made to
+/// pick by casting an argument to the parameter's erasure.
+pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
+    let mut out = Vec::new();
+    for d in 0..dex.class_def_count() {
+        let Ok(def) = dex.class_def(d) else {
+            continue;
+        };
+        let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
+            continue;
+        };
+        for (idx, anns) in &dir.methods {
+            let Some(ms) =
+                joined_signature(dex, types, anns).and_then(|s| sig::parse_method(&s).ok())
+            else {
+                continue;
+            };
+            let class_var = |t: &sig::Type| {
+                let mut t = t;
+                while let sig::Type::Array(e) = t {
+                    t = e;
+                }
+                matches!(t, sig::Type::Var(v) if !ms.params.iter().any(|p| p.name == *v))
+            };
+            if ms.args.iter().any(class_var)
+                && let Ok(m) = dex.method(*idx)
+                && let (Some(owner), Ok(name)) = (types.get(m.class as usize), dex.string(m.name))
+            {
+                out.push(format!("{owner}.{name}").into());
             }
         }
     }

@@ -562,6 +562,16 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         } else {
             std::collections::HashSet::new()
         };
+        // Methods taking a type variable of their class (restructure mode).
+        let var_params: std::collections::HashSet<Box<str>> = if opts.inline {
+            dexes
+                .par_iter()
+                .zip(orig_types.par_iter())
+                .flat_map_iter(|(d, t)| fallback::var_params(d, t))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         // Enums other classes rely on in a way their constant list would break (simple
         // mode, see `enums::shared`).
         let shared_enums: std::collections::HashSet<Box<str>> = if opts.simple {
@@ -995,6 +1005,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             shared_enums: &shared_enums,
             generic_supers: &generic_supers,
             generic_members: &generic_members,
+            var_params: &var_params,
         };
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
@@ -1259,6 +1270,7 @@ struct Program<'a> {
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
     generic_members: &'a std::collections::HashSet<Box<str>>,
+    var_params: &'a std::collections::HashSet<Box<str>>,
     /// Classes by the names written (restructure mode: names written short).
     class_index: Option<&'a fallback::imports::ClassIndex>,
     /// Text of the run's classes, and of each dex's.
@@ -1530,6 +1542,7 @@ impl Program<'_> {
             shared_enums: self.shared_enums,
             generic_supers: self.generic_supers,
             generic_members: self.generic_members,
+            var_params: self.var_params,
             hidden: &[],
         }
     }

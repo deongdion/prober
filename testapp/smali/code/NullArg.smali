@@ -84,3 +84,27 @@
     move-result v1
     return v1
 .end method
+
+.method public static q(Ljava/lang/Object;)I
+    .registers 2
+    const/4 v0, 0x6
+    return v0
+.end method
+
+.method public static q(Ljava/lang/String;)I
+    .registers 2
+    const/4 v0, 0x7
+    return v0
+.end method
+
+# An `Object` of the app's own method: cast to; one of a platform method taking `Object`
+# (it may stand for a type variable): bare; a platform one of another type: cast to.
+.method public static objects(Ljava/util/ArrayList;Ljava/lang/StringBuilder;)I
+    .registers 5
+    const/4 v0, 0x0
+    invoke-static {v0}, Lt/smali/NullArg;->q(Ljava/lang/Object;)I
+    move-result v1
+    invoke-virtual {p0, v0}, Ljava/util/ArrayList;->remove(Ljava/lang/Object;)Z
+    invoke-virtual {p1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    return v1
+.end method

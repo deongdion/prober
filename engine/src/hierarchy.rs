@@ -58,6 +58,9 @@ struct AppCtor {
 
 struct AppClass {
     parents: Box<[Box<str>]>,
+    /// Access flags as Java declares them (a member class's from its `InnerClass`
+    /// annotation) and whether it is a member class.
+    access: (u32, bool),
     /// Sorted by key.
     ctors: Box<[AppCtor]>,
     /// Sorted by key.
@@ -231,6 +234,21 @@ pub struct Hierarchy {
     clsp: std::sync::Arc<Classpath>,
 }
 
+/// The access flags an `InnerClass` annotation among `anns` gives a member class.
+fn inner_flags(dex: &DexFile, types: &[Box<str>], anns: &[crate::dex::Annotation]) -> Option<u32> {
+    use crate::dex::value::EncodedValue;
+    let a = anns.iter().find(|a| {
+        a.visibility == crate::dex::VISIBILITY_SYSTEM
+            && types.get(a.type_ as usize).map(|t| &**t) == Some("dalvik.annotation.InnerClass")
+    })?;
+    a.elements.iter().find_map(|(n, v)| match v {
+        EncodedValue::Int(f) if matches!(dex.string(*n).as_deref(), Ok("accessFlags")) => {
+            Some(*f as u32)
+        }
+        _ => None,
+    })
+}
+
 /// Hash of the name of method key `name(params)` and its number of parameters.
 fn key_shape(key: &str) -> (u128, usize) {
     let (name, rest) = key.split_once('(').unwrap_or((key, ")"));
@@ -352,10 +370,15 @@ impl Hierarchy {
                         methods.dedup_by_key(|m| m.key);
                         method_names.sort_unstable();
                         method_names.dedup();
+                        let access = dir
+                            .as_ref()
+                            .and_then(|d| inner_flags(dex, types, &d.class))
+                            .map_or((def.access_flags, false), |f| (f, true));
                         Some((
                             name,
                             AppClass {
                                 parents: parents.into(),
+                                access,
                                 ctors: ctor_list.into(),
                                 methods: methods.into(),
                                 method_names: method_names.into(),
@@ -460,6 +483,12 @@ impl Hierarchy {
             }
             false
         })
+    }
+
+    /// Access flags of app class `class` as Java declares it, and whether it is a member
+    /// class; None for a class the app does not have.
+    pub fn access(&self, class: &str) -> Option<(u32, bool)> {
+        self.app.get(class).map(|c| c.access)
     }
 
     /// The platform's classes.
@@ -740,6 +769,7 @@ mod tests {
         methods.sort_by_key(|m| m.key);
         AppClass {
             parents: parents.iter().map(|p| (*p).into()).collect(),
+            access: (0, false),
             ctors: Box::default(),
             methods: methods.into(),
             method_names: Box::default(),

@@ -495,6 +495,19 @@ cases.append({"name": "-m restructure names anonymous", "input": "java-api26.apk
                   "AnonymousClass5 intUnaryOperator = new AnonymousClass5(this);",
               ]}})
 
+cases.append({"name": "-m restructure null to overloads", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--class", "t.code.NullBox"], "only": ["t.code.NullBox"],
+              "skip_bodies": True,
+              "files": {"sources/t/code/NullBox.java": [
+                  # A class type variable: bare; a method one: its erasure; a private class
+                  # of the class: nameable.
+                  "return put(null);",
+                  "return b.put(null);",
+                  "return many(null);",
+                  "return pick((Object) null);",
+                  "return hide((t.code.NullBox.Hidden) null);",
+              ]}})
+
 # Debug info: parameter and local names, source lines; and without it.
 cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["-m", "simple"], "skip_bodies": True,
@@ -680,8 +693,14 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/RecvIf.java": ["RecvIf.three();"],
               # `null` to an overloaded method cast to the type of the one called; bare
               # where no overload has as many parameters.
+              # Cast only to a type the calling class can name.
+              "sources/t/smali/NullAccUse.java": ["return NullHidApi.h(null);", "return NullAcc.m(null);",
+                                                  "return NullAcc.n((NullAcc.Pub) null);",
+                                                  "return NullAcc.d(null);"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);",
-                                               "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);"],
+                                               "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
+                                               "int iQ = q((Object) null);", "arrayList.remove(null);",
+                                               "sb.append((String) null);"],
               # Before a constructor's call of another: as in simple mode.
               "sources/t/smali/ArgPro.java": ["super($prologue$2(str), i);", "super($prologue$0(inputStream), 0);"]}})
 # `this` by value: a copy of it is the receiver of super(); its register overwritten is not.
