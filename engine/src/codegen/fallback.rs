@@ -958,77 +958,119 @@ pub fn write_class(
                     && m.access_flags & (F::STATIC | F::PRIVATE) == 0
             })
             .collect();
-        // Not written raw: one a method declared with a generic signature overrides
-        // through (its own types would clash with the erased ones), or one sharing a
-        // supertype with another supertype (Java inherits a type with one set of type
-        // arguments only).
-        let ancestors = |c: &str| {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut todo = vec![c.to_string()];
-            while let Some(x) = todo.pop() {
-                if seen.len() > 4096 || x == "java.lang.Object" || !seen.insert(x.clone()) {
-                    continue;
+        // Supertypes sharing a supertype are written raw together (Java inherits a type
+        // with one set of type arguments only: `extends Lambda implements Function1`).
+        // None of a group is written raw where a method declared with a generic signature
+        // overrides through one (its own types would clash with the erased ones), or one
+        // is written without type arguments (what it inherits keeps its arguments).
+        if !bridges.is_empty() && !generic_supers.is_empty() {
+            let ancestors = |c: &str| {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut todo = vec![c.to_string()];
+                while let Some(x) = todo.pop() {
+                    if seen.len() > 4096 || x == "java.lang.Object" || !seen.insert(x.clone()) {
+                        continue;
+                    }
+                    todo.extend(
+                        ctx.hierarchy
+                            .parents(&x)
+                            .into_iter()
+                            .flatten()
+                            .map(|p| p.to_string()),
+                    );
                 }
-                todo.extend(
-                    ctx.hierarchy
-                        .parents(&x)
-                        .into_iter()
-                        .flatten()
-                        .map(|p| p.to_string()),
-                );
-            }
-            seen
-        };
-        let supers: Vec<&str> = (def.superclass != NO_INDEX)
-            .then(|| ctx.raw_ty(def.superclass))
-            .into_iter()
-            .chain(interfaces.iter().map(|&i| ctx.raw_ty(i)))
-            .collect();
-        let signed_overrides: Vec<&EncodedMethod> = data
-            .virtual_methods
-            .iter()
-            .filter(|m| {
-                m.access_flags & F::BRIDGE == 0
-                    && joined_signature(dex, ctx.orig_types, annotations.method(m.method)).is_some()
-            })
-            .collect();
-        let blocked: Vec<&str> = generic_supers
-            .iter()
-            .copied()
-            .filter(|&g| {
-                signed_overrides
+                seen
+            };
+            let supers: Vec<&str> = (def.superclass != NO_INDEX)
+                .then(|| ctx.raw_ty(def.superclass))
+                .into_iter()
+                .chain(interfaces.iter().map(|&i| ctx.raw_ty(i)))
+                .collect();
+            let anc: Vec<std::collections::HashSet<String>> =
+                supers.iter().map(|c| ancestors(c)).collect();
+            let group = |g: &str| -> Vec<&str> {
+                let mut members: Vec<usize> =
+                    supers.iter().position(|&c| c == g).into_iter().collect();
+                let mut k = 0;
+                while let Some(&i) = members.get(k) {
+                    k += 1;
+                    for (j, a) in anc.iter().enumerate() {
+                        if !members.contains(&j)
+                            && anc.get(i).is_some_and(|b| a.iter().any(|x| b.contains(x)))
+                        {
+                            members.push(j);
+                        }
+                    }
+                }
+                members
                     .iter()
-                    .any(|m| !bridged_supers(ctx, orig, m, &[g]).is_empty())
-                    || {
-                        let mine = ancestors(g);
-                        supers
-                            .iter()
-                            .filter(|&&o| o != g)
-                            .any(|o| ancestors(o).iter().any(|x| mine.contains(x)))
+                    .filter_map(|&i| supers.get(i).copied())
+                    .collect()
+            };
+            let signed_overrides: Vec<&EncodedMethod> = data
+                .virtual_methods
+                .iter()
+                .filter(|m| {
+                    m.access_flags & F::BRIDGE == 0
+                        && joined_signature(dex, ctx.orig_types, annotations.method(m.method))
+                            .is_some()
+                })
+                .collect();
+            let all = generic_supers.clone();
+            let signed_through = |g: &str| {
+                all.contains(&g)
+                    && signed_overrides
+                        .iter()
+                        .any(|m| !bridged_supers(ctx, orig, m, &[g]).is_empty())
+            };
+            // The bridges kept with `gens` written with type arguments.
+            let kept = |gens: &[&str]| -> Vec<&EncodedMethod> {
+                bridges
+                    .iter()
+                    .copied()
+                    .filter(|&m| {
+                        let generic = |callee: u32| {
+                            data.virtual_methods.iter().any(|v| v.method == callee)
+                                && written_generic(ctx, &annotations, &scope, callee)
+                                && bridges_generic(ctx, orig, m, gens)
+                        };
+                        !plain_bridge(ctx, m, orig, &generic)
+                    })
+                    .collect()
+            };
+            let mut gens = generic_supers.clone();
+            // Writing one raw keeps more bridges: until no more turn raw.
+            for _ in 0..8 {
+                let before = raw_supers.len();
+                for m in kept(&gens) {
+                    for g in bridged_supers(ctx, orig, m, &gens) {
+                        let grp = group(g);
+                        if raw_supers.contains(&g)
+                            || grp.iter().any(|&x| !all.contains(&x) || signed_through(x))
+                        {
+                            continue;
+                        }
+                        for x in grp {
+                            if all.contains(&x) && !raw_supers.contains(&x) {
+                                raw_supers.push(x);
+                            }
+                        }
                     }
-            })
-            .collect();
-        // Writing one raw keeps more bridges: until no more turn raw.
-        for _ in 0..8 {
-            let before = raw_supers.len();
-            for &m in &bridges {
-                let generic = |callee: u32| {
-                    data.virtual_methods.iter().any(|v| v.method == callee)
-                        && written_generic(ctx, &annotations, &scope, callee)
-                        && bridges_generic(ctx, orig, m, &generic_supers)
-                };
-                if plain_bridge(ctx, m, orig, &generic) {
-                    continue;
                 }
-                for g in bridged_supers(ctx, orig, m, &generic_supers) {
-                    if !raw_supers.contains(&g) && !blocked.contains(&g) {
-                        raw_supers.push(g);
-                    }
+                gens.retain(|g| !raw_supers.contains(g));
+                if raw_supers.len() == before {
+                    break;
                 }
             }
-            generic_supers.retain(|g| !raw_supers.contains(g));
-            if raw_supers.len() == before {
-                break;
+            // A bridge left clashing with a supertype written with type arguments: the
+            // class does not compile either way, so as declared.
+            if kept(&gens)
+                .iter()
+                .any(|m| !bridged_supers(ctx, orig, m, &gens).is_empty())
+            {
+                raw_supers.clear();
+            } else {
+                generic_supers = gens;
             }
         }
     }

@@ -812,6 +812,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               # A kept bridge overriding through a generic supertype: written raw.
               "sources/t/smali/BrLam.java": ["public class BrLam implements BrFn {"],
               "sources/t/smali/BrExt.java": ["public class BrExt extends BrBase {"],
+              "sources/t/smali/BrKL.java": ["public final class BrKL extends BrK implements BrFk {"],
+              "sources/t/smali/BrTwo.java": ["public class BrTwo implements BrTA<String>, BrTB<String> {"],
               "sources/t/smali/BrSig.java": ["public class BrSig<S> implements BrFn<S, Integer> {"],
               "sources/t/smali/BrBoth.java": ["public class BrBoth implements BrFn<String, Integer>, BrSub {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
