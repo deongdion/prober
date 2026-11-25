@@ -933,6 +933,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "sources/t/smali/Gret.java": ["public static <T> T first(java.lang.Object[] v1) {", "return (T) r0;", "public static <T extends java.lang.Number> T num(java.lang.Number[] v1) {", "2*return (T) r0;", "return (T[]) r0;", "return r0_1;", "~(java.util.List<T>) r0_1"],
               # A local of the erased type passed to a parameter or field of a class type
               # variable: cast, unless the method's own type variable hides the name.
+              # A constructor call `this(..)` with it: cast; two constructors of the number: left.
+              "sources/t/smali/Gctor.java": ["this((T) v2, \"x\");"],
+              "sources/t/smali/Gctor2.java": ["this(v2, \"x\");", "~(T) v2"],
+              "sources/t/smali/GctorO.java": ["this(v2, v3);", "~(T)"],
               "sources/t/smali/Guse.java": ["this.put((K) r0, (V) r0);", "this.value = (K) r0;", "this.put(r0, (V) r0);",
                                            "this.own(r0);", "this.two(r0);", "this.lost = r0;",
                                            "this.cmp(r0);", "this.num(r0);"],

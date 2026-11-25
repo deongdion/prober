@@ -3273,7 +3273,8 @@ pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
 /// Body `body` of an instance method (parameters `names` of declared types `types`) with
 /// each local declared `java.lang.Object` (the erasure of a type variable, as the
 /// instructions know it) passed whole to a parameter of a method of the class (`this.m(..)`
-/// as a statement, its value maybe set or returned; `methods`) or stored in a field of it
+/// as a statement, its value maybe set or returned; a constructor of it, `this(..)`, under
+/// the name `this`; `methods`) or stored in a field of it
 /// (`this.f = x;`; `fields`, by name) whose type is a class type variable (for a
 /// parameter, one of type `Object`, so the method chosen stays) written `(T) x`: the
 /// unchecked cast a compiler leaves out, as jadx inserts at such a use. The method's own
@@ -3333,10 +3334,15 @@ pub fn cast_uses(
             } else {
                 ("", e)
             };
-            let rest = call.strip_prefix("this.")?;
+            // `this(..)`: a constructor, a statement alone.
+            let (dot, rest) = match call.strip_prefix("this.") {
+                Some(r) => (".", r),
+                None if lead.is_empty() && call.starts_with("this(") => ("", call),
+                None => return None,
+            };
             let (m, args) = rest.split_once('(')?;
             let args = args.strip_suffix(')')?;
-            if !word_name(m) {
+            if !dot.is_empty() && !word_name(m) {
                 return None;
             }
             let args = if args.is_empty() {
@@ -3360,7 +3366,8 @@ pub fn cast_uses(
                     }
                 })
                 .collect();
-            any.then(|| format!("{lead}this.{m}({});", written.join(", ")))
+            let m = if dot.is_empty() { "" } else { m };
+            any.then(|| format!("{lead}this{dot}{m}({});", written.join(", ")))
         })();
         match line {
             Some(n) => {
@@ -9742,6 +9749,10 @@ mod tests {
             (("size".to_string(), 0), Some(vec![])),
             (("at".to_string(), 1), Some(vec![None])),
             (("two".to_string(), 1), None),
+            (
+                ("this".to_string(), 2),
+                Some(vec![Some("T".to_string()), None]),
+            ),
         ]
         .into_iter()
         .collect();
@@ -9783,6 +9794,20 @@ mod tests {
         }
         let twice = "        java.lang.Object r1;\n        java.lang.String r1;\n        this.put(r1, r1);\n";
         assert_eq!(f(twice, &[]), None);
+        // A constructor call `this(..)`: cast; not alone, or `this.this(..)`: left.
+        let ctor = "        java.lang.Object r1;\n        this(r1, r1);\n";
+        assert_eq!(
+            f(ctor, &[]).as_deref(),
+            Some("        java.lang.Object r1;\n        this((T) r1, r1);\n")
+        );
+        for other in [
+            "        return this(r1, r1);\n",
+            "        r1 = this(r1, r1);\n",
+            "        this.this(r1, r1);\n",
+        ] {
+            let b = format!("        java.lang.Object r1;\n{other}");
+            assert_eq!(f(&b, &[]), None, "{other}");
+        }
     }
 
     #[test]

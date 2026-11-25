@@ -3356,7 +3356,10 @@ fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
 /// one of `plain` (its own, bounded by `Object` alone: a cast to another could choose
 /// another method of the name, inherited), when the method is written with it; two
 /// methods of a name and number, static ones too (a call on `this` may choose either):
-/// None. And its instance fields written of a class type variable, by written name.
+/// None. Its constructors under the name `this` (a call `this(..)`), unless the class
+/// is written with an implicit outer instance (a constructor of it takes a parameter its
+/// calls do not write; an enum's take two, but it has no type variable to cast to). And
+/// its instance fields written of a class type variable, by written name.
 fn var_uses(
     ctx: &Ctx,
     data: &crate::dex::ClassData,
@@ -3369,18 +3372,24 @@ fn var_uses(
     std::collections::HashMap<String, Option<String>>,
 ) {
     let dex = ctx.dex;
+    let ctors = !ctx.outer_this.contains_key(raw);
     let mut methods: simple::VarSlots = std::collections::HashMap::new();
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         let Some((key, slots)) = (|| {
             let mid = dex.method(m.method).ok()?;
             let name = dex.string(mid.name).ok()?;
-            if name.starts_with('<') {
+            let ctor = name == "<init>";
+            if name.starts_with('<') && !(ctor && ctors) {
                 return None;
             }
             let proto = dex.proto(mid.proto).ok()?;
             let params = dex.type_list(proto.parameters_off).ok()?;
             let desc = crate::members::method_descriptor(dex, ctx.orig_types, m.method)?;
-            let written = ctx.members.method(raw, &name, &desc);
+            let written = if ctor {
+                "this"
+            } else {
+                ctx.members.method(raw, &name, &desc)
+            };
             let slots = (|| {
                 if !written_generic(ctx, annotations, scope, m.method) {
                     return None;
