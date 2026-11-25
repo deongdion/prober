@@ -3227,8 +3227,9 @@ pub fn generic_members(dex: &DexFile, types: &[Box<str>]) -> Vec<Box<str>> {
 /// each as `owner.name(param,types)` (its class and parameters as written in the dex,
 /// raw) with which parameters do (bit `k` for parameter `k`, the first 64): one of their
 /// class (or an array of one, or one of their own bounded first by one, directly or by way
-/// of others), or one of their own another parameter's type names too (Java infers it
-/// from that argument: the erasure may not fit it). Java cannot be made to pick them by
+/// of others), or one of their own another parameter's type names too, or the bounds of
+/// one of their own it names (Java infers it from that argument: the erasure may not fit
+/// it). Java cannot be made to pick them by
 /// casting `null` there to the parameter's erasure.
 pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
     let mut out = Vec::new();
@@ -3255,6 +3256,41 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
                     v
                 })
                 .collect();
+            // Per type variable of the method, those its bounds name.
+            let bound_names: Vec<(&str, Vec<String>)> = ms
+                .params
+                .iter()
+                .map(|p| {
+                    let mut v = Vec::new();
+                    for b in &p.bounds {
+                        var_names(b, &mut v);
+                    }
+                    (p.name.as_str(), v)
+                })
+                .collect();
+            // Named by another parameter's type, or by the bounds of a type variable of
+            // the method one names (by way of others).
+            let elsewhere = |k: usize, v: &str| {
+                let mut reach: Vec<&str> = named
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != k)
+                    .flat_map(|(_, n)| n.iter().map(String::as_str))
+                    .collect();
+                for _ in 0..bound_names.len() {
+                    let more: Vec<&str> = bound_names
+                        .iter()
+                        .filter(|(w, _)| reach.contains(w))
+                        .flat_map(|(_, n)| n.iter().map(String::as_str))
+                        .filter(|x| !reach.contains(x))
+                        .collect();
+                    if more.is_empty() {
+                        break;
+                    }
+                    reach.extend(more);
+                }
+                reach.contains(&v)
+            };
             let taken = |k: usize, t: &sig::Type| {
                 let mut t = t;
                 while let sig::Type::Array(e) = t {
@@ -3269,11 +3305,7 @@ pub fn var_params(dex: &DexFile, types: &[Box<str>]) -> Vec<(Box<str>, u64)> {
                     let Some(p) = ms.params.iter().find(|p| p.name == *v) else {
                         return true;
                     };
-                    if named
-                        .iter()
-                        .enumerate()
-                        .any(|(j, n)| j != k && n.contains(v))
-                    {
+                    if elsewhere(k, v) {
                         return true;
                     }
                     match p.bounds.first() {

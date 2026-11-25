@@ -154,8 +154,13 @@ impl R<'_> {
     /// The type at the reader, read (as [`Self::arg_type`] reads it): for a type variable
     /// (or an array of one) its name and the name of the type variable its first bound
     /// is, if one. Pushes to `named` the type variables it names (in its type arguments
-    /// too; not in a type variable's bounds).
-    fn arg_var(&mut self, names: &[Box<str>], named: &mut Vec<String>) -> Result<VarAt> {
+    /// too; in a type variable's bounds only where `bounds`, for the type variable itself).
+    fn arg_var(
+        &mut self,
+        names: &[Box<str>],
+        named: &mut Vec<String>,
+        bounds: bool,
+    ) -> Result<VarAt> {
         match self.d.get(self.p).map(|&b| b as i8) {
             // TYPE_VARIABLE: name + bounds.
             Some(2) => {
@@ -164,8 +169,10 @@ impl R<'_> {
                 named.push(name.clone());
                 let n = self.i8()?;
                 let mut first = None;
+                let mut skipped = Vec::new();
                 for j in 0..n.max(0) {
-                    let v = self.arg_var(names, &mut Vec::new())?;
+                    let into = if bounds { &mut *named } else { &mut skipped };
+                    let v = self.arg_var(names, into, false)?;
                     if j == 0 {
                         first = v.map(|(b, _)| b);
                     }
@@ -175,13 +182,13 @@ impl R<'_> {
             // ARRAY: element.
             Some(5) => {
                 self.p += 1;
-                self.arg_var(names, named)
+                self.arg_var(names, named, false)
             }
             // WILDCARD: bound, then bound type unless unbound.
             Some(0) => {
                 self.p += 1;
                 if self.i8()? != 0 {
-                    self.arg_var(names, named)?;
+                    self.arg_var(names, named, false)?;
                 }
                 Ok(None)
             }
@@ -191,15 +198,15 @@ impl R<'_> {
                 self.i32()?;
                 let n = self.i8()?;
                 for _ in 0..n.max(0) {
-                    self.arg_var(names, named)?;
+                    self.arg_var(names, named, false)?;
                 }
                 Ok(None)
             }
             // OUTER_GENERIC: outer, inner.
             Some(3) => {
                 self.p += 1;
-                self.arg_var(names, named)?;
-                self.arg_var(names, named)?;
+                self.arg_var(names, named, false)?;
+                self.arg_var(names, named, false)?;
                 Ok(None)
             }
             _ => self.arg_type(names).map(|_| None),
@@ -207,13 +214,13 @@ impl R<'_> {
     }
 
     /// A list of types as [`Self::arg_list`] reads it, each as [`Self::arg_var`] gives,
-    /// with the type variables it names.
-    fn var_list(&mut self, names: &[Box<str>]) -> Result<Vec<(VarAt, Vec<String>)>> {
+    /// with the type variables it names (`bounds`: a type variable's bounds' too).
+    fn var_list(&mut self, names: &[Box<str>], bounds: bool) -> Result<Vec<(VarAt, Vec<String>)>> {
         let n = self.i8()?;
         (0..n.max(0))
             .map(|_| {
                 let mut named = Vec::new();
-                self.arg_var(names, &mut named).map(|v| (v, named))
+                self.arg_var(names, &mut named, bounds).map(|v| (v, named))
             })
             .collect()
     }
@@ -234,8 +241,9 @@ impl R<'_> {
 /// variable Java does not take the erasure of there, bit `k` for parameter `k` (the
 /// first 64): one of its class (not among the method's own, `own`), or one of those
 /// whose first bound is such (directly or by way of others), or one of those another
-/// parameter's type names too (Java infers it from that argument). One of its own
-/// otherwise is erased as the method's type is.
+/// parameter's type names too, or the bounds of a type variable of the method it names
+/// (Java infers it from that argument; `own` as [`R::var_list`] reads them with their
+/// bounds). One of its own otherwise is erased as the method's type is.
 fn class_vars(generic: &[(VarAt, Vec<String>)], own: &[(VarAt, Vec<String>)]) -> u64 {
     let bound = |v: &str| {
         own.iter()
@@ -243,11 +251,28 @@ fn class_vars(generic: &[(VarAt, Vec<String>)], own: &[(VarAt, Vec<String>)]) ->
             .find(|(n, _)| n == v)
             .map(|(_, b)| b.as_deref())
     };
+    // Named by another parameter's type, or by the bounds of a type variable of the
+    // method one names (by way of others).
     let elsewhere = |k: usize, v: &str| {
-        generic
+        let mut reach: Vec<&str> = generic
             .iter()
             .enumerate()
-            .any(|(j, (_, n))| j != k && n.iter().any(|x| x == v))
+            .filter(|&(j, _)| j != k)
+            .flat_map(|(_, (_, n))| n.iter().map(String::as_str))
+            .collect();
+        for _ in 0..own.len() {
+            let more: Vec<&str> = own
+                .iter()
+                .filter(|(o, _)| o.as_ref().is_some_and(|(w, _)| reach.contains(&w.as_str())))
+                .flat_map(|(_, n)| n.iter().map(String::as_str))
+                .filter(|x| !reach.contains(x))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            reach.extend(more);
+        }
+        reach.contains(&v)
     };
     let mut vars = 0u64;
     for (k, (g, _)) in generic.iter().enumerate().take(64) {
@@ -311,9 +336,9 @@ fn parse(d: &[u8]) -> Result<Classpath> {
             let mname = r.string()?;
             let args = r.arg_list(&names)?;
             r.arg_type(&names)?; // return
-            let generic = r.var_list(&names)?; // generic args
+            let generic = r.var_list(&names, false)?; // generic args
             r.arg_type(&names)?; // generic return
-            let own = r.var_list(&names)?; // type parameters
+            let own = r.var_list(&names, true)?; // type parameters
             let vars = class_vars(&generic, &own);
             let flags = r.i32()? as u32;
             // A type variable thrown is stored erased (as Java counts it on a raw type).
@@ -410,7 +435,7 @@ mod tests {
         let read = |d: &[u8]| {
             let mut r = super::R { d, p: 0 };
             let mut named = Vec::new();
-            let v = r.arg_var(&names, &mut named).unwrap();
+            let v = r.arg_var(&names, &mut named, false).unwrap();
             assert_eq!(r.p, d.len(), "{d:?}");
             (v, named)
         };
@@ -435,6 +460,14 @@ mod tests {
             (None, t(&["T", "U"]))
         );
         assert_eq!(read(&[0, 0]), (None, t(&[])));
+        // A type parameter `T extends Number<E>` read with its bounds: names `E` too.
+        let mut r = super::R {
+            d: &[2, 1, b'T', 1, 1, 0, 0, 0, 0, 1, 2, 1, b'E', 0],
+            p: 0,
+        };
+        let mut named = Vec::new();
+        r.arg_var(&names, &mut named, true).unwrap();
+        assert_eq!(named, t(&["T", "E"]));
         assert_eq!(
             read(&[3, 1, 0, 0, 0, 0, 1, 2, 1, b'A', 0, 4, 0, 0, 0, 0]),
             (None, t(&["A"]))
@@ -480,6 +513,12 @@ mod tests {
         let own = [v("T", None, &[]), v("U", Some("T"), &[])];
         assert_eq!(
             super::class_vars(&[v("U", Some("T"), &["U"]), other(&["T"])], &own),
+            0b1
+        );
+        // `<T, U extends List<T>> m(T, U)`: `T` named by the bound of `U` (inferred).
+        let own = [v("T", None, &["T"]), v("U", None, &["U", "T"])];
+        assert_eq!(
+            super::class_vars(&[v("T", None, &["T"]), v("U", None, &["U"])], &own),
             0b1
         );
         // Bounds in a cycle: not the class's.

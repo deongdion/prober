@@ -30,6 +30,8 @@ public class NullBox<E> {
     static int fade(Integer i, Runnable r, String s) { return 16; }
     static <T> int mix(String s, T t, java.util.List<T> l) { return 17; }
     static int mix(String s, Integer i, java.util.Set<String> l) { return 18; }
+    static <T, U extends java.util.List<T>> int bnd(T t, U u) { return 19; }
+    static int bnd(int i, java.util.ArrayList<String> l) { return 20; }
 
     // A type variable of the class: the bare `null` (its erasure would not fit).
     public int self() { return put(null); }
@@ -45,6 +47,8 @@ public class NullBox<E> {
     public static int faded(Integer i) { return fade(i, (Runnable) null, "a"); }
     // Of one method, a parameter taking none cast, one taking one bare.
     public static int mixed(java.util.List<String> l) { return mix(null, null, l); }
+    // Named by the bound of another parameter's type variable: inferred, bare.
+    public static int bounded(java.util.ArrayList<String> l) { return bnd(null, l); }
     // An array of one: bare too.
     public int arrays() { return many(null); }
     // A type variable of the method: cast to its erasure.
