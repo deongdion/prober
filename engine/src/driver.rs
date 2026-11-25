@@ -563,15 +563,18 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             std::collections::HashSet::new()
         };
         // The kinds of declaration app annotation types apply to (simple mode).
-        let annotation_targets: HashMap<Box<str>, Box<[Box<str>]>> = if opts.simple {
-            dexes
+        // The first definition of a type wins, as for classes.
+        let mut annotation_targets: HashMap<Box<str>, Box<[Box<str>]>> = HashMap::new();
+        if opts.simple {
+            let all: Vec<Vec<fallback::AnnotationTargets>> = dexes
                 .par_iter()
                 .zip(orig_types.par_iter())
-                .flat_map_iter(|(d, t)| fallback::annotation_targets(d, t))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+                .map(|(d, t)| fallback::annotation_targets(d, t))
+                .collect();
+            for (k, v) in all.into_iter().flatten() {
+                annotation_targets.entry(k).or_insert(v);
+            }
+        }
         // Methods' parameters a cast `null` does not fit (restructure mode).
         let var_params: std::collections::HashMap<Box<str>, crate::clsp::ParamVars> = if opts.inline
         {

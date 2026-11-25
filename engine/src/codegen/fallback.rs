@@ -706,15 +706,12 @@ impl Ctx<'_> {
     /// Writes one annotation per line; returns signature/throws from system annotations.
     /// System annotations named in `hide` are not written (their content is shown structurally).
     /// Whether Java takes annotation `a` on a declaration of a kind among `site`
-    /// (`ElementType` names): its type declares no `@Target`, or one naming such a kind
-    /// (or `TYPE_USE`).
+    /// (`ElementType` names, `TYPE_USE` where its type takes one: see [`type_use`]): its
+    /// type declares no `@Target`, or one naming such a kind.
     fn applies(&self, a: &Annotation, site: &[&str]) -> bool {
         self.annotation_targets
             .get(self.raw_ty(a.type_))
-            .is_none_or(|ts| {
-                ts.iter()
-                    .any(|t| &**t == "TYPE_USE" || site.contains(&&**t))
-            })
+            .is_none_or(|ts| ts.iter().any(|t| site.contains(&&**t)))
     }
 
     /// Writes annotations `anns` of a declaration of a kind among `site` (`ElementType`
@@ -877,9 +874,9 @@ pub fn write_class(
         hide.extend([INNER_CLASS, ENCLOSING_CLASS]);
     }
     let site: &[&str] = if def.access_flags & F::ANNOTATION != 0 {
-        &["TYPE", "ANNOTATION_TYPE"]
+        &["TYPE", "ANNOTATION_TYPE", "TYPE_USE"]
     } else {
-        &["TYPE"]
+        &["TYPE", "TYPE_USE"]
     };
     let sys = ctx.annotations(out, &annotations.class, "", &hide, site);
     // Nested classes take modifiers (static, private, protected) from InnerClass.
@@ -1226,7 +1223,13 @@ pub fn write_class(
             let name = ctx
                 .members
                 .field(ctx.raw_ty(def.class), &orig, ctx.raw_ty(fid.type_));
-            ctx.annotations(out, annotations.field(*field), "    ", &[], &["FIELD"]);
+            ctx.annotations(
+                out,
+                annotations.field(*field),
+                "    ",
+                &[],
+                &["FIELD", "TYPE_USE"],
+            );
             let _ = write!(out, "    {name}");
             if !args.is_empty() {
                 let _ = write!(out, "({})", args.join(", "));
@@ -1300,7 +1303,8 @@ pub fn write_class(
         if fname != orig_name {
             let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&orig_name)));
         }
-        let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[], &["FIELD"]);
+        let site = type_use(ctx, &["FIELD"], ctx.raw_ty(fid.type_));
+        let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[], &site);
         let raw_fty = ctx.raw_ty(fid.type_);
         let fty = match fsys.signature.as_deref() {
             None => None,
@@ -2207,12 +2211,12 @@ fn write_method(
     if mname != name {
         let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&name)));
     }
-    let site: &[&str] = if name == "<init>" {
-        &["CONSTRUCTOR"]
+    let site = if name == "<init>" {
+        vec!["CONSTRUCTOR", "TYPE_USE"]
     } else {
-        &["METHOD"]
+        type_use(ctx, &["METHOD"], ctx.raw_ty(proto.return_type))
     };
-    let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide, site);
+    let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide, &site);
     let param_anns = annotations.parameters(m.method);
 
     // Generic signature: every part is checked against the descriptor; unchecked parts
@@ -2356,7 +2360,7 @@ fn write_method(
                     return Err(crate::Error::OutputLimit);
                 }
                 if a.visibility == VISIBILITY_SYSTEM {
-                } else if ctx.applies(a, &["PARAMETER"]) {
+                } else if ctx.applies(a, &type_use(ctx, &["PARAMETER"], ctx.raw_ty(*t))) {
                     ctx.annotation(out, a);
                     out.push(' ');
                 } else {
@@ -3466,6 +3470,21 @@ fn written_generic(
             .iter()
             .zip(params.iter())
             .all(|(t, p)| checked(ctx, t, ctx.raw_ty(*p), &r).is_some())
+}
+
+/// Declaration kinds `kinds` with `TYPE_USE` where an annotation written before a type of
+/// raw name `raw` is one of that type: not `void`, and written without a qualifier (Java
+/// takes a type annotation on a qualified name only before its last part): a primitive,
+/// or in restructure mode (names written short) a top-level class.
+fn type_use<'a>(ctx: &Ctx, kinds: &[&'a str], raw: &str) -> Vec<&'a str> {
+    let mut v = kinds.to_vec();
+    let element = raw.trim_end_matches("[]");
+    let primitive = crate::hierarchy::is_primitive(element) && element != "void";
+    let short = ctx.inline && element.contains('.') && !element.contains('$');
+    if primitive || short {
+        v.push("TYPE_USE");
+    }
+    v
 }
 
 /// An annotation type's raw name with the kinds of declaration it applies to.

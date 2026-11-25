@@ -833,6 +833,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">/* @t.smali.AnM */\npublic class AnUse {",
                   ">/* @t.smali.AnM */\npublic int f;",
                   ">@AnT\npublic String g;",
+                  ">/* @t.smali.AnT */\npublic Map.Entry e;",
+                  ">/* @t.smali.AnT */\npublic void v() {",
+                  ">@AnT\npublic int n() {",
                   ">/* @t.smali.AnM */\npublic AnUse() {",
                   ">/* @t.smali.AnP */\npublic static void getF$annotations() {",
                   ">@AnM\npublic void m(/* @t.smali.AnM */ int x /* v1 */) {",
@@ -851,7 +854,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
               "added": ["t.smali.IfInit.$Init", "t.smali.ThrowerInit.$Init"],
               "args": ["-m", "simple"], "skip_bodies": True,
-              "files": {"sources/t/smali/Bools.java": [
+              "files": {
+                  # Names written in full: a type annotation only on a primitive.
+                  "sources/t/smali/AnUse.java": [">/* @t.smali.AnT */\npublic java.lang.String g;", ">@t.smali.AnT\npublic int n() {"],
+                  "sources/t/smali/Bools.java": [
                   "r0 = v1 | v2;",
                   "r0 = v2 + (v1 ? 1 : 0);",
                   "r0 = v1 ^ true;",

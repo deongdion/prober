@@ -11,6 +11,10 @@
     .annotation runtime Lt/smali/AnT;
     .end annotation
 .end field
+.field public e:Ljava/util/Map$Entry;
+    .annotation runtime Lt/smali/AnT;
+    .end annotation
+.end field
 .method public constructor <init>()V
     .registers 1
     .annotation runtime Lt/smali/AnM;
@@ -33,4 +37,17 @@
         .end annotation
     .end param
     return-void
+.end method
+.method public v()V
+    .registers 1
+    .annotation runtime Lt/smali/AnT;
+    .end annotation
+    return-void
+.end method
+.method public n()I
+    .registers 2
+    .annotation runtime Lt/smali/AnT;
+    .end annotation
+    const/4 v0, 0
+    return v0
 .end method
