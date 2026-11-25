@@ -24,6 +24,9 @@ struct AppMethod {
     /// The class declares another method of the key with another kind of return type
     /// (a shrinker's overloading by return type alone): its kind is not known by the key.
     mixed: bool,
+    /// One of the methods of the key the class declares is an instance method, not
+    /// private (with `mixed`, perhaps not the one kept).
+    instance: bool,
     /// Raw names of the classes `dalvik.annotation.Throws` lists.
     throws: Box<[Box<str>]>,
 }
@@ -387,6 +390,7 @@ impl Hierarchy {
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
                                     mixed: false,
+                                    instance: m.access_flags & (F::PRIVATE | F::STATIC) == 0,
                                     throws,
                                 });
                             }
@@ -396,6 +400,7 @@ impl Hierarchy {
                         methods.dedup_by(|later, kept| {
                             let same = later.key == kept.key;
                             kept.mixed |= same && later.ret != kept.ret;
+                            kept.instance |= same && later.instance;
                             same
                         });
                         method_names.sort_unstable();
@@ -603,14 +608,19 @@ impl Hierarchy {
 
     /// True if app class `class` declares an instance method (not private) of key `key`
     /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike), or
-    /// of that key with several kinds of return type (which one is not kept).
+    /// of that key with several kinds of return type (which one is not kept), one of them
+    /// an instance method.
     pub fn declares_instance(&self, class: &str, key: &str, ret: &str) -> bool {
         const PRIVATE_STATIC: u32 = 0x2 | 0x8;
         self.app
             .get(class)
             .and_then(|c| c.method(hash128(key)))
             .is_some_and(|m| {
-                m.flags & PRIVATE_STATIC == 0 && (m.mixed || m.ret == RetKind::of(ret))
+                if m.mixed {
+                    m.instance
+                } else {
+                    m.flags & PRIVATE_STATIC == 0 && m.ret == RetKind::of(ret)
+                }
             })
     }
 
@@ -965,6 +975,7 @@ mod tests {
                 flags: *flags,
                 ret: RetKind::of("void"),
                 mixed: false,
+                instance: true,
                 throws: throws.iter().map(|t| (*t).into()).collect(),
             })
             .collect();
