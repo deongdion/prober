@@ -923,6 +923,115 @@ pub fn write_class(
         (None, None) => {}
     }
     let data = dex.class_data(def.class_data_off)?;
+    // Supertypes written with type arguments, by raw name.
+    let with_args = |t: &sig::Type| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty()));
+    let mut generic_supers: Vec<&str> = match &class_sig {
+        Some(cs) => {
+            let mut v = Vec::new();
+            if def.superclass != NO_INDEX && with_args(&cs.superclass) {
+                v.push(ctx.raw_ty(def.superclass));
+            }
+            for (k, &i) in interfaces.iter().enumerate() {
+                if iface_sig
+                    .get(k)
+                    .and_then(|&j| cs.interfaces.get(j))
+                    .is_some_and(with_args)
+                {
+                    v.push(ctx.raw_ty(i));
+                }
+            }
+            v
+        }
+        None => Vec::new(),
+    };
+    // A bridge the output keeps overrides with the erased parameter types, which in Java
+    // clash with the method a supertype written with type arguments has (same erasure,
+    // neither overriding the other): such a supertype is written raw, where the bridge
+    // overrides its method as it does in the bytecode.
+    let mut raw_supers: Vec<&str> = Vec::new();
+    if ctx.simple {
+        let bridges: Vec<&EncodedMethod> = data
+            .virtual_methods
+            .iter()
+            .filter(|m| {
+                m.access_flags & (F::BRIDGE | F::SYNTHETIC) == F::BRIDGE | F::SYNTHETIC
+                    && m.access_flags & (F::STATIC | F::PRIVATE) == 0
+            })
+            .collect();
+        // Not written raw: one a method declared with a generic signature overrides
+        // through (its own types would clash with the erased ones), or one sharing a
+        // supertype with another supertype (Java inherits a type with one set of type
+        // arguments only).
+        let ancestors = |c: &str| {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut todo = vec![c.to_string()];
+            while let Some(x) = todo.pop() {
+                if seen.len() > 4096 || x == "java.lang.Object" || !seen.insert(x.clone()) {
+                    continue;
+                }
+                todo.extend(
+                    ctx.hierarchy
+                        .parents(&x)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p.to_string()),
+                );
+            }
+            seen
+        };
+        let supers: Vec<&str> = (def.superclass != NO_INDEX)
+            .then(|| ctx.raw_ty(def.superclass))
+            .into_iter()
+            .chain(interfaces.iter().map(|&i| ctx.raw_ty(i)))
+            .collect();
+        let signed_overrides: Vec<&EncodedMethod> = data
+            .virtual_methods
+            .iter()
+            .filter(|m| {
+                m.access_flags & F::BRIDGE == 0
+                    && joined_signature(dex, ctx.orig_types, annotations.method(m.method)).is_some()
+            })
+            .collect();
+        let blocked: Vec<&str> = generic_supers
+            .iter()
+            .copied()
+            .filter(|&g| {
+                signed_overrides
+                    .iter()
+                    .any(|m| !bridged_supers(ctx, orig, m, &[g]).is_empty())
+                    || {
+                        let mine = ancestors(g);
+                        supers
+                            .iter()
+                            .filter(|&&o| o != g)
+                            .any(|o| ancestors(o).iter().any(|x| mine.contains(x)))
+                    }
+            })
+            .collect();
+        // Writing one raw keeps more bridges: until no more turn raw.
+        for _ in 0..8 {
+            let before = raw_supers.len();
+            for &m in &bridges {
+                let generic = |callee: u32| {
+                    data.virtual_methods.iter().any(|v| v.method == callee)
+                        && written_generic(ctx, &annotations, &scope, callee)
+                        && bridges_generic(ctx, orig, m, &generic_supers)
+                };
+                if plain_bridge(ctx, m, orig, &generic) {
+                    continue;
+                }
+                for g in bridged_supers(ctx, orig, m, &generic_supers) {
+                    if !raw_supers.contains(&g) && !blocked.contains(&g) {
+                        raw_supers.push(g);
+                    }
+                }
+            }
+            generic_supers.retain(|g| !raw_supers.contains(g));
+            if raw_supers.len() == before {
+                break;
+            }
+        }
+    }
     let mut acc = acc;
     // Classes moved out of the default package are used from named packages.
     if !nested && !orig.contains('.') && acc & F::PUBLIC == 0 {
@@ -1000,8 +1109,10 @@ pub fn write_class(
         && ctx.raw_ty(def.superclass) != "java.lang.Object"
     {
         let sup = match &class_sig {
-            Some(cs) => ctx.render(&cs.superclass),
-            None => ctx.ty(def.superclass).to_string(),
+            Some(cs) if !raw_supers.contains(&ctx.raw_ty(def.superclass)) => {
+                ctx.render(&cs.superclass)
+            }
+            _ => ctx.ty(def.superclass).to_string(),
         };
         let _ = write!(out, " extends {sup}");
     }
@@ -1020,8 +1131,10 @@ pub fn write_class(
                 out.push_str(", ");
             }
             match &class_sig {
-                Some(cs) => out.push_str(&ctx.render(&cs.interfaces[iface_sig[i]])),
-                None => out.push_str(ctx.ty(interfaces[i])),
+                Some(cs) if !raw_supers.contains(&ctx.raw_ty(interfaces[i])) => {
+                    out.push_str(&ctx.render(&cs.interfaces[iface_sig[i]]))
+                }
+                _ => out.push_str(ctx.ty(interfaces[i])),
             }
         }
     }
@@ -1258,27 +1371,6 @@ pub fn write_class(
             }
         }
     }
-    // Supertypes written with type arguments, by raw name.
-    let with_args = |t: &sig::Type| matches!(t, sig::Type::Class { parts, .. } if parts.iter().any(|(_, a)| !a.is_empty()));
-    let generic_supers: Vec<&str> = match &class_sig {
-        Some(cs) => {
-            let mut v = Vec::new();
-            if def.superclass != NO_INDEX && with_args(&cs.superclass) {
-                v.push(ctx.raw_ty(def.superclass));
-            }
-            for (k, &i) in interfaces.iter().enumerate() {
-                if iface_sig
-                    .get(k)
-                    .and_then(|&j| cs.interfaces.get(j))
-                    .is_some_and(with_args)
-                {
-                    v.push(ctx.raw_ty(i));
-                }
-            }
-            v
-        }
-        None => Vec::new(),
-    };
     let helpers = std::cell::RefCell::new(Vec::new());
     let mut ctor_arities = std::collections::HashMap::new();
     for m in &data.direct_methods {
@@ -3036,24 +3128,49 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
         .hierarchy
         .overridden_in(raw, &key, &ret, m.access_flags)
         .owners;
-    let below = |g: &str, o: &str| {
-        let mut seen = std::collections::HashSet::new();
-        let mut todo = vec![g];
-        while let Some(c) = todo.pop() {
-            if c == o {
-                return true;
-            }
-            if seen.len() > 4096 || !seen.insert(c) {
-                continue;
-            }
-            todo.extend(ctx.hierarchy.parents(c).into_iter().flatten().map(|p| &**p));
-        }
-        false
-    };
+    let below = |g: &str, o: &str| subtype_or_same(ctx, g, o);
     // A type between written raw would leave the method its own erased type, but the
     // hierarchy keeps no signatures to see that; requiring a method declared right in
     // such a supertype instead loses the common case of one a shrinker left out there.
     !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
+}
+
+/// The supertypes among `generic` (of class `raw`) through which bridge `m` overrides a
+/// method: those that are, or are below, a class declaring a method it overrides.
+fn bridged_supers<'a>(
+    ctx: &Ctx,
+    raw: &str,
+    m: &EncodedMethod,
+    generic: &[&'a str],
+) -> Vec<&'a str> {
+    let Some((key, ret)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, m.method) else {
+        return Vec::new();
+    };
+    let owners = ctx
+        .hierarchy
+        .overridden_in(raw, &key, &ret, m.access_flags)
+        .owners;
+    generic
+        .iter()
+        .copied()
+        .filter(|g| owners.iter().any(|o| subtype_or_same(ctx, g, o)))
+        .collect()
+}
+
+/// Whether class `g` is class `o` or one of its subtypes (as far as 4096 classes go).
+fn subtype_or_same(ctx: &Ctx, g: &str, o: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![g];
+    while let Some(c) = todo.pop() {
+        if c == o {
+            return true;
+        }
+        if seen.len() > 4096 || !seen.insert(c) {
+            continue;
+        }
+        todo.extend(ctx.hierarchy.parents(c).into_iter().flatten().map(|p| &**p));
+    }
+    false
 }
 
 /// Whether class `raw` or one of its supertypes (of the app: superclasses and interfaces)

@@ -809,6 +809,11 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               # Named after a parameterized outer class (`BnY<String>.X`): as declared.
               "sources/t/smali/BnY.java": ["class X {", "~static class X {", "class Z {", "~static class Z {"],
               "sources/t/smali/BnYUse.java": ["BnY<String>.X x;"],
+              # A kept bridge overriding through a generic supertype: written raw.
+              "sources/t/smali/BrLam.java": ["public class BrLam implements BrFn {"],
+              "sources/t/smali/BrExt.java": ["public class BrExt extends BrBase {"],
+              "sources/t/smali/BrSig.java": ["public class BrSig<S> implements BrFn<S, Integer> {"],
+              "sources/t/smali/BrBoth.java": ["public class BrBoth implements BrFn<String, Integer>, BrSub {"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
