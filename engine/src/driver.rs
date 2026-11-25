@@ -757,13 +757,26 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                     })
                     .collect();
                 // Classes naming in a generic signature a type variable they do not declare,
-                // or written around one that does.
+                // or that a generic signature names after a parameterized class
+                // (`Outer<T>.Inner`), or written around one of those.
+                let qualified: std::collections::HashSet<String> = first_list
+                    .par_iter()
+                    .filter_map(|&(_, di, d)| {
+                        Some(fallback::outer::qualified_inners(
+                            dexes.get(di)?,
+                            orig_types.get(di)?,
+                            d,
+                        ))
+                    })
+                    .flatten()
+                    .collect();
                 let mut signed: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for &(raw, di, d) in &first_list {
-                    if !dexes
-                        .get(di)
-                        .zip(orig_types.get(di))
-                        .is_some_and(|(x, t)| fallback::outer::names_outer_vars(x, t, d))
+                    if !qualified.contains(raw)
+                        && !dexes
+                            .get(di)
+                            .zip(orig_types.get(di))
+                            .is_some_and(|(x, t)| fallback::outer::names_outer_vars(x, t, d))
                     {
                         continue;
                     }

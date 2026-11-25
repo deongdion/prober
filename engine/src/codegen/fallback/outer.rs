@@ -332,6 +332,86 @@ pub fn names_outer_vars(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> bool
     false
 }
 
+/// The raw names of the classes class `def_idx`'s generic signatures (of itself, its fields
+/// and methods) name after a parameterized class (`Outer<T>.Inner`): such a type selects
+/// an inner class, which a static one cannot be.
+pub fn qualified_inners(dex: &DexFile, types: &[Box<str>], def_idx: u32) -> Vec<String> {
+    use crate::signature as sig;
+    let mut out = Vec::new();
+    let Ok(def) = dex.class_def(def_idx) else {
+        return out;
+    };
+    let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
+        return out;
+    };
+    let joined = |anns: &[crate::dex::Annotation]| super::joined_signature(dex, types, anns);
+    let mut all: Vec<sig::Type> = Vec::new();
+    let bounds = |ps: &[sig::TypeParam]| -> Vec<sig::Type> {
+        ps.iter().flat_map(|p| p.bounds.iter().cloned()).collect()
+    };
+    if let Some(cs) = joined(&dir.class).and_then(|s| sig::parse_class(&s).ok()) {
+        all.extend(bounds(&cs.params));
+        all.push(cs.superclass);
+        all.extend(cs.interfaces);
+    }
+    for (_, a) in &dir.fields {
+        if let Some(t) = joined(a).and_then(|s| sig::parse_field(&s).ok()) {
+            all.push(t);
+        }
+    }
+    for (_, a) in &dir.methods {
+        if let Some(m) = joined(a).and_then(|s| sig::parse_method(&s).ok()) {
+            all.extend(bounds(&m.params));
+            all.extend(m.args);
+            all.push(m.ret);
+            all.extend(m.throws);
+        }
+    }
+    for t in &all {
+        each_class(t, &mut |package, parts| {
+            let mut name = package.to_string();
+            let mut args = false;
+            for (k, (n, a)) in parts.iter().enumerate() {
+                if k > 0 {
+                    name.push('$');
+                    if args && !out.contains(&format!("{name}{n}")) {
+                        out.push(format!("{name}{n}"));
+                    }
+                } else if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(n);
+                args |= !a.is_empty();
+            }
+        });
+    }
+    out
+}
+
+/// A class type's parts: outer-to-inner names with their type arguments.
+type Parts = [(String, Vec<crate::signature::Arg>)];
+
+/// Calls `f` with the package and parts of each class type in type `t`, itself and those
+/// in its type arguments.
+fn each_class(t: &crate::signature::Type, f: &mut dyn FnMut(&str, &Parts)) {
+    use crate::signature::{Arg, Type};
+    match t {
+        Type::Array(x) => each_class(x, f),
+        Type::Class { package, parts } => {
+            f(package, parts);
+            for (_, args) in parts {
+                for a in args {
+                    match a {
+                        Arg::Any => {}
+                        Arg::Extends(x) | Arg::Super(x) | Arg::Exact(x) => each_class(x, f),
+                    }
+                }
+            }
+        }
+        Type::Var(_) | Type::Primitive(_) => {}
+    }
+}
+
 /// Calls `f` with each type variable type `t` names.
 fn each_var(t: &crate::signature::Type, f: &mut dyn FnMut(&str)) {
     use crate::signature::{Arg, Type};

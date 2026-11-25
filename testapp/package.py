@@ -806,6 +806,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "sources/t/smali/BnU.java": ["class X {", "~static class X {"],
               "sources/t/smali/BnV.java": ["static class X<U> {"],
               "sources/t/smali/BnM.java": ["class X {", "~static class X {"],
+              # Named after a parameterized outer class (`BnY<String>.X`): as declared.
+              "sources/t/smali/BnY.java": ["class X {", "~static class X {", "class Z {", "~static class Z {"],
+              "sources/t/smali/BnYUse.java": ["BnY<String>.X x;"],
               "sources/t/smali/NullArg.java": ["return m((Integer) null) + only(null);", "return mdo_2((String) null);", "return mdo(null);", "public static int mdo_3(Short sh) {",
                                                "NullArg nullArg = new NullArg((String) null);", "return pair(str, (Integer) null);",
                                                "int iQ = q((Object) null);", "arrayList.remove((Object) null);", "file.listFiles((FileFilter) null);", "arrayList.toArray((Object[]) null);", "return EnumSet.of(null, enumArr);",
