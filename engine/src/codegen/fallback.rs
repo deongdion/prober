@@ -2645,11 +2645,10 @@ fn write_method(
                 let mut b = b.to_string();
                 let mut sneaked = false;
                 if free_name {
-                    // A `catch` of a known checked type is taken too: `catchable` below
-                    // has its `try` seen to throw it, and what is thrown is the same.
-                    let taken = |t: &str| free(t) || caught(t);
+                    // A `catch` of a known checked type is taken too (not rethrowing):
+                    // `catchable` below has its `try` seen to throw it.
                     if let Some(x) =
-                        simple::sneaky_throws(&b, names, types, &checked, &taken, SNEAKY)
+                        simple::sneaky_throws(&b, names, types, &checked, &free, &caught, SNEAKY)
                     {
                         b = x;
                         sneaked = true;

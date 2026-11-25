@@ -947,6 +947,8 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                              "2*private static <X extends java.lang.Throwable> java.lang.RuntimeException $sneakyThrow(java.lang.Throwable v0) throws X {"],
               # A superclass with a method of the helper's name: left; an unknown class
               # declared thrown: may cover it, left; an app class written under another name.
+              # A catch of a checked type rethrowing its parameter: left (review 205).
+              "sources/t/smali/SneakyR.java": ["throw v1;", "~throw $sneakyThrow(", "~if (false) throw"],
               # A catch of an unknown class: left.
               "sources/t/smali/SneakyU.java": ["throw v1;", "~throw $sneakyThrow("],
               "sources/t/smali/Sneaky3.java": ["throw v0;", "~throw $sneakyThrow("],

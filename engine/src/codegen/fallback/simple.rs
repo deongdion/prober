@@ -3389,8 +3389,9 @@ pub fn sneaky_method(name: &str) -> String {
 /// new T(...);` of one, written `throw name(x);`: the static method [`sneaky_method`]
 /// throwing it unchecked, as the language that wrote it (Kotlin) does not check
 /// exceptions. In a `try` body only when each `catch` of it (and of the ones around it)
-/// takes types `free` takes (a `catch` of another checked type would then catch nothing
-/// Java sees thrown). A catch parameter (not declared at the top) is left: Java lets it
+/// takes types `free` takes, or types `guarded` takes and does not rethrow its parameter
+/// ([`catchable`] then has the `try` seen to throw them; the object thrown is the same):
+/// a `catch` of another checked type would then catch nothing Java sees thrown. A catch parameter (not declared at the top) is left: Java lets it
 /// rethrow what its `try` throws. None when there is none.
 pub fn sneaky_throws(
     body: &str,
@@ -3398,6 +3399,7 @@ pub fn sneaky_throws(
     types: &[String],
     checked: &dyn Fn(&str) -> bool,
     free: &dyn Fn(&str) -> bool,
+    guarded: &dyn Fn(&str) -> bool,
     name: &str,
 ) -> Option<String> {
     let decls = local_decls(body, names, types);
@@ -3411,7 +3413,7 @@ pub fn sneaky_throws(
     let catches_free = |k: usize, ind: usize| {
         let mut ok = true;
         let mut clauses = false;
-        for l in lines.iter().skip(k + 1) {
+        for (j, l) in lines.iter().enumerate().skip(k + 1) {
             let t = l.trim_start();
             let i = l.len() - t.len();
             if t.trim_end().is_empty() || i > ind {
@@ -3426,8 +3428,11 @@ pub fn sneaky_throws(
                 .and_then(|c| c.strip_suffix(") {"))
             {
                 Some(c) => {
-                    let types = c.rsplit_once(' ').map_or(c, |(ts, _)| ts);
-                    ok &= types.split(" | ").all(free);
+                    let (types, param) = c.rsplit_once(' ').unwrap_or((c, ""));
+                    let rethrows = clause_rethrows(&lines, j, ind, param);
+                    ok &= types
+                        .split(" | ")
+                        .all(|t| free(t) || (guarded(t) && !rethrows));
                     clauses = true;
                 }
                 None if t == "} finally {" => clauses = true,
@@ -4089,6 +4094,20 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether the `catch` clause opening at line `j` of `lines` (indentation `ind`) with
+/// parameter `param` rethrows it (`throw param;` in its body).
+fn clause_rethrows(lines: &[&str], j: usize, ind: usize, param: &str) -> bool {
+    let rethrow = format!("throw {param};");
+    lines
+        .iter()
+        .skip(j + 1)
+        .take_while(|b| {
+            let bt = b.trim_start();
+            bt.trim_end().is_empty() || b.len() - bt.len() > ind
+        })
+        .any(|b| b.trim() == rethrow)
+}
+
 /// Body `body` with each `try` whose `catch` clauses take a checked exception type
 /// (`checked`) opening with `if (false) throw (T) null;` for each such type `T`. Java
 /// wants a `try` to be able to throw what its `catch` takes (JLS 11.2.3); the
@@ -4122,16 +4141,7 @@ pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
             {
                 // A clause rethrowing its parameter throws what the `try` can (Java's
                 // precise rethrow, JLS 11.2.2): one more type there would be thrown too.
-                let rethrow = format!("throw {};", c.1);
-                let rethrows = lines
-                    .iter()
-                    .skip(j + 1)
-                    .take_while(|b| {
-                        let bt = b.trim_start();
-                        bt.trim_end().is_empty() || b.len() - bt.len() > ind
-                    })
-                    .any(|b| b.trim() == rethrow);
-                if rethrows {
+                if clause_rethrows(&lines, j, ind, c.1) {
                     continue;
                 }
                 for ty in c.0.split(" | ") {
@@ -9780,7 +9790,7 @@ mod tests {
         let names = vec!["v1".to_string()];
         let types = vec!["java.io.IOException".to_string()];
         let free = |t: &str| matches!(t, "java.lang.Exception" | "java.lang.RuntimeException");
-        let f = |b: &str| sneaky_throws(b, &names, &types, &checked, &free, "$s");
+        let f = |b: &str| sneaky_throws(b, &names, &types, &checked, &free, &|_| false, "$s");
         let b = "        java.lang.Throwable r0;\n        java.lang.RuntimeException r1;\n        if (r0 == null) {\n            throw r0;\n        }\n        throw v1;\n        throw r1;\n        throw new java.io.IOException(r2);\n        throw new java.lang.IllegalStateException();\n        throw e;\n";
         assert_eq!(
             f(b).as_deref(),
