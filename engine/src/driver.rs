@@ -562,6 +562,16 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         } else {
             std::collections::HashSet::new()
         };
+        // The kinds of declaration app annotation types apply to (simple mode).
+        let annotation_targets: HashMap<Box<str>, Box<[Box<str>]>> = if opts.simple {
+            dexes
+                .par_iter()
+                .zip(orig_types.par_iter())
+                .flat_map_iter(|(d, t)| fallback::annotation_targets(d, t))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // Methods' parameters a cast `null` does not fit (restructure mode).
         let var_params: std::collections::HashMap<Box<str>, crate::clsp::ParamVars> = if opts.inline
         {
@@ -1146,6 +1156,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             shared_enums: &shared_enums,
             generic_supers: &generic_supers,
             generic_members: &generic_members,
+            annotation_targets: &annotation_targets,
             var_params: &var_params,
         };
         let progress = opts.progress.as_deref();
@@ -1413,6 +1424,7 @@ struct Program<'a> {
     shared_enums: &'a std::collections::HashSet<Box<str>>,
     generic_supers: &'a HashMap<Box<str>, crate::signature::Type>,
     generic_members: &'a std::collections::HashSet<Box<str>>,
+    annotation_targets: &'a HashMap<Box<str>, Box<[Box<str>]>>,
     var_params: &'a std::collections::HashMap<Box<str>, crate::clsp::ParamVars>,
     /// Classes by the names written (restructure mode: names written short).
     class_index: Option<&'a fallback::imports::ClassIndex>,
@@ -1686,6 +1698,7 @@ impl Program<'_> {
             shared_enums: self.shared_enums,
             generic_supers: self.generic_supers,
             generic_members: self.generic_members,
+            annotation_targets: self.annotation_targets,
             var_params: self.var_params,
             hidden: &[],
         }

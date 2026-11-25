@@ -75,6 +75,9 @@ pub struct Ctx<'a> {
     pub generic_supers: &'a std::collections::HashMap<Box<str>, sig::Type>,
     /// Members with a generic signature (restructure mode, see [`generic_members`]).
     pub generic_members: &'a std::collections::HashSet<Box<str>>,
+    /// The kinds of declaration annotation types of the app apply to (simple mode, see
+    /// [`annotation_targets`]).
+    pub annotation_targets: &'a std::collections::HashMap<Box<str>, Box<[Box<str>]>>,
     /// Per method, the parameters a cast `null` does not fit (restructure mode, see
     /// [`var_params`]).
     pub var_params: &'a std::collections::HashMap<Box<str>, crate::clsp::ParamVars>,
@@ -702,12 +705,27 @@ impl Ctx<'_> {
 
     /// Writes one annotation per line; returns signature/throws from system annotations.
     /// System annotations named in `hide` are not written (their content is shown structurally).
+    /// Whether Java takes annotation `a` on a declaration of a kind among `site`
+    /// (`ElementType` names): its type declares no `@Target`, or one naming such a kind
+    /// (or `TYPE_USE`).
+    fn applies(&self, a: &Annotation, site: &[&str]) -> bool {
+        self.annotation_targets
+            .get(self.raw_ty(a.type_))
+            .is_none_or(|ts| {
+                ts.iter()
+                    .any(|t| &**t == "TYPE_USE" || site.contains(&&**t))
+            })
+    }
+
+    /// Writes annotations `anns` of a declaration of a kind among `site` (`ElementType`
+    /// names): one Java does not take there (see [`Ctx::applies`]) as a comment.
     fn annotations(
         &self,
         out: &mut String,
         anns: &[Annotation],
         indent: &str,
         hide: &[&str],
+        site: &[&str],
     ) -> SystemInfo {
         let mut info = SystemInfo::default();
         for a in anns {
@@ -769,7 +787,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-            } else if a.visibility == VISIBILITY_SYSTEM {
+            } else if a.visibility == VISIBILITY_SYSTEM || !self.applies(a, site) {
                 out.push_str(indent);
                 let _ = write!(out, "{}", Note::Start);
                 let mut text = String::new();
@@ -858,7 +876,12 @@ pub fn write_class(
     if nested {
         hide.extend([INNER_CLASS, ENCLOSING_CLASS]);
     }
-    let sys = ctx.annotations(out, &annotations.class, "", &hide);
+    let site: &[&str] = if def.access_flags & F::ANNOTATION != 0 {
+        &["TYPE", "ANNOTATION_TYPE"]
+    } else {
+        &["TYPE"]
+    };
+    let sys = ctx.annotations(out, &annotations.class, "", &hide, site);
     // Nested classes take modifiers (static, private, protected) from InnerClass.
     let acc = match (nested, sys.inner_flags) {
         (true, Some(f)) => {
@@ -1203,7 +1226,7 @@ pub fn write_class(
             let name = ctx
                 .members
                 .field(ctx.raw_ty(def.class), &orig, ctx.raw_ty(fid.type_));
-            ctx.annotations(out, annotations.field(*field), "    ", &[]);
+            ctx.annotations(out, annotations.field(*field), "    ", &[], &["FIELD"]);
             let _ = write!(out, "    {name}");
             if !args.is_empty() {
                 let _ = write!(out, "({})", args.join(", "));
@@ -1277,7 +1300,7 @@ pub fn write_class(
         if fname != orig_name {
             let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&orig_name)));
         }
-        let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[]);
+        let fsys = ctx.annotations(out, annotations.field(f.field), "    ", &[], &["FIELD"]);
         let raw_fty = ctx.raw_ty(fid.type_);
         let fty = match fsys.signature.as_deref() {
             None => None,
@@ -2184,7 +2207,12 @@ fn write_method(
     if mname != name {
         let _ = writeln!(out, "    {}", Note::RenamedFrom(&comment_text(&name)));
     }
-    let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide);
+    let site: &[&str] = if name == "<init>" {
+        &["CONSTRUCTOR"]
+    } else {
+        &["METHOD"]
+    };
+    let sys = ctx.annotations(out, annotations.method(m.method), "    ", hide, site);
     let param_anns = annotations.parameters(m.method);
 
     // Generic signature: every part is checked against the descriptor; unchecked parts
@@ -2327,9 +2355,20 @@ fn write_method(
                 if out.len() > ctx.limit {
                     return Err(crate::Error::OutputLimit);
                 }
-                if a.visibility != VISIBILITY_SYSTEM {
+                if a.visibility == VISIBILITY_SYSTEM {
+                } else if ctx.applies(a, &["PARAMETER"]) {
                     ctx.annotation(out, a);
                     out.push(' ');
+                } else {
+                    let mut text = String::new();
+                    ctx.annotation(&mut text, a);
+                    let _ = write!(
+                        out,
+                        "{}{}{} ",
+                        Note::Start,
+                        comment_escaped(&text),
+                        Note::End
+                    );
                 }
             }
             if let Some(n) = &param_names[i] {
@@ -3427,6 +3466,54 @@ fn written_generic(
             .iter()
             .zip(params.iter())
             .all(|(t, p)| checked(ctx, t, ctx.raw_ty(*p), &r).is_some())
+}
+
+/// An annotation type's raw name with the kinds of declaration it applies to.
+pub type AnnotationTargets = (Box<str>, Box<[Box<str>]>);
+
+/// The annotation types of dex `dex` declared with `java.lang.annotation.Target`, by raw
+/// name, with the kinds of declaration (`ElementType` constant names) it lists.
+pub fn annotation_targets(dex: &DexFile, types: &[Box<str>]) -> Vec<AnnotationTargets> {
+    let mut out = Vec::new();
+    for d in 0..dex.class_def_count() {
+        let Ok(def) = dex.class_def(d) else {
+            continue;
+        };
+        if def.access_flags & F::ANNOTATION == 0 {
+            continue;
+        }
+        let Ok(dir) = dex.annotations_directory(def.annotations_off) else {
+            continue;
+        };
+        let (Some(owner), Some(a)) = (
+            types.get(def.class as usize),
+            dir.class.iter().find(|a| {
+                types
+                    .get(a.type_ as usize)
+                    .is_some_and(|t| &**t == "java.lang.annotation.Target")
+            }),
+        ) else {
+            continue;
+        };
+        let Some((_, EncodedValue::Array(vs))) = a.elements.first() else {
+            continue;
+        };
+        let kinds: Option<Vec<Box<str>>> = vs
+            .iter()
+            .map(|v| match v {
+                EncodedValue::Enum(f) => dex
+                    .field(*f)
+                    .ok()
+                    .and_then(|f| dex.string(f.name).ok())
+                    .map(|n| n.into_owned().into_boxed_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(k) = kinds {
+            out.push((owner.clone(), k.into_boxed_slice()));
+        }
+    }
+    out
 }
 
 /// Fields and methods of dex `dex` declared with a generic signature, each as
