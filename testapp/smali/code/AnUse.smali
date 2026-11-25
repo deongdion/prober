@@ -15,6 +15,10 @@
     .annotation runtime Lt/smali/AnT;
     .end annotation
 .end field
+.field public dp:LAnDp;
+    .annotation runtime Lt/smali/AnT;
+    .end annotation
+.end field
 .method public constructor <init>()V
     .registers 1
     .annotation runtime Lt/smali/AnM;

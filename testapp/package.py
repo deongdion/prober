@@ -833,6 +833,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">/* @t.smali.AnM */\npublic class AnUse {",
                   ">/* @t.smali.AnM */\npublic int f;",
                   ">@AnT\npublic String g;",
+                  ">@AnT\npublic AnDp dp;",
                   ">/* @t.smali.AnT */\npublic Map.Entry e;",
                   ">/* @t.smali.AnT */\npublic void v() {",
                   ">@AnT\npublic int n() {",
