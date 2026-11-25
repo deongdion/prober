@@ -4602,8 +4602,8 @@ fn label_heads_out(body: &str) -> Option<String> {
             let jumps = ["return", "throw", "break", "continue", "goto"]
                 .iter()
                 .any(|w| names_word(ht, w));
-            // (A call of a constructor among them too: it is one more statement, and
-            // right in the body after, the blocks after it stay.)
+            // (A call of a constructor among them too: it is one more statement; the
+            // blocks after it stay as they are, see below.)
             let statement = ht.ends_with(';') && !jumps && !ht.contains('}') && !ht.contains("->");
             if !(comment || statement) {
                 break;
@@ -4614,8 +4614,11 @@ fn label_heads_out(body: &str) -> Option<String> {
             }
         }
         // Up to its last statement (comments after it stay with the block).
+        let mut call_out = false;
         if last_statement > k {
             for h in lines.get(k..last_statement).unwrap_or_default() {
+                let ht = h.trim_start();
+                call_out |= ht.starts_with("super(") || ht.starts_with("this(");
                 out.push_str("        ");
                 out.push_str(h.get(12..).unwrap_or(""));
             }
@@ -4623,6 +4626,13 @@ fn label_heads_out(body: &str) -> Option<String> {
             k = last_statement;
         }
         out.push_str(l);
+        // The call taken out: all after it stays as it is.
+        if call_out {
+            for rest in lines.get(k..).unwrap_or_default() {
+                out.push_str(rest);
+            }
+            break;
+        }
     }
     moved.then_some(out)
 }
@@ -9172,6 +9182,9 @@ mod tests {
                 "        r0 = v1;\n        super(r0);\n        L0019: {\n            if (v2 == 0) {\n                break L0019;\n            }\n        }\n"
             )
         );
+        // A block after it: as it is.
+        let later = format!("{inside}        L0020: {{\n            r1 = v1;\n        }}\n");
+        assert!(label_heads_out(&later).is_some_and(|b| b.ends_with("        L0020: {\n            r1 = v1;\n        }\n")));
     }
 
     #[test]
