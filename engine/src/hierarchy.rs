@@ -21,6 +21,9 @@ struct AppMethod {
     shape: (u128, usize),
     flags: u32,
     ret: RetKind,
+    /// The class declares another method of the key with another kind of return type
+    /// (a shrinker's overloading by return type alone): its kind is not known by the key.
+    mixed: bool,
     /// Raw names of the classes `dalvik.annotation.Throws` lists.
     throws: Box<[Box<str>]>,
 }
@@ -383,13 +386,18 @@ impl Hierarchy {
                                     shape: key_shape(&key),
                                     flags: m.access_flags,
                                     ret: RetKind::of(&ret),
+                                    mixed: false,
                                     throws,
                                 });
                             }
                         }
                         // The first definition of a key wins, as before.
                         methods.sort_by_key(|m| m.key);
-                        methods.dedup_by_key(|m| m.key);
+                        methods.dedup_by(|later, kept| {
+                            let same = later.key == kept.key;
+                            kept.mixed |= same && later.ret != kept.ret;
+                            same
+                        });
                         method_names.sort_unstable();
                         method_names.dedup();
                         let access = dir
@@ -594,13 +602,16 @@ impl Hierarchy {
     }
 
     /// True if app class `class` declares an instance method (not private) of key `key`
-    /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike).
+    /// (`name(params)`) returning a type of the kind of `ret` (raw; references alike), or
+    /// of that key with several kinds of return type (which one is not kept).
     pub fn declares_instance(&self, class: &str, key: &str, ret: &str) -> bool {
         const PRIVATE_STATIC: u32 = 0x2 | 0x8;
         self.app
             .get(class)
             .and_then(|c| c.method(hash128(key)))
-            .is_some_and(|m| m.flags & PRIVATE_STATIC == 0 && m.ret == RetKind::of(ret))
+            .is_some_and(|m| {
+                m.flags & PRIVATE_STATIC == 0 && (m.mixed || m.ret == RetKind::of(ret))
+            })
     }
 
     /// True if app class `class` declares a method called `name`.
@@ -953,6 +964,7 @@ mod tests {
                 shape: key_shape(k),
                 flags: *flags,
                 ret: RetKind::of("void"),
+                mixed: false,
                 throws: throws.iter().map(|t| (*t).into()).collect(),
             })
             .collect();
