@@ -8729,14 +8729,23 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 
 /// Operand `text` (declared `have`) of operator `op` whose result is declared `res`,
 /// where boolean and int meet: in a boolean `&`, `|` or `^` a literal 0 or 1 is
-/// `false` or `true`; in an int result a boolean is 1 or 0. Otherwise unchanged.
+/// `false` or `true`, and an integral operand `x != 0` (the verifier takes a boolean
+/// result of such an operator only from operands that are 0 or 1); in an int result a
+/// boolean is 1 or 0 (a literal one written so). Otherwise unchanged.
 fn bool_operand(text: String, have: Option<String>, res: &Option<String>, op: &str) -> String {
     let logical = matches!(op, "&" | "|" | "^");
     match (res.as_deref(), have.as_deref()) {
         (Some("boolean"), _) if logical && text == "0" => "false".to_string(),
         (Some("boolean"), _) if logical && text == "1" => "true".to_string(),
+        (Some("boolean"), Some("int" | "short" | "byte" | "char")) if logical => {
+            format!("({text} != 0)")
+        }
         (Some("int" | "long" | "short" | "byte" | "char"), Some("boolean")) => {
-            format!("({text} ? 1 : 0)")
+            match text.as_str() {
+                "1" | "true" => "1".to_string(),
+                "0" | "false" => "0".to_string(),
+                _ => format!("({text} ? 1 : 0)"),
+            }
         }
         _ => text,
     }
@@ -8823,13 +8832,14 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Called, Prologue, VarSlots, argument_prologues, bool_int, calls_unqualified, cast_returns,
-        cast_uses, catchable, checked_calls, ctor_call_split, declared_params, default_args,
-        ends_abruptly, inert_before, inline_ctor_prefix, interface_init, label_heads_out, late_new,
-        literal_fits, names_word, object_super_first, outside_literals, prologue_call,
-        prologue_method, quiet_super_first, raw_receivers, raw_type, raw_uses, record_once,
-        rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block,
-        this_alias, unguard, without_last_return, without_literals, without_vars,
+        Called, Prologue, VarSlots, argument_prologues, bool_int, bool_operand, calls_unqualified,
+        cast_returns, cast_uses, catchable, checked_calls, ctor_call_split, declared_params,
+        default_args, ends_abruptly, inert_before, inline_ctor_prefix, interface_init,
+        label_heads_out, late_new, literal_fits, names_word, object_super_first, outside_literals,
+        prologue_call, prologue_method, quiet_super_first, raw_receivers, raw_type, raw_uses,
+        record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args,
+        synchronized_block, this_alias, unguard, without_last_return, without_literals,
+        without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
@@ -10231,6 +10241,33 @@ mod tests {
         // The static method rethrowing unchecked reads no field: moved.
         let sneaky = "    public static final a.T x;\n    static {\n        x = r0;\n        throw $sneakyThrow($e);\n    }\n";
         assert!(interface_init(sneaky, "b.I").is_some());
+    }
+
+    #[test]
+    fn boolean_operands() {
+        let b = |t: &str, have: Option<&str>, res: &str, op: &str| {
+            bool_operand(
+                t.to_string(),
+                have.map(str::to_string),
+                &Some(res.to_string()),
+                op,
+            )
+        };
+        // A boolean result of a logical operator: literals, integral operands.
+        assert_eq!(b("1", None, "boolean", "&"), "true");
+        assert_eq!(b("0", Some("int"), "boolean", "|"), "false");
+        assert_eq!(b("r1", Some("int"), "boolean", "&"), "(r1 != 0)");
+        assert_eq!(b("r1", Some("char"), "boolean", "^"), "(r1 != 0)");
+        assert_eq!(b("r1", Some("boolean"), "boolean", "&"), "r1");
+        assert_eq!(b("r1", Some("long"), "boolean", "&"), "r1");
+        assert_eq!(b("r1", Some("int"), "boolean", "+"), "r1");
+        // An int result: a boolean 1 or 0, a literal written so.
+        assert_eq!(b("r1", Some("boolean"), "int", "+"), "(r1 ? 1 : 0)");
+        assert_eq!(b("1", Some("boolean"), "int", "+"), "1");
+        assert_eq!(b("true", Some("boolean"), "long", "&"), "1");
+        assert_eq!(b("0", Some("boolean"), "int", "|"), "0");
+        assert_eq!(b("false", Some("boolean"), "byte", "-"), "0");
+        assert_eq!(b("r1", Some("int"), "int", "+"), "r1");
     }
 
     #[test]

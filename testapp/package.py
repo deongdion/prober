@@ -934,6 +934,9 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A local of the erased type passed to a parameter or field of a class type
               # variable: cast, unless the method's own type variable hides the name.
               # A constructor call `this(..)` with it: cast; two constructors of the number: left.
+              # Ints of 0 or 1 combined into a boolean: each `!= 0`; a boolean constant 1
+              # added to an int: `1`.
+              "sources/t/smali/BoolOp.java": ["r0_1 = (r0 != 0) & (r1 != 0);", "r1 = v2 + 1;"],
               "sources/t/smali/Gctor.java": ["this((T) v2, \"x\");"],
               "sources/t/smali/Gctor3.java": ["this((T) v2, (v4 & 2) != 0 ? null : (T) v3);"],
               "sources/t/smali/Gctor2.java": ["this(v2, \"x\");", "~(T) v2"],
