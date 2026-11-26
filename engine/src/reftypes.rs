@@ -26,6 +26,9 @@ use crate::{
     types::{Kinds, kind::L},
 };
 
+/// Most steps passing the types a value's reads name on to its copies' sources.
+const READS_WORK: usize = 1 << 24;
+
 const OBJECT: &str = "Ljava/lang/Object;";
 const NONE: u32 = u32::MAX;
 
@@ -715,24 +718,35 @@ fn from_reads(
             }
         }
     }
-    // What a copy's reads name, its source's reads name too: until nothing changes. Each
-    // change adds a type to a value's finite set, so this ends without a bound.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (&src, dsts) in &copies {
-            let mut add: Vec<u32> = Vec::new();
-            for d in dsts {
-                if let Some(n) = named.get(d) {
-                    add.extend(n);
-                }
+    // What a copy's reads name, its source's reads name too, through any chain of
+    // copies: each value and type named passed on once to the copies' sources. Past
+    // [`READS_WORK`] steps no value is typed from its reads.
+    let mut sources: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&src, dsts) in &copies {
+        for &d in dsts {
+            sources.entry(d).or_default().push(src);
+        }
+    }
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut work: Vec<(u32, u32)> = Vec::new();
+    for (&v, n) in &named {
+        for &x in n {
+            if seen.insert((v, x)) {
+                work.push((v, x));
             }
-            let mine = named.entry(src).or_default();
-            for x in add {
-                if !mine.contains(&x) {
-                    mine.push(x);
-                    changed = true;
-                }
+        }
+    }
+    let mut steps = 0usize;
+    'passing: while let Some((v, x)) = work.pop() {
+        for &s in sources.get(&v).map_or(&[][..], Vec::as_slice) {
+            steps += 1;
+            if steps > READS_WORK {
+                named.clear();
+                break 'passing;
+            }
+            if seen.insert((s, x)) {
+                named.entry(s).or_default().push(x);
+                work.push((s, x));
             }
         }
     }
@@ -970,6 +984,51 @@ mod tests {
             .iter()
             .map(|p| r.get(p.value).map(str::to_string))
             .collect()
+    }
+
+    #[test]
+    fn long_copy_chains() {
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0; M: `k`
+        // moves back and forth between v0 and v1; invoke-static {v0}, m (a D);
+        // return-void: the phi at M read as a D through every copy, in time.
+        let k = 20_000;
+        let mut units = vec![0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012];
+        for i in 0..k {
+            units.push(if i % 2 == 0 { 0x0107 } else { 0x1007 });
+        }
+        units.extend([
+            0x1071,
+            0x0000,
+            if k % 2 == 0 { 0x0000 } else { 0x0001 },
+            0x000e,
+        ]);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 2,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let w = World::new();
+        let kinds = types::infer(&cfg, &ssa, &w, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let at = std::time::Instant::now();
+        let r = infer(&cfg, &ssa, &kinds, &w, &w, &m);
+        assert!(at.elapsed().as_secs() < 10);
+        let p = ssa.phis.first().expect("a phi");
+        assert_eq!(r.get(p.value), Some("LD;"));
     }
 
     #[test]

@@ -977,10 +977,18 @@ fn many_handlers() {
 
 #[test]
 fn many_phi_arguments() {
-    // `b` blocks each setting one of `r` registers and then able to throw into each of
-    // `l` handlers, which read every register: a phi of each register in each handler,
-    // with an argument for each block.
-    let (r, b, l) = (200u16, 8400usize, 20usize);
+    assert!(phi_arguments(200, 8400, 20).is_none());
+    // Few registers, many handlers: under the bound the method's size gives, past the
+    // fixed one.
+    assert!(phi_arguments(16, 21000, 128).is_none());
+    // Few of each: built.
+    assert!(phi_arguments(4, 100, 4).is_some());
+}
+
+/// SSA form of `b` blocks each setting one of `r` registers and then able to throw into
+/// each of `l` handlers, which read every register: a phi of each register in each
+/// handler, with an argument for each block.
+fn phi_arguments(r: u16, b: usize, l: usize) -> Option<Ssa> {
     let mut u: Vec<u16> = Vec::new();
     for i in 0..b {
         u.extend([0x13 | ((i as u16 % r) << 8), i as u16, 0x001d]);
@@ -1007,5 +1015,5 @@ fn many_phi_arguments() {
     let it = item(&bs, r, 0, tries);
     let cfg = Cfg::build(&it).expect("cfg");
     let dom = Dom::new(&cfg);
-    assert!(Ssa::try_build(&cfg, &dom).is_none());
+    Ssa::try_build(&cfg, &dom)
 }

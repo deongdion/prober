@@ -148,7 +148,7 @@ fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
 }
 
 /// Most phi arguments a method's SSA form may have in all, whatever its size (4 bytes
-/// each).
+/// each, and more in the analyses after): far more than large methods have.
 const MAX_ARGS: usize = 1 << 25;
 
 impl Ssa {
@@ -259,7 +259,7 @@ impl Ssa {
             .fold(0usize, |a, (regs, blk)| {
                 a.saturating_add(regs.len().saturating_mul(blk.preds.len()))
             });
-        if args > most.max(MAX_ARGS) {
+        if args > MAX_ARGS {
             return None;
         }
         let mut values: Vec<Value> = Vec::new();
