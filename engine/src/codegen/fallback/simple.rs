@@ -998,6 +998,130 @@ fn negated(c: &str) -> String {
     format!("!({c})")
 }
 
+/// Test `c` (of an `if` or a loop) of booleans joined by `|` (or by `&`, with no `|`)
+/// at the top, each but the first read with no effect and no throw (see
+/// [`plain_test`]), and that negated: joined by `||` (or `&&`) instead (`!(a & b)` as
+/// `!a || !b`). Skipping those cannot change what is done; None when `c` is no such
+/// test.
+fn logical_test(c: &str) -> Option<String> {
+    let (not, e) = match c
+        .strip_prefix("!(")
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| balanced(r))
+    {
+        Some(inner) => (true, inner),
+        None => (false, c),
+    };
+    let ops = top_operators(e)?;
+    let op = if ops.contains(&"|") { "|" } else { "&" };
+    // Operators binding no tighter than `op` (but it) leave its parts unsplit.
+    let looser: &[&str] = if op == "|" {
+        &["&&", "||", "?", ":"]
+    } else {
+        &["^", "|", "&&", "||", "?", ":"]
+    };
+    let joins = ops.iter().filter(|o| **o == op).count();
+    if joins == 0
+        || ops.iter().any(|o| {
+            looser.contains(o)
+                || o.ends_with('=') && !matches!(*o, "==" | "!=" | "<=" | ">=")
+                || *o == "->"
+        })
+    {
+        return None;
+    }
+    let sep = format!(" {op} ");
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (k, _) in steps(e.match_indices(&sep)) {
+        if e.get(..k).is_some_and(balanced)
+            && let Some(part) = e.get(from..k)
+        {
+            parts.push(part);
+            from = k + sep.len();
+        }
+    }
+    parts.push(e.get(from..)?);
+    if parts.len() != joins + 1 || !parts.iter().skip(1).all(|p| plain_test(p)) {
+        return None;
+    }
+    let and = (op == "&") != not;
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|p| if not { negated(p) } else { p.to_string() })
+        .collect();
+    Some(parts.join(if and { " && " } else { " || " }))
+}
+
+/// Whether boolean `e` reads with no effect and cannot throw: a name, a field of `this`,
+/// a literal, one of those negated or in brackets, or two compared by `==`, `!=`, `<`,
+/// `>`, `<=` or `>=`.
+fn plain_test(e: &str) -> bool {
+    let atom = |a: &str| {
+        let a = a.trim();
+        is_name(a) || literal(a) || a.strip_prefix("this.").is_some_and(is_name)
+    };
+    let e = e.trim();
+    if let Some(inner) = e
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|r| balanced(r))
+    {
+        return plain_test(inner);
+    }
+    if let Some(x) = e.strip_prefix('!') {
+        return plain_test(x);
+    }
+    match top_operators(e).as_deref() {
+        Some([]) => atom(e),
+        Some([op @ ("==" | "!=" | "<" | ">" | "<=" | ">=")]) => e
+            .split_once(&format!(" {op} "))
+            .is_some_and(|(a, b)| atom(a) && atom(b)),
+        _ => false,
+    }
+}
+
+/// Method text `text` (restructure mode) with the tests of its `if`s and loops of
+/// booleans joined by `&` or `|` joined by `&&` or `||` (see [`logical_test`]). After
+/// values are inlined (none into a test now): one inlined later where it might be
+/// skipped would not be read where it was.
+pub fn logical_tests(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for l in steps(text.split_inclusive('\n')) {
+        match logical_line(l) {
+            Some(n) => out.push_str(&n),
+            None => out.push_str(l),
+        }
+    }
+    out
+}
+
+/// Line `l` with the test of its `if`, `else if` or loop written by [`logical_test`].
+fn logical_line(l: &str) -> Option<String> {
+    let pad = indent(l);
+    let t = l.trim_end_matches('\n').get(pad..)?;
+    let (head, tail) = ["} else if (", "if (", "while (", "} while ("]
+        .iter()
+        .find_map(|h| {
+            let tail = if h.starts_with("} while") {
+                ");"
+            } else {
+                ") {"
+            };
+            t.starts_with(h).then_some((*h, tail))
+        })?;
+    let c = t.strip_prefix(head)?.strip_suffix(tail)?;
+    if !balanced(c) {
+        return None;
+    }
+    let eol = if l.ends_with('\n') { "\n" } else { "" };
+    Some(format!(
+        "{}{head}{}{tail}{eol}",
+        " ".repeat(pad),
+        logical_test(c)?
+    ))
+}
+
 /// Whether `w` is one Java name (ASCII).
 fn is_name(w: &str) -> bool {
     let mut cs = w.chars();
@@ -10344,8 +10468,9 @@ mod tests {
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
-        literal, name_catches, name_for_call, name_for_new, name_for_type, negated, param_name,
-        rename_vars, renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
+        literal, logical_test, logical_tests, name_catches, name_for_call, name_for_new,
+        name_for_type, negated, param_name, rename_vars, renamed_keeping, return_type, unique_name,
+        unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
 
@@ -14123,6 +14248,50 @@ mod tests {
         assert_eq!(negated("x"), "!x");
         assert_eq!(negated("a && b"), "!(a && b)");
         assert_eq!(negated("!(a) && (b)"), "!(!(a) && (b))");
+        // Booleans joined by `&` or `|`, all but the first read with no effect: by `&&`
+        // or `||`, negated by De Morgan's laws.
+        let l = |c: &str| logical_test(c);
+        assert_eq!(l("this.a & this.b").as_deref(), Some("this.a && this.b"));
+        assert_eq!(
+            l("!(this.a & this.b)").as_deref(),
+            Some("!this.a || !this.b")
+        );
+        assert_eq!(l("a | b").as_deref(), Some("a || b"));
+        assert_eq!(l("!(a | b)").as_deref(), Some("!a && !b"));
+        assert_eq!(l("a | b > 2").as_deref(), Some("a || b > 2"));
+        assert_eq!(
+            l("f() & !x & (y == 3)").as_deref(),
+            Some("f() && !x && (y == 3)")
+        );
+        assert_eq!(l("!(a & b != c)").as_deref(), Some("!a || b == c"));
+        // A part that may do or throw something, skipped where it was not: as it was.
+        assert_eq!(l("this.a & f()"), None);
+        assert_eq!(l("a & b.c"), None);
+        assert_eq!(l("a & x / y > 2"), None);
+        // `&` binding tighter than `|`: a part of it, the first; looser operators, or no
+        // `&` or `|` at the top: as it was.
+        assert_eq!(l("a & b | c").as_deref(), Some("a & b || c"));
+        assert_eq!(l("a | b & c"), None);
+        assert_eq!(l("a & b ^ c"), None);
+        assert_eq!(l("a ^ b & c"), None);
+        // A `&` in brackets: in its part.
+        assert_eq!(l("(a & b) & c").as_deref(), Some("(a & b) && c"));
+        assert_eq!(l("f(a & b) | c").as_deref(), Some("f(a & b) || c"));
+        assert_eq!(l("a ? b : c & d"), None);
+        assert_eq!(l("(x & 1) != 0"), None);
+        assert_eq!(l("a && b"), None);
+        assert_eq!(l("a ^ b"), None);
+        let f = |t: &str| logical_tests(t);
+        assert_eq!(
+            f("        if (!(this.a & this.b)) {\n"),
+            "        if (!this.a || !this.b) {\n"
+        );
+        assert_eq!(f("    } while (a | b);\n"), "    } while (a || b);\n");
+        assert_eq!(
+            f("        } else if (a & b) {\n"),
+            "        } else if (a && b) {\n"
+        );
+        assert_eq!(f("        z = a & b;\n"), "        z = a & b;\n");
         let label = |pre: &str, a: &str, b: &str, ret: &str| {
             format!(
                 "    boolean f() {{\n        boolean z;\n        L0: {{\n{pre}            \

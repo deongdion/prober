@@ -859,6 +859,10 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # A release rethrowing a copy of the exception, also in its retry loop:
                   # synchronized blocks.
                   "sources/t/smali/LockCopy.java": ["0*monitor_enter", "2*synchronized (obj) {"],
+                  # Booleans joined by `&` or `|`: by `&&` or `||` where what is skipped is
+                  # a field of `this`, as written where it is a call.
+                  "sources/t/smali/Bitwise.java": ["if (this.a && this.b) {", "if (!this.a && !this.b) {",
+                                                   "if (this.a & f()) {"],
                   # A block between the try taking the lock and its region: kept (it
                   # runs holding it).
                   "sources/t/smali/LockGap.java": ["2*this.n = (held(obj) ? 1 : 0);", "2*monitor_enter(obj);"],

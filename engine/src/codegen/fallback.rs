@@ -2832,10 +2832,10 @@ fn write_method(
                 let own = ctx.names.display(class.raw);
                 let none = std::collections::HashSet::new();
                 let m = simple::implicit_receivers(
-                    &simple::unlabel_jumps(&simple::inline_single_use(
+                    &simple::unlabel_jumps(&simple::logical_tests(&simple::inline_single_use(
                         &simple::declare_at_assign(&simple::fold_booleans(&m)),
                         &kept,
-                    )),
+                    ))),
                     &own,
                     class.static_names,
                     // In a static method no instance method can be taken.
