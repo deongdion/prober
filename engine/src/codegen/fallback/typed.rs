@@ -71,6 +71,8 @@ pub struct Typed {
     pub flow_mismatch: bool,
     /// Who reads each value, made when first asked.
     readers: std::cell::OnceCell<Readers>,
+    /// The values that may hold more than 0 or 1, made when first asked.
+    not_bits: std::cell::OnceCell<HashSet<u32>>,
 }
 
 /// A local variable of the code's table: its register, the range of code units it
@@ -241,49 +243,59 @@ impl Typed {
         let Some((_, _, v)) = self.value(offset, reg, false, None) else {
             return false;
         };
-        let mut seen: HashSet<u32> = HashSet::new();
-        let mut todo = vec![v];
-        while let Some(v) = todo.pop() {
-            if !seen.insert(v) {
-                continue;
-            }
-            if let Some(&(_, x)) = self.lits.get(&v) {
-                if x == 0 || x == 1 {
-                    continue;
-                }
-                return false;
-            }
-            let Some(val) = self.ssa.values.get(v as usize) else {
-                return false;
-            };
-            match val.def {
-                Def::Insn(i)
-                    if matches!(
+        !self.not_bits().contains(&v)
+    }
+
+    /// The values that may hold more than 0 or 1 (see [`Typed::zero_one`]), made once:
+    /// any but a literal 0 or 1, a move and a phi, then what copies them (a move of one,
+    /// a phi taking one), to a fixed point; a value only on a cycle of moves and phis of
+    /// 0 or 1 is not one.
+    fn not_bits(&self) -> &HashSet<u32> {
+        self.not_bits.get_or_init(|| {
+            let mut bad: HashSet<u32> = HashSet::new();
+            for (v, val) in self.ssa.values.iter().enumerate() {
+                let v = v as u32;
+                let copy = match val.def {
+                    Def::Insn(i) => matches!(
                         self.cfg.insns.get(i as usize).map(|x| x.opcode),
                         Some(0x01..=0x03)
-                    ) =>
-                {
-                    let Some(&u) = self.operands(i, false).and_then(|u| u.first()) else {
-                        return false;
-                    };
-                    todo.push(u);
+                    ),
+                    Def::Phi(_) => true,
+                    _ => false,
+                };
+                let is_bad = match self.lits.get(&v) {
+                    Some(&(_, x)) => x != 0 && x != 1,
+                    None => !copy,
+                };
+                if is_bad {
+                    bad.insert(v);
                 }
-                Def::Phi(b) => {
-                    let Some(phi) = self
-                        .ssa
-                        .block_phis
-                        .get(b as usize)
-                        .and_then(|r| self.ssa.phis.get(r.start as usize..r.end as usize))
-                        .and_then(|ps| ps.iter().find(|p| p.value == v))
-                    else {
-                        return false;
-                    };
-                    todo.extend(&phi.args);
-                }
-                _ => return false,
             }
-        }
-        true
+            let readers = self.readers();
+            let mut todo: Vec<u32> = bad.iter().copied().collect();
+            while let Some(v) = todo.pop() {
+                let phis = readers.phis.get(&v).map(Vec::as_slice).unwrap_or(&[]);
+                let moves = readers
+                    .insns
+                    .get(&v)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|(i, _)| {
+                        matches!(
+                            self.cfg.insns.get(*i as usize).map(|x| x.opcode),
+                            Some(0x01..=0x03)
+                        )
+                    })
+                    .filter_map(|&(i, _)| self.operands(i, true).and_then(|d| d.first()).copied());
+                for d in phis.iter().copied().chain(moves).collect::<Vec<_>>() {
+                    if bad.insert(d) {
+                        todo.push(d);
+                    }
+                }
+            }
+            bad
+        })
     }
 
     /// Whether the value instruction `offset` writes in register `reg` is read only as a
@@ -929,6 +941,7 @@ pub fn build(
         flow: flow.filter(|_| !flow_mismatch),
         flow_mismatch,
         readers: std::cell::OnceCell::new(),
+        not_bits: std::cell::OnceCell::new(),
         at: cfg
             .insns
             .iter()

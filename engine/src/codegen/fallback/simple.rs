@@ -8786,7 +8786,9 @@ fn integral_ty(t: &Option<String>) -> bool {
 /// whole is read otherwise there.) Others: [`bool_operand`] for each. With the text,
 /// for the boolean ones, the operands as they are: what the caller writes unless each
 /// integral operand holds 0 or 1 only (`Typed::zero_one`: the result is 0 or 1 then,
-/// as written, wherever it is read) or the result is read only as a boolean
+/// as written, wherever it is read, given that a boolean operand holds 0 or 1 too, as
+/// Java's does: one read from a method returning a boolean or a boolean field may hold
+/// another int in the code, and is read as Java's boolean wherever this output reads it) or the result is read only as a boolean
 /// (`Typed::boolean_only`): otherwise its value may be read as the number it is, more
 /// than 0 or 1, and Java has no type for it (a compiler sees the error).
 fn bool_expr(
