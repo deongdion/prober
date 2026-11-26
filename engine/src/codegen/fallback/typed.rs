@@ -28,7 +28,7 @@ use crate::types::{
 };
 
 use super::Ctx;
-use crate::dex::CodeItem;
+use crate::dex::{CodeItem, insn::Insn};
 
 const NONE: u32 = u32::MAX;
 
@@ -205,6 +205,68 @@ impl Typed {
     pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> Option<bool> {
         let (_, _, v) = self.value(offset, reg, false, None)?;
         Some(param_of(&self.cfg, &self.ssa, v) == Some(param))
+    }
+
+    /// Whether the value instruction `offset` writes in register `reg` is read only as a
+    /// boolean, as zero or not: by a test against zero, a return when the method returns
+    /// a boolean (`ret_boolean`), stored to a boolean field or element, or passed where a
+    /// call takes a boolean (`arg_boolean`, by the call and the register slot among its
+    /// reads: the verifier takes there only a value it holds a boolean, of operands 0 or
+    /// 1); through the moves and phis copying it. Anything else (arithmetic, another
+    /// operator, a return of an int) may read it as the number it is.
+    pub fn boolean_only(
+        &self,
+        offset: u32,
+        reg: u32,
+        ret_boolean: bool,
+        arg_boolean: &dyn Fn(&Insn, usize) -> bool,
+    ) -> bool {
+        let Some((_, _, v)) = self.value(offset, reg, true, None) else {
+            return false;
+        };
+        let mut seen = vec![v];
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            // Phis reading it: their values too.
+            for p in &self.ssa.phis {
+                if p.args.contains(&v) && !seen.contains(&p.value) {
+                    seen.push(p.value);
+                    todo.push(p.value);
+                }
+            }
+            for (i, insn) in self.cfg.insns.iter().enumerate() {
+                let Some(reads) = self.operands(i as u32, false) else {
+                    return false;
+                };
+                let Some(k) = reads.iter().position(|&r| r == v) else {
+                    continue;
+                };
+                // Read once, in the first operand.
+                let once = k == 0 && reads.iter().filter(|&&r| r == v).count() == 1;
+                match insn.opcode {
+                    0x38 | 0x39 => {}
+                    0x0f if ret_boolean => {}
+                    // A boolean stored: the value first.
+                    0x4e | 0x5c | 0x6a if once => {}
+                    0x6e..=0x72 | 0x74..=0x78
+                        if reads
+                            .iter()
+                            .enumerate()
+                            .all(|(j, &r)| r != v || arg_boolean(insn, j)) => {}
+                    0x01..=0x03 => {
+                        let Some(&d) = self.operands(i as u32, true).and_then(|d| d.first()) else {
+                            return false;
+                        };
+                        if !seen.contains(&d) {
+                            seen.push(d);
+                            todo.push(d);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// The method's graph.

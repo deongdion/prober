@@ -7102,9 +7102,6 @@ pub fn write_body(
         );
     };
     let mut lines: Vec<Line> = Vec::new();
-    // Boolean results of `&`, `|`, `^` with an integral operand (see [`bool_expr`]): the
-    // line, the variable, the expression written and the operands as they are.
-    let mut mixed: Vec<(usize, String, String, String)> = Vec::new();
     // The methods the instructions call, for `raw_uses`.
     let mut calls: Vec<Called> = Vec::new();
     let mut jumps: HashMap<u32, Jump> = HashMap::new();
@@ -7209,6 +7206,29 @@ pub fn write_body(
         .and_then(|m| ctx.dex.proto(m.proto))
         .map(|p| ctx.raw_ty(p.return_type).to_string())
         .unwrap_or_default();
+    // Whether the value an instruction writes in a register is read only as a boolean
+    // (see [`bool_expr`]).
+    let ret_boolean = ret_raw == "boolean";
+    // Whether a call takes a boolean at register slot `j` of its reads (the receiver
+    // first, a long or double two slots).
+    let arg_boolean = |insn: &crate::dex::insn::Insn, j: usize| {
+        let mut slots: Vec<String> = Vec::new();
+        if !matches!(insn.opcode, 0x71 | 0x77) {
+            slots.push(String::new());
+        }
+        for t in param_types(ctx, insn.index) {
+            if matches!(t.as_str(), "long" | "double") {
+                slots.push(String::new());
+            }
+            slots.push(t);
+        }
+        slots.get(j).is_some_and(|t| t == "boolean")
+    };
+    let boolean_only = |offset: u32, r: u32| {
+        typed
+            .as_ref()
+            .is_some_and(|t| t.boolean_only(offset, r, ret_boolean, &arg_boolean))
+    };
     let empty: HashMap<u32, Vec<String>> = HashMap::new();
     let (before, after) = match &typed {
         Some(t) => (&t.before, &t.after),
@@ -8018,10 +8038,11 @@ pub fn write_body(
                 let xt = ty_of(insn.offset, reg(a), &u(a), false);
                 let yt = ty_of(insn.offset, reg(b), &u(b), false);
                 let (e, plain) = bool_expr(u(a), xt, u(b), yt, &res, op);
+                let e = match plain {
+                    Some(p) if !boolean_only(insn.offset, reg(0)) => p,
+                    _ => e,
+                };
                 let _ = write!(s, "{} = {e};", d(0));
-                if let Some(p) = plain {
-                    mixed.push((lines.len(), d(0), e, p));
-                }
             }
             0xd0..=0xe2 => {
                 let lit = insn.literal;
@@ -8041,10 +8062,11 @@ pub fn write_body(
                     let _ = write!(s, "{} = {x} - {};", d(0), lit.unsigned_abs());
                 } else {
                     let (e, plain) = bool_expr(u(1), xt, lit.to_string(), None, &res, op);
+                    let e = match plain {
+                        Some(p) if !boolean_only(insn.offset, reg(0)) => p,
+                        _ => e,
+                    };
                     let _ = write!(s, "{} = {e};", d(0));
-                    if let Some(p) = plain {
-                        mixed.push((lines.len(), d(0), e, p));
-                    }
                 }
             }
             _ => {
@@ -8106,36 +8128,6 @@ pub fn write_body(
             drop,
             stmt,
         });
-    }
-    // A boolean result's variable read as an int too: its value may be more than 0 or
-    // 1, so its operands as they are.
-    for (k, v, e, p) in &mixed {
-        let as_int = format!("({v} ? 1 : 0)");
-        if !lines.iter().any(|l| l.text.contains(&as_int)) {
-            continue;
-        }
-        let Some(l) = lines.get_mut(*k) else {
-            continue;
-        };
-        let from = format!("{v} = {e};");
-        let Some(at) = l.text.find(&from) else {
-            continue;
-        };
-        let to = format!("{v} = {p};");
-        l.text.replace_range(at..at + from.len(), &to);
-        // The text after it moves.
-        let grown = to.len() as isize - from.len() as isize;
-        let moved = |o: usize| {
-            if o > at {
-                o.checked_add_signed(grown).unwrap_or(o)
-            } else {
-                o
-            }
-        };
-        l.stmt = (moved(l.stmt.0), moved(l.stmt.1));
-        for r in &mut l.drop {
-            *r = (moved(r.0), moved(r.1));
-        }
     }
     // Restructure mode: a value read once, where it is read. What was there before, to
     // write when the body with them takes no blocks.
@@ -8775,9 +8767,10 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 /// `&` and `^` on the values, `(x & y) != 0`, a boolean operand as 1 or 0. (A boolean
 /// field or array element keeps the low 8 bits stored: a value of 256 or more stored
 /// whole is read otherwise there.) Others: [`bool_operand`] for each. With the text,
-/// for the boolean ones, the operands as they are: what the caller writes when the
-/// result's variable is read as an int too (`(r ? 1 : 0)`): its value is more than 0
-/// or 1 then, and Java has no type for it (a compiler sees the error).
+/// for the boolean ones, the operands as they are: what the caller writes unless the
+/// result is read only as a boolean (`Typed::boolean_only`): otherwise its value may be
+/// read as the number it is, more than 0 or 1, and Java has no type for it (a compiler
+/// sees the error).
 fn bool_expr(
     x: String,
     xt: Option<String>,
