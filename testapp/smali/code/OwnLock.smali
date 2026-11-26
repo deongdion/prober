@@ -4,7 +4,8 @@
 # without the release, a call that may throw with the lock held and no handler for any
 # exception, this overwritten, the method not synchronized. A handler releasing it and
 # throwing into another range (h: one returning) stays; one reaching the release by goto
-# (i) goes. Kept: a loop after the release (spin), a release through a copy of this (j).
+# (i) goes. Kept: a loop after the release (spin), a release through a copy of this (j)
+# or a copy of a copy (k).
 .class public Lt/smali/OwnLock;
 .super Ljava/lang/Object;
 .field public n:I
@@ -214,6 +215,25 @@
     monitor-exit v0
     invoke-static {}, Lt/smali/OwnLock;->tick()V
     monitor-enter v0
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit p0
+    throw v1
+.end method
+.method public declared-synchronized k()V
+    .registers 4
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    move-object v0, p0
+    move-object v2, v0
+    monitor-exit v2
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-enter v2
     monitor-exit p0
     :try_end
     .catchall {:try_start .. :try_end} :handler

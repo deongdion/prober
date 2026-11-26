@@ -62,7 +62,7 @@ enum Lock {
 /// out of the method (in no range) is taken out of its ranges: the exception leaves as
 /// it did, the lock released with it by Java (the instructions after the move maybe
 /// reached by `goto`, as one release shared by handlers). A lock instruction on a copy
-/// of `this` moved from its register makes it None; one on `this` reached otherwise (a
+/// of `this` moved from its register (or from a copy) makes it None; one on `this` reached otherwise (a
 /// field holding it) is taken as on another object. None when the code does not show
 /// that.
 pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> {
@@ -78,13 +78,24 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         }
     }
     let own = |i: &Insn, op: u8| i.opcode == op && i.regs.first() == Some(&this_reg);
-    // Copies of `this` by a move: the lock taken or released through one is the same.
-    let copies: Vec<u32> = cfg
-        .insns
-        .iter()
-        .filter(|i| matches!(i.opcode, 0x07..=0x09) && i.regs.get(1) == Some(&this_reg))
-        .filter_map(|i| i.regs.first().copied())
-        .collect();
+    // Registers a move writes from `this` or from one of these (a copy of a copy), to
+    // none more: the lock taken or released through one may be the same.
+    let mut copies: Vec<u32> = vec![this_reg];
+    loop {
+        let more: Vec<u32> = cfg
+            .insns
+            .iter()
+            .filter(|i| {
+                matches!(i.opcode, 0x07..=0x09) && i.regs.get(1).is_some_and(|r| copies.contains(r))
+            })
+            .filter_map(|i| i.regs.first().copied())
+            .filter(|r| !copies.contains(r))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        copies.extend(more);
+    }
     if cfg.insns.iter().any(|i| {
         matches!(i.opcode, 0x1d | 0x1e)
             && i.regs
