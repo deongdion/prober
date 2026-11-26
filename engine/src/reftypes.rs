@@ -156,13 +156,30 @@ const MAX_SUPERS: usize = 256;
 /// supertypes of one type.
 const MAX_PARENTS: usize = 1 << 14;
 
-/// The most work on supertypes one method may take (parents looked at, and supertypes
-/// joins weigh against each other): past it, types not yet worked out are unknown.
+/// The most work on supertypes one method may take (names gone over, each one and one
+/// more for each 32 bytes of it, and supertypes joins weigh against each other): past
+/// it, types not yet worked out are unknown.
 const SUPER_WORK: usize = 1 << 24;
+
+/// Takes the work of going over name `n` from `work` (see [`SUPER_WORK`]); false, and
+/// none left, where that would leave none.
+fn take(work: &mut usize, n: &str) -> bool {
+    match work.checked_sub(1 + n.len() / 32) {
+        Some(left) if left > 0 => {
+            *work = left;
+            true
+        }
+        _ => {
+            *work = 0;
+            false
+        }
+    }
+}
 
 /// Supertypes of `class` (Java name), itself included; and whether all were known (not
 /// where more than [`MAX_SUPERS`] are, or more than [`MAX_PARENTS`] parents, or `work`,
-/// are looked at on the way). Each parent looked at takes one of `work`.
+/// are looked at on the way). Each parent looked at takes its work (`class` itself
+/// that of its caller).
 fn ancestors(sup: &dyn Supers, class: &str, work: &mut usize) -> (Vec<Box<str>>, bool) {
     let mut seen: HashSet<Box<str>> = HashSet::from([class.into()]);
     let mut order: Vec<Box<str>> = vec![class.into()];
@@ -174,11 +191,10 @@ fn ancestors(sup: &dyn Supers, class: &str, work: &mut usize) -> (Vec<Box<str>>,
             Some(ps) => {
                 for p in ps {
                     looked += 1;
-                    if looked > MAX_PARENTS || *work == 0 {
+                    if looked > MAX_PARENTS || !take(work, p) {
                         known = false;
                         break 'classes;
                     }
-                    *work -= 1;
                     if seen.contains(p) {
                         continue;
                     }
@@ -208,6 +224,8 @@ struct Table<'a> {
     /// references.
     supers: HashMap<u32, Rc<Supertypes>>,
     elems: HashMap<u32, u32>,
+    /// Each class type as its supertypes are named (see [`Table::norm`]).
+    norms: HashMap<u32, u32>,
     /// `Object`.
     object: u32,
     /// Work on supertypes left (see [`SUPER_WORK`]), and whether it ran out.
@@ -224,6 +242,7 @@ impl<'a> Table<'a> {
             joined: HashMap::new(),
             supers: HashMap::new(),
             elems: HashMap::new(),
+            norms: HashMap::new(),
             object: 0,
             work: SUPER_WORK,
             out_of_work: false,
@@ -278,7 +297,13 @@ impl<'a> Table<'a> {
             return st.clone();
         }
         let d = self.names.get(t as usize).cloned().unwrap_or_default();
-        let st = if d.starts_with('[') {
+        let st = if !take(&mut self.work, &d) {
+            Supertypes {
+                chain: Vec::new(),
+                all: HashSet::new(),
+                known: false,
+            }
+        } else if d.starts_with('[') {
             // Every array is an Object, a Cloneable and a Serializable.
             let all = [OBJECT, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"];
             Supertypes {
@@ -292,14 +317,14 @@ impl<'a> Table<'a> {
             let mut chain = Vec::new();
             let mut cur: Option<Box<str>> = Some(class.into());
             while let Some(c) = cur {
-                if chain.len() >= MAX_SUPERS || self.work == 0 {
+                if chain.len() >= MAX_SUPERS || !take(&mut self.work, &c) {
                     known = false;
                     break;
                 }
-                self.work -= 1;
                 cur = self.sup.parents(&c).and_then(|p| p.first()).cloned();
                 chain.push(self.intern(&class_descriptor(&c)));
             }
+            // (Each name gone over again, its work taken when it was looked at.)
             Supertypes {
                 chain,
                 all: names
@@ -313,6 +338,23 @@ impl<'a> Table<'a> {
         let st = Rc::new(st);
         self.supers.insert(t, st.clone());
         st
+    }
+
+    /// Class type `t` as its supertypes are named: by the descriptor of its Java name
+    /// (the same but where a name is no proper descriptor), worked out once.
+    fn norm(&mut self, t: u32) -> u32 {
+        if let Some(&n) = self.norms.get(&t) {
+            return n;
+        }
+        let d = self.names.get(t as usize).cloned().unwrap_or_default();
+        let n = if take(&mut self.work, &d) {
+            self.intern(&class_descriptor(&descriptor_to_java(&d)))
+        } else {
+            self.out_of_work = true;
+            t
+        };
+        self.norms.insert(t, n);
+        n
     }
 
     /// Whether a value of type `t` is also of type `s`; `None` where an unknown class
@@ -329,6 +371,7 @@ impl<'a> Table<'a> {
             (_, true) => Some(false),
             _ => {
                 let st = self.supers_of(t);
+                let s = self.norm(s);
                 if st.all.contains(&s) {
                     Some(true)
                 } else {
@@ -402,6 +445,8 @@ impl<'a> Table<'a> {
         }
         self.work -= weighed;
         let above: Vec<Rc<Supertypes>> = shared.iter().map(|&d| self.supers_of(d)).collect();
+        // (Out of work for those: what one of them extends may not be seen.)
+        let known = known && self.work > 0;
         let nearest: Vec<u32> = shared
             .iter()
             .copied()
@@ -1301,6 +1346,42 @@ mod tests {
         assert!(!known && all.len() <= super::MAX_SUPERS);
         let (all, known) = super::ancestors(&w, "Again", &mut usize::MAX.clone());
         assert!(!known && all.len() <= 3);
+        // Work by the length of the names gone over: 10 parents of 64 Ki bytes each are
+        // more than 16 Ki; of 1 byte, not.
+        let long = |b: usize| -> Vec<Box<str>> {
+            (0..10)
+                .map(|k| format!("{k}{}", "x".repeat(b)).into())
+                .collect()
+        };
+        for (b, fits) in [(1 << 16, false), (1, true)] {
+            let ps = long(b);
+            let mut m: HashMap<String, Vec<Box<str>>> =
+                ps.iter().map(|p| (p.to_string(), object())).collect();
+            m.insert("Long".into(), ps);
+            m.insert("java.lang.Object".into(), Vec::new());
+            let lw = Counted(m, std::cell::Cell::new(0));
+            let mut work = 1 << 14;
+            let (_, known) = super::ancestors(&lw, "Long", &mut work);
+            assert_eq!(known, fits, "{b}");
+        }
+        // A parent's name no proper descriptor (`a.b`): asked of by its descriptor
+        // (`La.b;`), it is a supertype still.
+        let odd = Counted(
+            [
+                (
+                    "Sub".to_string(),
+                    vec![Box::<str>::from("java.lang.Object"), "a.b".into()],
+                ),
+                ("a.b".to_string(), object()),
+                ("java.lang.Object".to_string(), Vec::new()),
+            ]
+            .into_iter()
+            .collect(),
+            std::cell::Cell::new(0),
+        );
+        let mut t = super::Table::new(&odd);
+        let (a, b) = (t.intern("LSub;"), t.intern("La.b;"));
+        assert_eq!(t.is_a(a, b), Some(true));
         // A class of 200 interfaces, each of `K` and Object: known, all of them, each
         // once.
         let mut shared = object();
@@ -1358,7 +1439,15 @@ mod tests {
         };
         let obj = super::OBJECT.to_string();
         assert_eq!(join(1 << 20), (obj.clone(), true, false));
-        assert_eq!(join(5000), (obj, false, true));
+        assert_eq!(join(5000), (obj.clone(), false, true));
+        // ... out of work past weighing them, working out what they extend: not known.
+        let mut t = super::Table::new(&two);
+        let (a, b) = (t.intern("LA;"), t.intern("LB;"));
+        t.supers_of(a);
+        t.supers_of(b);
+        t.work = 100 * 100 + 5;
+        let (j, known) = t.join(&[a, b]);
+        assert_eq!((t.names[j as usize].to_string(), known), (obj, false));
         // Interfaces `J{i}` each extending those before it, classes `A0` .. `A199` of
         // them all, joined two by two: the supertypes of each type worked out once.
         let mut m: HashMap<String, Vec<Box<str>>> = HashMap::new();
