@@ -116,8 +116,8 @@ struct Args {
     /// Most source text of one method body (0: no limit); the rest of it is left out.
     #[arg(long, value_name = "SIZE", default_value = "16M", value_parser = parse_size)]
     max_method_text: usize,
-    /// Most work tidying the text of one method may take (steps; 0: no limit); a method
-    /// past it is written untidied.
+    /// Most work each round of tidying a method's text may take (steps; 0: no limit): its
+    /// body, its finish and its restructuring each; text past it is written untidied.
     #[arg(long, value_name = "STEPS", default_value = "32M", value_parser = parse_size)]
     max_tidy_work: usize,
     /// Print every failure and warning (default: the first 10 failures).

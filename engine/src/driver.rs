@@ -59,9 +59,10 @@ pub struct Options {
 /// Most source text one class (with its nested classes) and one method body may write;
 /// `usize::MAX` for no limit. A class past its limit is reported as failed; a body past
 /// its own is cut short with a comment. Text of a run is bounded besides by the size of
-/// its code, whatever these are. `tidy` is the most work the passes tidying one method's
-/// text may do (steps of their searches; `u64::MAX` for no limit): past it, the method
-/// is written as before them.
+/// its code, whatever these are. `tidy` is the most work each round of passes tidying a
+/// method's text may do (steps of their searches; `u64::MAX` for no limit): its body,
+/// its finish and its restructuring each, and those of each helper written for it. Past
+/// it, that text is written as before them.
 #[derive(Debug, Clone, Copy)]
 pub struct TextLimits {
     pub class: usize,

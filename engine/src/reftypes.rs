@@ -16,6 +16,7 @@
 //! register as several unrelated arguments), `Object`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use crate::{
     dex::{DexFile, TryBlock, descriptor_to_java},
@@ -150,6 +151,10 @@ const MAX_READ_ROUNDS: u32 = 8;
 /// At most this many supertypes of one type are followed.
 const MAX_SUPERS: usize = 256;
 
+/// At most this many parents (the same one again included) are looked at for the
+/// supertypes of one type.
+const MAX_PARENTS: usize = 1 << 14;
+
 fn supertypes(sup: &dyn Supers, desc: &str) -> Supertypes {
     if desc.starts_with('[') {
         // Every array is an Object, a Cloneable and a Serializable.
@@ -179,25 +184,37 @@ fn supertypes(sup: &dyn Supers, desc: &str) -> Supertypes {
     Supertypes { chain, all, known }
 }
 
-/// Supertypes of `class` (Java name), itself included; and whether all were known.
+/// Supertypes of `class` (Java name), itself included; and whether all were known (not
+/// where more than [`MAX_SUPERS`] are, or more than [`MAX_PARENTS`] parents are named on
+/// the way).
 fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
-    let mut seen: HashSet<Box<str>> = HashSet::new();
+    let mut seen: HashSet<Box<str>> = HashSet::from([class.into()]);
     let mut known = true;
+    let mut looked = 0usize;
     let mut queue: VecDeque<Box<str>> = VecDeque::from([class.into()]);
-    while let Some(c) = queue.pop_front() {
-        if seen.contains(&c) {
-            continue;
-        }
-        if seen.len() >= MAX_SUPERS {
-            known = false;
-            break;
-        }
+    'classes: while let Some(c) = queue.pop_front() {
         match sup.parents(&c) {
-            Some(ps) => queue.extend(ps.iter().cloned()),
+            Some(ps) => {
+                for p in ps {
+                    looked += 1;
+                    if looked > MAX_PARENTS {
+                        known = false;
+                        break 'classes;
+                    }
+                    if seen.contains(p) {
+                        continue;
+                    }
+                    if seen.len() >= MAX_SUPERS {
+                        known = false;
+                        break 'classes;
+                    }
+                    seen.insert(p.clone());
+                    queue.push_back(p.clone());
+                }
+            }
             None if &*c != "java.lang.Object" => known = false,
             None => {}
         }
-        seen.insert(c);
     }
     (seen, known)
 }
@@ -208,6 +225,8 @@ struct Table<'a> {
     sup: &'a dyn Supers,
     /// Joins already made, by the sorted types joined.
     joined: HashMap<Vec<u32>, (u32, bool)>,
+    /// The supertypes of each class type asked of.
+    supers: HashMap<u32, Rc<Supertypes>>,
 }
 
 impl Table<'_> {
@@ -253,7 +272,14 @@ impl Table<'_> {
             }
             (_, Some(_)) => Some(false),
             _ => {
-                let st = supertypes(self.sup, &x);
+                let st = match self.supers.get(&t) {
+                    Some(st) => st.clone(),
+                    None => {
+                        let st = Rc::new(supertypes(self.sup, &x));
+                        self.supers.insert(t, st.clone());
+                        st
+                    }
+                };
                 if st.all.contains(&*descriptor_to_java(&y)) {
                     Some(true)
                 } else {
@@ -368,6 +394,7 @@ pub fn infer(
         index: HashMap::new(),
         sup,
         joined: HashMap::new(),
+        supers: HashMap::new(),
     };
     let mut ty = vec![NONE; n];
     // Parameter registers, from `registers - ins` up, a wide parameter taking two.
@@ -783,12 +810,12 @@ fn from_reads(
             continue;
         }
         let mut pick = None;
-        let mut open = false;
         // Each named type against the others: so many at most, for a value and in all
-        // (past them, Object).
+        // (past them, Object, counted as left open).
         let pairs = names.len().saturating_mul(names.len());
         let within = names.len() <= READ_NAMES && pairs <= tests_left;
         r.capped |= !within;
+        let mut open = !within;
         tests_left = tests_left.saturating_sub(pairs);
         for &c in names.iter().filter(|_| within) {
             let (mut fails, mut unsure) = (false, false);
@@ -827,6 +854,7 @@ fn from_reads(
 #[cfg(test)]
 mod tests {
     use super::{RefLookup, Supers, infer};
+    use std::collections::HashMap;
     use crate::{
         dex::{CodeItem, insn::Insns},
         ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
@@ -1114,8 +1142,9 @@ mod tests {
 
     /// The type of the phi of `null`s passed, through `moves` copies back and forth
     /// between v0 and v1 (an even number), to `W0` .. `W{n-1}` and `Wall` (see
-    /// [`Wide`]), and whether typing from reads was cut short.
-    fn wide(n: u32, moves: usize) -> (Option<String>, bool) {
+    /// [`Wide`]), whether typing from reads was cut short, and the values it left Object
+    /// as of unrelated types.
+    fn wide(n: u32, moves: usize) -> (Option<String>, bool, u32) {
         let mut units = vec![0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012];
         for i in 0..moves {
             units.push(if i % 2 == 0 { 0x0107 } else { 0x1007 });
@@ -1148,22 +1177,87 @@ mod tests {
         };
         let r = infer(&cfg, &ssa, &kinds, &w, &w, &m);
         let p = ssa.phis.first().expect("a phi");
-        (r.get(p.value).map(str::to_string), r.read_capped)
+        (r.get(p.value).map(str::to_string), r.read_capped, r.read_conflicts)
     }
 
     #[test]
     fn many_read_types() {
         // The one of them all, of a few; of more than are tried against each other, Object.
-        assert_eq!(wide(3, 0), (Some("LWall;".to_string()), false));
-        assert_eq!(wide(80, 0), (Some(super::OBJECT.to_string()), true));
+        // (Of more, as left open: none of unrelated types.)
+        assert_eq!(wide(3, 0), (Some("LWall;".to_string()), false, 0));
+        assert_eq!(wide(80, 0), (Some(super::OBJECT.to_string()), true, 0));
+    }
+
+    /// Classes by name with their parents, and the times parents were asked for.
+    struct Counted(HashMap<String, Vec<Box<str>>>, std::cell::Cell<usize>);
+    impl Supers for Counted {
+        fn parents(&self, class: &str) -> Option<&[Box<str>]> {
+            self.1.set(self.1.get() + 1);
+            self.0.get(class).map(Vec::as_slice)
+        }
+    }
+
+    #[test]
+    fn supertypes_bounded() {
+        let names = |p: &str, n: usize| -> Vec<Box<str>> {
+            (0..n).map(|k| format!("{p}{k}").into()).collect()
+        };
+        let object = || vec![Box::<str>::from("java.lang.Object")];
+        let mut m: HashMap<String, Vec<Box<str>>> = HashMap::new();
+        // A class of 60 000 interfaces: no more than so many followed, and not known.
+        m.insert("Many".into(), names("I", 60_000));
+        for k in 0..60_000 {
+            m.insert(format!("I{k}"), object());
+        }
+        // One naming the same interface 60 000 times: past the parents looked at.
+        m.insert("Again".into(), vec![Box::<str>::from("I0"); 60_000]);
+        m.insert("java.lang.Object".into(), Vec::new());
+        let w = Counted(m, std::cell::Cell::new(0));
+        let (all, known) = super::ancestors(&w, "Many");
+        assert!(!known && all.len() <= super::MAX_SUPERS);
+        let (all, known) = super::ancestors(&w, "Again");
+        assert!(!known && all.len() <= 3);
+        // A class of 200 interfaces, each of `K` and Object: known, all of them, each
+        // once.
+        let mut shared = object();
+        shared.push("K".into());
+        let few = Counted(
+            [("Few".to_string(), names("I", 200))]
+                .into_iter()
+                .chain((0..200).map(|k| (format!("I{k}"), shared.clone())))
+                .chain([
+                    ("K".to_string(), object()),
+                    ("java.lang.Object".to_string(), Vec::new()),
+                ])
+                .collect(),
+            std::cell::Cell::new(0),
+        );
+        let (all, known) = super::ancestors(&few, "Few");
+        assert!(known && all.len() == 203);
+        // Asked of again and again: worked out once.
+        let mut t = super::Table {
+            names: Vec::new(),
+            index: Default::default(),
+            sup: &few,
+            joined: Default::default(),
+            supers: Default::default(),
+        };
+        let (a, b) = (t.intern("LFew;"), t.intern("LI7;"));
+        let c = t.intern("LI300;");
+        for _ in 0..1000 {
+            assert_eq!(t.is_a(a, b), Some(true));
+            assert_eq!(t.is_a(a, c), Some(false));
+        }
+        assert!(few.1.get() < 1000);
     }
 
     #[test]
     fn read_types_passed_along_bounded() {
         // 61 types read through 2 copies are passed back to the phi; through 300 000,
         // past `READS_WORK` steps, none are (with no limit, `Wall` some 6 times slower).
-        assert_eq!(wide(60, 2), (Some("LWall;".to_string()), false));
-        assert_eq!(wide(60, 300_000), (None, true));
+        assert_eq!(wide(60, 2), (Some("LWall;".to_string()), false, 0));
+        let (ty, capped, _) = wide(60, 300_000);
+        assert_eq!((ty, capped), (None, true));
     }
 
     #[test]
@@ -1252,6 +1346,7 @@ mod tests {
                 index: Default::default(),
                 sup: &w,
                 joined: Default::default(),
+                supers: Default::default(),
             };
             let ids: Vec<u32> = order.iter().map(|&k| t.intern(types[k])).collect();
             let (j, known) = t.join(&ids);
