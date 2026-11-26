@@ -5656,6 +5656,17 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 || t == "while (true) {"
                 || t.ends_with(": while (true) {"))
     };
+    // Whether each catch from line `first` to the closing one `close`, at indentation
+    // `c`, cannot complete normally.
+    let leaves_all = |first: usize, close: usize, c: usize| {
+        let heads: Vec<usize> = (first..close)
+            .filter(|&k| ind(line(k)) == c && line(k).trim().starts_with("} catch ("))
+            .collect();
+        heads.iter().enumerate().all(|(n, &h)| {
+            let to = heads.get(n + 1).copied().unwrap_or(close);
+            ends_abruptly(&lines, h + 1, to, c + 4, &[])
+        })
+    };
     let mut found = Vec::new();
     for (p, open) in lines.iter().enumerate() {
         if found.len() >= 16 {
@@ -5702,21 +5713,17 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 && line(c).trim() == "}";
             // Each catch leaving, by no jump of the loop (they go out of it).
             let label = t.strip_suffix(": while (true) {");
-            let heads: Vec<usize> = (first..close_b)
-                .filter(|&k| ind(line(k)) == bp && line(k).trim().starts_with("} catch ("))
-                .collect();
-            let leave = heads.iter().enumerate().all(|(n, &h)| {
-                let to = heads.get(n + 1).copied().unwrap_or(close_b);
-                ends_abruptly(&lines, h + 1, to, bp + 4, &[])
-            });
+            // (A jump maybe after a `case` label on its line.)
+            let jumps = |t: &str, j: &str| t == j || t.ends_with(&format!(" {j}"));
             let loop_jump = (first..close_b).any(|k| {
                 let t = line(k).trim();
-                matches!(t, "break;" | "continue;")
+                jumps(t, "break;")
+                    || jumps(t, "continue;")
                     || label.is_some_and(|l| {
-                        t == format!("break {l};") || t == format!("continue {l};")
+                        jumps(t, &format!("break {l};")) || jumps(t, &format!("continue {l};"))
                     })
             });
-            (looped && leave && !loop_jump).then_some((w, c))
+            (looped && leaves_all(first, close_b, bp) && !loop_jump).then_some((w, c))
         })();
         let b = match in_loop {
             Some(_) => bp - 4,
@@ -5756,8 +5763,9 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 .rev()
                 .find(|&k| !quiet(line(k)) && ind(line(k)) <= b && line(k).trim() == "try {")?;
             let (_, a_text, a_first, a_close) = catches(a)?;
-            // Right before the block: its last line the one before it.
-            if a_close != close {
+            // Right before the block: its last line the one before it; each catch leaving
+            // (none reaches the block, which then holds the lock).
+            if a_close != close || !leaves_all(a_first, a_close, b) {
                 return None;
             }
             let enter = (a + 1..a_first).rev().find(|&k| !quiet(line(k)))?;
@@ -11531,6 +11539,8 @@ mod tests {
                 "                r2 = e;\n                break C0001;",
             );
         assert!(f(&labeled).is_empty());
+        // After a `case` label too.
+        assert!(f(&labeled.replace("                break C0001;", "                switch (r2) {\n                    case 1: continue C0001;\n                }\n                return;")).is_empty());
         assert_eq!(f(&labeled.replace("break C0001;", "return;")).len(), 1);
         // A catch completing normally, or jumping in the loop: none (it goes out of it).
         assert!(
@@ -11568,6 +11578,19 @@ mod tests {
             f(&a.replace(
                 "                return;\n",
                 "                r2 = r3.x;\n                return;\n"
+            ))
+            .is_empty()
+        );
+        // A catch of the `try` taking it completing normally: none (the rethrow's the
+        // same).
+        let normal = a.replace(
+            "                r9 = e2;\n                break L0010;\n",
+            "                r9 = e2;\n",
+        );
+        assert!(
+            f(&normal.replace(
+                "                r9 = e;\n                break L0010;\n",
+                "                r9 = e;\n"
             ))
             .is_empty()
         );
