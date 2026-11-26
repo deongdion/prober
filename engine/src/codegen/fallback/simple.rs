@@ -5630,10 +5630,6 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         if (m + 1..j).any(|k| line(k).trim().starts_with(&set_x)) {
             continue;
         }
-        // It cannot complete normally.
-        if !ends_abruptly(&lines, i + 1, j, b + 4, &[label]) {
-            continue;
-        }
         let leaves = |s: &str, own: &str| {
             s == "return;"
                 || s.starts_with("return ")
@@ -5794,6 +5790,20 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             wraps.push((try_at, body_end, k));
         }
         if !ok || reads_of(text, rt).len() != breaks.len() + 1 + usize::from(retried) {
+            continue;
+        }
+        // It cannot complete normally, the catches leaving it gone (the statements they
+        // wrap right in the body: a `throw` last among them leaves the block).
+        let bare: Vec<String> = (i + 1..j)
+            .filter(|&k| !dropped.get(k).copied().unwrap_or(false))
+            .map(|k| {
+                let l = line(k);
+                let n = shift.get(k).copied().unwrap_or(0).min(ind(l));
+                l.get(n..).unwrap_or(l).to_string()
+            })
+            .collect();
+        let bare: Vec<&str> = bare.iter().map(String::as_str).collect();
+        if !ends_abruptly(&bare, 0, bare.len(), b + 4, &[label]) {
             continue;
         }
         let at = |k: usize| ind(line(k)).saturating_sub(shift.get(k).copied().unwrap_or(0));
@@ -11053,6 +11063,29 @@ mod tests {
     #[test]
     fn synchronized_blocks() {
         let f = synchronized_block;
+        // The block ending in a `throw` a catch leaving it wraps: thrown in the block.
+        let z = "        L0010: {\n            monitor_enter(this);\n            try {\n                r0 = this.ok();\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            if (r0 == false) {\n                try {\n                    this.put();\n                } catch (java.lang.Throwable e) {\n                    r2 = e;\n                    break L0010;\n                }\n                monitor_exit(this);\n                return;\n            }\n            try {\n                r1 = \"m\";\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            try {\n                r3 = new X(r1);\n                throw r3;\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n        }\n        monitor_exit(this);\n        throw r2;\n";
+        let want = "        synchronized (this) {
+            r0 = this.ok();
+            if (r0 == false) {
+                this.put();
+                return;
+            }
+            r1 = \"m\";
+            r3 = new X(r1);
+            throw r3;
+        }
+";
+        assert_eq!(f(z), Some((want.to_string(), "r2".to_string())));
+        // Ending in a statement it wraps that completes normally: none.
+        assert_eq!(
+            f(&z.replace(
+                "                throw r3;
+",
+                ""
+            )),
+            None
+        );
         // Released inside a catch's statements, then statements without the lock.
         let a = "        L0016: {\n            r0_1 = r0.lock;\n            monitor_enter(r0_1);\n            try {\n                r1 = a();\n                monitor_exit(r0_1);\n            } catch (java.lang.Throwable e) {\n                r1_2 = e;\n                break L0016;\n            }\n            b(r1);\n            return;\n        }\n        C0016: while (true) {\n            try {\n                monitor_exit(r0_1);\n            } catch (java.lang.Throwable e) {\n                r1_2 = e;\n                continue C0016;\n            }\n            break C0016;\n        }\n        throw r1_2;\n";
         let want = "        r0_1 = r0.lock;\n        synchronized (r0_1) {\n            r1 = a();\n        }\n        b(r1);\n        return;\n";
