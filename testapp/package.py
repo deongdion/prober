@@ -865,7 +865,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                                                    "if (this.a & f()) {"],
                   # A block between the try taking the lock and its region: kept (it
                   # runs holding it).
-                  "sources/t/smali/LockGap.java": ["2*this.n = (held(obj) ? 1 : 0);", "2*monitor_enter(obj);"],
+                  "sources/t/smali/LockGap.java": ["2*this.n = held(obj) ? 1 : 0;", "2*monitor_enter(obj);"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),
                   "return (i + i2) * 2;",

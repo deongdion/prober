@@ -1081,6 +1081,89 @@ fn plain_test(e: &str) -> bool {
     }
 }
 
+/// Method text `text` (restructure mode) with the brackets around a whole argument of a
+/// call, a whole value assigned or a whole value returned left out (see [`bare_line`]).
+pub fn bare_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for l in steps(text.split_inclusive('\n')) {
+        match bare_line(l) {
+            Some(n) => out.push_str(&n),
+            None => out.push_str(l),
+        }
+    }
+    out
+}
+
+/// Assignment operators, each written with a space on both sides.
+const ASSIGNS: [&str; 12] = [
+    " = ", " += ", " -= ", " *= ", " /= ", " %= ", " &= ", " |= ", " ^= ", " <<= ", " >>= ",
+    " >>>= ",
+];
+
+/// Line `l` with each bracketed expression that is the whole of an argument (between
+/// `(` or `, ` and `,` or `)`), of the value an assignment gives or of the value
+/// `return` gives (then before the `;`) written without its brackets: Java has no comma
+/// operator, and an assignment and `return` take any expression, so nothing there binds
+/// looser than the expression's own operators (as jadx writes them, unwrapped). The
+/// brackets of a cast (`(T) x`) or of lambda parameters are followed by more of the
+/// value and stay. Literals are skipped, and nothing after a comment's start is looked
+/// at. None when nothing changes.
+fn bare_line(l: &str) -> Option<String> {
+    let b = l.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut drop: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'"' | b'\'' => loop {
+                i += 1;
+                match *b.get(i)? {
+                    b'\\' => i += 1,
+                    x if x == c => break,
+                    _ => {}
+                }
+            },
+            b'/' if matches!(b.get(i + 1), Some(b'/' | b'*')) => break,
+            b'(' => open.push(i),
+            b')' => {
+                let o = open.pop()?;
+                if i > o + 1 && whole(l, o, i) {
+                    drop.extend([o, i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if drop.is_empty() {
+        return None;
+    }
+    drop.sort_unstable();
+    let mut out = String::with_capacity(l.len());
+    let mut last = 0;
+    for d in drop {
+        out.push_str(l.get(last..d)?);
+        last = d + 1;
+    }
+    out.push_str(l.get(last..)?);
+    Some(out)
+}
+
+/// Whether the brackets at bytes `o` and `c` of line `l` hold a whole argument, value
+/// assigned or value returned (see [`bare_line`]).
+fn whole(l: &str, o: usize, c: usize) -> bool {
+    let (Some(before), Some(after)) = (l.get(..o), l.get(c + 1..)) else {
+        return false;
+    };
+    let arg_start = before.ends_with('(') || before.ends_with(", ");
+    let arg_end = after.starts_with(')') || after.starts_with(',');
+    let value = after.trim_end() == ";"
+        && (ASSIGNS.iter().any(|a| before.ends_with(a))
+            || before == "return "
+            || before.ends_with(" return "));
+    (arg_start && arg_end) || value
+}
+
 /// Method text `text` (restructure mode) with the tests of its `if`s and loops of
 /// booleans joined by `&` or `|` joined by `&&` or `||` (see [`logical_test`]). After
 /// values are inlined (none into a test now): one inlined later where it might be
@@ -10464,7 +10547,7 @@ mod tests {
         split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
         without_vars,
     };
-    use super::{Jump, JumpKind, Line, inline_lines, place, primary};
+    use super::{Jump, JumpKind, Line, bare_line, inline_lines, place, primary};
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
@@ -14248,6 +14331,44 @@ mod tests {
         assert_eq!(negated("x"), "!x");
         assert_eq!(negated("a && b"), "!(a && b)");
         assert_eq!(negated("!(a) && (b)"), "!(!(a) && (b))");
+        // Brackets around a whole argument, value assigned or returned left out; those
+        // of casts, groups within a value and lambda parameters kept.
+        let b = |l: &str| bare_line(l);
+        assert_eq!(b("f((a ? 1 : 0));").as_deref(), Some("f(a ? 1 : 0);"));
+        assert_eq!(
+            b("f(x, (a ? 1 : 0), y);").as_deref(),
+            Some("f(x, a ? 1 : 0, y);")
+        );
+        assert_eq!(b("f(((a + b)));").as_deref(), Some("f(a + b);"));
+        assert_eq!(b("x = (a ? b : c);").as_deref(), Some("x = a ? b : c;"));
+        assert_eq!(
+            b("x += (a ? 1 : 0);\n").as_deref(),
+            Some("x += a ? 1 : 0;\n")
+        );
+        assert_eq!(
+            b("    return (a ? b : c);").as_deref(),
+            Some("    return a ? b : c;")
+        );
+        assert_eq!(
+            b("return (a ? b : c);").as_deref(),
+            Some("return a ? b : c;")
+        );
+        assert_eq!(b("x.return (a);"), None);
+        assert_eq!(b("f((T) x);"), None);
+        assert_eq!(b("f((a) - b, c);"), None);
+        assert_eq!(b("x == (a ? b : c);"), None);
+        assert_eq!(b("x <= (y);"), None);
+        assert_eq!(b("x = (a) + (b);"), None);
+        assert_eq!(b("if ((a = b) != null) {"), None);
+        assert_eq!(b("x = (T) (a ? b : c);"), None);
+        assert_eq!(b("f(a * (b + c));"), None);
+        assert_eq!(b("f(\"(\", (a));").as_deref(), Some("f(\"(\", a);"));
+        assert_eq!(b("f(')', (a));").as_deref(), Some("f(')', a);"));
+        assert_eq!(b("f((a)); // g((b));").as_deref(), Some("f(a); // g((b));"));
+        assert_eq!(b("f(());"), None);
+        assert_eq!(b("f(\"(a)\");"), None);
+        assert_eq!(b("f(\"\\\"\", (a));").as_deref(), Some("f(\"\\\"\", a);"));
+        assert_eq!(b("f(\"open);"), None);
         // Booleans joined by `&` or `|`, all but the first read with no effect: by `&&`
         // or `||`, negated by De Morgan's laws.
         let l = |c: &str| logical_test(c);
