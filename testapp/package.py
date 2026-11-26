@@ -682,11 +682,15 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # out; kept where its instructions do more (b to g), and a handler throwing into
                   # another range (h);
                   # one reaching the release by goto goes (i); a loop after the release (spin)
-                  # and a release through a copy of this (j) or of a copy (k) keep it.
+                  # and a release through a copy of this (j) or of a copy (k) keep it. A static one's on
+                  # its class: left out (sa, sb); kept on another class (sc) or a register
+                  # written otherwise too (sd).
                   "sources/t/smali/OwnLock.java": [
                       ">public synchronized void a() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "this.n = this.n + 1;" + chr(10) + "tick();" + chr(10) + "}",
                       ">public synchronized void i() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "tick();" + chr(10) + "}",
                       "6*synchronized (this) {", "5*monitor_enter(this);",
+                      ">public static synchronized void sa() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}", ">public static synchronized void sb() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}",
+                      "synchronized (cls) {", "synchronized (cls2) {",
                       "1*} catch (Throwable unused) {"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),

@@ -2433,12 +2433,15 @@ fn write_method(
         return Ok(());
     };
     stats.methods_with_code += 1;
-    // A synchronized method's lock on `this`, taken by its instructions for the whole
-    // call: Java's for the method, left out.
-    let unlocked = (ctx.simple
-        && !is_static
-        && acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0)
-        .then(|| lock::without_own_lock(&code, u32::from(code.registers.saturating_sub(code.ins))))
+    // A synchronized method's lock on `this` (its class, for a static one), taken by its
+    // instructions for the whole call: Java's for the method, left out.
+    let owner = if is_static {
+        lock::Owner::Class(mid.class)
+    } else {
+        lock::Owner::This(u32::from(code.registers.saturating_sub(code.ins)))
+    };
+    let unlocked = (ctx.simple && acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0)
+        .then(|| lock::without_own_lock(&code, owner))
         .flatten();
     let code = match &unlocked {
         Some(u) => u.code(&code),

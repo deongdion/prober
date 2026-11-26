@@ -5,7 +5,9 @@
 # exception, this overwritten, the method not synchronized. A handler releasing it and
 # throwing into another range (h: one returning) stays; one reaching the release by goto
 # (i) goes. Kept: a loop after the release (spin), a release through a copy of this (j)
-# or a copy of a copy (k).
+# or a copy of a copy (k). A static one's lock on its class literal: left out (sa; sb
+# loading it again to release); kept on another class (sc) or a register written
+# otherwise too (sd).
 .class public Lt/smali/OwnLock;
 .super Ljava/lang/Object;
 .field public n:I
@@ -241,6 +243,69 @@
     :handler
     move-exception v1
     monitor-exit p0
+    throw v1
+.end method
+.method public static declared-synchronized sa()V
+    .registers 2
+    const-class v0, Lt/smali/OwnLock;
+    monitor-enter v0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit v0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit v0
+    throw v1
+.end method
+.method public static declared-synchronized sb()V
+    .registers 2
+    const-class v0, Lt/smali/OwnLock;
+    monitor-enter v0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit v0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    const-class v0, Lt/smali/OwnLock;
+    monitor-exit v0
+    throw v1
+.end method
+.method public static declared-synchronized sc()V
+    .registers 2
+    const-class v0, Ljava/lang/String;
+    monitor-enter v0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit v0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit v0
+    throw v1
+.end method
+.method public static declared-synchronized sd()V
+    .registers 2
+    const/4 v0, 0x0
+    const-class v0, Lt/smali/OwnLock;
+    const-class v0, Lt/smali/OwnLock;
+    monitor-enter v0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit v0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit v0
     throw v1
 .end method
 .method public static tick()V

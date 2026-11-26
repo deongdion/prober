@@ -50,10 +50,20 @@ enum Lock {
     Released,
 }
 
-/// The code of an instance method that Java runs holding the lock on `this` (register
-/// `this_reg`, never written) without the instructions taking it: one `monitor-enter`
-/// on it that every path from the start reaches before anything anyone sees, and on
-/// every path from there exactly one `monitor-exit` on it, followed only by such
+/// What a synchronized method's lock is on.
+#[derive(Clone, Copy)]
+pub enum Owner {
+    /// `this`, in this register (an instance method).
+    This(u32),
+    /// The class, by type index (a static method): its literal.
+    Class(u32),
+}
+
+/// The code of a method that Java runs holding the lock on `owner` without the
+/// instructions taking it. The lock's registers: `this`'s, never written; or for the
+/// class, each written only by its literal (`const-class`). One `monitor-enter` on one
+/// of them that every path from the start reaches before anything anyone sees, and on
+/// every path from there exactly one `monitor-exit` on one, followed only by such
 /// instructions before leaving (a `return` or a `throw` leaving the method; no loop
 /// among them, which would run on without the lock where Java holds it). Every
 /// instruction that can throw while the lock is held is in a range with a handler for
@@ -61,26 +71,50 @@ enum Lock {
 /// handler for any exception that moves the exception, releases the lock and throws it
 /// out of the method (in no range) is taken out of its ranges: the exception leaves as
 /// it did, the lock released with it by Java (the instructions after the move maybe
-/// reached by `goto`, as one release shared by handlers). A lock instruction on a copy
-/// of `this` moved from its register (or from a copy) makes it None; one on `this` reached otherwise (a
-/// field holding it) is taken as on another object. None when the code does not show
-/// that.
-pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> {
+/// reached by `goto`, as one release shared by handlers; the class's literal loaded
+/// again before the release). A lock instruction on a copy of a lock register moved
+/// from it (or from a copy), or on a register written by the class's literal and
+/// otherwise too, makes it None; one on the object reached otherwise (a field holding
+/// it) is taken as on another object. None when the code does not show that.
+pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
     let cfg = Cfg::build(code).ok()?;
     // Code no path reaches: not looked at, so not judged.
     if cfg.unreachable != 0 {
         return None;
     }
+    let literal = |i: &Insn| matches!(owner, Owner::Class(c) if i.opcode == 0x1c && i.index == c);
+    // Each register with the instructions writing it: all the class's literal, or not.
+    let mut written: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut e = sem::Effect::default();
     for insn in &cfg.insns {
-        if !sem::effect(insn, cfg.registers, &mut e) || e.defs.contains(&this_reg) {
+        if !sem::effect(insn, cfg.registers, &mut e) {
             return None;
         }
+        for &d in &e.defs {
+            let by_literal = literal(insn) && insn.regs.first() == Some(&d);
+            let w = written.entry(d).or_insert(true);
+            *w = *w && by_literal;
+        }
     }
-    let own = |i: &Insn, op: u8| i.opcode == op && i.regs.first() == Some(&this_reg);
-    // Registers a move writes from `this` or from one of these (a copy of a copy), to
-    // none more: the lock taken or released through one may be the same.
-    let mut copies: Vec<u32> = vec![this_reg];
+    let locks: Vec<u32> = match owner {
+        Owner::This(r) => {
+            if written.contains_key(&r) {
+                return None;
+            }
+            vec![r]
+        }
+        Owner::Class(_) => written
+            .iter()
+            .filter(|&(_, &l)| l)
+            .map(|(&r, _)| r)
+            .collect(),
+    };
+    let own =
+        |i: &Insn, op: u8| i.opcode == op && i.regs.first().is_some_and(|r| locks.contains(r));
+    // Registers a move writes from a lock register or from one of these (a copy of a
+    // copy), to none more, and those also written otherwise: the lock taken or released
+    // through one may be the same.
+    let mut copies: Vec<u32> = locks.clone();
     loop {
         let more: Vec<u32> = cfg
             .insns
@@ -96,11 +130,17 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         }
         copies.extend(more);
     }
+    let mixed = |r: &u32| {
+        cfg.insns
+            .iter()
+            .any(|i| literal(i) && i.regs.first() == Some(r))
+            && !locks.contains(r)
+    };
     if cfg.insns.iter().any(|i| {
         matches!(i.opcode, 0x1d | 0x1e)
             && i.regs
                 .first()
-                .is_some_and(|r| *r != this_reg && copies.contains(r))
+                .is_some_and(|r| !locks.contains(r) && (copies.contains(r) || mixed(r)))
     }) {
         return None;
     }
@@ -114,8 +154,10 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
     };
     let caught_all =
         |off: u32| range(off).is_some_and(|t| t.handlers.iter().any(|h| h.type_.is_none()));
-    // Nothing anyone sees: `nop`, a move or a constant of a register, a `goto`.
-    let inert = |op: u8| matches!(op, 0x00..=0x09 | 0x12..=0x19 | 0x28..=0x2a);
+    // Nothing anyone sees: `nop`, a move or a constant of a register, a `goto`; the
+    // class's own literal (the class is loaded: its method runs).
+    let inert =
+        |i: &Insn| matches!(i.opcode, 0x00..=0x09 | 0x12..=0x19 | 0x28..=0x2a) || literal(i);
     let mut at: Vec<Option<Lock>> = vec![None; cfg.blocks.len()];
     let mut work = vec![0u32];
     if let Some(s) = at.get_mut(0) {
@@ -157,10 +199,14 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
             let flow = sem::flow(insn.opcode);
             let leaves = matches!(flow, Flow::Return | Flow::Throw);
             match s {
-                Lock::Before if !inert(insn.opcode) => return None,
-                Lock::Released if !(inert(insn.opcode) || leaves) => return None,
+                Lock::Before if !inert(insn) => return None,
+                Lock::Released if !(inert(insn) || leaves) => return None,
                 Lock::Held if flow == Flow::Return => return None,
-                Lock::Held if sem::can_throw(insn.opcode) && !caught_all(insn.offset) => {
+                Lock::Held
+                    if sem::can_throw(insn.opcode)
+                        && !literal(insn)
+                        && !caught_all(insn.offset) =>
+                {
                     return None;
                 }
                 _ => {}
@@ -195,10 +241,30 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
     if has_loop(&released) {
         return None;
     }
+    // Lock registers nothing else reads: the class's literals loaded into them go too.
+    let mut read_otherwise: Vec<u32> = Vec::new();
+    for insn in &cfg.insns {
+        if own(insn, 0x1d) || own(insn, 0x1e) || !sem::effect(insn, cfg.registers, &mut e) {
+            continue;
+        }
+        read_otherwise.extend(e.uses.iter().filter(|r| locks.contains(r)));
+    }
     let mut bytes = code.insns.bytes.to_vec();
-    for insn in cfg.insns.iter().filter(|i| own(i, 0x1d) || own(i, 0x1e)) {
+    for insn in &cfg.insns {
+        let units = if own(insn, 0x1d) || own(insn, 0x1e) {
+            1
+        } else if literal(insn)
+            && insn
+                .regs
+                .first()
+                .is_some_and(|r| locks.contains(r) && !read_otherwise.contains(r))
+        {
+            2
+        } else {
+            continue;
+        };
         let k = insn.offset as usize * 2;
-        bytes.get_mut(k..k + 2)?.copy_from_slice(&[0, 0]);
+        bytes.get_mut(k..k + 2 * units)?.fill(0);
     }
     // A handler that moves the exception, releases the lock and throws it out.
     let rethrows = |addr: u32| -> bool {
@@ -217,9 +283,19 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         let Some(mv) = read(addr).filter(|i| i.opcode == 0x0d) else {
             return false;
         };
-        let Some(ex) = read(mv.offset + 1).filter(|i| own(i, 0x1e)) else {
+        // The class's literal loaded again first, into a lock register.
+        let Some(mut ex) = read(mv.offset + 1) else {
             return false;
         };
+        if literal(&ex) && ex.regs.first() != mv.regs.first() {
+            match read(ex.offset + 2) {
+                Some(i) => ex = i,
+                None => return false,
+            }
+        }
+        if !own(&ex, 0x1e) {
+            return false;
+        }
         read(ex.offset + 1).is_some_and(|t| {
             t.opcode == 0x27 && t.regs.first() == mv.regs.first() && range(t.offset).is_none()
         })
