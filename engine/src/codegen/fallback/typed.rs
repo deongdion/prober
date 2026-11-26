@@ -255,12 +255,26 @@ impl Typed {
             let mut bad: HashSet<u32> = HashSet::new();
             for (v, val) in self.ssa.values.iter().enumerate() {
                 let v = v as u32;
+                // A copy whose sources are all there (a move reading one, a phi of its
+                // block with values for arguments); any other is bad as it stands.
+                let n = self.ssa.values.len();
                 let copy = match val.def {
-                    Def::Insn(i) => matches!(
-                        self.cfg.insns.get(i as usize).map(|x| x.opcode),
-                        Some(0x01..=0x03)
-                    ),
-                    Def::Phi(_) => true,
+                    Def::Insn(i) => {
+                        matches!(
+                            self.cfg.insns.get(i as usize).map(|x| x.opcode),
+                            Some(0x01..=0x03)
+                        ) && self
+                            .operands(i, false)
+                            .and_then(|u| u.first())
+                            .is_some_and(|&u| (u as usize) < n)
+                    }
+                    Def::Phi(b) => self
+                        .ssa
+                        .block_phis
+                        .get(b as usize)
+                        .and_then(|r| self.ssa.phis.get(r.start as usize..r.end as usize))
+                        .and_then(|ps| ps.iter().find(|p| p.value == v))
+                        .is_some_and(|p| p.args.iter().all(|&a| (a as usize) < n)),
                     _ => false,
                 };
                 let is_bad = match self.lits.get(&v) {
