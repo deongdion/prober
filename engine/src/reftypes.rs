@@ -38,42 +38,39 @@ const OBJECT: &str = "Ljava/lang/Object;";
 const NONE: u32 = u32::MAX;
 
 /// Type descriptors of what instructions name.
+/// The types instructions name, by their indexes (types are named by [`Table`] once).
 pub trait RefLookup {
     /// Descriptor of type `idx`.
     fn type_desc(&self, idx: u32) -> Option<String>;
-    /// Descriptor of the type of field `idx`.
-    fn field_type(&self, idx: u32) -> Option<String>;
-    /// Descriptor of the return type of method `idx`.
-    fn method_ret(&self, idx: u32) -> Option<String>;
-    /// Descriptor of the return type of proto `idx`.
-    fn proto_ret(&self, idx: u32) -> Option<String>;
-    /// Descriptors of the class of method `idx` and of each of its parameters.
-    fn method_args(&self, idx: u32) -> Option<Vec<String>>;
+    /// Type of field `idx`.
+    fn field_type(&self, idx: u32) -> Option<u32>;
+    /// Return type of method `idx`.
+    fn method_ret(&self, idx: u32) -> Option<u32>;
+    /// Return type of proto `idx`.
+    fn proto_ret(&self, idx: u32) -> Option<u32>;
+    /// The class of method `idx` and its first `most` parameters' types.
+    fn method_args(&self, idx: u32, most: usize) -> Option<Vec<u32>>;
 }
 
 impl RefLookup for DexFile {
     fn type_desc(&self, idx: u32) -> Option<String> {
         self.type_descriptor(idx).ok().map(|d| d.to_string())
     }
-    fn field_type(&self, idx: u32) -> Option<String> {
-        let f = self.field(idx).ok()?;
-        self.type_desc(f.type_)
+    fn field_type(&self, idx: u32) -> Option<u32> {
+        Some(self.field(idx).ok()?.type_)
     }
-    fn method_ret(&self, idx: u32) -> Option<String> {
+    fn method_ret(&self, idx: u32) -> Option<u32> {
         let m = self.method(idx).ok()?;
         self.proto_ret(m.proto)
     }
-    fn proto_ret(&self, idx: u32) -> Option<String> {
-        let p = self.proto(idx).ok()?;
-        self.type_desc(p.return_type)
+    fn proto_ret(&self, idx: u32) -> Option<u32> {
+        Some(self.proto(idx).ok()?.return_type)
     }
-    fn method_args(&self, idx: u32) -> Option<Vec<String>> {
+    fn method_args(&self, idx: u32, most: usize) -> Option<Vec<u32>> {
         let m = self.method(idx).ok()?;
         let p = self.proto(m.proto).ok()?;
-        let mut v = vec![self.type_desc(m.class)?];
-        for t in self.type_list(p.parameters_off).ok()? {
-            v.push(self.type_desc(t)?);
-        }
+        let mut v = vec![m.class];
+        v.extend(self.type_list_head(p.parameters_off, most).ok()?);
         Some(v)
     }
 }
@@ -226,6 +223,9 @@ struct Table<'a> {
     elems: HashMap<u32, u32>,
     /// Each class type as its supertypes are named (see [`Table::norm`]).
     norms: HashMap<u32, u32>,
+    /// Each type of the dex file named: its type (`NONE` for a primitive or none) and
+    /// whether it is wide.
+    dex_types: HashMap<u32, (u32, bool)>,
     /// `Object`.
     object: u32,
     /// Work on supertypes left (see [`SUPER_WORK`]), and whether it ran out.
@@ -243,6 +243,7 @@ impl<'a> Table<'a> {
             supers: HashMap::new(),
             elems: HashMap::new(),
             norms: HashMap::new(),
+            dex_types: HashMap::new(),
             object: 0,
             work: SUPER_WORK,
             out_of_work: false,
@@ -259,6 +260,19 @@ impl<'a> Table<'a> {
         self.names.push(d.into());
         self.index.insert(d.into(), i);
         i
+    }
+
+    /// Type `idx` of the dex file (see [`RefLookup`]): its type (`NONE` for a primitive
+    /// or none) and whether it is wide, its name read once.
+    fn dex_type(&mut self, lk: &dyn RefLookup, idx: u32) -> (u32, bool) {
+        if let Some(&r) = self.dex_types.get(&idx) {
+            return r;
+        }
+        let d = lk.type_desc(idx);
+        let wide = d.as_deref().is_some_and(|d| d.starts_with(['J', 'D']));
+        let r = (self.reference(d), wide);
+        self.dex_types.insert(idx, r);
+        r
     }
 
     /// A reference descriptor's index; `NONE` for a primitive or nothing.
@@ -534,24 +548,24 @@ fn infer_within(
     }
     for (i, insn) in cfg.insns.iter().enumerate() {
         let Some(&d) = defs(i).first() else { continue };
+        let mut of = |x: Option<u32>| x.map_or(NONE, |x| t.dex_type(lk, x).0);
         let named = match insn.opcode {
-            0x1a | 0x1b => Some("Ljava/lang/String;".to_string()),
-            0x1c => Some("Ljava/lang/Class;".to_string()),
-            0xfe => Some("Ljava/lang/invoke/MethodHandle;".to_string()),
-            0xff => Some("Ljava/lang/invoke/MethodType;".to_string()),
-            0x1f | 0x22 | 0x23 | 0x24 | 0x25 => lk.type_desc(insn.index),
-            0x54 | 0x62 => lk.field_type(insn.index),
-            0x6e..=0x72 | 0x74..=0x78 => lk.method_ret(insn.index),
-            0xfa | 0xfb => lk.proto_ret(insn.index2),
+            0x1a | 0x1b => t.intern("Ljava/lang/String;"),
+            0x1c => t.intern("Ljava/lang/Class;"),
+            0xfe => t.intern("Ljava/lang/invoke/MethodHandle;"),
+            0xff => t.intern("Ljava/lang/invoke/MethodType;"),
+            0x1f | 0x22 | 0x23 | 0x24 | 0x25 => of(Some(insn.index)),
+            0x54 | 0x62 => of(lk.field_type(insn.index)),
+            0x6e..=0x72 | 0x74..=0x78 => of(lk.method_ret(insn.index)),
+            0xfa | 0xfb => of(lk.proto_ret(insn.index2)),
             0x0d => {
                 // The types the handlers at this address catch; catch-all is Throwable.
                 let mut caught = Vec::new();
                 for &ty in caught_at.get(&insn.offset).map_or(&[][..], Vec::as_slice) {
-                    let d = match ty {
-                        Some(x) => lk.type_desc(x),
-                        None => Some("Ljava/lang/Throwable;".to_string()),
-                    };
-                    caught.push(t.reference(d));
+                    caught.push(match ty {
+                        Some(x) => t.dex_type(lk, x).0,
+                        None => t.intern("Ljava/lang/Throwable;"),
+                    });
                 }
                 ty[d as usize] = t.join(&caught).0;
                 continue;
@@ -562,7 +576,7 @@ fn infer_within(
             }
             _ => continue,
         };
-        ty[d as usize] = t.reference(named);
+        ty[d as usize] = named;
     }
     let mut capped = settle(cfg, ssa, kinds, &mut t, &mut ty, &flowing, &[]);
     // A value typed from its reads flows on like any other: a phi or move it reaches is
@@ -794,27 +808,31 @@ fn from_reads(
             }
             0x5b | 0x69 => {
                 if let Some(&v) = us.first() {
-                    name(v, t.reference(lk.field_type(insn.index)));
+                    let x = lk
+                        .field_type(insn.index)
+                        .map_or(NONE, |x| t.dex_type(lk, x).0);
+                    name(v, x);
                 }
             }
             0x6e..=0x72 | 0x74..=0x78 => {
-                let Some(mut args) = lk.method_args(insn.index) else {
+                // (No more parameters than registers passed.)
+                let Some(mut args) = lk.method_args(insn.index, us.len()) else {
                     continue;
                 };
                 if matches!(insn.opcode, 0x71 | 0x77) {
                     args.remove(0);
                 }
                 // One slot per register, a wide parameter taking two.
-                let mut slots: Vec<Option<String>> = Vec::new();
+                let mut slots: Vec<u32> = Vec::new();
                 for a in args {
-                    let wide = a.starts_with(['J', 'D']);
-                    slots.push(Some(a));
+                    let (x, wide) = t.dex_type(lk, a);
+                    slots.push(x);
                     if wide {
-                        slots.push(None);
+                        slots.push(NONE);
                     }
                 }
-                for (&v, d) in us.iter().zip(slots) {
-                    name(v, t.reference(d));
+                for (&v, x) in us.iter().zip(slots) {
+                    name(v, x);
                 }
             }
             // A copy reads its source as what the copy is: a typed copy names its type,
@@ -992,22 +1010,32 @@ mod tests {
         }
     }
     impl RefLookup for World {
+        /// [`TYPES`], and from 100 `Z`, `D` and `I`.
         fn type_desc(&self, idx: u32) -> Option<String> {
-            TYPES.get(idx as usize).map(|s| s.to_string())
+            match idx {
+                100..=102 => ["LZ;", "LD;", "LI;"].get(idx as usize - 100),
+                _ => TYPES.get(idx as usize),
+            }
+            .map(|s| s.to_string())
         }
-        fn field_type(&self, _: u32) -> Option<String> {
+        fn field_type(&self, _: u32) -> Option<u32> {
             None
         }
-        fn method_ret(&self, _: u32) -> Option<String> {
+        fn method_ret(&self, _: u32) -> Option<u32> {
             None
         }
-        fn proto_ret(&self, _: u32) -> Option<String> {
+        fn proto_ret(&self, _: u32) -> Option<u32> {
             None
         }
         /// Static method 0 takes a D, method 1 an I (class Z).
-        fn method_args(&self, idx: u32) -> Option<Vec<String>> {
-            let p = ["LD;", "LI;"].get(idx as usize)?;
-            Some(vec!["LZ;".to_string(), p.to_string()])
+        fn method_args(&self, idx: u32, most: usize) -> Option<Vec<u32>> {
+            let p = [101, 102].get(idx as usize)?;
+            Some(
+                [100]
+                    .into_iter()
+                    .chain([*p].into_iter().take(most))
+                    .collect(),
+            )
         }
     }
     impl types::Lookup for World {
@@ -1210,25 +1238,31 @@ mod tests {
         }
     }
     impl RefLookup for Wide {
-        fn type_desc(&self, _: u32) -> Option<String> {
+        /// `Wk` for `k`, `Wall` for `n` and `Z` past it.
+        fn type_desc(&self, idx: u32) -> Option<String> {
+            Some(match idx {
+                k if k < self.0 => format!("LW{k};"),
+                k if k == self.0 => "LWall;".to_string(),
+                _ => "LZ;".to_string(),
+            })
+        }
+        fn field_type(&self, _: u32) -> Option<u32> {
             None
         }
-        fn field_type(&self, _: u32) -> Option<String> {
+        fn method_ret(&self, _: u32) -> Option<u32> {
             None
         }
-        fn method_ret(&self, _: u32) -> Option<String> {
+        fn proto_ret(&self, _: u32) -> Option<u32> {
             None
         }
-        fn proto_ret(&self, _: u32) -> Option<String> {
-            None
-        }
-        fn method_args(&self, idx: u32) -> Option<Vec<String>> {
-            let p = if idx == self.0 {
-                "LWall;".to_string()
-            } else {
-                format!("LW{idx};")
-            };
-            Some(vec!["LZ;".to_string(), p])
+        /// Static method `k` takes type `k` (class Z).
+        fn method_args(&self, idx: u32, most: usize) -> Option<Vec<u32>> {
+            Some(
+                [self.0 + 1]
+                    .into_iter()
+                    .chain([idx].into_iter().take(most))
+                    .collect(),
+            )
         }
     }
     impl types::Lookup for Wide {
@@ -1462,6 +1496,160 @@ mod tests {
             "{first} {}",
             chained.1.get()
         );
+    }
+
+    /// Field 0 of type 0 (`A`) and static method 0 taking it (class 1, `Z`); the times a
+    /// type's name was read.
+    struct Named(std::cell::Cell<usize>);
+    impl RefLookup for Named {
+        fn type_desc(&self, idx: u32) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            ["LA;", "LZ;"].get(idx as usize).map(|d| d.to_string())
+        }
+        fn field_type(&self, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn method_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn proto_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn method_args(&self, _: u32, most: usize) -> Option<Vec<u32>> {
+            Some([1].into_iter().chain([0].into_iter().take(most)).collect())
+        }
+    }
+    impl types::Lookup for Named {
+        fn field(&self, _: u32) -> Option<u8> {
+            Some(b'L')
+        }
+        fn method(&self, _: u32) -> Option<Sig> {
+            Some(Sig {
+                params: vec![L],
+                ret: ALL,
+            })
+        }
+        fn proto(&self, _: u32) -> Option<Sig> {
+            None
+        }
+        fn element(&self, _: u32) -> Option<u8> {
+            None
+        }
+    }
+
+    /// Static method 0 taking a long and an `A` (types 2 and 0; class 1, `Z`).
+    struct AfterWide;
+    impl RefLookup for AfterWide {
+        fn type_desc(&self, idx: u32) -> Option<String> {
+            ["LA;", "LZ;", "J"].get(idx as usize).map(|d| d.to_string())
+        }
+        fn field_type(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn method_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn proto_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn method_args(&self, _: u32, most: usize) -> Option<Vec<u32>> {
+            Some(
+                [1].into_iter()
+                    .chain([2, 0].into_iter().take(most))
+                    .collect(),
+            )
+        }
+    }
+    impl types::Lookup for AfterWide {
+        fn field(&self, _: u32) -> Option<u8> {
+            None
+        }
+        fn method(&self, _: u32) -> Option<Sig> {
+            Some(Sig {
+                params: vec![J, L],
+                ret: ALL,
+            })
+        }
+        fn proto(&self, _: u32) -> Option<Sig> {
+            None
+        }
+        fn element(&self, _: u32) -> Option<u8> {
+            None
+        }
+    }
+
+    #[test]
+    fn read_after_a_wide_parameter() {
+        // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
+        // M: const-wide/16 v2, 0; invoke-static {v2, v3, v0}, m; return-void: the phi at M
+        // passed after a long (two registers) as an A.
+        let units = [
+            0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x0216, 0x0000, 0x3071, 0x0000,
+            0x0032, 0x000e,
+        ];
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 4,
+            ins: 0,
+            outs: 3,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let kinds = types::infer(&cfg, &ssa, &AfterWide, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &kinds, &AfterWide, &World::new(), &m);
+        let p = ssa.phis.first().expect("a phi");
+        assert_eq!(r.get(p.value), Some("LA;"));
+    }
+
+    #[test]
+    fn type_names_read_once() {
+        // 1000 times `sget-object v0, f; invoke-static {v0}, m`; return-void: each type's
+        // name read once.
+        let mut units = Vec::new();
+        for _ in 0..1000 {
+            units.extend([0x0062u16, 0x0000, 0x1071, 0x0000, 0x0000]);
+        }
+        units.push(0x000e);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 1,
+            ins: 0,
+            outs: 1,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let w = Named(std::cell::Cell::new(0));
+        let kinds = types::infer(&cfg, &ssa, &w, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &kinds, &w, &World::new(), &m);
+        let typed = (0..ssa.values.len() as u32)
+            .filter(|&v| r.get(v) == Some("LA;"))
+            .count();
+        assert_eq!(typed, 1000);
+        assert!(w.0.get() <= 2, "{}", w.0.get());
     }
 
     #[test]

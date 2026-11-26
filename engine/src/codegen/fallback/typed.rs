@@ -800,7 +800,8 @@ pub fn build(
         return None;
     }
     let ptypes = crate::reftypes::param_types(dex, method, is_static)?;
-    let ret = crate::reftypes::RefLookup::method_ret(dex, method);
+    let ret = crate::reftypes::RefLookup::method_ret(dex, method)
+        .and_then(|t| crate::reftypes::RefLookup::type_desc(dex, t));
     let m = crate::reftypes::Method {
         params: &ptypes,
         ret: ret.as_deref(),

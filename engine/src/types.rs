@@ -79,10 +79,17 @@ pub trait Lookup {
     fn element(&self, idx: u32) -> Option<u8>;
 }
 
+/// At most this many parameters of a method are read: an instruction passes no more
+/// than 255 registers, so one of more takes more than any passes (and it is taken as
+/// no call it makes).
+pub const MAX_SIG_PARAMS: usize = 256;
+
+/// Kinds of the members and types a dex file's instructions name, each read from the
+/// first character or two of a descriptor (not going over the rest of it).
 impl Lookup for DexFile {
     fn field(&self, idx: u32) -> Option<u8> {
         let f = DexFile::field(self, idx).ok()?;
-        self.type_descriptor(f.type_).ok()?.bytes().next()
+        self.type_descriptor_byte(f.type_, 0).ok()?
     }
     fn method(&self, idx: u32) -> Option<Sig> {
         let m = DexFile::method(self, idx).ok()?;
@@ -90,16 +97,29 @@ impl Lookup for DexFile {
     }
     fn proto(&self, idx: u32) -> Option<Sig> {
         let p = DexFile::proto(self, idx).ok()?;
-        let ret = of_descriptor(&self.type_descriptor(p.return_type).ok()?);
+        let kind = |t: u32| -> Option<u8> {
+            Some(
+                self.type_descriptor_byte(t, 0)
+                    .ok()?
+                    .map_or(ALL, of_type_char),
+            )
+        };
+        let ret = kind(p.return_type)?;
         let mut params = Vec::new();
-        for t in self.type_list(p.parameters_off).ok()? {
-            params.push(of_descriptor(&self.type_descriptor(t).ok()?));
+        for t in self.type_list_head(p.parameters_off, MAX_SIG_PARAMS).ok()? {
+            params.push(kind(t)?);
         }
         Some(Sig { params, ret })
     }
     fn element(&self, idx: u32) -> Option<u8> {
-        let d = self.type_descriptor(idx).ok()?;
-        Some(of_descriptor(d.strip_prefix('[')?))
+        if self.type_descriptor_byte(idx, 0).ok()? != Some(b'[') {
+            return None;
+        }
+        Some(
+            self.type_descriptor_byte(idx, 1)
+                .ok()?
+                .map_or(ALL, of_type_char),
+        )
     }
 }
 

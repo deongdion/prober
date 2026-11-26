@@ -256,7 +256,8 @@ pub fn check(input: &[PathBuf]) -> Result<IrCheck> {
             let tr = Instant::now();
             let ptypes = crate::reftypes::param_types(dex, m.method, m.access_flags & 0x8 != 0)
                 .unwrap_or_default();
-            let rret = crate::reftypes::RefLookup::method_ret(dex, m.method);
+            let rret = crate::reftypes::RefLookup::method_ret(dex, m.method)
+                .and_then(|t| crate::reftypes::RefLookup::type_desc(dex, t));
             let rm = crate::reftypes::Method {
                 params: &ptypes,
                 ret: rret.as_deref(),

@@ -4660,7 +4660,11 @@ fn static_type(t: &str) -> Option<String> {
 fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let m = ctx.dex.method(method).ok()?;
     let p = ctx.dex.proto(m.proto).ok()?;
-    let t = *ctx.dex.type_list(p.parameters_off).ok()?.get(k)?;
+    let t = *ctx
+        .dex
+        .type_list_head(p.parameters_off, k.saturating_add(1))
+        .ok()?
+        .get(k)?;
     let element = ctx.raw_ty(t).trim_end_matches("[]");
     let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)?;
     let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;

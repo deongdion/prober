@@ -671,6 +671,34 @@ impl DexFile {
         self.string(self.type_string_idx(idx)?)
     }
 
+    /// Byte `at` of the descriptor of type `idx` (MUTF-8), read without going over the
+    /// rest of it; `None` past its end.
+    pub fn type_descriptor_byte(&self, idx: u32, at: usize) -> Result<Option<u8>> {
+        let s = self.type_string_idx(idx)?;
+        if s >= self.strings.size {
+            return Err(self.index_err(Section::StringIds, s));
+        }
+        let r = (|| -> ReadResult<Option<u8>> {
+            let off = u32_at(&self.data, self.strings.off as usize + s as usize * 4)? as usize;
+            let mut c = Cursor::new(&self.data, off);
+            c.uleb128()?;
+            for k in 0..=at {
+                let b = *self.data.get(c.pos + k).ok_or(ReadError {
+                    offset: c.pos + k,
+                    kind: DexErrorKind::Truncated,
+                })?;
+                if b == 0 {
+                    return Ok(None);
+                }
+                if k == at {
+                    return Ok(Some(b));
+                }
+            }
+            Ok(None)
+        })();
+        r.map_err(|e| self.error(e))
+    }
+
     pub fn proto(&self, idx: u32) -> Result<ProtoId> {
         if idx >= self.protos.size {
             return Err(self.index_err(Section::ProtoIds, idx));
@@ -726,6 +754,12 @@ impl DexFile {
 
     /// Type index list at `off` (interfaces, parameters). Offset 0 means empty.
     pub fn type_list(&self, off: u32) -> Result<Vec<u32>> {
+        self.type_list_head(off, usize::MAX)
+    }
+
+    /// The first `most` entries of the type list at `off` (the whole list checked to be in
+    /// the file, but only those read).
+    pub fn type_list_head(&self, off: u32, most: usize) -> Result<Vec<u32>> {
         if off == 0 {
             return Ok(Vec::new());
         }
@@ -742,6 +776,7 @@ impl DexFile {
                 });
             }
             (0..size)
+                .take(most)
                 .map(|i| {
                     let at = off as usize + 4 + i as usize * 2;
                     let t = u16_at(&self.data, at)? as u32;
