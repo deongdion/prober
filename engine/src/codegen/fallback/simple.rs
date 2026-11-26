@@ -5858,6 +5858,107 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
     found
 }
 
+/// Text `text` with one `try` that is a statement of another `try` with the same
+/// catches (the same statements, but for their parameters' names), each leaving by a
+/// jump and throwing nothing, written as its statements: what they throw that the
+/// catches take is taken by the same statements, at no other place for them (they leave),
+/// and what they do not take goes on out of both. None when there is none.
+fn redundant_try(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let ind = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let quiet = |l: &str| {
+        let t = l.trim();
+        t.is_empty()
+            || t.starts_with("//")
+            || (t.starts_with("/*") && t.find("*/").is_some_and(|e| e + 2 == t.len()))
+    };
+    let line = |k: usize| lines.get(k).copied().unwrap_or("");
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let plain = |w: &str| !w.is_empty() && w.chars().all(ident);
+    // The catches of the `try` at `p`: their lines with the parameters named alike, the
+    // first catch's line and the closing one; each throwing nothing and leaving.
+    let catches = |p: usize| -> Option<(Vec<String>, usize, usize)> {
+        let c = ind(line(p));
+        let first = (p + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+        let mut at = first;
+        let mut text = Vec::new();
+        for _ in 0..64 {
+            let l = line(at);
+            if ind(l) != c {
+                return None;
+            }
+            let t = l.trim();
+            if t == "}" {
+                return (!text.is_empty()).then_some((text, first, at));
+            }
+            let (_, e) = t
+                .strip_prefix("} catch (")?
+                .strip_suffix(") {")?
+                .rsplit_once(' ')?;
+            let to = (at + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+            // `v = e;` and a jump.
+            let body: Vec<&str> = (at + 1..to)
+                .map(line)
+                .filter(|l| !quiet(l))
+                .map(str::trim)
+                .collect();
+            let sets = |l: &&str| {
+                l.strip_suffix(';')
+                    .and_then(|r| r.split_once(" = "))
+                    .is_some_and(|(v, w)| plain(v) && plain(w))
+            };
+            let jump = |l: &str| {
+                ["break ", "continue "].iter().any(|w| {
+                    l.strip_prefix(w)
+                        .and_then(|r| r.strip_suffix(';'))
+                        .is_some_and(plain)
+                }) || l == "return;"
+            };
+            let (last, init) = body.split_last()?;
+            if !(jump(last) && init.iter().all(sets)) {
+                return None;
+            }
+            text.push(outside_literals(t, e, "\u{0}e", ident));
+            text.extend(body.iter().map(|l| outside_literals(l, e, "\u{0}e", ident)));
+            at = to;
+        }
+        None
+    };
+    for (k, l) in lines.iter().enumerate() {
+        if l.trim() != "try {" {
+            continue;
+        }
+        let c = ind(l);
+        // A statement of a `try`'s statements.
+        let Some(h) = (0..k).rev().find(|&q| !quiet(line(q)) && ind(line(q)) < c) else {
+            continue;
+        };
+        if ind(line(h)) + 4 != c || line(h).trim() != "try {" {
+            continue;
+        }
+        let (Some((inner, first, close)), Some((outer, outer_first, _))) = (catches(k), catches(h))
+        else {
+            continue;
+        };
+        if inner != outer || close >= outer_first {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        for (q, x) in lines.iter().enumerate() {
+            if q == k || (first..=close).contains(&q) {
+                continue;
+            }
+            if (k + 1..first).contains(&q) {
+                out.push_str(x.get(4.min(ind(x))..).unwrap_or(x));
+            } else {
+                out.push_str(x);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// Text `text` with one `monitor_enter(x);` last in a `try`'s statements written after
 /// the `try` instead (first in a labeled block opening right after it): none of the
 /// `try`'s catches takes what taking a lock throws (a `NullPointerException` for a null
@@ -6030,15 +6131,15 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         if !(name(x) || class_literal) {
             continue;
         }
-        // The innermost lock first; nothing else in the body takes or releases one.
+        // The innermost lock first; nothing else in the body takes one, and another's
+        // release only after this one's last (below).
         let exit = format!("monitor_exit({x});");
-        if (i + 1..j).any(|k| {
-            let l = line(k);
-            (k != m && l.contains("monitor_enter("))
-                || (l.contains("monitor_exit(") && l.trim() != exit)
-        }) {
+        if (i + 1..j).any(|k| k != m && line(k).contains("monitor_enter(")) {
             continue;
         }
+        let others: Vec<usize> = (i + 1..j)
+            .filter(|&k| line(k).contains("monitor_exit(") && line(k).trim() != exit)
+            .collect();
         // The body does not set the lock's variable.
         let set_x = format!("{x} = ");
         if (m + 1..j).any(|k| line(k).trim().starts_with(&set_x)) {
@@ -6231,6 +6332,9 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             .find(|&&k| at(k) == b + 4)
             .copied()
             .unwrap_or(j);
+        if others.iter().any(|&k| k < f) {
+            continue;
+        }
         // Each way out of the block before that releases right before it (a `throw` in
         // a catch's statements releases in the catch): the block does it then.
         let labels: Vec<&str> = (m + 1..j)
@@ -6339,10 +6443,20 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         if unreleased {
             continue;
         }
+        // (After the last release in a catch's statements: only a jump throwing nothing.)
+        let still = |q: usize| {
+            let t = line(q).trim();
+            quiet(line(q))
+                || ["return", "break", "continue"].iter().any(|w| {
+                    t.strip_prefix(w)
+                        .and_then(|r| r.strip_suffix(';'))
+                        .is_some_and(|r| r.is_empty() || r.strip_prefix(' ').is_some_and(pure))
+                })
+        };
         if exits.iter().any(|&k| k > f)
-            || wraps.iter().any(|&(h, _, k)| {
-                h > f || (h < f && (f + 1..k.saturating_sub(2)).any(|q| !quiet(line(q))))
-            })
+            || wraps
+                .iter()
+                .any(|&(h, _, k)| h > f || (h < f && !(f + 1..k.saturating_sub(2)).all(still)))
         {
             continue;
         }
@@ -9012,11 +9126,23 @@ pub fn write_body(
     }
     let mut copies: Vec<String> = Vec::new();
     while copies.len() < 256 {
-        let folded = synchronized_block(&body).or_else(|| {
-            rethrow_wrapped(&body, &checked)
-                .iter()
-                .find_map(|c| synchronized_block(c))
-        });
+        let folded = synchronized_block(&body)
+            .or_else(|| {
+                rethrow_wrapped(&body, &checked)
+                    .iter()
+                    .find_map(|c| synchronized_block(c))
+            })
+            .or_else(|| {
+                // A `try` in one with the same catches: its statements in that one.
+                let mut c = redundant_try(&body)?;
+                for _ in 0..64 {
+                    match redundant_try(&c) {
+                        Some(d) => c = d,
+                        None => break,
+                    }
+                }
+                synchronized_block(&c)
+            });
         let Some((b, v)) = folded else {
             break;
         };
@@ -9455,9 +9581,10 @@ mod tests {
         declared_params, default_args, ends_abruptly, enter_after_try, inert_before,
         inline_ctor_prefix, interface_init, label_heads_out, late_new, literal_fits, named_params,
         names_word, object_super_first, outside_literals, prologue_call, prologue_method,
-        quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch,
-        rethrow_wrapped, rewhile, sneaky_method, sneaky_throws, split_args, synchronized_block,
-        this_alias, unguard, without_last_return, without_literals, without_vars,
+        quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, redundant_try,
+        rethrow_in_catch, rethrow_wrapped, rewhile, sneaky_method, sneaky_throws, split_args,
+        synchronized_block, this_alias, unguard, without_last_return, without_literals,
+        without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
@@ -11610,6 +11737,48 @@ mod tests {
             ))
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn redundant_tries() {
+        let a = "        try {\n            f();\n            try {\n                g();\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                break L0010;\n            }\n            return;\n        } catch (java.lang.Throwable e2) {\n            r1 = e2;\n            break L0010;\n        }\n";
+        assert_eq!(
+            redundant_try(a).as_deref(),
+            Some(
+                "        try {\n            f();\n            g();\n            return;\n        } catch (java.lang.Throwable e2) {\n            r1 = e2;\n            break L0010;\n        }\n"
+            )
+        );
+        // Both completing normally: none (the inner one's goes on in the other).
+        assert_eq!(
+            redundant_try(
+                &a.replace("                break L0010;\n", "")
+                    .replace("            break L0010;\n", "")
+            ),
+            None
+        );
+        // Not right in the other's statements (an `if` between): none.
+        assert_eq!(
+            redundant_try(
+                "        try {\n            f();\n            if (x) {\n                try {\n                    g();\n                } catch (java.lang.Throwable e) {\n                    r1 = e;\n                    break L0010;\n                }\n            }\n            return;\n        } catch (java.lang.Throwable e2) {\n            r1 = e2;\n            break L0010;\n        }\n"
+            ),
+            None
+        );
+        // Other catches, one calling, one completing normally: none.
+        assert_eq!(
+            redundant_try(&a.replace("                r1 = e;", "                r2 = e;")),
+            None
+        );
+        assert_eq!(
+            redundant_try(&a.replace("                r1 = e;", "                r1 = h(e);")),
+            None
+        );
+        assert_eq!(
+            redundant_try(&a.replace(
+                "                break L0010;\n            }\n            return;",
+                "            }\n            return;"
+            )),
+            None
         );
     }
 

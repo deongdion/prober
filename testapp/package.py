@@ -539,8 +539,8 @@ cases.append({"name": "-m restructure synchronized in a try", "input": "java-api
                   ">try {" + chr(10) + "synchronized (obj) {" + chr(10) + "// line 29",
                   ">return z;" + chr(10) + "} catch (IOException e4) {",
                   ">return i2;" + chr(10) + "} catch (Throwable th3) {",
-                  # Nested: not yet.
-                  "1*monitor_enter(obj);", "1*monitor_enter(obj2);",
+                  # Nested: the inner one's release of the outer lock after its block.
+                  ">synchronized (obj) {" + chr(10) + "// line 40" + chr(10) + "Object obj2 = this.inner;" + chr(10) + "synchronized (obj2) {",
               ]},
 })
 cases.append({"name": "-m restructure arguments to overloads", "input": "java-api26.apk", "ref": None,
