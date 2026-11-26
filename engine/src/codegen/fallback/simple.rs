@@ -7102,6 +7102,9 @@ pub fn write_body(
         );
     };
     let mut lines: Vec<Line> = Vec::new();
+    // Boolean results of `&`, `|`, `^` with an integral operand (see [`bool_expr`]): the
+    // line, the variable, the expression written and the operands as they are.
+    let mut mixed: Vec<(usize, String, String, String)> = Vec::new();
     // The methods the instructions call, for `raw_uses`.
     let mut calls: Vec<Called> = Vec::new();
     let mut jumps: HashMap<u32, Jump> = HashMap::new();
@@ -8014,8 +8017,11 @@ pub fn write_body(
                 let res = ty_of(insn.offset, reg(0), &d(0), true);
                 let xt = ty_of(insn.offset, reg(a), &u(a), false);
                 let yt = ty_of(insn.offset, reg(b), &u(b), false);
-                let e = bool_expr(u(a), xt, u(b), yt, &res, op);
+                let (e, plain) = bool_expr(u(a), xt, u(b), yt, &res, op);
                 let _ = write!(s, "{} = {e};", d(0));
+                if let Some(p) = plain {
+                    mixed.push((lines.len(), d(0), e, p));
+                }
             }
             0xd0..=0xe2 => {
                 let lit = insn.literal;
@@ -8034,8 +8040,11 @@ pub fn write_body(
                 } else if op == "+" && lit < 0 {
                     let _ = write!(s, "{} = {x} - {};", d(0), lit.unsigned_abs());
                 } else {
-                    let e = bool_expr(u(1), xt, lit.to_string(), None, &res, op);
+                    let (e, plain) = bool_expr(u(1), xt, lit.to_string(), None, &res, op);
                     let _ = write!(s, "{} = {e};", d(0));
+                    if let Some(p) = plain {
+                        mixed.push((lines.len(), d(0), e, p));
+                    }
                 }
             }
             _ => {
@@ -8097,6 +8106,36 @@ pub fn write_body(
             drop,
             stmt,
         });
+    }
+    // A boolean result's variable read as an int too: its value may be more than 0 or
+    // 1, so its operands as they are.
+    for (k, v, e, p) in &mixed {
+        let as_int = format!("({v} ? 1 : 0)");
+        if !lines.iter().any(|l| l.text.contains(&as_int)) {
+            continue;
+        }
+        let Some(l) = lines.get_mut(*k) else {
+            continue;
+        };
+        let from = format!("{v} = {e};");
+        let Some(at) = l.text.find(&from) else {
+            continue;
+        };
+        let to = format!("{v} = {p};");
+        l.text.replace_range(at..at + from.len(), &to);
+        // The text after it moves.
+        let grown = to.len() as isize - from.len() as isize;
+        let moved = |o: usize| {
+            if o > at {
+                o.checked_add_signed(grown).unwrap_or(o)
+            } else {
+                o
+            }
+        };
+        l.stmt = (moved(l.stmt.0), moved(l.stmt.1));
+        for r in &mut l.drop {
+            *r = (moved(r.0), moved(r.1));
+        }
     }
     // Restructure mode: a value read once, where it is read. What was there before, to
     // write when the body with them takes no blocks.
@@ -8735,7 +8774,10 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 /// with each integral operand `x != 0` (true when either is not 0, as the value), and
 /// `&` and `^` on the values, `(x & y) != 0`, a boolean operand as 1 or 0. (A boolean
 /// field or array element keeps the low 8 bits stored: a value of 256 or more stored
-/// whole is read otherwise there.) Others: [`bool_operand`] for each.
+/// whole is read otherwise there.) Others: [`bool_operand`] for each. With the text,
+/// for the boolean ones, the operands as they are: what the caller writes when the
+/// result's variable is read as an int too (`(r ? 1 : 0)`): its value is more than 0
+/// or 1 then, and Java has no type for it (a compiler sees the error).
 fn bool_expr(
     x: String,
     xt: Option<String>,
@@ -8743,7 +8785,7 @@ fn bool_expr(
     yt: Option<String>,
     res: &Option<String>,
     op: &str,
-) -> String {
+) -> (String, Option<String>) {
     let integral =
         |t: &Option<String>| matches!(t.as_deref(), Some("int" | "short" | "byte" | "char"));
     let mixed = res.as_deref() == Some("boolean")
@@ -8752,8 +8794,9 @@ fn bool_expr(
     if !mixed {
         let x = bool_operand(x, xt, res, op);
         let y = bool_operand(y, yt, res, op);
-        return format!("{x} {op} {y}");
+        return (format!("{x} {op} {y}"), None);
     }
+    let plain = Some(format!("{x} {op} {y}"));
     let boolean = |t: &Option<String>| t.as_deref() == Some("boolean");
     if op == "|" {
         let each = |v: String, t: &Option<String>| match v.as_str() {
@@ -8762,7 +8805,7 @@ fn bool_expr(
             _ if boolean(t) => v,
             _ => format!("({v} != 0)"),
         };
-        return format!("{} | {}", each(x, &xt), each(y, &yt));
+        return (format!("{} | {}", each(x, &xt), each(y, &yt)), plain);
     }
     let value = |v: String, t: &Option<String>| match v.as_str() {
         "true" => "1".to_string(),
@@ -8770,7 +8813,10 @@ fn bool_expr(
         _ if boolean(t) => format!("({v} ? 1 : 0)"),
         _ => v,
     };
-    format!("({} {op} {}) != 0", value(x, &xt), value(y, &yt))
+    (
+        format!("({} {op} {}) != 0", value(x, &xt), value(y, &yt)),
+        plain,
+    )
 }
 
 /// Operand `text` (declared `have`) of operator `op` whose result is declared `res`,
@@ -10310,7 +10356,7 @@ mod tests {
         assert_eq!(b("r1", Some("int"), "int", "+"), "r1");
         // A whole boolean expression with an integral operand: `|` per operand, `&` and `^`
         // on the values (2 & 1 is false).
-        let e = |x: &str, xt: &str, y: &str, yt: Option<&str>, res: &str, op: &str| {
+        let full = |x: &str, xt: &str, y: &str, yt: Option<&str>, res: &str, op: &str| {
             bool_expr(
                 x.to_string(),
                 Some(xt.to_string()),
@@ -10320,6 +10366,17 @@ mod tests {
                 op,
             )
         };
+        let e = |x: &str, xt: &str, y: &str, yt: Option<&str>, res: &str, op: &str| {
+            full(x, xt, y, yt, res, op).0
+        };
+        // The operands as they are given with the boolean ones only.
+        assert_eq!(
+            full("r0", "int", "r1", Some("int"), "boolean", "|")
+                .1
+                .as_deref(),
+            Some("r0 | r1")
+        );
+        assert_eq!(full("r0", "int", "r1", Some("int"), "int", "|").1, None);
         assert_eq!(
             e("r0", "int", "r1", Some("int"), "boolean", "&"),
             "(r0 & r1) != 0"
