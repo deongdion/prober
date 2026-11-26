@@ -177,6 +177,17 @@ pub struct ClassNames {
 /// linear, not quadratic. Valid while the names taken only grow: every suffix below the
 /// one remembered was taken when it was passed and still is, so the first free one is the
 /// same as a search from 1.
+/// The key a file system telling names apart by neither case nor composed form gives
+/// path `s` (some take `ſ` for `s`, or a decomposed `é` for a composed one): composed
+/// (NFC), case mapped up and down (`ß` to `ss`, `K` to `k`: as one, or as more, names
+/// as alike as any such system does), composed again. Two paths with one key are taken
+/// as the same file.
+pub(crate) fn fold(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let composed: String = s.nfc().collect();
+    composed.to_uppercase().to_lowercase().nfc().collect()
+}
+
 #[derive(Default)]
 pub(crate) struct Suffixes(HashMap<String, u64>);
 
@@ -272,15 +283,15 @@ impl Planner {
                 }
             };
             let mut cand = join(&base);
-            if self.packages_folded.contains(&cand.to_lowercase()) {
+            if self.packages_folded.contains(&fold(&cand)) {
                 let folded = &self.packages_folded;
-                let key = format!("p\0{}", cand.to_lowercase());
+                let key = format!("p\0{}", fold(&cand));
                 let n = self.suffixes.first_free(&key, |n| {
-                    folded.contains(&join(&format!("{base}_{n}")).to_lowercase())
+                    folded.contains(&fold(&join(&format!("{base}_{n}"))))
                 });
                 cand = join(&format!("{base}_{n}"));
             }
-            self.packages_folded.insert(cand.to_lowercase());
+            self.packages_folded.insert(fold(&cand));
             self.packages.insert(orig.clone(), cand.clone());
             alias = cand;
         }
@@ -462,17 +473,17 @@ impl ClassNames {
                     }
                 };
                 let mut full = join(&short_alias);
-                let mut folded = full.to_lowercase();
+                let mut folded = fold(&full);
                 // Unique on case-insensitive file systems and never equal to a package name.
                 if p.taken_top.contains(&folded) || p.packages_folded.contains(&folded) {
                     let (top, pkgs) = (&p.taken_top, &p.packages_folded);
                     let key = format!("t\0{folded}");
                     let n = p.suffixes.first_free(&key, |n| {
-                        let f = join(&format!("{short_alias}_{n}")).to_lowercase();
+                        let f = fold(&join(&format!("{short_alias}_{n}")));
                         top.contains(&f) || pkgs.contains(&f)
                     });
                     full = join(&format!("{short_alias}_{n}"));
-                    folded = full.to_lowercase();
+                    folded = fold(&full);
                 }
                 p.taken_top.insert(folded);
                 if full != raw {
@@ -536,6 +547,19 @@ impl ClassNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_keys() {
+        // Case, long s, sharp s, the Kelvin sign, composed or not: one key each.
+        assert_eq!(fold("a/Sx.java"), fold("a/sx.java"));
+        assert_eq!(fold("\u{17f}x"), fold("sx"));
+        assert_eq!(fold("Stra\u{df}e"), fold("STRASSE"));
+        assert_eq!(fold("\u{212a}"), fold("k"));
+        assert_eq!(fold("\u{e9}x"), fold("e\u{301}x"));
+        // Names told apart by more stay apart.
+        assert_ne!(fold("ex"), fold("\u{e9}x"));
+        assert_ne!(fold("sx"), fold("tx"));
+    }
 
     #[test]
     fn code_names() {

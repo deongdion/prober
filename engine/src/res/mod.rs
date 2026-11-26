@@ -112,13 +112,13 @@ impl Claimed {
         'retry: loop {
             // Directories: none may be a file.
             for i in 0..last {
-                let dir = parts[..=i].join("/").to_lowercase();
+                let dir = crate::rename::fold(&parts[..=i].join("/"));
                 if self.files.contains(&dir) {
                     parts[i] = self.free(&parts[..i], &parts[i], false);
                     continue 'retry;
                 }
             }
-            let full = parts.join("/").to_lowercase();
+            let full = crate::rename::fold(&parts.join("/"));
             if self.files.contains(&full) || self.dirs.contains(&full) {
                 parts[last] = self.free(&parts[..last], &parts[last], true);
                 continue 'retry;
@@ -126,10 +126,11 @@ impl Claimed {
             break;
         }
         for i in 0..last {
-            self.dirs.insert(parts[..=i].join("/").to_lowercase());
+            self.dirs
+                .insert(crate::rename::fold(&parts[..=i].join("/")));
         }
         let out = parts.join("/");
-        self.files.insert(out.to_lowercase());
+        self.files.insert(crate::rename::fold(&out));
         out
     }
 
@@ -151,9 +152,9 @@ impl Claimed {
             suffixes,
         } = self;
         // Files (`a_1.b`) and directories (`a.b_1`) of one name try different names.
-        let key = format!("{}\0{prefix}{stem}{ext}", u8::from(file)).to_lowercase();
+        let key = crate::rename::fold(&format!("{}\0{prefix}{stem}{ext}", u8::from(file)));
         let n = suffixes.first_free(&key, |n| {
-            let k = format!("{prefix}{stem}_{n}{ext}").to_lowercase();
+            let k = crate::rename::fold(&format!("{prefix}{stem}_{n}{ext}"));
             files.contains(&k) || dirs.contains(&k)
         });
         format!("{stem}_{n}{ext}")

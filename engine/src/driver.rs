@@ -94,6 +94,10 @@ fn package_match(pattern: &str, class: &str) -> bool {
     }
 }
 
+/// The nested classes written in one top-level class's writing, by dex, class def and
+/// whether as an enum constant's body: their text.
+type Memo = std::cell::RefCell<HashMap<(usize, u32, bool), String>>;
+
 /// A class that could not be emitted.
 #[derive(Debug)]
 pub struct ClassFailure {
@@ -874,7 +878,10 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         let t1 = Instant::now();
         let mut inner: HashMap<&str, Vec<ClassRef>> = HashMap::new();
         let mut planned = Vec::new();
-        let mut used_paths: HashMap<String, u32> = HashMap::new();
+        // Paths taken (case-insensitively), and where each one's suffixes left off: a
+        // suffixed name is itself checked, as another class's own name may be it.
+        let mut used_paths: HashSet<String> = HashSet::new();
+        let mut suffixes = crate::rename::Suffixes::default();
         let mut planned_raw: Vec<Option<(&str, usize)>> = Vec::with_capacity(order.len());
         for &raw in &order {
             if let Some(outer) = names.outer.get(raw) {
@@ -891,14 +898,21 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 if parts.peek().is_some() {
                     rel.push(seg);
                 } else {
-                    let key = rel.join(&seg).to_string_lossy().to_lowercase();
-                    let n = used_paths.entry(key).or_insert(0);
-                    let file = if *n == 0 {
-                        format!("{seg}.java")
-                    } else {
-                        format!("{seg}_{n}.java")
+                    let java = |n: u64| {
+                        let file = if n == 0 {
+                            format!("{seg}.java")
+                        } else {
+                            format!("{seg}_{n}.java")
+                        };
+                        let key = crate::rename::fold(&rel.join(&file).to_string_lossy());
+                        (file, key)
                     };
-                    *n += 1;
+                    let (mut file, mut key) = java(0);
+                    if used_paths.contains(&key) {
+                        let n = suffixes.first_free(&key, |n| used_paths.contains(&java(n).1));
+                        (file, key) = java(n);
+                    }
+                    used_paths.insert(key);
                     rel.push(file);
                 }
             }
@@ -1013,7 +1027,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             let (files, failed) = crate::jvm::render_all(&class_files, &texts, opts.text_limits);
             let taken: HashSet<String> = planned
                 .iter()
-                .map(|p| p.rel_path.to_string_lossy().to_lowercase())
+                .map(|p| crate::rename::fold(&p.rel_path.to_string_lossy()))
                 .collect();
             let mut used: HashSet<String> = HashSet::new();
             let mut suffixes = crate::rename::Suffixes::default();
@@ -1054,7 +1068,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                             } else {
                                 format!("{seg}_{n}.java")
                             };
-                            let key = rel.join(&file).to_string_lossy().to_lowercase();
+                            let key = crate::rename::fold(&rel.join(&file).to_string_lossy());
                             (file, key)
                         };
                         let free = |key: &String| !taken.contains(key) && !used.contains(key);
@@ -1451,12 +1465,16 @@ impl Program<'_> {
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
     ) -> Result<()> {
-        self.render_as(di, def_idx, nested, false, true, out, stats, failures)
+        let memo = Memo::default();
+        self.render_as(
+            di, def_idx, nested, false, true, out, stats, failures, &memo,
+        )
     }
 
-    /// `render`; with `body`, the class is written as an enum constant's body (see
-    /// `Ctx::constant_body`). Without `count`, its text (and its nested classes') is not
-    /// taken from the budget: a second writing of a class the budget counts once.
+    /// `render_as`, a nested class not taken from the budget (`count` false) written as it
+    /// already was in this class's writing: an enum's constant bodies are written twice,
+    /// so each one's nested enums are (twice each, again), and so on — twice as much text
+    /// for each level deeper without it.
     #[allow(clippy::too_many_arguments)]
     fn render_as(
         &self,
@@ -1468,6 +1486,39 @@ impl Program<'_> {
         out: &mut String,
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
+        memo: &Memo,
+    ) -> Result<()> {
+        let key = (di, def_idx, body);
+        if nested
+            && !count
+            && let Some(text) = memo.borrow().get(&key)
+        {
+            out.push_str(text);
+            return Ok(());
+        }
+        let from = out.len();
+        self.render_fresh(di, def_idx, nested, body, count, out, stats, failures, memo)?;
+        if nested && let Some(text) = out.get(from..) {
+            memo.borrow_mut().insert(key, text.to_string());
+        }
+        Ok(())
+    }
+
+    /// `render_as` itself; with `body`, the class is written as an enum constant's body (see
+    /// `Ctx::constant_body`). Without `count`, its text (and its nested classes') is not
+    /// taken from the budget: a second writing of a class the budget counts once.
+    #[allow(clippy::too_many_arguments)]
+    fn render_fresh(
+        &self,
+        di: usize,
+        def_idx: u32,
+        nested: bool,
+        body: bool,
+        count: bool,
+        out: &mut String,
+        stats: &mut Stats,
+        failures: &mut Vec<ClassFailure>,
+        memo: &Memo,
     ) -> Result<()> {
         let dex = &self.dexes[di];
         let def = dex.class_def(def_idx)?;
@@ -1484,7 +1535,9 @@ impl Program<'_> {
             let mut s = String::new();
             let mut cs = Stats::default();
             let written = self
-                .render_as(cdi, cdef, true, false, count, &mut s, &mut cs, failures)
+                .render_as(
+                    cdi, cdef, true, false, count, &mut s, &mut cs, failures, memo,
+                )
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
                     let len = fallback::nested_len(&s);
@@ -1526,6 +1579,7 @@ impl Program<'_> {
                                 &mut b,
                                 &mut Stats::default(),
                                 &mut Vec::new(),
+                                memo,
                             )
                             .ok()
                             .map(|()| b)

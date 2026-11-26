@@ -713,6 +713,22 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "sources/t/smali/LockI.java": ["public static void m() {", "synchronized (cls) {"],
                   # A block between the try taking the lock and its region: kept (it
                   # runs holding it).
+                  # A file name reserved on Windows, and the names its suffixes take
+                  # given to classes of their own: a file each.
+                  "sources/t/smali/_CON.java": ["public class CON {", "public static final int which = 1;"],
+                  "sources/t/smali/_CON_1.java": ["public class _CON {", "public static final int which = 2;"],
+                  "sources/t/smali/_CON_1_1.java": ["public class _CON_1 {", "public static final int which = 3;"],
+                  "sources/t/smali/_PRN.java": ["public class PRN {", "public static final int which = 1;"],
+                  "sources/t/smali/_PRN_1.java": ["public class _PRN_1 {", "public static final int which = 3;"],
+                  "sources/t/smali/_PRN_2.java": ["public class _PRN extends _PRN_1 {", "public static final int which = 2;"],
+                  # Names some file systems take as one (long s and s, composed and
+                  # decomposed e-acute): the later one of each pair suffixed.
+                  "sources/t/smali/sx.java": ["public static final int which = 2;"],
+                  "sources/t/smali/ſx_1.java": ["public static final int which = 1;"],
+                  "sources/t/smali/éx.java": ["public static final int which = 4;"],
+                  "sources/t/smali/éx_1.java": ["public static final int which = 3;"],
+                  # Enums nested 24 deep: all written (in time).
+                  "sources/t/smali/Deep.java": ["public enum A {", "public enum A_23 extends A.A_1.A_2.A_3.A_4.A_5.A_6.A_7.A_8.A_9.A_10.A_11.A_12.A_13.A_14.A_15.A_16.A_17.A_18.A_19.A_20.A_21.A_22 {"],
                   "sources/t/smali/LockGap.java": ["2*this.n = (held(obj) ? 1 : 0);", "2*monitor_enter(obj);"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),

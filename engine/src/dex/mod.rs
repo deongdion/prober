@@ -858,42 +858,11 @@ impl DexFile {
                     offset: start,
                     kind: DexErrorKind::Truncated,
                 })?;
-            let mut tries = Vec::with_capacity(tries_size as usize);
-            if tries_size > 0 {
-                let mut tries_off = start + insns_size * 2;
-                if insns_size % 2 == 1 {
-                    tries_off += 2;
-                }
-                let handlers_off = tries_off + tries_size as usize * 8;
-                for t in 0..tries_size as usize {
-                    let p = tries_off + t * 8;
-                    let start_addr = u32_at(&self.data, p)?;
-                    let count = u16_at(&self.data, p + 4)?;
-                    let handler_off = u16_at(&self.data, p + 6)? as usize;
-                    let mut c = Cursor::new(&self.data, handlers_off + handler_off);
-                    let size = c.sleb128()?;
-                    let mut handlers = Vec::new();
-                    for _ in 0..size.unsigned_abs() {
-                        let type_ = c.uleb128()?;
-                        let addr = c.uleb128()?;
-                        handlers.push(CatchHandler {
-                            type_: Some(type_),
-                            addr,
-                        });
-                    }
-                    if size <= 0 {
-                        handlers.push(CatchHandler {
-                            type_: None,
-                            addr: c.uleb128()?,
-                        });
-                    }
-                    tries.push(TryBlock {
-                        start: start_addr,
-                        count,
-                        handlers,
-                    });
-                }
+            let mut tries_off = start + insns_size * 2;
+            if insns_size % 2 == 1 {
+                tries_off += 2;
             }
+            let tries = read_tries(&self.data, tries_off, tries_size)?;
             Ok(CodeItem {
                 registers,
                 ins,
@@ -959,6 +928,90 @@ fn params_offsets(dex: &DexFile) -> Vec<u32> {
     (0..dex.protos.size as usize)
         .map(|i| u32_at(&dex.data, dex.protos.off as usize + i * 12 + 8).unwrap_or(0))
         .collect()
+}
+
+/// The `tries_size` try items at `tries_off` with their handlers (the handler lists
+/// right after them). Try items may share one list (each refers to it by offset): read
+/// for each, the handlers in all are bounded like type lists (half the file plus 65536),
+/// or one long list shared by every try of a small file would take far more memory
+/// than the file (`HandlersTooMany`).
+fn read_tries(data: &[u8], tries_off: usize, tries_size: u16) -> ReadResult<Vec<TryBlock>> {
+    let limit = data.len() / 2 + (1 << 16);
+    let mut total = 0usize;
+    let mut tries = Vec::with_capacity(tries_size as usize);
+    let handlers_off = tries_off + tries_size as usize * 8;
+    for t in 0..tries_size as usize {
+        let p = tries_off + t * 8;
+        let start = u32_at(data, p)?;
+        let count = u16_at(data, p + 4)?;
+        let handler_off = u16_at(data, p + 6)? as usize;
+        let mut c = Cursor::new(data, handlers_off + handler_off);
+        let size = c.sleb128()?;
+        let n = size.unsigned_abs() as usize + usize::from(size <= 0);
+        total = total.saturating_add(n);
+        if total > limit {
+            return Err(ReadError {
+                offset: handlers_off + handler_off,
+                kind: DexErrorKind::HandlersTooMany,
+            });
+        }
+        let mut handlers = Vec::with_capacity(n.min(64));
+        for _ in 0..size.unsigned_abs() {
+            let type_ = c.uleb128()?;
+            let addr = c.uleb128()?;
+            handlers.push(CatchHandler {
+                type_: Some(type_),
+                addr,
+            });
+        }
+        if size <= 0 {
+            handlers.push(CatchHandler {
+                type_: None,
+                addr: c.uleb128()?,
+            });
+        }
+        tries.push(TryBlock {
+            start,
+            count,
+            handlers,
+        });
+    }
+    Ok(tries)
+}
+
+#[cfg(test)]
+mod tries_tests {
+    use super::read_tries;
+    use crate::DexErrorKind;
+
+    /// `n` try items all sharing one list of `size` catch-all-free handlers.
+    fn shared(n: u16, size: u8) -> Vec<u8> {
+        let mut d = Vec::new();
+        for t in 0..u32::from(n) {
+            d.extend_from_slice(&t.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+        }
+        d.push(size);
+        for _ in 0..size {
+            d.extend_from_slice(&[0, 0]);
+        }
+        d
+    }
+
+    #[test]
+    fn shared_lists() {
+        // A few tries sharing a list: read for each.
+        let t = read_tries(&shared(3, 2), 0, 3).ok();
+        assert_eq!(t.as_ref().map(Vec::len), Some(3));
+        assert!(t.is_some_and(|t| t.iter().all(|t| t.handlers.len() == 2)));
+        // Every try of a small file sharing a long list: refused, not read.
+        let d = shared(u16::MAX, 60);
+        assert_eq!(
+            read_tries(&d, 0, u16::MAX).err().map(|e| e.kind),
+            Some(DexErrorKind::HandlersTooMany)
+        );
+    }
 }
 
 #[cfg(test)]

@@ -81,6 +81,9 @@ pub enum DexErrorKind {
     /// A method whose switches name far more targets than it has code (one large table
     /// shared by many switches); its body is left out.
     SwitchTargetsTooMany,
+    /// A method whose try items name far more handlers in all than the file could
+    /// plausibly hold (one long list shared by many tries); its body is left out.
+    HandlersTooMany,
 }
 
 /// Dex id sections, used in error data.
