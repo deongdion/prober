@@ -2854,7 +2854,7 @@ fn write_method(
     }
     out.push_str(&body);
     'tries: for t in &code.tries {
-        let end = t.start + t.count as u32;
+        let end = t.start.saturating_add(u32::from(t.count));
         for h in t.handlers.iter() {
             // Past the limit the class fails; stop writing.
             if out.len() > ctx.limit {

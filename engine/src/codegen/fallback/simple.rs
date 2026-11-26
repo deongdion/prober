@@ -7884,7 +7884,9 @@ pub fn write_body(
     let mut seen_catch: HashSet<(u32, &str)> = HashSet::new();
     for (ti, tr) in code.tries.iter().enumerate() {
         starts.entry(tr.start).or_default().push(ti);
-        ends.entry(tr.start + tr.count as u32).or_default().push(ti);
+        ends.entry(tr.start.saturating_add(u32::from(tr.count)))
+            .or_default()
+            .push(ti);
         for h in tr.handlers.iter() {
             let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
             if seen_catch.insert((h.addr, t)) {
@@ -7974,7 +7976,7 @@ pub fn write_body(
                 }
                 pre.push_str(")\n");
             }
-            if tr.start + tr.count as u32 == insn.offset && opened[ti] {
+            if tr.start.saturating_add(u32::from(tr.count)) == insn.offset && opened[ti] {
                 closed[ti] = true;
                 let _ = writeln!(pre, "        {}", Note::TryEnd);
             }
@@ -9420,7 +9422,7 @@ pub fn write_body(
         if opened[ti] && closed[ti] {
             continue;
         }
-        let end = tr.start + tr.count as u32;
+        let end = tr.start.saturating_add(u32::from(tr.count));
         for h in tr.handlers.iter() {
             // Past the limit the class fails; stop writing.
             if out.len() > ctx.limit {

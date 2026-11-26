@@ -445,17 +445,10 @@ impl Typed {
         let quiet = |i: u32| op_at(i).is_some_and(|op| !can_throw(op) || matches!(op, 0x1a | 0x1b));
         let throws =
             |i: u32| op_at(i).is_some_and(|op| can_throw(op) && !matches!(op, 0x1a | 0x1b));
-        let ranges = |i: u32| -> Vec<usize> {
-            let Some(off) = offset_at(i) else {
-                return Vec::new();
-            };
-            tries
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.start <= off && off < t.start + u32::from(t.count))
-                .map(|(k, _)| k)
-                .collect()
-        };
+        // The try item holding an instruction, found by a search (one at most in valid
+        // code, where ranges do not overlap).
+        let index = crate::dex::TryIndex::new(tries);
+        let ranges = |i: u32| offset_at(i).and_then(|off| index.find(tries, off));
         let var_of = |v: u32| self.vars.of.get(v as usize).copied().unwrap_or(NONE);
         let vars_of = |i: u32, def: bool| -> Vec<u32> {
             self.operands(i, def)
