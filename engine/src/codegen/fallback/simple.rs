@@ -3214,9 +3214,16 @@ fn record_once(
 /// Body `body` of a method whose return type is `ret`, a type variable (or an array of
 /// one), with each `return x;` of a local or a parameter `x` (parameters `names` of
 /// declared types `types`) declared of another reference type (its erasure, as the
-/// instructions know it) written `return (ret) x;`: the unchecked cast a compiler leaves
-/// out. None when there is none.
-pub fn cast_returns(body: &str, ret: &str, names: &[String], types: &[String]) -> Option<String> {
+/// instructions know it) that `fits` written `return (ret) x;`: the cast a compiler leaves
+/// out of the instructions, or checks against the erasure; `fits` says that check passes
+/// for each value the instructions return. None when there is none.
+pub fn cast_returns(
+    body: &str,
+    ret: &str,
+    names: &[String],
+    types: &[String],
+    fits: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let primitive = |t: &str| {
         matches!(
             t,
@@ -3254,7 +3261,7 @@ pub fn cast_returns(body: &str, ret: &str, names: &[String], types: &[String]) -
             decls
                 .get(*x)
                 .and_then(Option::as_deref)
-                .is_some_and(|d| d != ret && !primitive(d))
+                .is_some_and(|d| d != ret && !primitive(d) && fits(d))
         });
         match cast {
             Some(x) => {
@@ -6271,6 +6278,16 @@ fn quiet_super_first(body: &str, pure: bool) -> Option<String> {
 /// throws X {`): their names, their types as written, and the `throws` clause (with its
 /// leading space, or empty). None when it cannot be read.
 pub fn declared_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> {
+    params_of(out, false)
+}
+
+/// As [`declared_params`], a register named after a name (`x /* v1 */`) dropped: for a
+/// pass reading only the names and types (one writing the header again reads it whole).
+pub fn named_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> {
+    params_of(out, true)
+}
+
+fn params_of(out: &str, named: bool) -> Option<(Vec<String>, Vec<String>, String)> {
     // The last line opening a block, past comments written after it.
     let header = out
         .trim_end()
@@ -6323,6 +6340,11 @@ pub fn declared_params(out: &str) -> Option<(Vec<String>, Vec<String>, String)> 
     parts.push(list.get(from..)?);
     for part in parts {
         let part = part.trim();
+        // A register named after the name (`x /* v1 */`): dropped when asked.
+        let part = match part.rfind(" /* ") {
+            Some(k) if named && part.ends_with(" */") => part.get(..k)?,
+            _ => part,
+        };
         let (t, n) = part.rsplit_once(' ')?;
         // Annotations and modifiers before the type: not read.
         if t.contains('@') || t.starts_with("final ") || t.contains("/*") {
@@ -8976,11 +8998,11 @@ mod tests {
         Called, Prologue, VarSlots, argument_prologues, bool_expr, bool_int, bool_operand,
         calls_unqualified, cast_returns, cast_uses, catchable, checked_calls, ctor_call_split,
         declared_params, default_args, ends_abruptly, inert_before, inline_ctor_prefix,
-        interface_init, label_heads_out, late_new, literal_fits, names_word, object_super_first,
-        outside_literals, prologue_call, prologue_method, quiet_super_first, raw_receivers,
-        raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
-        split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
-        without_vars,
+        interface_init, label_heads_out, late_new, literal_fits, named_params, names_word,
+        object_super_first, outside_literals, prologue_call, prologue_method, quiet_super_first,
+        raw_receivers, raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method,
+        sneaky_throws, split_args, synchronized_block, this_alias, unguard, without_last_return,
+        without_literals, without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
     use super::{
@@ -9809,6 +9831,18 @@ mod tests {
             declared_params("    void a(int v1) {\n    }\n\n    static {\n"),
             None
         );
+        // A register named after a name: dropped when asked.
+        let header = "    void a(java.lang.Object x /* v1 */, int y /* v2 */) {
+";
+        assert_eq!(declared_params(header), None);
+        assert_eq!(
+            named_params("    void a(java.lang.Object x /* v1 */, int y /* v2 */) {\n"),
+            Some((
+                vec!["x".to_string(), "y".to_string()],
+                vec!["java.lang.Object".to_string(), "int".to_string()],
+                String::new()
+            ))
+        );
     }
 
     #[test]
@@ -10625,7 +10659,7 @@ mod tests {
     fn returns_cast() {
         let body = "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return r1;\n        }\n        return r3;\n";
         assert_eq!(
-            cast_returns(body, "T", &[], &[]).as_deref(),
+            cast_returns(body, "T", &[], &[], &|_| true).as_deref(),
             Some(
                 "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) r1;\n        }\n        return r3;\n"
             )
@@ -10636,7 +10670,8 @@ mod tests {
                 &body.replace("        T r3;\n", "        T r3;\n        // see r1;\n"),
                 "T",
                 &[],
-                &[]
+                &[],
+                &|_| true
             )
             .is_some_and(|b| b.contains("return (T) r1;"))
         );
@@ -10645,18 +10680,31 @@ mod tests {
                 "        java.lang.Object r1;\n        return r1;",
                 "T",
                 &[],
-                &[]
+                &[],
+                &|_| true
             )
             .as_deref(),
             Some("        java.lang.Object r1;\n        return (T) r1;")
         );
         // A primitive, the type itself, a parameter, an expression, declared twice.
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return r2;"), "T", &[], &[]),
+            cast_returns(
+                &body.replace("return r1;", "return r2;"),
+                "T",
+                &[],
+                &[],
+                &|_| true
+            ),
             None
         );
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return v1;"), "T", &[], &[]),
+            cast_returns(
+                &body.replace("return r1;", "return v1;"),
+                "T",
+                &[],
+                &[],
+                &|_| true
+            ),
             None
         );
         // A parameter: of the erased type, the type itself, a primitive.
@@ -10666,13 +10714,25 @@ mod tests {
                 "T",
                 &["v1".to_string()],
                 &[t.to_string()],
+                &|_| true,
             )
         };
         assert!(param("java.lang.Object").is_some_and(|b| b.contains("return (T) v1;")));
         assert_eq!(param("T"), None);
         assert_eq!(param("int"), None);
+        // One the erasure does not take: a cast a compiler would check.
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return r1.a;"), "T", &[], &[]),
+            cast_returns(body, "T", &[], &[], &|d| d != "java.lang.Object"),
+            None
+        );
+        assert_eq!(
+            cast_returns(
+                &body.replace("return r1;", "return r1.a;"),
+                "T",
+                &[],
+                &[],
+                &|_| true
+            ),
             None
         );
         assert_eq!(
@@ -10680,12 +10740,13 @@ mod tests {
                 &body.replace("        int r2;\n", "        int r1;\n        int r2;\n"),
                 "T",
                 &[],
-                &[]
+                &[],
+                &|_| true
             ),
             None
         );
         assert!(
-            cast_returns(body, "T[]", &[], &[])
+            cast_returns(body, "T[]", &[], &[], &|_| true)
                 .is_some_and(|b| b.contains("return (T[]) r1;") && b.contains("return (T[]) r3;"))
         );
     }

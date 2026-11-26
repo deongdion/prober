@@ -835,6 +835,15 @@ impl Hierarchy {
         }
     }
 
+    /// Whether reference type `c` (raw, `[]` for arrays) is an interface: None when it is
+    /// not known.
+    pub fn is_interface(&self, c: &str) -> Option<bool> {
+        if c.ends_with("[]") {
+            return Some(false);
+        }
+        self.flags(c).map(|f| f & 0x200 != 0)
+    }
+
     /// Whether Java takes a cast from reference type `from` to reference type `to` (raw,
     /// `[]` for arrays) at all (JLS 5.5.1, the erasures): one way or the other a widening
     /// conversion; between two classes only that; a class and an interface unless the

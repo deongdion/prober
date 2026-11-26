@@ -2545,13 +2545,41 @@ fn write_method(
         // The parameters as the header declares them (none when it cannot be read).
         let (names, types) = out
             .get(..start)
-            .and_then(simple::declared_params)
+            .and_then(simple::named_params)
             .map(|(n, t, _)| (n, t))
             .unwrap_or_default();
         if let Some(rt) = gen_ret.as_deref().filter(|_| ret_var && failed.is_none())
-            && let Some(b) = out
-                .get(start..)
-                .and_then(|b| simple::cast_returns(b, rt, &names, &types))
+            && let Some(b) = out.get(start..).and_then(|b| {
+                // A compiler checks the cast against the erasure where the local's type
+                // is not that or below it. To a class (an array of one) the instructions
+                // return only what it takes, as the verifier checks, so that check
+                // passes; to an interface (an array of one; or a type not known) the
+                // verifier lets any reference through, and the check could throw where
+                // the instructions did not: only from a type known to take it.
+                let erased = ctx.raw_ty(proto.return_type);
+                let class =
+                    ctx.hierarchy.is_interface(erased.trim_end_matches("[]")) == Some(false);
+                // A local's type as written: a nested class with dots (`a.B.C` for
+                // `a.B$C`); each reading of its last dots tried.
+                let fits = |d: &str| {
+                    let (base, dims) = match d.find("[]") {
+                        Some(k) => d.split_at(k),
+                        None => (d, ""),
+                    };
+                    let mut raw = base.to_string();
+                    for _ in 0..4 {
+                        if ctx.hierarchy.assignable(&format!("{raw}{dims}"), erased) == Some(true) {
+                            return true;
+                        }
+                        match raw.rfind('.') {
+                            Some(k) => raw.replace_range(k..=k, "$"),
+                            None => break,
+                        }
+                    }
+                    class
+                };
+                simple::cast_returns(b, rt, &names, &types, &fits)
+            })
         {
             out.truncate(start);
             out.push_str(&b);
@@ -2562,7 +2590,7 @@ fn write_method(
             && !is_static
             && failed.is_none()
             && let Some(shadowed) = own_vars.as_deref()
-            && let Some((names, types, _)) = out.get(..start).and_then(simple::declared_params)
+            && let Some((names, types, _)) = out.get(..start).and_then(simple::named_params)
             && let Some(b) = out.get(start..).and_then(|b| {
                 simple::cast_uses(
                     b,
