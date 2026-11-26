@@ -379,6 +379,16 @@ pub fn infer(
             ty[v] = param_at.get(&val.reg).copied().unwrap_or(NONE);
         }
     }
+    // The types each handler address catches (`None`: all), each list gone over once.
+    let mut caught_at: HashMap<u32, Vec<Option<u32>>> = HashMap::new();
+    let mut lists = HashSet::new();
+    for tr in tries {
+        if lists.insert(std::sync::Arc::as_ptr(&tr.handlers) as *const u8 as usize) {
+            for h in tr.handlers.iter() {
+                caught_at.entry(h.addr).or_default().push(h.type_);
+            }
+        }
+    }
     for (i, insn) in cfg.insns.iter().enumerate() {
         let Some(&d) = defs(i).first() else { continue };
         let named = match insn.opcode {
@@ -393,14 +403,12 @@ pub fn infer(
             0x0d => {
                 // The types the handlers at this address catch; catch-all is Throwable.
                 let mut caught = Vec::new();
-                for h in tries.iter().flat_map(|tr| tr.handlers.iter()) {
-                    if h.addr == insn.offset {
-                        let d = match h.type_ {
-                            Some(x) => lk.type_desc(x),
-                            None => Some("Ljava/lang/Throwable;".to_string()),
-                        };
-                        caught.push(t.reference(d));
-                    }
+                for &ty in caught_at.get(&insn.offset).map_or(&[][..], Vec::as_slice) {
+                    let d = match ty {
+                        Some(x) => lk.type_desc(x),
+                        None => Some("Ljava/lang/Throwable;".to_string()),
+                    };
+                    caught.push(t.reference(d));
                 }
                 ty[d as usize] = t.join(&caught).0;
                 continue;

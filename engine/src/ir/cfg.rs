@@ -273,10 +273,18 @@ impl Cfg {
         let nraw = starts.len() - 1;
         // The edges to make, counted first: a handler set each block that can throw has
         // edges to, not bounded by the blocks' count.
-        let edges = (0..nraw).fold(0usize, |n, b| {
-            let last = starts[b + 1] as usize - 1;
-            let thrown = handlers[last].map_or(0, |set| handler_sets[set as usize].len());
-            n.saturating_add(thrown + targets[last].len() + 1)
+        let edges = starts.windows(2).fold(0usize, |n, w| {
+            let last = w.get(1).map_or(0, |&e| e as usize).saturating_sub(1);
+            let thrown = handlers
+                .get(last)
+                .copied()
+                .flatten()
+                .and_then(|set| handler_sets.get(set as usize))
+                .map_or(0, Vec::len);
+            let jumps = targets.get(last).map_or(0, Vec::len);
+            n.saturating_add(thrown)
+                .saturating_add(jumps)
+                .saturating_add(1)
         });
         if edges > MAX_EDGES {
             return Err(CfgError::TooLarge);

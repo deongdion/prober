@@ -106,8 +106,8 @@ struct MemoTexts {
 
 type Memo = std::cell::RefCell<MemoTexts>;
 
-/// Most text a [`Memo`] keeps.
-const MEMO_BYTES: usize = 64 << 20;
+/// Most text a [`Memo`] keeps (one for each class being written, on each thread).
+const MEMO_BYTES: usize = 16 << 20;
 
 /// A class that could not be emitted.
 #[derive(Debug)]
@@ -1618,8 +1618,9 @@ impl Program<'_> {
                     });
                 }
                 // In a second writing (an enum constant's body), a nested class not
-                // written leaves the whole out: the first writing is used.
-                Err(error) if !count => return Err(error),
+                // written for want of room, which the first writing had, leaves the whole
+                // out: the first writing is used. (Others fail alike in both.)
+                Err(Error::TextBudget) if !count => return Err(Error::TextBudget),
                 Err(error) => {
                     let class = self.dexes[cdi]
                         .class_def(cdef)

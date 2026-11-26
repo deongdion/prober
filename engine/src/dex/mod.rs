@@ -942,8 +942,9 @@ fn read_tries(
     tries_size: u16,
     insns_size: usize,
 ) -> ReadResult<Vec<TryBlock>> {
-    // Each list is read once, for all the try items naming it. A method's lists hold at
-    // most so many handlers in all: far more than any compiler writes for its code.
+    // Each list is read once, for all the try items naming it; the handlers of each try
+    // item count, though (each is gone over for its item): at most so many in all, far
+    // more than any compiler writes for its code.
     let limit = (1usize << 16)
         .saturating_add(insns_size.saturating_mul(16))
         .min(data.len() / 2 + (1 << 16));
@@ -957,14 +958,23 @@ fn read_tries(
         let start = u32_at(data, p)?;
         let count = u16_at(data, p + 4)?;
         let handler_off = u16_at(data, p + 6)? as usize;
+        let off = handlers_off + handler_off;
+        let room = limit.saturating_sub(total);
         let handlers = match lists.get(&handler_off) {
             Some(l) => l.clone(),
             None => {
-                let l = read_handlers(data, handlers_off + handler_off, &mut total, limit)?;
+                let l = read_handlers(data, off, room)?;
                 lists.insert(handler_off, l.clone());
                 l
             }
         };
+        total += handlers.len();
+        if total > limit {
+            return Err(ReadError {
+                offset: off,
+                kind: DexErrorKind::HandlersTooMany,
+            });
+        }
         tries.push(TryBlock {
             start,
             count,
@@ -974,18 +984,12 @@ fn read_tries(
     Ok(tries)
 }
 
-/// The catch handler list at `off`, its handlers counted in `total`: an error past `limit`.
-fn read_handlers(
-    data: &[u8],
-    off: usize,
-    total: &mut usize,
-    limit: usize,
-) -> ReadResult<Arc<[CatchHandler]>> {
+/// The catch handler list at `off`: an error when it holds more than `room` handlers.
+fn read_handlers(data: &[u8], off: usize, room: usize) -> ReadResult<Arc<[CatchHandler]>> {
     let mut c = Cursor::new(data, off);
     let size = c.sleb128()?;
     let n = size.unsigned_abs() as usize + usize::from(size <= 0);
-    *total = total.saturating_add(n);
-    if *total > limit {
+    if n > room {
         return Err(ReadError {
             offset: off,
             kind: DexErrorKind::HandlersTooMany,
@@ -1042,9 +1046,14 @@ mod tries_tests {
             [a, b] => std::sync::Arc::ptr_eq(&a.handlers, &b.handlers),
             _ => false,
         })));
-        // Every try of a file sharing a long list: read once.
+        // Every try of a file sharing a long list: refused for a short method, read for
+        // one with code enough.
         let d = shared(u16::MAX, 60);
-        assert!(read_tries(&d, 0, u16::MAX, 8).is_ok());
+        assert_eq!(
+            read_tries(&d, 0, u16::MAX, 8).err().map(|e| e.kind),
+            Some(DexErrorKind::HandlersTooMany)
+        );
+        assert!(read_tries(&shared(1000, 60), 0, 1000, 8000).is_ok());
         // Each try naming a list of its own, overlapping in the bytes, far more handlers
         // than the method's code calls for: refused, not read.
         let n: u16 = 1500;
@@ -1061,6 +1070,13 @@ mod tries_tests {
         );
         // The same with the code long enough: read.
         assert!(read_tries(&d, 0, n, 8000).is_ok());
+        // One list saying it holds a million handlers: refused before it is read.
+        let mut d = vec![0, 0, 0, 0, 1, 0, 0, 0];
+        d.extend_from_slice(&[0xc0, 0x84, 0x3d]);
+        assert_eq!(
+            read_tries(&d, 0, 1, 8).err().map(|e| e.kind),
+            Some(DexErrorKind::HandlersTooMany)
+        );
     }
 }
 
