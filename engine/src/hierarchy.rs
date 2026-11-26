@@ -838,12 +838,15 @@ impl Hierarchy {
     /// Whether Java takes a cast from reference type `from` to reference type `to` (raw,
     /// `[]` for arrays) at all (JLS 5.5.1, the erasures): one way or the other a widening
     /// conversion; between two classes only that; a class and an interface unless the
-    /// class is final and does not implement it; two interfaces always; an array and a
-    /// class or interface only as a widening. `Some(false)` only when known not to; None
-    /// when a class on the way is unknown.
+    /// class is final (an enum too, which Java lets nothing extend but its constants'
+    /// bodies) and does not implement it; two interfaces always; an array and a class or
+    /// interface only as a widening. `Some(false)` only when known not to; None when a
+    /// class on the way is unknown. (Sealed types, which Java 17 also counts, are not
+    /// known here: such a cast stays as it is.)
     pub fn castable(&self, from: &str, to: &str) -> Option<bool> {
         const INTERFACE: u32 = 0x200;
-        const FINAL: u32 = 0x10;
+        // Final, or an enum.
+        const FINAL: u32 = 0x10 | 0x4000;
         let up = self.assignable(from, to);
         let down = self.assignable(to, from);
         if up == Some(true) || down == Some(true) {

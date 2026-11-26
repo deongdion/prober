@@ -5148,10 +5148,15 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
                 && let Some((n2, x2)) = set(at + 1)
                 && reads_of(body, n).len() == 2
             {
-                let cast = x2
-                    .strip_suffix(n)
-                    .filter(|c| c.is_empty() || (c.starts_with('(') && c.ends_with(") ")))
-                    .filter(|c| !c.get(1..).is_some_and(|i| i.contains('(')));
+                // A cast of one type, or one through `Object` (see the check-cast).
+                let one = |c: &str| {
+                    c.starts_with('(')
+                        && c.ends_with(") ")
+                        && !c.get(1..).is_some_and(|i| i.contains('('))
+                };
+                let cast = x2.strip_suffix(n).filter(|c| {
+                    c.is_empty() || one(c) || c.strip_suffix("(java.lang.Object) ").is_some_and(one)
+                });
                 if let Some(c) = cast {
                     through = Some(n.to_string());
                     // A cast binds tighter than an operator: a value not a name is
@@ -7539,7 +7544,11 @@ pub fn write_body(
                     .as_ref()
                     .and_then(|t| t.raw_type_at(insn.offset, reg(0)));
                 let via = match from {
-                    Some(f) if ctx.hierarchy.castable(f, to) == Some(false) => "(Object) ",
+                    // Named in full, as any type here (a class of the package may be named
+                    // `Object`; restructure mode shortens it where nothing clashes).
+                    Some(f) if ctx.hierarchy.castable(f, to) == Some(false) => {
+                        "(java.lang.Object) "
+                    }
                     _ => "",
                 };
                 let _ = write!(s, "{} = ({}) {via}{};", d(0), ctx.ty(insn.index), u(0));
@@ -10709,6 +10718,17 @@ mod tests {
         assert!(
             f(&plain.replace("v1 = 0;", "v1 = FLAG;")).is_some_and(|(t, _)| t.contains("? FLAG :"))
         );
+        // Through a temporary and a cast: of one type, through `Object`; not another.
+        let through = |c: &str| {
+            let v = format!("r5 = Q;\n            v4 = {c}r5;");
+            f(&plain.replace("v4 = null;", &v)).map(|(t, _)| t)
+        };
+        assert!(through("(a.T) ").is_some_and(|t| t.contains("? (a.T) Q :")));
+        assert!(
+            through("(a.T) (java.lang.Object) ")
+                .is_some_and(|t| t.contains("? (a.T) (java.lang.Object) Q :"))
+        );
+        assert!(through("(a.T) (b.U) ").is_some_and(|t| !t.contains("? (a.T)")));
         for other in [
             plain.replace("this(v1, v4)", "this(v4, v1)"),
             plain.replace("this(v1, v4)", "this(v1, v4, c())"),
