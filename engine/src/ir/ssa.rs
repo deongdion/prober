@@ -147,6 +147,10 @@ fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
     live_in
 }
 
+/// Most phi arguments a method's SSA form may have in all, whatever its size (4 bytes
+/// each).
+const MAX_ARGS: usize = 1 << 25;
+
 impl Ssa {
     /// SSA form of `cfg`, for tests. Panics past the analysis limits; see
     /// [`Ssa::try_build`].
@@ -156,7 +160,8 @@ impl Ssa {
     }
 
     /// SSA form of `cfg`; `None` if its dominance frontiers, the work of placing phis, or
-    /// the phis themselves grow far beyond the method's size.
+    /// the phis themselves (or their arguments, past [`MAX_ARGS`]) grow far beyond the
+    /// method's size.
     pub fn try_build(cfg: &Cfg, dom: &Dom) -> Option<Ssa> {
         let n = cfg.blocks.len();
         let edges: usize = cfg.blocks.iter().map(|b| b.succs.len()).sum();
@@ -245,6 +250,17 @@ impl Ssa {
                     }
                 }
             }
+        }
+        // The phis' arguments, one for each predecessor of their block: as many as
+        // registers times the blocks that can throw into a handler, at most so many.
+        let args = phi_regs
+            .iter()
+            .zip(&cfg.blocks)
+            .fold(0usize, |a, (regs, blk)| {
+                a.saturating_add(regs.len().saturating_mul(blk.preds.len()))
+            });
+        if args > most.max(MAX_ARGS) {
+            return None;
         }
         let mut values: Vec<Value> = Vec::new();
         let mut phis: Vec<Phi> = Vec::new();

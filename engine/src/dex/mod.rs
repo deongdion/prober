@@ -170,6 +170,11 @@ impl TryIndex {
         TryIndex { order, overlap }
     }
 
+    /// Whether ranges holding anything overlap (code ART does not load).
+    pub fn overlapping(&self) -> bool {
+        self.overlap
+    }
+
     /// The index in `tries` (the items this was made from) of the one holding `off`.
     pub fn find(&self, tries: &[TryBlock], off: u32) -> Option<usize> {
         let holds = |k: usize| {

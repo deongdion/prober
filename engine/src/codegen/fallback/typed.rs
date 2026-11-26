@@ -448,6 +448,11 @@ impl Typed {
         // The try item holding an instruction, found by a search (one at most in valid
         // code, where ranges do not overlap).
         let index = crate::dex::TryIndex::new(tries);
+        // Ranges over one another: whether two instructions are in the same one is not
+        // told by a single range each, so nothing is moved.
+        if index.overlapping() {
+            return Vec::new();
+        }
         let ranges = |i: u32| offset_at(i).and_then(|off| index.find(tries, off));
         let var_of = |v: u32| self.vars.of.get(v as usize).copied().unwrap_or(NONE);
         let vars_of = |i: u32, def: bool| -> Vec<u32> {

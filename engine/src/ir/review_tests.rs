@@ -974,3 +974,38 @@ fn many_handlers() {
     let cfg = Cfg::build(&item(&b, 1, 0, over));
     assert!(matches!(cfg, Err(CfgError::TooLarge)));
 }
+
+#[test]
+fn many_phi_arguments() {
+    // `b` blocks each setting one of `r` registers and then able to throw into each of
+    // `l` handlers, which read every register: a phi of each register in each handler,
+    // with an argument for each block.
+    let (r, b, l) = (200u16, 8400usize, 20usize);
+    let mut u: Vec<u16> = Vec::new();
+    for i in 0..b {
+        u.extend([0x13 | ((i as u16 % r) << 8), i as u16, 0x001d]);
+    }
+    u.push(0x000e);
+    let code_end = u.len() as u32;
+    let mut handlers = Vec::new();
+    for _ in 0..l {
+        handlers.push(CatchHandler {
+            type_: Some(1),
+            addr: u.len() as u32,
+        });
+        for x in 0..r {
+            u.extend([0x02, x]);
+        }
+        u.push(0x000e);
+    }
+    let tries = vec![TryBlock {
+        start: 0,
+        count: code_end as u16,
+        handlers: handlers.into(),
+    }];
+    let bs = bytes(&u);
+    let it = item(&bs, r, 0, tries);
+    let cfg = Cfg::build(&it).expect("cfg");
+    let dom = Dom::new(&cfg);
+    assert!(Ssa::try_build(&cfg, &dom).is_none());
+}
