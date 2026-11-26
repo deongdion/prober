@@ -292,14 +292,23 @@ impl Cfg {
         // Successors of raw blocks; `falls_off` for a block running past the end.
         let mut raw_succs: Vec<Vec<Edge>> = vec![Vec::new(); nraw];
         let mut falls_off = vec![false; nraw];
+        // The block (numbered from 1) each block was last made a normal successor of: a
+        // switch's targets without repeats in time linear in them.
+        let mut normal_of = vec![0u32; nraw];
         for b in 0..nraw {
             let last = starts[b + 1] as usize - 1;
             let i = &all[last];
             let succs = &mut raw_succs[b];
+            let stamp = b as u32 + 1;
             // (Handlers are told apart already: their edges are added without a look.)
             let mut add = |to: u32, kind: EdgeKind| {
                 let e = Edge { to, kind };
-                if kind == EdgeKind::Exception || !succs.contains(&e) {
+                if kind == EdgeKind::Exception {
+                    succs.push(e);
+                } else if let Some(s) = normal_of.get_mut(to as usize)
+                    && *s != stamp
+                {
+                    *s = stamp;
                     succs.push(e);
                 }
             };

@@ -59,20 +59,25 @@ pub struct Options {
 /// Most source text one class (with its nested classes) and one method body may write;
 /// `usize::MAX` for no limit. A class past its limit is reported as failed; a body past
 /// its own is cut short with a comment. Text of a run is bounded besides by the size of
-/// its code, whatever these are.
+/// its code, whatever these are. `tidy` is the most work the passes tidying one method's
+/// text may do (steps of their searches; `u64::MAX` for no limit): past it, the method
+/// is written as before them.
 #[derive(Debug, Clone, Copy)]
 pub struct TextLimits {
     pub class: usize,
     pub method: usize,
+    pub tidy: u64,
 }
 
 impl Default for TextLimits {
     /// 64 MiB a class and 16 MiB a method body: about 7 times the largest seen in real
-    /// apps (9.1 MB, a generated API model class with its nested classes).
+    /// apps (9.1 MB, a generated API model class with its nested classes). 32 Mi steps
+    /// of tidying a method: some 10 times the most seen (3.2 Mi).
     fn default() -> Self {
         TextLimits {
             class: 64 << 20,
             method: 16 << 20,
+            tidy: 32 << 20,
         }
     }
 }
@@ -1769,6 +1774,7 @@ impl Program<'_> {
         Ctx {
             limit: 0,
             method_limit: self.limits.method,
+            tidy_work: self.limits.tidy,
             dex,
             types: &self.types[di],
             orig_types: &self.orig_types[di],

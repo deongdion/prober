@@ -60,7 +60,7 @@ type TopFn<'a> = dyn FnMut(&Vec<Vec<u32>>, &mut Vec<Value>, u32) -> u32 + 'a;
 
 /// Fixed-size bit set over registers.
 #[derive(Clone)]
-struct Bits(Vec<u64>);
+pub(super) struct Bits(Vec<u64>);
 
 impl Bits {
     fn new(n: usize) -> Bits {
@@ -89,8 +89,17 @@ impl Bits {
     }
 }
 
-/// Registers live into each block.
-fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
+/// Most words of register sets [`liveness`] goes over in all.
+const LIVE_WORK: usize = 1 << 28;
+
+/// Registers live into each block; `None` past `bound` words of register sets gone over
+/// ([`LIVE_WORK`] for a method).
+pub(super) fn liveness(
+    cfg: &Cfg,
+    dom: &Dom,
+    effects: &[sem::Effect],
+    bound: usize,
+) -> Option<Vec<Bits>> {
     let n = cfg.blocks.len();
     let nregs = cfg.registers as usize + 1;
     // Per block: uses before any def (`ue`), all defs (`kill`), and defs before the
@@ -122,29 +131,53 @@ fn liveness(cfg: &Cfg, dom: &Dom, effects: &[sem::Effect]) -> Vec<Bits> {
         }
     }
     let mut live_in = ue.clone();
-    let mut changed = true;
     let mut out_n = Bits::new(nregs);
     let mut out_e = Bits::new(nregs);
-    while changed {
-        changed = false;
-        for &b in dom.rpo.iter().rev() {
-            let b = b as usize;
-            out_n.0.fill(0);
-            out_e.0.fill(0);
-            for e in &cfg.blocks[b].succs {
-                if e.kind == EdgeKind::Exception {
-                    out_e.or(&live_in[e.to as usize]);
-                } else {
-                    out_n.or(&live_in[e.to as usize]);
-                }
-            }
-            let (l, k, ke) = (&mut live_in[b], &kill[b], &kill_exc[b]);
-            let mut c = l.or_minus(&out_n, k);
-            c |= l.or_minus(&out_e, ke);
-            changed |= c;
+    // Blocks to look at again (their successors' sets grew), first in reverse order.
+    let mut work: std::collections::VecDeque<u32> = dom.rpo.iter().rev().copied().collect();
+    let mut queued = vec![false; n];
+    for &b in &work {
+        if let Some(q) = queued.get_mut(b as usize) {
+            *q = true;
         }
     }
-    live_in
+    let words = nregs.div_ceil(64);
+    let mut work_left = bound;
+    while let Some(b) = work.pop_front() {
+        let b = b as usize;
+        if let Some(q) = queued.get_mut(b) {
+            *q = false;
+        }
+        let blk = cfg.blocks.get(b)?;
+        work_left = work_left.checked_sub((blk.succs.len() + blk.preds.len() + 2) * words)?;
+        out_n.0.fill(0);
+        out_e.0.fill(0);
+        for e in &blk.succs {
+            let to = live_in.get(e.to as usize)?;
+            if e.kind == EdgeKind::Exception {
+                out_e.or(to);
+            } else {
+                out_n.or(to);
+            }
+        }
+        let (Some(l), Some(k), Some(ke)) = (live_in.get_mut(b), kill.get(b), kill_exc.get(b))
+        else {
+            return None;
+        };
+        let mut c = l.or_minus(&out_n, k);
+        c |= l.or_minus(&out_e, ke);
+        if c {
+            for &(p, _) in &blk.preds {
+                if let Some(q) = queued.get_mut(p as usize)
+                    && !*q
+                {
+                    *q = true;
+                    work.push_back(p);
+                }
+            }
+        }
+    }
+    Some(live_in)
 }
 
 /// Most phi arguments a method's SSA form may have in all, whatever its size (4 bytes
@@ -176,7 +209,7 @@ impl Ssa {
             sem::effect(i, cfg.registers, &mut e);
             effects.push(e);
         }
-        let live = liveness(cfg, dom, &effects);
+        let live = liveness(cfg, dom, &effects, LIVE_WORK)?;
         let slots = cfg.pred_slots();
         // Blocks writing each register.
         let mut def_blocks: Vec<Vec<u32>> = vec![Vec::new(); nregs as usize];

@@ -59,6 +59,8 @@ pub struct Ctx<'a> {
     pub limit: usize,
     /// Most text of one method body; the rest of it is left out with a comment.
     pub method_limit: usize,
+    /// Most work of the passes tidying one method's text (see `simple::tidy_begin`).
+    pub tidy_work: u64,
     /// Written as an enum constant's body: its members only, without its constructors
     /// (the enum uses it only when they just hand on to the enum's, see `enums`).
     pub constant_body: bool,
@@ -2708,8 +2710,11 @@ fn write_method(
                             })
                     })
                 };
+                let untidy = b;
                 let mut b = b.to_string();
                 let mut sneaked = false;
+                // Their work bounded: out of it, the body is left as written.
+                let work_before = simple::tidy_begin(ctx.tidy_work);
                 if free_name {
                     // A `catch` of a known checked type is taken too (not rethrowing):
                     // `catchable` below has its `try` seen to throw it.
@@ -2728,6 +2733,9 @@ fn write_method(
                 if let Some(x) = simple::catchable(&b, &caught) {
                     b = x;
                 }
+                if simple::tidy_end(work_before) {
+                    return (untidy.to_string(), false);
+                }
                 (b, sneaked)
             };
             let mut sneaked = false;
@@ -2736,6 +2744,10 @@ fn write_method(
                 out.truncate(start);
                 out.push_str(&b);
                 sneaked |= s;
+                // (Its calls may be written longer.)
+                if out.len() > ctx.limit {
+                    return Err(crate::Error::OutputLimit);
+                }
             }
             // Each helper added: its header, body and closing line.
             let added: Vec<(usize, String)> = class
@@ -2775,6 +2787,8 @@ fn write_method(
             && (ctx.inline || !renames.is_empty())
             && let Some(m) = out.get(header_at..)
         {
+            // As in `finish`: out of work, the method is left as written.
+            let work_before = simple::tidy_begin(ctx.tidy_work);
             // Named first: debug names are what tell kept variables.
             let (m, kept) = simple::renamed_keeping(m, &renames, &debug);
             let m = if ctx.inline {
@@ -2798,8 +2812,10 @@ fn write_method(
             } else {
                 m
             };
-            out.truncate(header_at);
-            out.push_str(&m);
+            if !simple::tidy_end(work_before) {
+                out.truncate(header_at);
+                out.push_str(&m);
+            }
             if out.len() > ctx.limit {
                 return Err(crate::Error::OutputLimit);
             }

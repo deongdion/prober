@@ -681,11 +681,33 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
                   "public static final t.smali.Obf BLUE;",
               ],
               # A name from the mapping is the one given, overloads of another dex name or not.
+              # A slot of the constants' array stored twice: still their array.
+              "sources/t/smali/SlotTwice.java": [">public enum SlotTwice {" + chr(10) + "A," + chr(10) + "B;"],
               "sources/t/smali/NullArg.java": ["public static int mdo(java.lang.Integer v1) {",
                                                "public static int mdo_4(java.lang.String v1) {", "public static int mdo_3(java.lang.Long v1) {",
                                                "public static int mdo_2(java.lang.Float v1) {",
                                                "public static int mfor(java.lang.Character v1) {",
                                                "public static int mfor_1(java.lang.String v1) {"]}})
+# Tidying out of work: the body as before it, every pass's change dropped.
+cases.append({"name": "-m restructure --max-tidy-work", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--max-tidy-work", "1", "--class", "t.smali.Untidy"],
+              "only": ["t.smali.Untidy"], "skip_bodies": True,
+              "files": {"sources/t/smali/Untidy.java": ["int r0;", "int r0_1;", "0*int iF"]}})
+# Out of work part of the way through (the amounts tuned to these methods): what the
+# passes made dropped, in each place they run. The body's own (a copy of this taken out),
+# the checked exceptions' (sneaked) and restructure mode's (names).
+cases.append({"name": "-m simple --max-tidy-work, body", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-tidy-work", "1", "--class", "t.smali.ThisMoved"],
+              "only": ["t.smali.ThisMoved"], "skip_bodies": True,
+              "files": {"sources/t/smali/ThisMoved.java": ["r0 = this;"]}})
+cases.append({"name": "-m simple --max-tidy-work, checked", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-tidy-work", "5", "--class", "t.smali.Thrower"],
+              "only": ["t.smali.Thrower"], "skip_bodies": True,
+              "files": {"sources/t/smali/Thrower.java": ["~$sneakyThrow"]}})
+cases.append({"name": "-m restructure --max-tidy-work, names", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--max-tidy-work", "320", "--class", "t.smali.LockGap"],
+              "only": ["t.smali.LockGap"], "skip_bodies": True,
+              "files": {"sources/t/smali/LockGap.java": ["public int m1(boolean v4) {"]}})
 # Values read once written where they are read (restructure mode).
 cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": None, **J26,
               "inlined": ["t.smali.Mood$1", "t.smali.Pair$1", "t.smali.Pair$2", "t.smali.SnE$1"],
@@ -725,6 +747,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "sources/t/smali/ſx_1.java": ["public static final int which = 1;"],
                   "sources/t/smali/éx.java": ["public static final int which = 4;"],
                   "sources/t/smali/éx_1.java": ["public static final int which = 3;"],
+                  # Values read twice: declared with them.
+                  "sources/t/smali/Untidy.java": ["int iF = f();", "int iF2 = f();", "0*int r0;"],
                   # Enums nested 24 deep: all written (in time).
                   "sources/t/smali/Deep.java": ["public enum A {", "public enum A_23 extends A.A_1.A_2.A_3.A_4.A_5.A_6.A_7.A_8.A_9.A_10.A_11.A_12.A_13.A_14.A_15.A_16.A_17.A_18.A_19.A_20.A_21.A_22 {"],
                   # A block between the try taking the lock and its region: kept (it

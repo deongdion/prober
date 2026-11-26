@@ -309,6 +309,8 @@ fn array_items(
 ) -> Option<(usize, u32, Vec<u32>)> {
     let mut lits: HashMap<u32, i64> = HashMap::new();
     let mut slots: Option<(u32, Vec<Option<u32>>)> = None;
+    // The slots stored to so far.
+    let mut filled = 0usize;
     let mut k = start;
     while let Some(i) = ins.get(k) {
         let first = i.regs().first().copied();
@@ -346,8 +348,12 @@ fn array_items(
                     return None;
                 }
                 let at = usize::try_from(*lits.get(regs.get(2)?)?).ok()?;
-                *s.get_mut(at)? = Some(*fields.get(regs.first()?)?);
-                if s.iter().all(Option::is_some) {
+                let slot = s.get_mut(at)?;
+                if slot.is_none() {
+                    filled += 1;
+                }
+                *slot = Some(*fields.get(regs.first()?)?);
+                if filled == s.len() {
                     let a = *a;
                     let items = s.iter().copied().collect::<Option<Vec<_>>>()?;
                     return Some((k + 1, a, items));
@@ -551,6 +557,8 @@ pub fn shared(
             mark(ty(types, x.type_), &mut found);
         }
     }
+    // Call sites already gone over: each names the same classes again.
+    let mut sites: HashSet<u32> = HashSet::new();
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if let Ok(x) = dex.method(m.method) {
             for t in proto(x.proto) {
@@ -601,7 +609,7 @@ pub fn shared(
                         mark(t, &mut found);
                     }
                 }
-                0xfc | 0xfd => {
+                0xfc | 0xfd if sites.insert(i.index) => {
                     let mut todo = dex.call_site(i.index).unwrap_or_default();
                     while let Some(v) = todo.pop() {
                         match v {
@@ -656,6 +664,14 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
     }
     let arr = format!("{raw}[]");
     let mut plan = EnumPlan::default();
+    // The inner classes by their names (the first of a name), the ones a constant's body
+    // already, and the constants' fields so far.
+    let mut inner_at: HashMap<&str, usize> = HashMap::new();
+    for (j, c) in inner.iter().enumerate() {
+        inner_at.entry(&*c.raw).or_insert(j);
+    }
+    let mut used_bodies: HashSet<usize> = HashSet::new();
+    let mut const_fields: HashSet<u32> = HashSet::new();
     // The constants' fields, by their names.
     let mut consts: HashMap<u32, String> = HashMap::new();
     for f in &data.static_fields {
@@ -809,9 +825,9 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
         let body = if made == raw {
             None
         } else {
-            let j = inner.iter().position(|c| *c.raw == *made)?;
+            let j = *inner_at.get(made)?;
             let c = inner.get(j)?;
-            if c.body.is_none() || plan.bodies.values().any(|&b| b == j) {
+            if c.body.is_none() || used_bodies.contains(&j) {
                 return None;
             }
             // Synthetic constructors of the enum it reaches are not written: they name
@@ -861,9 +877,7 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             Lit::Int(o) if *o == plan.constants.len() as i64 => {}
             _ => return None,
         }
-        if consts.get(&put.index) != Some(&name)
-            || plan.constants.iter().any(|(f, _)| *f == put.index)
-        {
+        if consts.get(&put.index) != Some(&name) || const_fields.contains(&put.index) {
             return None;
         }
         // The other arguments, one or two registers each.
@@ -882,8 +896,10 @@ pub fn plan(ctx: &Ctx, def: &ClassDef, data: &ClassData, inner: &[Inner]) -> Opt
             return None;
         }
         plan.constants.push((put.index, cargs));
+        const_fields.insert(put.index);
         if let Some(j) = body {
             plan.bodies.insert(put.index, j);
+            used_bodies.insert(j);
             body_regs.insert(inst);
         }
         made_at.insert(i.offset, put.index);

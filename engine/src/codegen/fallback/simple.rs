@@ -862,6 +862,9 @@ pub(super) fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
         start(c) || (c.is_numeric() && !other_number(c)) || ('\u{300}'..='\u{36f}').contains(&c)
     };
     let mut out = Vec::new();
+    if !spend_text(text) {
+        return out;
+    }
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut prev = '\0';
@@ -925,8 +928,14 @@ pub(super) fn identifiers(text: &str) -> Vec<(usize, &str, bool)> {
 }
 
 /// `name` made unique among `taken` (and a Java keyword never): a number after it,
-/// one past the one it ends with, or 2 upward. It joins `taken`.
-fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
+/// one past the one it ends with, or 2 upward. It joins `taken`. `tried` keeps, per
+/// name and first number, the number past those found taken (names only join `taken`,
+/// so they stay taken).
+fn unique_name(
+    name: &str,
+    taken: &mut HashSet<String>,
+    tried: &mut HashMap<(String, u64), u64>,
+) -> String {
     let free = |n: &str, taken: &HashSet<String>| !taken.contains(n) && !JAVA_KEYWORDS.contains(&n);
     if free(name, taken) {
         taken.insert(name.to_string());
@@ -939,10 +948,14 @@ fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
         }
         _ => (name, 2),
     };
+    let key = (base.to_string(), k);
+    k = tried.get(&key).copied().unwrap_or(k).max(k);
     loop {
         let n = format!("{base}{k}");
-        if free(&n, taken) {
+        // (Out of work: any, the text not used.)
+        if free(&n, taken) || !spend(1) {
             taken.insert(n.clone());
+            tried.insert(key, k.saturating_add(1));
             return n;
         }
         k = k.saturating_add(1);
@@ -1005,7 +1018,7 @@ pub fn fold_booleans(text: &str) -> String {
     // Each round folds one, looking on from where the last one did (a fold changes
     // nothing before it but a declaration it takes away); past this many, the rest stay.
     let mut from = 0;
-    for _ in 0..256 {
+    for _ in steps(0..256) {
         match fold_boolean(&mut lines, from) {
             Some(at) => from = at,
             None => break,
@@ -1061,25 +1074,175 @@ fn call(e: &str) -> bool {
 pub fn declare_at_assign(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
-    let mut d = 0;
-    while d < lines.len() {
-        match declared_at_assign(&lines, &named, d) {
-            Some((a, new)) => {
-                if let Some(n) = named.get_mut(a) {
-                    *n = line_names(&new);
-                }
-                if let Some(l) = lines.get_mut(a) {
-                    *l = new;
-                }
-                lines.remove(d);
-                if d < named.len() {
-                    named.remove(d);
-                }
+    // Lines taken out (left in place, passed over), each line's indent (none for a
+    // blank one or one taken out), the lines naming each name, and the labels.
+    let mut gone = vec![false; lines.len()];
+    let mut indents = MinTree::new(lines.iter().map(|l| {
+        if l.trim().is_empty() {
+            usize::MAX
+        } else {
+            indent(l)
+        }
+    }));
+    let mut occ: HashMap<String, Vec<usize>> = HashMap::new();
+    for (k, ns) in named.iter().enumerate() {
+        for w in ns {
+            let at = occ.entry(w.clone()).or_default();
+            if at.last() != Some(&k) {
+                at.push(k);
             }
-            None => d += 1,
         }
     }
-    lines.concat()
+    let labels: Vec<usize> = (0..lines.len())
+        .filter(|&k| lines.get(k).is_some_and(|l| label_line(l.trim())))
+        .collect();
+    for d in 0..lines.len() {
+        let seen = Seen {
+            lines: &lines,
+            gone: &gone,
+            indents: &indents,
+            occ: &occ,
+            labels: &labels,
+        };
+        let Some((a, new)) = declared_at_assign(&seen, d) else {
+            continue;
+        };
+        // The names line `a` names now, and the line `d` no longer there.
+        let new_names = line_names(&new);
+        if let Some(old) = named.get(a) {
+            for w in old.iter().filter(|w| !new_names.contains(w)) {
+                if let Some(at) = occ.get_mut(w)
+                    && let Ok(i) = at.binary_search(&a)
+                {
+                    at.remove(i);
+                }
+            }
+            for w in new_names.iter().filter(|w| !old.contains(w)) {
+                let at = occ.entry(w.clone()).or_default();
+                if let Err(i) = at.binary_search(&a) {
+                    at.insert(i, a);
+                }
+            }
+        }
+        if let Some(n) = named.get_mut(a) {
+            *n = new_names;
+        }
+        if let Some(l) = lines.get_mut(a) {
+            *l = new;
+        }
+        if let Some(g) = gone.get_mut(d) {
+            *g = true;
+        }
+        indents.set(d, usize::MAX);
+    }
+    lines
+        .iter()
+        .zip(&gone)
+        .filter(|(_, g)| !**g)
+        .map(|(l, _)| l.as_str())
+        .collect()
+}
+
+/// Least values over ranges of a list, each changed alone (a segment tree).
+struct MinTree {
+    /// Leaves from `size` on, each node above the least of its two below.
+    nodes: Vec<usize>,
+    size: usize,
+}
+
+impl MinTree {
+    fn new(values: impl ExactSizeIterator<Item = usize>) -> MinTree {
+        let size = values.len().next_power_of_two().max(1);
+        let mut nodes = vec![usize::MAX; 2 * size];
+        for (k, v) in values.enumerate() {
+            if let Some(n) = nodes.get_mut(size + k) {
+                *n = v;
+            }
+        }
+        let mut t = MinTree { nodes, size };
+        for k in (1..size).rev() {
+            t.pull(k);
+        }
+        t
+    }
+
+    /// Node `k` made the least of its two below.
+    fn pull(&mut self, k: usize) {
+        let at = |i: usize| self.nodes.get(i).copied().unwrap_or(usize::MAX);
+        let m = at(2 * k).min(at(2 * k + 1));
+        if let Some(n) = self.nodes.get_mut(k) {
+            *n = m;
+        }
+    }
+
+    fn set(&mut self, at: usize, v: usize) {
+        let mut k = self.size + at;
+        if let Some(n) = self.nodes.get_mut(k) {
+            *n = v;
+        }
+        while k > 1 {
+            k /= 2;
+            self.pull(k);
+        }
+    }
+
+    /// The least value at `from..to`.
+    fn min(&self, from: usize, to: usize) -> usize {
+        let at = |i: usize| self.nodes.get(i).copied().unwrap_or(usize::MAX);
+        let (mut l, mut r) = (
+            self.size + from.min(self.size),
+            self.size + to.min(self.size),
+        );
+        let mut m = usize::MAX;
+        while l < r {
+            if l % 2 == 1 {
+                m = m.min(at(l));
+                l += 1;
+            }
+            if r % 2 == 1 {
+                r -= 1;
+                m = m.min(at(r));
+            }
+            l /= 2;
+            r /= 2;
+        }
+        m
+    }
+
+    /// The first place from `from` on with a value under `x`.
+    fn first_below(&self, from: usize, x: usize) -> Option<usize> {
+        let below = |i: usize| self.nodes.get(i).is_some_and(|&v| v < x);
+        if from >= self.size {
+            return None;
+        }
+        // Up from `from`'s leaf to the first node holding one, each to the right of
+        // those passed; then down to its first one.
+        let mut k = self.size + from;
+        while !below(k) {
+            // Past a right child: up until one is a left child, then its right sibling.
+            while k % 2 == 1 {
+                k /= 2;
+            }
+            if k == 0 {
+                return None;
+            }
+            k += 1;
+        }
+        while k < self.size {
+            k = if below(2 * k) { 2 * k } else { 2 * k + 1 };
+        }
+        Some(k - self.size)
+    }
+}
+
+/// What [`declared_at_assign`] looks at: the lines (some taken out), their indents, the
+/// lines naming each name and the labels.
+struct Seen<'a> {
+    lines: &'a [String],
+    gone: &'a [bool],
+    indents: &'a MinTree,
+    occ: &'a HashMap<String, Vec<usize>>,
+    labels: &'a [usize],
 }
 
 /// Method text `text` (restructure mode) of class `own` (as written) with the receiver
@@ -1193,6 +1356,7 @@ pub fn name_catches(text: &str, kept: &HashSet<String>) -> String {
         .filter(|e| !e.2 && !renamed.contains(e.1))
         .map(|e| e.1.to_string())
         .collect();
+    let mut tried = HashMap::new();
     for (k, ty, x) in catches {
         if !renamed.contains(&x) {
             continue;
@@ -1202,6 +1366,7 @@ pub fn name_catches(text: &str, kept: &HashSet<String>) -> String {
         };
         // The handler: the lines after, to the next one indented no deeper.
         let end = (k + 1..lines.len())
+            .steps()
             .find(|&j| {
                 lines
                     .get(j)
@@ -1221,8 +1386,8 @@ pub fn name_catches(text: &str, kept: &HashSet<String>) -> String {
         } else {
             "e"
         };
-        let n = unique_name(base, &mut taken);
-        for j in k..end {
+        let n = unique_name(base, &mut taken, &mut tried);
+        for j in steps(k..end) {
             if let Some(l) = lines.get_mut(j) {
                 let mut out = String::with_capacity(l.len());
                 let mut at = 0;
@@ -1284,7 +1449,7 @@ pub fn unlabel_jumps(text: &str) -> String {
     let mut stack: Vec<(usize, Opened, Vec<String>)> = Vec::new();
     // Loops with a label: the line opening each, and the label.
     let mut loops: Vec<(usize, String)> = Vec::new();
-    for k in 0..lines.len() {
+    for k in steps(0..lines.len()) {
         let Some(line) = lines.get(k) else {
             break;
         };
@@ -1367,7 +1532,7 @@ const BLOCK_WORDS: &[&str] = &[
 /// is not found or a lambda lies between.
 fn method_head(lines: &[String], a: usize) -> Option<usize> {
     let mut k = indent(lines.get(a)?);
-    for (h, l) in lines.get(..a)?.iter().enumerate().rev() {
+    for (h, l) in steps(lines.get(..a)?.iter().enumerate().rev()) {
         let t = l.trim();
         if t.is_empty() || indent(l) >= k {
             continue;
@@ -1429,7 +1594,8 @@ fn locals_before(lines: &[String], a: usize) -> Vec<&str> {
             }
         }
     }
-    for l in lines.get(h + 1..a).unwrap_or_default() {
+    // (A line taken out declared a variable named nowhere now: it does not matter.)
+    for l in steps(lines.get(h + 1..a).unwrap_or_default()) {
         if let Some(n) = declared_name(l.trim()) {
             out.push(n);
         }
@@ -1448,45 +1614,177 @@ fn locals_before(lines: &[String], a: usize) -> Vec<&str> {
 pub fn inline_single_use(text: &str, kept: &HashSet<String>) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let mut named: Vec<Vec<String>> = lines.iter().map(|l| line_names(l)).collect();
-    let mut a = 0;
-    while a < lines.len() {
-        // A cast `null` no statement after reads (left by a cast the compiler kept on a
-        // copy): it cannot fail, so it does nothing.
-        if dead_null(&lines, &named, a, kept) {
-            lines.remove(a);
-            if a < named.len() {
-                named.remove(a);
-            }
-            a = a.saturating_sub(1);
-            continue;
+    let n = lines.len();
+    // Lines taken out (left in place, passed over, linked around), each line's indent
+    // (none for a blank one or one taken out), the lines naming each name, the labels
+    // and the debug notes by the name they end with.
+    let mut gone = vec![false; n];
+    let mut prev: Vec<usize> = (0..n).map(|k| k.wrapping_sub(1)).collect();
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut indents = MinTree::new(lines.iter().map(|l| {
+        if l.trim().is_empty() {
+            usize::MAX
+        } else {
+            indent(l)
         }
-        match inlined_at(&lines, &named, a, kept) {
-            Some((b, new)) => {
-                if let Some(n) = named.get_mut(b) {
-                    *n = line_names(&new);
-                }
-                if let Some(l) = lines.get_mut(b) {
-                    *l = new;
-                }
-                lines.remove(a);
-                if a < named.len() {
-                    named.remove(a);
-                }
-                // The statement before may now be inlined in its turn.
-                a = a.saturating_sub(1);
+    }));
+    let mut occ: HashMap<String, Vec<usize>> = HashMap::new();
+    for (k, ns) in named.iter().enumerate() {
+        for w in ns {
+            let at = occ.entry(w.clone()).or_default();
+            if at.last() != Some(&k) {
+                at.push(k);
             }
-            None => a += 1,
         }
     }
-    lines.concat()
+    let labels: Vec<usize> = (0..n)
+        .filter(|&k| lines.get(k).is_some_and(|l| label_line(l.trim())))
+        .collect();
+    let mut notes: HashMap<String, Vec<usize>> = HashMap::new();
+    for (k, l) in lines.iter().enumerate() {
+        if let Some(r) = l.trim().strip_prefix("// local ")
+            && let Some((_, x)) = r.rsplit_once(' ')
+        {
+            notes.entry(x.to_string()).or_default().push(k);
+        }
+    }
+    let mut cur = (n > 0).then_some(0);
+    while let Some(a) = cur
+        && spend(1)
+    {
+        let live = Live {
+            lines: &lines,
+            named: &named,
+            gone: &gone,
+            next: &next,
+            indents: &indents,
+            occ: &occ,
+            labels: &labels,
+            notes: &notes,
+        };
+        // A cast `null` no statement after reads (left by a cast the compiler kept on a
+        // copy): it cannot fail, so it does nothing.
+        let done = if dead_null(&live, a, kept) {
+            true
+        } else if let Some((b, new)) = inlined_at(&live, a, kept) {
+            let new_names = line_names(&new);
+            if let Some(old) = named.get(b) {
+                for w in old.iter().filter(|w| !new_names.contains(w)) {
+                    if let Some(at) = occ.get_mut(w)
+                        && let Ok(i) = at.binary_search(&b)
+                        && spend(at.len() / 32 + 1)
+                    {
+                        at.remove(i);
+                    }
+                }
+                for w in new_names.iter().filter(|w| !old.contains(w)) {
+                    let at = occ.entry(w.clone()).or_default();
+                    if let Err(i) = at.binary_search(&b)
+                        && spend(at.len() / 32 + 1)
+                    {
+                        at.insert(i, b);
+                    }
+                }
+            }
+            if let Some(m) = named.get_mut(b) {
+                *m = new_names;
+            }
+            if let Some(l) = lines.get_mut(b) {
+                *l = new;
+            }
+            true
+        } else {
+            false
+        };
+        if !done {
+            cur = next.get(a).copied().filter(|&k| k < n);
+            continue;
+        }
+        // Line `a` taken out; the statement before may now be inlined in its turn.
+        if let Some(g) = gone.get_mut(a) {
+            *g = true;
+        }
+        indents.set(a, usize::MAX);
+        let (p, q) = (
+            prev.get(a).copied().unwrap_or(usize::MAX),
+            next.get(a).copied().unwrap_or(n),
+        );
+        if let Some(x) = next.get_mut(p) {
+            *x = q;
+        }
+        if let Some(x) = prev.get_mut(q) {
+            *x = p;
+        }
+        cur = if p < n { Some(p) } else { (q < n).then_some(q) };
+    }
+    lines
+        .iter()
+        .zip(&gone)
+        .filter(|(_, g)| !**g)
+        .map(|(l, _)| l.as_str())
+        .collect()
 }
 
-/// Whether line `a` of `lines` (`named`: the names each line names) declares a variable
-/// not in `kept` with a cast `null` (`T x = (T) null;`) that no line after it in its
-/// block names (control coming back to it nowhere: no label nor line indented less but
-/// the block's end).
-fn dead_null(lines: &[String], named: &[Vec<String>], a: usize, kept: &HashSet<String>) -> bool {
-    let Some(line) = lines.get(a) else {
+/// What [`dead_null`] and [`inlined_at`] look at: the lines (some taken out, the next
+/// one there after each), the names each names, their indents, the lines naming each
+/// name, the labels and the debug notes by the name they end with.
+struct Live<'a> {
+    lines: &'a [String],
+    named: &'a [Vec<String>],
+    gone: &'a [bool],
+    next: &'a [usize],
+    indents: &'a MinTree,
+    occ: &'a HashMap<String, Vec<usize>>,
+    labels: &'a [usize],
+    notes: &'a HashMap<String, Vec<usize>>,
+}
+
+impl Live<'_> {
+    /// The end of the block line `a` (indented `pad`) is in: the first line after
+    /// indented less (or the end), `None` where that line closes no block.
+    fn block_end(&self, a: usize, pad: usize) -> Option<usize> {
+        let n = self.lines.len();
+        let end = self.indents.first_below(a + 1, pad).unwrap_or(n);
+        (end == n || self.lines.get(end)?.trim().starts_with('}')).then_some(end)
+    }
+
+    /// Whether some place of `at` (sorted) is in `a + 1..end`.
+    fn any_in(at: &[usize], a: usize, end: usize) -> bool {
+        at.get(at.partition_point(|&k| k <= a))
+            .is_some_and(|&k| k < end)
+    }
+
+    /// Whether a debug note in `a + 1..end` ends with name `x`.
+    fn noted(&self, x: &str, a: usize, end: usize) -> bool {
+        self.notes.get(x).is_some_and(|at| Self::any_in(at, a, end))
+    }
+
+    /// The times lines there in `a + 1..end` name `x`, counted up to `most + 1`.
+    fn uses(&self, x: &str, a: usize, end: usize, most: usize) -> usize {
+        let at = self.occ.get(x).map(Vec::as_slice).unwrap_or_default();
+        let from = at.partition_point(|&k| k <= a);
+        let mut uses = 0;
+        for &k in steps(at.get(from..).unwrap_or_default()) {
+            if k >= end || uses > most {
+                break;
+            }
+            if self.gone.get(k) != Some(&false) {
+                continue;
+            }
+            uses += self
+                .named
+                .get(k)
+                .map_or(0, |n| n.iter().filter(|w| *w == x).count());
+        }
+        uses
+    }
+}
+
+/// Whether line `a` of `live.lines` declares a variable not in `kept` with a cast
+/// `null` (`T x = (T) null;`) that no line after it in its block names (control coming
+/// back to it nowhere: no label nor line indented less but the block's end).
+fn dead_null(live: &Live, a: usize, kept: &HashSet<String>) -> bool {
+    let Some(line) = live.lines.get(a) else {
         return false;
     };
     let t = line.trim();
@@ -1499,34 +1797,17 @@ fn dead_null(lines: &[String], named: &[Vec<String>], a: usize, kept: &HashSet<S
     if cast_null(e).is_none() {
         return false;
     }
-    let pad = indent(line);
-    for (k, l) in lines.iter().enumerate().skip(a + 1) {
-        let lt = l.trim();
-        if !lt.is_empty() && indent(l) < pad {
-            if lt.starts_with('}') {
-                break;
-            }
-            return false;
-        }
-        if label_line(lt) || lt.starts_with("// local ") && lt.ends_with(&format!(" {x}")) {
-            return false;
-        }
-        if named.get(k).is_some_and(|n| n.iter().any(|w| w == x)) {
-            return false;
-        }
-    }
-    true
+    let Some(end) = live.block_end(a, indent(line)) else {
+        return false;
+    };
+    !Live::any_in(live.labels, a, end) && !live.noted(x, a, end) && live.uses(x, a, end, 0) == 0
 }
 
-/// For the declaration with a value at line `a` of `lines` (`named`: the names each
-/// line names): the line of the statement taking that value instead, and that line so
-/// written.
-fn inlined_at(
-    lines: &[String],
-    named: &[Vec<String>],
-    a: usize,
-    kept: &HashSet<String>,
-) -> Option<(usize, String)> {
+/// For the declaration with a value at line `a` of `live.lines`: the line of the
+/// statement taking that value instead, and that line so written.
+fn inlined_at(live: &Live, a: usize, kept: &HashSet<String>) -> Option<(usize, String)> {
+    let lines = live.lines;
+    let n = lines.len();
     let line = lines.get(a)?;
     let t = line.trim();
     let (head, e) = t.strip_suffix(';')?.split_once(" = ")?;
@@ -1534,34 +1815,27 @@ fn inlined_at(
     let ty = head.rsplit_once(' ')?.0;
     let pad = indent(line);
     // The next statement, at the same depth.
-    let b = (a + 1..lines.len()).find(|&k| {
-        lines
-            .get(k)
-            .is_some_and(|l| !l.trim().is_empty() && !l.trim().starts_with("//"))
-    })?;
+    let mut b = *live.next.get(a)?;
+    while lines
+        .get(b)
+        .is_some_and(|l| l.trim().is_empty() || l.trim().starts_with("//"))
+    {
+        if !spend(1) {
+            return None;
+        }
+        b = *live.next.get(b)?;
+    }
+    if b >= n {
+        return None;
+    }
     let bl = lines.get(b)?;
     if indent(bl) != pad {
         return None;
     }
-    // Named once after, by that statement, and by no debug note of its block.
-    let mut uses = 0;
-    for (k, l) in lines.iter().enumerate().skip(a + 1) {
-        let lt = l.trim();
-        if !lt.is_empty() && indent(l) < pad {
-            if lt.starts_with('}') {
-                break;
-            }
-            return None;
-        }
-        // (A label after brings control back to where the value is no longer named.)
-        if lt.starts_with("// local ") && lt.ends_with(&format!(" {x}")) {
-            return None;
-        }
-        uses += named
-            .get(k)
-            .map_or(0, |n| n.iter().filter(|w| *w == x).count());
-    }
-    if uses != 1 {
+    // Named once after, by that statement, and by no debug note of its block. (A label
+    // after brings control back to where the value is no longer named.)
+    let end = live.block_end(a, pad)?;
+    if live.noted(x, a, end) || live.uses(x, a, end, 1) != 1 {
         return None;
     }
     let at = identifiers(bl)
@@ -1604,13 +1878,13 @@ fn inlined_at(
     fits.then(|| (b, format!("{before}{e}{after}")))
 }
 
-/// For the bare declaration at line `d` of `lines` (`named`: the names each line names):
-/// the line of the assignment to declare it at instead, and that line so declaring.
-fn declared_at_assign(
-    lines: &[String],
-    named: &[Vec<String>],
-    d: usize,
-) -> Option<(usize, String)> {
+/// For the bare declaration at line `d` of `seen.lines`: the line of the assignment to
+/// declare it at instead, and that line so declaring.
+fn declared_at_assign(seen: &Seen, d: usize) -> Option<(usize, String)> {
+    let lines = seen.lines;
+    if seen.gone.get(d) != Some(&false) {
+        return None;
+    }
     let line = lines.get(d)?;
     let t = line.trim();
     if t.contains(" = ") {
@@ -1619,27 +1893,31 @@ fn declared_at_assign(
     let name = declared_name(t)?;
     let ty = t.strip_suffix(';')?.rsplit_once(' ')?.0;
     let di = indent(line);
+    // The block's end: a line indented less, closing it (one that does not, or a label
+    // before, may bring control back).
+    let end = seen.indents.first_below(d + 1, di).unwrap_or(lines.len());
+    if end < lines.len() && !lines.get(end)?.trim().starts_with('}') {
+        return None;
+    }
+    let l = seen.labels.partition_point(|&k| k <= d);
+    if seen.labels.get(l).is_some_and(|&k| k < end) {
+        return None;
+    }
     let mut first = None;
     let mut last = d;
-    for (k, l) in lines.iter().enumerate().skip(d + 1) {
-        let lt = l.trim();
-        if !lt.is_empty() && indent(l) < di {
-            if lt.starts_with('}') {
-                break;
-            }
+    let at = seen.occ.get(name).map(Vec::as_slice).unwrap_or_default();
+    let from = at.partition_point(|&k| k <= d);
+    for &k in steps(at.get(from..).unwrap_or_default()) {
+        if k >= end {
+            break;
+        }
+        // (Lines taken out are all before `d`.)
+        // Declared again: left as it is.
+        if declared_name(lines.get(k)?.trim()) == Some(name) {
             return None;
         }
-        if label_line(lt) {
-            return None;
-        }
-        if named.get(k).is_some_and(|n| n.iter().any(|w| w == name)) {
-            // Declared again: left as it is.
-            if declared_name(l.trim()) == Some(name) {
-                return None;
-            }
-            first.get_or_insert(k);
-            last = k;
-        }
+        first.get_or_insert(k);
+        last = k;
     }
     let a = first?;
     let al = lines.get(a)?;
@@ -1653,12 +1931,7 @@ fn declared_at_assign(
         return None;
     }
     // Named past the assignment's block: left as it is.
-    if lines
-        .get(a + 1..=last)
-        .unwrap_or_default()
-        .iter()
-        .any(|l| !l.trim().is_empty() && indent(l) < ai)
-    {
+    if seen.indents.min(a + 1, last + 1) < ai {
         return None;
     }
     let pad = al.get(..ai).unwrap_or("");
@@ -1712,6 +1985,7 @@ fn test_head(t: &str) -> Option<(&'static str, &str)> {
 fn holder(lines: &[String], k: usize, ind: usize) -> usize {
     (0..k)
         .rev()
+        .steps()
         .find(|&j| {
             lines.get(j).is_some_and(|l| {
                 let t = l.trim_end_matches(['\n', '\r']);
@@ -1766,7 +2040,7 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
     let count = |w: &str| uses.get(w).copied().unwrap_or(0);
     let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
     let body = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
-    for k in from..lines.len() {
+    for k in steps(from..lines.len()) {
         let Some(line) = lines.get(k).map(|l| body(l)) else {
             continue;
         };
@@ -1817,6 +2091,7 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
             let inner_close = format!("{pad}    }}");
             let close = format!("{pad}}}");
             let Some(ic) = (k + 2..lines.len())
+                .steps()
                 .find(|&j| lines.get(j).is_some_and(|l| body(l) == inner_close))
             else {
                 continue;
@@ -1852,8 +2127,9 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
             && count(label) == 2
         {
             let close = format!("{pad}}}");
-            let Some(end) =
-                (k + 1..lines.len()).find(|&j| lines.get(j).is_some_and(|l| body(l) == close))
+            let Some(end) = (k + 1..lines.len())
+                .steps()
+                .find(|&j| lines.get(j).is_some_and(|l| body(l) == close))
             else {
                 continue;
             };
@@ -1973,13 +2249,14 @@ pub fn renamed_keeping(
         .filter(|&&(i, w, member)| !member && !old.contains_key(w) && !called(i, w))
         .map(|(_, w, _)| w.to_string())
         .collect();
+    let mut tried = HashMap::new();
     let mut map: HashMap<&str, String> = HashMap::new();
     for &(_, w, member) in &ids {
         if member || map.contains_key(w) {
             continue;
         }
         if let Some(&n) = old.get(w) {
-            let u = unique_name(n, &mut taken);
+            let u = unique_name(n, &mut taken, &mut tried);
             map.insert(w, u);
         }
     }
@@ -2131,6 +2408,9 @@ pub(super) fn is_temp(name: &str) -> bool {
 /// Byte offsets in `text` of variable `name` read as a whole word (not a member
 /// `x.name`, nor inside a string or character literal; a name in a comment counts).
 fn reads_of(text: &str, name: &str) -> Vec<usize> {
+    if !spend_text(text) {
+        return Vec::new();
+    }
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut quoted = vec![false; text.len() + 1];
     let mut q: Option<char> = None;
@@ -2250,7 +2530,7 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
             }
             '(' => {
                 // A cast: a type name alone in brackets, then a space.
-                let name_end = (i + 1..chars.len()).find(|&k| {
+                let name_end = (i + 1..chars.len()).steps().find(|&k| {
                     !at(k).is_some_and(|x| word_char(x) || x == '.' || x == '[' || x == ']')
                 });
                 let cast = name_end.is_some_and(|e| {
@@ -2313,8 +2593,9 @@ fn inert_before(pre: &str, is_class: &dyn Fn(&str) -> bool) -> bool {
             }
             '/' if at(i + 1) == Some('*') => {
                 // A comment (`/* 0x10 */`): nothing computed.
-                let close =
-                    (i + 2..chars.len()).find(|&k| at(k) == Some('*') && at(k + 1) == Some('/'));
+                let close = (i + 2..chars.len())
+                    .steps()
+                    .find(|&k| at(k) == Some('*') && at(k + 1) == Some('/'));
                 match close {
                     Some(k) => i = k + 2,
                     None => return false,
@@ -2410,6 +2691,9 @@ fn spaced(e: &str) -> bool {
     false
 }
 
+/// Most statements before a constructor's call [`inline_ctor_prefix`] writes in it.
+const PREFIX_DEFS: usize = 256;
+
 /// A constructor body whose statements before its first `super(...)` or `this(...)`
 /// (comments aside, each a line of its own right in the body) only set variables
 /// (`rN = e;`), each read once after, by a later one of them or the call and by nothing
@@ -2460,6 +2744,10 @@ fn inline_ctor_prefix(
             || expr.contains("||")
             || expr.contains("->")
         {
+            return None;
+        }
+        // (Each is looked at against each other: so many at most.)
+        if defs.len() >= PREFIX_DEFS {
             return None;
         }
         defs.push(Def {
@@ -2578,14 +2866,19 @@ fn inline_ctor_prefix(
                     .get(1..e.len() - 1)
                     .is_some_and(|m| m.contains(['"', '\\'])))
     };
+    // (So deep at most, in so many steps: none past them.)
+    const ORDER_DEPTH: usize = 64;
+    const ORDER_STEPS: usize = 1 << 12;
     fn order(
         node: usize,
         defs: &[(String, String, bool)],
         call: &str,
         seq: &mut Vec<usize>,
         depth: usize,
+        steps: &mut usize,
     ) -> Option<()> {
-        if depth > defs.len() {
+        *steps += 1;
+        if depth > defs.len().min(ORDER_DEPTH) || *steps > ORDER_STEPS {
             return None;
         }
         let text = match defs.get(node) {
@@ -2600,7 +2893,7 @@ fn inline_ctor_prefix(
             .collect();
         reads.sort_unstable();
         for (_, k) in reads {
-            order(k, defs, call, seq, depth + 1)?;
+            order(k, defs, call, seq, depth + 1, steps)?;
             if defs.get(k).is_some_and(|d| !d.2) {
                 seq.push(k);
             }
@@ -2612,7 +2905,7 @@ fn inline_ctor_prefix(
         .map(|d| (d.name.clone(), d.expr.clone(), pure(&d.expr)))
         .collect();
     let mut seq = Vec::new();
-    order(defs.len(), &flat, &call_text, &mut seq, 0)?;
+    order(defs.len(), &flat, &call_text, &mut seq, 0, &mut 0)?;
     let effects: Vec<usize> = (0..defs.len())
         .filter(|&k| !flat.get(k).is_some_and(|d| d.2))
         .collect();
@@ -2638,7 +2931,7 @@ fn inline_ctor_prefix(
     // Written in place, first first (a value read by a later statement goes into it
     // before that is written into its own reader).
     let mut exprs: Vec<String> = defs.iter().map(|d| d.expr.clone()).collect();
-    for k in 0..defs.len() {
+    for k in steps(0..defs.len()) {
         let (name, e) = (defs.get(k)?.name.clone(), exprs.get(k)?.clone());
         let target = match reader.get(k).copied()? {
             j if j == defs.len() => &mut call_text,
@@ -2852,7 +3145,7 @@ fn prologue_call(
     let mut literals: Vec<(usize, String, String)> = Vec::new();
     let mut acts: Vec<usize> = Vec::new();
     let mut defs_from: Option<usize> = None;
-    for k in 0..call_at {
+    for k in steps(0..call_at) {
         let l = lines.get(k)?;
         let t = l.trim();
         if quiet(t) {
@@ -2958,7 +3251,7 @@ fn prologue_call(
     gone.extend(more);
     // Where the call first reads a parameter, nothing computed before it.
     let kept_lines: Vec<&str> = kept.split_inclusive('\n').collect();
-    let at = kept_lines.iter().position(|l| {
+    let at = kept_lines.iter().steps().position(|l| {
         let t = l.trim_start();
         t.starts_with("super(") || t.starts_with("this(")
     })?;
@@ -3074,7 +3367,7 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
         lines.iter().map(|l| reads_of(l, name).len()).sum()
     };
     let mut changed = false;
-    for k in 0..lines.len() {
+    for k in steps(0..lines.len()) {
         let Some(line) = lines.get(k) else {
             continue;
         };
@@ -3179,7 +3472,7 @@ fn late_new(body: &str, made: &dyn Fn(&str) -> Option<String>) -> Option<String>
 /// `names`, types `types`); None for a name declared twice.
 fn local_decls(body: &str, names: &[String], types: &[String]) -> HashMap<String, Option<String>> {
     let mut decls: HashMap<String, Option<String>> = HashMap::new();
-    for l in body.lines() {
+    for l in steps(body.lines()) {
         let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
             continue;
         };
@@ -3232,7 +3525,7 @@ pub fn cast_returns(
     };
     // The locals declared at the top of the body, by name.
     let mut decls: HashMap<String, Option<String>> = HashMap::new();
-    for l in body.lines() {
+    for l in steps(body.lines()) {
         let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
             continue;
         };
@@ -3316,7 +3609,7 @@ pub fn cast_uses(
     const OBJECT: &str = "java.lang.Object";
     // The locals declared at the top of the body and the parameters, by name.
     let mut decls: HashMap<String, Option<String>> = HashMap::new();
-    for l in body.lines() {
+    for l in steps(body.lines()) {
         let Some(d) = l.strip_prefix("        ").and_then(|d| d.strip_suffix(';')) else {
             continue;
         };
@@ -3466,7 +3759,7 @@ pub fn sneaky_throws(
     let catches_free = |k: usize, ind: usize| {
         let mut ok = true;
         let mut clauses = false;
-        for (j, l) in lines.iter().enumerate().skip(k + 1) {
+        for (j, l) in steps(lines.iter().enumerate().skip(k + 1)) {
             let t = l.trim_start();
             let i = l.len() - t.len();
             if t.trim_end().is_empty() || i > ind {
@@ -3499,7 +3792,7 @@ pub fn sneaky_throws(
     let mut tries: Vec<(usize, usize, Option<bool>)> = Vec::new();
     let mut changed = false;
     let mut out = String::with_capacity(body.len() + 32);
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         let t = l.trim_start();
         let ind = l.len() - t.len();
         let stmt = t.trim_end();
@@ -3753,7 +4046,7 @@ pub fn checked_calls(
     // Indentation of the `try` statements whose body the line is in, and whether a
     // `catch` of it rethrows its parameter.
     let mut tries: Vec<(usize, bool)> = Vec::new();
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         let line = l.trim_end_matches('\n');
         let stmt = line.trim_start();
         let ind = line.get(..line.len() - stmt.len()).unwrap_or_default();
@@ -4108,7 +4401,7 @@ pub fn interface_init(members: &str, qual: &str) -> Option<String> {
         return None;
     }
     let mut out = String::with_capacity(members.len() + 64 * moved.len() + 64);
-    for (i, l) in lines.iter().enumerate() {
+    for (i, l) in steps(lines.iter().enumerate()) {
         if i == from {
             let _ = writeln!(out, "    final class {INIT_HOLDER} {{");
             for (_, t, n) in &moved {
@@ -4177,7 +4470,7 @@ pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
     // take, in order.
     let taken = |k: usize, ind: usize| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for (j, l) in lines.iter().enumerate().skip(k + 1) {
+        for (j, l) in steps(lines.iter().enumerate().skip(k + 1)) {
             let t = l.trim_start();
             let i = l.len() - t.len();
             if t.trim_end().is_empty() || i > ind {
@@ -4210,7 +4503,7 @@ pub fn catchable(body: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
     };
     let mut out = String::with_capacity(body.len() + 64);
     let mut changed = false;
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         out.push_str(l);
         let t = l.trim_start();
         if t.trim_end() != "try {" {
@@ -4584,7 +4877,7 @@ fn nameable_from(ctx: &Ctx, from: &str, raw: &str) -> bool {
             .to_string()
     };
     let mut cur = raw.to_string();
-    for _ in 0..64 {
+    for _ in steps(0..64) {
         let Some((flags, inner)) = ctx.hierarchy.access(&cur) else {
             return cur == raw && ctx.hierarchy.platform().get(raw).is_some();
         };
@@ -4634,7 +4927,7 @@ fn label_heads_out(body: &str) -> Option<String> {
         let t = l.trim();
         // Only before the call: the blocks after it stay as they are.
         if l.starts_with("        super(") || l.starts_with("        this(") {
-            for rest in lines.get(k - 1..).unwrap_or_default() {
+            for rest in steps(lines.get(k - 1..).unwrap_or_default()) {
                 out.push_str(rest);
             }
             break;
@@ -4651,7 +4944,7 @@ fn label_heads_out(body: &str) -> Option<String> {
         // The lines opening it, one level in, written out.
         let mut last_statement = k;
         let mut j = k;
-        while let Some(&h) = lines.get(j) {
+        while let Some(&h) = lines.get(j).filter(|_| spend(1)) {
             let ht = h.trim();
             if h.strip_prefix("            ")
                 .filter(|r| !r.starts_with(' '))
@@ -4680,7 +4973,7 @@ fn label_heads_out(body: &str) -> Option<String> {
         // Up to its last statement (comments after it stay with the block).
         let mut call_out = false;
         if last_statement > k {
-            for h in lines.get(k..last_statement).unwrap_or_default() {
+            for h in steps(lines.get(k..last_statement).unwrap_or_default()) {
                 let ht = h.trim_start();
                 call_out |= ht.starts_with("super(") || ht.starts_with("this(");
                 out.push_str("        ");
@@ -4692,7 +4985,7 @@ fn label_heads_out(body: &str) -> Option<String> {
         out.push_str(l);
         // The call taken out: all after it stays as it is.
         if call_out {
-            for rest in lines.get(k..).unwrap_or_default() {
+            for rest in steps(lines.get(k..).unwrap_or_default()) {
                 out.push_str(rest);
             }
             break;
@@ -4749,7 +5042,7 @@ fn argument_prologues(
     if lines.iter().filter(|l| is_call(l)).count() != 1 {
         return None;
     }
-    let call_at = lines.iter().position(|l| is_call(l))?;
+    let call_at = lines.iter().steps().position(|l| is_call(l))?;
     let call_line = lines.get(call_at)?;
     let call = call_line.trim();
     if indent(call_line) != 8 || !call.ends_with(");") || call.contains("->") {
@@ -4891,7 +5184,7 @@ fn argument_prologues(
             .copied()
             .filter(|n| set_before(n) && has(a, n))
             .collect();
-        for s in (0..stmts.len()).rev() {
+        for s in steps((0..stmts.len()).rev()) {
             let (Some(t), Some(false)) = (texts.get(s), dropped.get(s).copied()) else {
                 continue;
             };
@@ -4915,7 +5208,7 @@ fn argument_prologues(
     }
     // Statements only acting: with the next part, or the last one.
     let mut next: Option<usize> = None;
-    for s in (0..stmts.len()).rev() {
+    for s in steps((0..stmts.len()).rev()) {
         if dropped.get(s).copied() == Some(true) {
             continue;
         }
@@ -5081,7 +5374,7 @@ fn default_args(body: &str, params: &[String]) -> Option<(String, Vec<String>)> 
 /// [`default_args`], groups whose value computes taken only when `computed`.
 fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(String, Vec<String>)> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
-    let call_at = lines.iter().position(|l| {
+    let call_at = lines.iter().steps().position(|l| {
         let t = l.trim_start();
         (t.starts_with("super(") || t.starts_with("this(")) && l.len() - t.len() == 8
     })?;
@@ -5331,7 +5624,7 @@ fn defaults_with(body: &str, params: &[String], computed: bool) -> Option<(Strin
         }
     }
     let mut out = String::with_capacity(body.len() + 64);
-    for (j, l) in lines.iter().enumerate() {
+    for (j, l) in steps(lines.iter().enumerate()) {
         if j == call_at {
             out.push_str(&format!("        {call_text}\n"));
         } else if !gone_lines.contains(&j) {
@@ -5359,7 +5652,10 @@ fn this_alias(body: &str, head: &str, own: &str) -> Option<(String, String)> {
         (is_temp(n)
             && heads.iter().filter(|h| mentions(h, n)).count() == 1
             && sets_of(&lines, n) == 1
-            && lines.iter().any(|l| l.trim() == format!("{n} = this;")))
+            && lines
+                .iter()
+                .steps()
+                .any(|l| l.trim() == format!("{n} = this;")))
         .then_some(n)
     })?;
     let set = format!("{name} = this;");
@@ -5391,7 +5687,7 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
                 && t.find("*/").is_some_and(|e| e + 2 == t.len()))
     };
     let line = |k: usize| lines.get(k).copied().unwrap_or("");
-    for (i, open) in lines.iter().enumerate() {
+    for (i, open) in steps(lines.iter().enumerate()) {
         let t = open.trim();
         if !is_label_open(t) {
             continue;
@@ -5400,8 +5696,9 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
             continue;
         };
         // Its closing brace: the first line after it not deeper.
-        let Some(j) =
-            (i + 1..lines.len()).find(|&k| !line(k).trim().is_empty() && ind(line(k)) <= base)
+        let Some(j) = (i + 1..lines.len())
+            .steps()
+            .find(|&k| !line(k).trim().is_empty() && ind(line(k)) <= base)
         else {
             continue;
         };
@@ -5477,12 +5774,16 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         };
         // The statements after it, to the end of the enclosing block.
         let end = (j + 1..lines.len())
+            .steps()
             .find(|&k| !line(k).trim().is_empty() && ind(line(k)) < base)
             .unwrap_or(lines.len());
         let tail: Vec<&str> = (j + 1..end).map(line).collect();
         let Some(throw_at) = tail.iter().rposition(|l| !quiet(l)) else {
             continue;
         };
+        if !spend(tail.len() / 32 + 1) {
+            return None;
+        }
         let tail_text: String = tail.concat();
         // Copied into each catch: not too much of it.
         if catches.len() > 1 && tail.iter().filter(|l| !quiet(l)).count() > 40 {
@@ -5493,7 +5794,7 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
             || reads_of(text, v).len() != catches.len() + 1
             || catches.iter().any(|&(_, _, x)| !reads_of(&tail_text, x).is_empty())
             // A `break` or `continue` without a label would leave a loop or `switch` there.
-            || tail.iter().any(|l| {
+            || tail.iter().steps().any(|l| {
                 let t = l.trim();
                 t == "break;"
                     || t == "continue;"
@@ -5508,7 +5809,7 @@ fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
         for &(k, c, x) in &catches {
             out.extend((at..k - 1).map(line));
             let pad = " ".repeat(c + 4 - base.min(c + 4));
-            for (n, l) in tail.iter().enumerate() {
+            for (n, l) in steps(tail.iter().enumerate()) {
                 if l.trim().is_empty() {
                     out.push_str(l);
                 } else if n == throw_at {
@@ -5570,7 +5871,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             || (t.starts_with("/*") && t.find("*/").is_some_and(|e| e + 2 == t.len()))
     };
     let line = |k: usize| lines.get(k).copied().unwrap_or("");
-    let next = |from: usize| (from..lines.len()).find(|&q| !quiet(line(q)));
+    let next = |from: usize| (from..lines.len()).steps().find(|&q| !quiet(line(q)));
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     // The types the catches of the `try` opening at `p` take (each `|` part), their
     // lines with the parameters named alike, the line of the first catch and the one
@@ -5578,11 +5879,13 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
     type Catches<'t> = (Vec<&'t str>, Vec<String>, usize, usize);
     let catches = |p: usize| -> Option<Catches<'_>> {
         let c = ind(line(p));
-        let first = (p + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+        let first = (p + 1..lines.len())
+            .steps()
+            .find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
         let mut at = first;
         let mut types = Vec::new();
         let mut text = Vec::new();
-        for _ in 0..64 {
+        for _ in steps(0..64) {
             let l = line(at);
             if ind(l) != c {
                 return None;
@@ -5597,7 +5900,9 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 .strip_suffix(") {")?
                 .rsplit_once(' ')?;
             types.extend(list.split(" | "));
-            let to = (at + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+            let to = (at + 1..lines.len())
+                .steps()
+                .find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
             text.extend(
                 (at..to)
                     .map(line)
@@ -5681,7 +5986,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         })
     };
     let mut found = Vec::new();
-    for (p, open) in lines.iter().enumerate() {
+    for (p, open) in steps(lines.iter().enumerate()) {
         if found.len() >= 16 {
             break;
         }
@@ -5717,6 +6022,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         let in_loop = (|| {
             let w = (0..p)
                 .rev()
+                .steps()
                 .find(|&k| !quiet(line(k)) && ind(line(k)) < bp)?;
             let t = line(w).trim();
             let c = next(close_b + 1)?;
@@ -5728,7 +6034,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             let label = t.strip_suffix(": while (true) {");
             // (A jump maybe after a `case` label on its line.)
             let jumps = |t: &str, j: &str| t == j || t.ends_with(&format!(" {j}"));
-            let loop_jump = (first..close_b).any(|k| {
+            let loop_jump = (first..close_b).steps().any(|k| {
                 let t = line(k).trim();
                 jumps(t, "break;")
                     || jumps(t, "continue;")
@@ -5745,7 +6051,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         let only_checked = outer.iter().all(|t| checked(t));
         // Back to the labeled block taking the lock, through the lines releasing it.
         let mut start = None;
-        for k in (0..in_loop.map_or(p, |(w, _)| w + 1)).rev() {
+        for k in steps((0..in_loop.map_or(p, |(w, _)| w + 1)).rev()) {
             let l = line(k);
             if quiet(l) || ind(l) > b {
                 continue;
@@ -5768,12 +6074,13 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         };
         // The lock taken last in a `try` right before, with the same catches.
         let moved = (|| {
-            let close = (0..i).rev().find(|&k| !quiet(line(k)))?;
+            let close = (0..i).rev().steps().find(|&k| !quiet(line(k)))?;
             if ind(line(close)) != b || line(close).trim() != "}" {
                 return None;
             }
             let a = (0..close)
                 .rev()
+                .steps()
                 .find(|&k| !quiet(line(k)) && ind(line(k)) <= b && line(k).trim() == "try {")?;
             let (_, a_text, a_first, a_close) = catches(a)?;
             // Right before the block: its last line the one before it; each catch leaving
@@ -5781,18 +6088,21 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             if a_close != close || !leaves_all(a_first, a_close, b) {
                 return None;
             }
-            let enter = (a + 1..a_first).rev().find(|&k| !quiet(line(k)))?;
+            let enter = (a + 1..a_first).rev().steps().find(|&k| !quiet(line(k)))?;
             let e = line(enter).trim();
             let takes = ind(line(enter)) == b + 4
                 && e.starts_with("monitor_enter(")
                 && e.ends_with(");")
-                && (a + 1..a_first).all(|k| ind(line(k)) > b || quiet(line(k)));
+                && (a + 1..a_first)
+                    .steps()
+                    .all(|k| ind(line(k)) > b || quiet(line(k)));
             // Nothing else in it: it goes.
-            let alone = (a + 1..enter).all(|k| quiet(line(k)));
+            let alone = (a + 1..enter).steps().all(|k| quiet(line(k)));
             (takes && a_text == outer_text).then_some((a, enter, close, alone))
         })();
         if moved.is_none()
             && !(i + 1..p)
+                .steps()
                 .any(|k| ind(line(k)) == b + 4 && line(k).trim().starts_with("monitor_enter("))
         {
             continue;
@@ -5810,7 +6120,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 throws_nothing(t)
             }
         };
-        let safe = (i + 1..p).all(|k| {
+        let safe = (i + 1..p).steps().all(|k| {
             let l = line(k);
             if quiet(l) || ind(l) <= b {
                 return quiet(l) || harmless(l.trim());
@@ -5819,6 +6129,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             let covered = (b + 4..ind(l)).step_by(4).rev().any(|lv| {
                 (i + 1..k)
                     .rev()
+                    .steps()
                     .find(|&h| !quiet(line(h)) && ind(line(h)) <= lv)
                     .filter(|&h| ind(line(h)) == lv && line(h).trim() == "try {")
                     .is_some_and(takes_first)
@@ -5830,7 +6141,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         }
         let pad = " ".repeat(b);
         let mut out = String::with_capacity(text.len() + (p - i) * 4 + 8);
-        for (k, l) in lines.iter().enumerate() {
+        for (k, l) in steps(lines.iter().enumerate()) {
             if let Some((a, enter, close, alone)) = moved
                 && (k == enter || (alone && (a..=close).contains(&k)))
             {
@@ -5892,10 +6203,12 @@ fn redundant_try(text: &str) -> Option<String> {
     // first catch's line and the closing one; each throwing nothing and leaving.
     let catches = |p: usize| -> Option<(Vec<String>, usize, usize)> {
         let c = ind(line(p));
-        let first = (p + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+        let first = (p + 1..lines.len())
+            .steps()
+            .find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
         let mut at = first;
         let mut text = Vec::new();
-        for _ in 0..64 {
+        for _ in steps(0..64) {
             let l = line(at);
             if ind(l) != c {
                 return None;
@@ -5908,7 +6221,9 @@ fn redundant_try(text: &str) -> Option<String> {
                 .strip_prefix("} catch (")?
                 .strip_suffix(") {")?
                 .rsplit_once(' ')?;
-            let to = (at + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
+            let to = (at + 1..lines.len())
+                .steps()
+                .find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
             // `v = e;` and a jump.
             let body: Vec<&str> = (at + 1..to)
                 .map(line)
@@ -5937,13 +6252,17 @@ fn redundant_try(text: &str) -> Option<String> {
         }
         None
     };
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         if l.trim() != "try {" {
             continue;
         }
         let c = ind(l);
         // A statement of a `try`'s statements.
-        let Some(h) = (0..k).rev().find(|&q| !quiet(line(q)) && ind(line(q)) < c) else {
+        let Some(h) = (0..k)
+            .rev()
+            .steps()
+            .find(|&q| !quiet(line(q)) && ind(line(q)) < c)
+        else {
             continue;
         };
         if ind(line(h)) + 4 != c || line(h).trim() != "try {" {
@@ -5957,7 +6276,7 @@ fn redundant_try(text: &str) -> Option<String> {
             continue;
         }
         let mut out = String::with_capacity(text.len());
-        for (q, x) in lines.iter().enumerate() {
+        for (q, x) in steps(lines.iter().enumerate()) {
             if q == k || (first..=close).contains(&q) {
                 continue;
             }
@@ -5995,7 +6314,7 @@ fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String>
             || (t.starts_with("/*") && t.find("*/").is_some_and(|e| e + 2 == t.len()))
     };
     let line = |k: usize| lines.get(k).copied().unwrap_or("");
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         if !(l.trim().starts_with("monitor_enter(") && l.trim().ends_with(");")) {
             continue;
         }
@@ -6003,13 +6322,17 @@ fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String>
             continue;
         };
         // Last in the `try`'s statements.
-        let Some(n) = (k + 1..lines.len()).find(|&q| !quiet(line(q))) else {
+        let Some(n) = (k + 1..lines.len()).steps().find(|&q| !quiet(line(q))) else {
             continue;
         };
         if ind(line(n)) != t || !line(n).trim().starts_with("} catch (") {
             continue;
         }
-        let Some(h) = (0..k).rev().find(|&q| !quiet(line(q)) && ind(line(q)) <= t) else {
+        let Some(h) = (0..k)
+            .rev()
+            .steps()
+            .find(|&q| !quiet(line(q)) && ind(line(q)) <= t)
+        else {
             continue;
         };
         if ind(line(h)) != t || line(h).trim() != "try {" {
@@ -6018,7 +6341,7 @@ fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String>
         // The catches: each of a type not taking it, each leaving.
         let mut at = n;
         let mut close = None;
-        for _ in 0..64 {
+        for _ in steps(0..64) {
             let head = line(at).trim();
             let Some(ty) = head
                 .strip_prefix("} catch (")
@@ -6028,7 +6351,9 @@ fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String>
             else {
                 break;
             };
-            let Some(next) = (at + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= t)
+            let Some(next) = (at + 1..lines.len())
+                .steps()
+                .find(|&q| !quiet(line(q)) && ind(line(q)) <= t)
             else {
                 break;
             };
@@ -6055,10 +6380,11 @@ fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String>
         let enter = format!("{}\n", l.trim());
         // A labeled block right after: the lock taken first in it.
         let label = (close + 1..lines.len())
+            .steps()
             .find(|&q| !quiet(line(q)))
             .filter(|&q| ind(line(q)) == t && is_label_open(line(q).trim()));
         let mut out = String::with_capacity(text.len());
-        for (q, x) in lines.iter().enumerate() {
+        for (q, x) in steps(lines.iter().enumerate()) {
             if q == k {
                 continue;
             }
@@ -6109,7 +6435,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
             })
     };
-    for (i, open) in lines.iter().enumerate() {
+    for (i, open) in steps(lines.iter().enumerate()) {
         let t = open.trim();
         if !is_label_open(t) {
             continue;
@@ -6117,8 +6443,9 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         let (Some(label), b) = (t.strip_suffix(": {"), ind(open)) else {
             continue;
         };
-        let Some(j) =
-            (i + 1..lines.len()).find(|&k| !line(k).trim().is_empty() && ind(line(k)) <= b)
+        let Some(j) = (i + 1..lines.len())
+            .steps()
+            .find(|&k| !line(k).trim().is_empty() && ind(line(k)) <= b)
         else {
             continue;
         };
@@ -6127,6 +6454,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         }
         // The lock taken right in the block, by a variable, `this` or a class literal.
         let Some(m) = (i + 1..j)
+            .steps()
             .find(|&k| ind(line(k)) == b + 4 && line(k).trim().starts_with("monitor_enter("))
         else {
             continue;
@@ -6147,7 +6475,10 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         // The innermost lock first; nothing else in the body takes one, and another's
         // release only after this one's last (below).
         let exit = format!("monitor_exit({x});");
-        if (i + 1..j).any(|k| k != m && line(k).contains("monitor_enter(")) {
+        if (i + 1..j)
+            .steps()
+            .any(|k| k != m && line(k).contains("monitor_enter("))
+        {
             continue;
         }
         let others: Vec<usize> = (i + 1..j)
@@ -6155,7 +6486,10 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             .collect();
         // The body does not set the lock's variable.
         let set_x = format!("{x} = ");
-        if (m + 1..j).any(|k| line(k).trim().starts_with(&set_x)) {
+        if (m + 1..j)
+            .steps()
+            .any(|k| line(k).trim().starts_with(&set_x))
+        {
             continue;
         }
         let leaves = |s: &str, own: &str| {
@@ -6167,6 +6501,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         };
         // What follows, to the end of the enclosing block: the release and `throw t;`.
         let end = (j + 1..lines.len())
+            .steps()
             .find(|&k| !line(k).trim().is_empty() && ind(line(k)) < b)
             .unwrap_or(lines.len());
         let tail: Vec<&str> = (j + 1..end)
@@ -6239,6 +6574,9 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         if inner.matches(&brk).count() != breaks.len() || breaks.is_empty() {
             continue;
         }
+        if !spend(lines.len() / 32 + 1) {
+            return None;
+        }
         let mut dropped = vec![false; lines.len()];
         let mut shift = vec![0usize; lines.len()];
         let mut wraps: Vec<(usize, usize, usize)> = Vec::new();
@@ -6261,6 +6599,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 }
                 let h = (m + 1..k.saturating_sub(2))
                     .rev()
+                    .steps()
                     .find(|&h| !quiet(line(h)) && ind(line(h)) == c)?;
                 // Its `try`'s one catch, or the last after others (which stay).
                 let head = line(h).trim();
@@ -6277,10 +6616,12 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             let opener = (|| {
                 let c = ind(line(k)).checked_sub(4)?;
                 let mut at_h = h;
-                for _ in 0..256 {
+                for _ in steps(0..256) {
                     let t = line(at_h).trim();
                     if t == "try {" {
-                        let stop = (at_h + 1..k).find(|&q| !quiet(line(q)) && ind(line(q)) == c)?;
+                        let stop = (at_h + 1..k)
+                            .steps()
+                            .find(|&q| !quiet(line(q)) && ind(line(q)) == c)?;
                         return Some((at_h, stop));
                     }
                     if !t.starts_with("} catch (") {
@@ -6288,6 +6629,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                     }
                     at_h = (m + 1..at_h)
                         .rev()
+                        .steps()
                         .find(|&q| !quiet(line(q)) && ind(line(q)) == c)?;
                 }
                 None
@@ -6398,6 +6740,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         let released_before = |q: usize| {
             (m + 1..q)
                 .rev()
+                .steps()
                 .find(|&p| {
                     !quiet(line(p)) && !(gone(p) && line(p).trim() != exit) && !plain_stmt(p)
                 })
@@ -6411,6 +6754,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 .filter_map(|lv| {
                     (m + 1..q)
                         .rev()
+                        .steps()
                         .find(|&p| !quiet(line(p)) && ind(line(p)) == lv)
                         .map(|p| line(p).trim())
                 })
@@ -6429,7 +6773,7 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                     || (switch_too && h.starts_with("switch ("))
             })
         };
-        let unreleased = (m + 1..f).any(|q| {
+        let unreleased = (m + 1..f).steps().any(|q| {
             if dropped.get(q).copied().unwrap_or(false) {
                 return false;
             }
@@ -6467,15 +6811,15 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                 })
         };
         if exits.iter().any(|&k| k > f)
-            || wraps
-                .iter()
-                .any(|&(h, _, k)| h > f || (h < f && !(f + 1..k.saturating_sub(2)).all(still)))
+            || wraps.iter().any(|&(h, _, k)| {
+                h > f || (h < f && !(f + 1..k.saturating_sub(2)).steps().all(still))
+            })
         {
             continue;
         }
         // The other releases are followed by leaving.
         let early_ok = exits.iter().filter(|&&k| k != f).all(|&k| {
-            let next = (k + 1..j).find(|&q| {
+            let next = (k + 1..j).steps().find(|&q| {
                 !quiet(line(q)) && !dropped.get(q).copied().unwrap_or(false) && !plain_stmt(q)
             });
             next.is_some_and(|q| {
@@ -6517,17 +6861,17 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         let pad = " ".repeat(b);
         let mut out = String::with_capacity(text.len());
         out.extend((0..i).map(line));
-        for k in i + 1..m {
+        for k in steps(i + 1..m) {
             out.push_str(&dedent(line(k), 4, b));
         }
         out.push_str(&format!("{pad}synchronized ({x}) {{\n"));
-        for k in m + 1..f {
+        for k in steps(m + 1..f) {
             if !dropped.get(k).copied().unwrap_or(false) {
                 out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0), b + 4));
             }
         }
         out.push_str(&format!("{pad}}}\n"));
-        for k in f + 1..j {
+        for k in steps(f + 1..j) {
             if !dropped.get(k).copied().unwrap_or(false) {
                 out.push_str(&dedent(line(k), shift.get(k).copied().unwrap_or(0) + 4, b));
             }
@@ -6569,7 +6913,7 @@ fn ends_abruptly_at(
     if depth > 64 {
         return false;
     }
-    let Some(q) = (from..to).rev().find(|&k| !quiet(line(k))) else {
+    let Some(q) = (from..to).rev().steps().find(|&k| !quiet(line(k))) else {
         return false;
     };
     if ind(line(q)) != d {
@@ -6588,6 +6932,7 @@ fn ends_abruptly_at(
     let header = |close: usize| {
         (from..close)
             .rev()
+            .steps()
             .find(|&k| !quiet(line(k)) && ind(line(k)) == d)
     };
     let body = |h: usize, close: usize, inner: &[&str]| {
@@ -6603,7 +6948,7 @@ fn ends_abruptly_at(
             return false;
         }
         let mut close = h;
-        for _ in 0..256 {
+        for _ in steps(0..256) {
             let Some(h2) = header(close) else {
                 return false;
             };
@@ -6650,7 +6995,7 @@ fn ends_abruptly_at(
             return false;
         }
         let mut close = h;
-        for _ in 0..256 {
+        for _ in steps(0..256) {
             let Some(h2) = header(close) else {
                 return false;
             };
@@ -6691,14 +7036,16 @@ fn object_super_first(body: &str) -> Option<String> {
         t.is_empty() || t.starts_with("//") || t.starts_with("/*")
     };
     if !in_labeled_blocks(&lines, *at)
-        || (0..*at).all(|k| lines.get(k).is_none_or(|l| quiet(l)))
-        || lines.iter().any(|l| l.trim().starts_with("this("))
+        || (0..*at)
+            .steps()
+            .all(|k| lines.get(k).is_none_or(|l| quiet(l)))
+        || lines.iter().steps().any(|l| l.trim().starts_with("this("))
     {
         return None;
     }
     let mut out = String::with_capacity(body.len());
     out.push_str(CALL);
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         if k != *at {
             out.push_str(l);
         }
@@ -6720,7 +7067,7 @@ fn in_labeled_blocks(lines: &[&str], at: usize) -> bool {
     let mut k = at;
     while depth > 8 {
         // The block opening at the depth above: the nearest line before less deep.
-        let Some(open) = (0..k).rev().find(|&j| {
+        let Some(open) = (0..k).rev().steps().find(|&j| {
             lines
                 .get(j)
                 .is_some_and(|l| !l.trim().is_empty() && indent(l) < depth)
@@ -6791,7 +7138,7 @@ fn quiet_super_first(body: &str, pure: bool) -> Option<String> {
     }
     let quiet = |t: &str| t.is_empty() || t.starts_with("//") || t.starts_with("/*");
     let mut sets = 0usize;
-    for k in 0..*at {
+    for k in steps(0..*at) {
         let l = lines.get(k)?;
         let t = l.trim();
         if quiet(t) {
@@ -6841,7 +7188,7 @@ fn quiet_super_first(body: &str, pure: bool) -> Option<String> {
     }
     let mut out = String::with_capacity(body.len());
     out.push_str(call);
-    for (k, l) in lines.iter().enumerate() {
+    for (k, l) in steps(lines.iter().enumerate()) {
         if k != *at {
             out.push_str(l);
         }
@@ -6880,7 +7227,7 @@ fn params_of(out: &str, named: bool) -> Option<(Vec<String>, Vec<String>, String
     // The opening parenthesis matching it.
     let mut depth = 0i32;
     let mut open = None;
-    for (i, c) in body.get(..=close)?.char_indices().rev() {
+    for (i, c) in steps(body.get(..=close)?.char_indices().rev()) {
         match c {
             ')' => depth += 1,
             '(' => {
@@ -7010,7 +7357,7 @@ fn rewhile(
             Some((i, o.strip_prefix("if (")?.strip_suffix(')')?.to_string()))
         });
         if let Some((i, o)) = opposite {
-            for c in body.drain(..i) {
+            for c in steps(body.drain(..i)) {
                 before.push_str(c.strip_prefix("    ").unwrap_or(&c));
             }
             body.remove(0);
@@ -7088,7 +7435,7 @@ fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    for k in (0..level).rev() {
+    for k in steps((0..level).rev()) {
         out.push_str(ind);
         out.push_str(&"    ".repeat(k));
         out.push_str("}\n");
@@ -7205,12 +7552,12 @@ impl Render<'_> {
 
     /// Text already indented by 8, indented by `depth` more levels.
     fn put(&mut self, depth: usize, text: &str) {
-        for l in text.lines() {
+        for l in steps(text.lines()) {
             if l.is_empty() {
                 self.out.push('\n');
                 continue;
             }
-            for _ in 0..depth {
+            for _ in steps(0..depth) {
                 self.out.push_str("    ");
             }
             self.out.push_str(l);
@@ -7224,6 +7571,10 @@ impl Render<'_> {
     }
 
     fn nodes(&mut self, nodes: &[Node], depth: usize) -> Option<()> {
+        // (Nested no deeper than the plan is made.)
+        if depth > NODES_DEPTH {
+            return None;
+        }
         for n in nodes {
             if self.out.len() > self.limit {
                 return None;
@@ -7541,6 +7892,76 @@ impl Render<'_> {
     }
 }
 
+#[cfg(test)]
+const TIDY_WORK: u64 = 32 << 20;
+
+thread_local! {
+    /// Work the text passes may still do: no bound outside [`tidy_begin`]'s.
+    static TIDY_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Takes `n` from the work left; whether that much was left (none is, after one
+/// that was not).
+pub(super) fn spend(n: usize) -> bool {
+    TIDY_LEFT.with(|c| {
+        let left = c.get();
+        let n = n as u64;
+        if left < n || left == 0 {
+            c.set(0);
+            false
+        } else {
+            c.set(left - n);
+            true
+        }
+    })
+}
+
+/// Whether the work left is gone.
+pub(super) fn spent() -> bool {
+    TIDY_LEFT.with(|c| c.get() == 0)
+}
+
+/// Text `t` gone over whole: its share of the work, and whether it was left.
+fn spend_text(t: &str) -> bool {
+    spend(t.len() / 32 + 1)
+}
+
+/// Starts the passes of one method with `work` to do (steps of their searches, each a
+/// line looked at, and each 32 bytes of a whole text gone over): past it they stop, and
+/// the method is written as before them. The work left before, for [`tidy_end`].
+pub(super) fn tidy_begin(work: u64) -> u64 {
+    TIDY_LEFT.with(|c| c.replace(work))
+}
+
+/// Ends the passes [`tidy_begin`] started (`before`: what it gave); whether they ran
+/// out of work (and so what they made is not to be used).
+pub(super) fn tidy_end(before: u64) -> bool {
+    TIDY_LEFT.with(|c| c.replace(before)) == 0
+}
+
+/// A search's steps, each taking one from the work left: it ends where none is.
+/// An iterator's items while work is left (see [`Steps`]).
+type Stepped<I> = std::iter::TakeWhile<I, fn(&<I as Iterator>::Item) -> bool>;
+
+trait Steps: Iterator + Sized {
+    fn steps(self) -> Stepped<Self> {
+        fn step<T>(_: &T) -> bool {
+            spend(1)
+        }
+        self.take_while(step::<Self::Item>)
+    }
+}
+
+impl<I: Iterator> Steps for I {}
+
+/// The items of `i`, each taking one from the work left (see [`Steps`]).
+fn steps<I: IntoIterator>(i: I) -> Stepped<I::IntoIter> {
+    i.into_iter().steps()
+}
+
+/// Most blocks and loops nested in a body written as blocks.
+const NODES_DEPTH: usize = 512;
+
 fn label(off: u32) -> String {
     format!("L{off:04x}")
 }
@@ -7647,6 +8068,10 @@ const UNOPS: [&str; 21] = [
 
 /// Whether `text` names `name` as a whole word.
 fn mentions(text: &str, name: &str) -> bool {
+    // (Out of work: as if it does, keeping what it would.)
+    if !spend_text(text) {
+        return true;
+    }
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(at, _)| {
         let before = text.get(..at).and_then(|t| t.chars().next_back());
@@ -9014,7 +9439,7 @@ pub fn write_body(
         // A variable the code named stays (as its author wrote it).
         let mut refused: HashSet<u32> = t.values_of(debug);
         // Each failed value leaves the plan; past this many, nothing is written so.
-        for _ in 0..64 {
+        for _ in steps(0..64) {
             let plan = t.inline_plan(&code.tries, &allowed, &refused);
             if plan.is_empty() {
                 break;
@@ -9146,105 +9571,6 @@ pub fn write_body(
             lines.iter().map(|l| l.text.as_str()).collect()
         }
     };
-    // A `new` its constructor call could not be folded into: written at the call.
-    if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned().flatten()) {
-        body = b;
-    }
-    // A lock taken and released around statements: a `synchronized` block. One whose
-    // rethrow is in a `try` of checked catches: with that `try` around it all.
-    let checked = |t: &str| {
-        if matches!(t, "java.lang.Exception" | "java.lang.Throwable") {
-            return false;
-        }
-        let mut c = t.to_string();
-        for _ in 0..8 {
-            if let Some(k) = ctx.hierarchy.is_checked(&c) {
-                return k;
-            }
-            let Some(at) = c.rfind('.') else {
-                return false;
-            };
-            c.replace_range(at..=at, "$");
-        }
-        false
-    };
-    // A lock taken last in a `try` whose checked catches cannot take what taking it throws: taken
-    // after the `try` (for a `synchronized` block below).
-    for _ in 0..256 {
-        match enter_after_try(&body, &checked) {
-            Some(b) => body = b,
-            None => break,
-        }
-    }
-    let mut copies: Vec<String> = Vec::new();
-    while copies.len() < 256 {
-        let folded = synchronized_block(&body)
-            .or_else(|| {
-                rethrow_wrapped(&body, &checked)
-                    .iter()
-                    .find_map(|c| synchronized_block(c))
-            })
-            .or_else(|| {
-                // A `try` in one with the same catches: its statements in that one.
-                let mut c = redundant_try(&body)?;
-                for _ in 0..64 {
-                    match redundant_try(&c) {
-                        Some(d) => c = d,
-                        None => break,
-                    }
-                }
-                synchronized_block(&c)
-            });
-        let Some((b, v)) = folded else {
-            break;
-        };
-        body = b;
-        copies.push(v);
-    }
-    // A caught exception rethrown through a variable: rethrown itself, in its catch.
-    while copies.len() < 256
-        && let Some((b, v)) = rethrow_in_catch(&body)
-    {
-        body = b;
-        copies.push(v);
-    }
-    // A local of the class's type set to `this` alone: `this` (none in a static method).
-    if let Some(own) = own {
-        while copies.len() < 256
-            && let Some((b, v)) = this_alias(&body, &head, own)
-        {
-            body = b;
-            // The statements calls throwing checked exceptions are known by: as written.
-            let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-            for (t, _) in thrown.iter_mut() {
-                *t = outside_literals(t, &v, "this", ident);
-            }
-            copies.push(v);
-        }
-    }
-    if !copies.is_empty() {
-        head = without_vars(&head, &copies);
-    }
-    // With instructions left out, variables only they used are not declared (a type
-    // they name may not be written at all).
-    if edit.is_some() {
-        head = head
-            .lines()
-            .filter(|l| {
-                // A declaration (`T r0;`) or an entry copy (`r0 = v1;`, no other effect).
-                let name = match l.split_once(" = ") {
-                    Some((lhs, _)) => lhs.trim(),
-                    None => l
-                        .trim_end()
-                        .strip_suffix(';')
-                        .and_then(|d| d.rsplit(' ').next())
-                        .unwrap_or(""),
-                };
-                name.is_empty() || mentions(&body, name)
-            })
-            .map(|l| format!("{l}\n"))
-            .collect();
-    }
     // A constructor's `super(...)` or `this(...)` must come first: the declarations go
     // after it when it is the first statement.
     let is_ctor = this_reg.is_some()
@@ -9254,71 +9580,183 @@ pub fn write_body(
             .ok()
             .and_then(|m| ctx.dex.string(m.name).ok())
             .is_some_and(|n| n == "<init>");
-    // Values computed for the call's arguments written in them.
-    // A class by its name as written. A nested class's name is not tried with `$`: a
-    // field of the outer class may have that name, and Java reads it as the field.
-    let is_class = |name: &str| ctx.hierarchy.parents(name).is_some();
-    // Kotlin's default arguments: chosen in the call.
-    let param_names: Vec<String> = params
-        .iter()
-        .filter(|(r, _)| Some(*r) != this_reg)
-        .map(|(_, n)| n.clone())
-        .collect();
-    if is_ctor && let Some((b, gone)) = default_args(&body, &param_names) {
-        body = b;
-        head = without_vars(&head, &gone);
-    }
-    if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body, &is_class) {
-        body = b;
-        head = without_vars(&head, &gone);
-    }
-    // Statements that only act before the call: run by a static method from in it.
-    if is_ctor
-        && let Some(helpers) = helpers
-        && let Some((names, types, throws)) = declared_params(out)
+    // The text passes below, their work bounded: out of it, the body is written as
+    // before them.
+    let untidy = (
+        body.clone(),
+        head.clone(),
+        thrown.clone(),
+        helpers.map(|h| h.borrow().len()),
+    );
+    let work_before = tidy_begin(ctx.tidy_work);
     {
-        // The parameters as the header declares them (one an outer instance or an enum
-        // constant's name and ordinal fill is not among them), and the others.
-        let hidden: Vec<String> = params
-            .iter()
-            .map(|(_, n)| n.clone())
-            .filter(|n| !names.contains(n))
-            .collect();
-        let declared: Vec<(String, String)> = names.into_iter().zip(types).collect();
-        let name = format!("$prologue${}", helpers.borrow().len());
-        if helper_free(ctx, class_raw, helpers, &name)
-            && let Some(p) = prologue_call(&body, &declared, &hidden, &name, &is_class)
-            && let Some(m) = prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
-        {
-            body = p.body;
-            head = without_vars(&head, &p.gone);
-            helpers.borrow_mut().push(m);
+        // A `new` its constructor call could not be folded into: written at the call.
+        if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned().flatten()) {
+            body = b;
         }
-        // Statements computing the call's arguments: each argument's by a static method
-        // in its place.
-        let base = helpers.borrow().len();
-        let name = |k: usize| {
-            let n = format!("$prologue${}", base + k);
-            helper_free(ctx, class_raw, helpers, &n).then_some(n)
+        // A lock taken and released around statements: a `synchronized` block. One whose
+        // rethrow is in a `try` of checked catches: with that `try` around it all.
+        let checked = |t: &str| {
+            if matches!(t, "java.lang.Exception" | "java.lang.Throwable") {
+                return false;
+            }
+            let mut c = t.to_string();
+            for _ in steps(0..8) {
+                if let Some(k) = ctx.hierarchy.is_checked(&c) {
+                    return k;
+                }
+                let Some(at) = c.rfind('.') else {
+                    return false;
+                };
+                c.replace_range(at..=at, "$");
+            }
+            false
         };
-        // (Statements opening a labeled block taken out of it first, where that is what
-        // keeps them apart from the block.)
-        if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws)
-            .or_else(|| {
-                let b = label_heads_out(&body)?;
-                argument_prologues(&b, &head, &declared, &hidden, &name, &throws)
-            })
-        {
-            body = p.body;
-            head = without_vars(&head, &p.gone);
-            helpers.borrow_mut().extend(p.methods);
+        // A lock taken last in a `try` whose checked catches cannot take what taking it throws: taken
+        // after the `try` (for a `synchronized` block below).
+        for _ in steps(0..256) {
+            match enter_after_try(&body, &checked) {
+                Some(b) => body = b,
+                None => break,
+            }
         }
-    }
-    // A body that only throws, calling no constructor (a stub): Java calls the
-    // superclass's constructor taking nothing first, so where it has none (none this
-    // class can call), one it can is called with the exception thrown in computing its
-    // first argument: still before any constructor runs.
-    if is_ctor
+        let mut copies: Vec<String> = Vec::new();
+        while copies.len() < 256 && !spent() {
+            let folded = synchronized_block(&body)
+                .or_else(|| {
+                    rethrow_wrapped(&body, &checked)
+                        .iter()
+                        .find_map(|c| synchronized_block(c))
+                })
+                .or_else(|| {
+                    // A `try` in one with the same catches: its statements in that one.
+                    let mut c = redundant_try(&body)?;
+                    for _ in steps(0..64) {
+                        match redundant_try(&c) {
+                            Some(d) => c = d,
+                            None => break,
+                        }
+                    }
+                    synchronized_block(&c)
+                });
+            let Some((b, v)) = folded else {
+                break;
+            };
+            body = b;
+            copies.push(v);
+        }
+        // A caught exception rethrown through a variable: rethrown itself, in its catch.
+        while copies.len() < 256
+            && !spent()
+            && let Some((b, v)) = rethrow_in_catch(&body)
+        {
+            body = b;
+            copies.push(v);
+        }
+        // A local of the class's type set to `this` alone: `this` (none in a static method).
+        if let Some(own) = own {
+            while copies.len() < 256
+                && !spent()
+                && let Some((b, v)) = this_alias(&body, &head, own)
+            {
+                body = b;
+                // The statements calls throwing checked exceptions are known by: as written.
+                let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                for (t, _) in thrown.iter_mut() {
+                    *t = outside_literals(t, &v, "this", ident);
+                }
+                copies.push(v);
+            }
+        }
+        if !copies.is_empty() {
+            head = without_vars(&head, &copies);
+        }
+        // With instructions left out, variables only they used are not declared (a type
+        // they name may not be written at all).
+        if edit.is_some() {
+            head = head
+                .lines()
+                .filter(|l| {
+                    // A declaration (`T r0;`) or an entry copy (`r0 = v1;`, no other effect).
+                    let name = match l.split_once(" = ") {
+                        Some((lhs, _)) => lhs.trim(),
+                        None => l
+                            .trim_end()
+                            .strip_suffix(';')
+                            .and_then(|d| d.rsplit(' ').next())
+                            .unwrap_or(""),
+                    };
+                    name.is_empty() || mentions(&body, name)
+                })
+                .map(|l| format!("{l}\n"))
+                .collect();
+        }
+        // Values computed for the call's arguments written in them.
+        // A class by its name as written. A nested class's name is not tried with `$`: a
+        // field of the outer class may have that name, and Java reads it as the field.
+        let is_class = |name: &str| ctx.hierarchy.parents(name).is_some();
+        // Kotlin's default arguments: chosen in the call.
+        let param_names: Vec<String> = params
+            .iter()
+            .filter(|(r, _)| Some(*r) != this_reg)
+            .map(|(_, n)| n.clone())
+            .collect();
+        if is_ctor && let Some((b, gone)) = default_args(&body, &param_names) {
+            body = b;
+            head = without_vars(&head, &gone);
+        }
+        if is_ctor && let Some((b, gone)) = inline_ctor_prefix(&body, &is_class) {
+            body = b;
+            head = without_vars(&head, &gone);
+        }
+        // Statements that only act before the call: run by a static method from in it.
+        if is_ctor
+            && let Some(helpers) = helpers
+            && let Some((names, types, throws)) = declared_params(out)
+        {
+            // The parameters as the header declares them (one an outer instance or an enum
+            // constant's name and ordinal fill is not among them), and the others.
+            let hidden: Vec<String> = params
+                .iter()
+                .map(|(_, n)| n.clone())
+                .filter(|n| !names.contains(n))
+                .collect();
+            let declared: Vec<(String, String)> = names.into_iter().zip(types).collect();
+            let name = format!("$prologue${}", helpers.borrow().len());
+            if helper_free(ctx, class_raw, helpers, &name)
+                && let Some(p) = prologue_call(&body, &declared, &hidden, &name, &is_class)
+                && let Some(m) =
+                    prologue_method(&name, &p.texts, &declared, &p.args, p.ret, &throws)
+            {
+                body = p.body;
+                head = without_vars(&head, &p.gone);
+                helpers.borrow_mut().push(m);
+            }
+            // Statements computing the call's arguments: each argument's by a static method
+            // in its place.
+            let base = helpers.borrow().len();
+            let name = |k: usize| {
+                let n = format!("$prologue${}", base + k);
+                helper_free(ctx, class_raw, helpers, &n).then_some(n)
+            };
+            // (Statements opening a labeled block taken out of it first, where that is what
+            // keeps them apart from the block.)
+            if let Some(p) = argument_prologues(&body, &head, &declared, &hidden, &name, &throws)
+                .or_else(|| {
+                    let b = label_heads_out(&body)?;
+                    argument_prologues(&b, &head, &declared, &hidden, &name, &throws)
+                })
+            {
+                body = p.body;
+                head = without_vars(&head, &p.gone);
+                helpers.borrow_mut().extend(p.methods);
+            }
+        }
+        // A body that only throws, calling no constructor (a stub): Java calls the
+        // superclass's constructor taking nothing first, so where it has none (none this
+        // class can call), one it can is called with the exception thrown in computing its
+        // first argument: still before any constructor runs.
+        if is_ctor
         && let Some(helpers) = helpers
         && let Some(sup) = super_raw
         // Not an enum's (Java calls no constructor in one), nor one of a subclass of a
@@ -9341,70 +9779,80 @@ pub fn write_body(
             .hierarchy
             .overload_keys(sup, "<init>", 0, class_raw)
             .is_empty()
-    {
-        // The first name free (helpers of the class, its methods and its supertypes').
-        let first = helpers.borrow().len();
-        let name = (first..first + 256)
-            .map(|k| format!("$prologue${k}"))
-            .find(|n| helper_free(ctx, class_raw, helpers, n));
-        let key = (1..=255).find_map(|n| {
-            let keys = ctx.hierarchy.overload_keys(sup, "<init>", n, class_raw);
-            match keys.as_slice() {
-                [k] => Some(k.clone()),
-                _ => None,
-            }
-        });
-        if let Some(name) = name
-            && let Some(key) = key
-            && let Some(args) = throwing_args(&key, &name, &t.args.join(", "))
         {
-            body = format!("{}        super({args});\n", t.kept);
-            helpers.borrow_mut().push(format!(
-                "    private static <T> T {name}({}){throws} {{\n        throw {};\n    }}\n",
-                t.params.join(", "),
-                t.thrown
-            ));
+            // The first name free (helpers of the class, its methods and its supertypes').
+            let first = helpers.borrow().len();
+            let name = (first..first + 256)
+                .map(|k| format!("$prologue${k}"))
+                .find(|n| helper_free(ctx, class_raw, helpers, n));
+            let key = (1..=255).find_map(|n| {
+                let keys = ctx.hierarchy.overload_keys(sup, "<init>", n, class_raw);
+                match keys.as_slice() {
+                    [k] => Some(k.clone()),
+                    _ => None,
+                }
+            });
+            if let Some(name) = name
+                && let Some(key) = key
+                && let Some(args) = throwing_args(&key, &name, &t.args.join(", "))
+            {
+                body = format!("{}        super({args});\n", t.kept);
+                helpers.borrow_mut().push(format!(
+                    "    private static <T> T {name}({}){throws} {{\n        throw {};\n    }}\n",
+                    t.params.join(", "),
+                    t.thrown
+                ));
+            }
+        }
+        // `Object`'s constructor does nothing: its call goes first. So does a call of one
+        // that, up to `Object`'s, never lets `this` be seen, before the class's own fields
+        // set: nothing can read them before; and, when each of those constructors does
+        // nothing else either (pure), before other statements not naming `this`.
+        if is_ctor
+            && super_raw == Some("java.lang.Object")
+            && !ctx.hierarchy.may_finalize(class_raw)
+            && let Some(b) = object_super_first(&body)
+        {
+            body = b;
+        } else if is_ctor
+            && !ctx.hierarchy.may_finalize(class_raw)
+            && let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
+            && ctx.hierarchy.quiet_super_call(class_raw, &key)
+            && let Some(b) =
+                quiet_super_first(&body, ctx.hierarchy.pure_super_call(class_raw, &key))
+        {
+            body = b;
+        }
+        // Calls on a parameter declared with wildcard type arguments: on its raw type.
+        if let Some((names, types, _)) = declared_params(out)
+            && let Some(b) = raw_receivers(&body, &names, &types)
+        {
+            body = b;
+        }
+        // Such a parameter stored, returned or passed: as its raw type.
+        if let Some((names, types, _)) = declared_params(out)
+            && let Some(b) = raw_uses(
+                &body,
+                &head,
+                &names,
+                &types,
+                &calls,
+                (
+                    &ctx.names.display(class_raw),
+                    super_raw.map(|r| ctx.names.display(r)).as_deref(),
+                ),
+            )
+        {
+            body = b;
         }
     }
-    // `Object`'s constructor does nothing: its call goes first. So does a call of one
-    // that, up to `Object`'s, never lets `this` be seen, before the class's own fields
-    // set: nothing can read them before; and, when each of those constructors does
-    // nothing else either (pure), before other statements not naming `this`.
-    if is_ctor
-        && super_raw == Some("java.lang.Object")
-        && !ctx.hierarchy.may_finalize(class_raw)
-        && let Some(b) = object_super_first(&body)
-    {
-        body = b;
-    } else if is_ctor
-        && !ctx.hierarchy.may_finalize(class_raw)
-        && let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)
-        && ctx.hierarchy.quiet_super_call(class_raw, &key)
-        && let Some(b) = quiet_super_first(&body, ctx.hierarchy.pure_super_call(class_raw, &key))
-    {
-        body = b;
-    }
-    // Calls on a parameter declared with wildcard type arguments: on its raw type.
-    if let Some((names, types, _)) = declared_params(out)
-        && let Some(b) = raw_receivers(&body, &names, &types)
-    {
-        body = b;
-    }
-    // Such a parameter stored, returned or passed: as its raw type.
-    if let Some((names, types, _)) = declared_params(out)
-        && let Some(b) = raw_uses(
-            &body,
-            &head,
-            &names,
-            &types,
-            &calls,
-            (
-                &ctx.names.display(class_raw),
-                super_raw.map(|r| ctx.names.display(r)).as_deref(),
-            ),
-        )
-    {
-        body = b;
+    if tidy_end(work_before) {
+        let (b, h, t, n) = untidy;
+        (body, head) = (b, h);
+        *thrown = t;
+        if let (Some(helpers), Some(n)) = (helpers, n) {
+            helpers.borrow_mut().truncate(n);
+        }
     }
     match ctor_call_split(&body).filter(|_| is_ctor) {
         Some((call, rest)) => {
@@ -9732,6 +10180,26 @@ mod tests {
         assert_eq!(split("        super.f();\n"), None);
         assert_eq!(split("        superb();\n"), None);
         assert_eq!(split("        super(a,\n            b);\n"), None);
+    }
+
+    #[test]
+    fn inline_ctor_prefix_deep() {
+        // Values each read by the next: a few written in each other, too many to look
+        // through left as they are (not one frame each).
+        let chain = |n: usize| {
+            let mut s = String::from("        r0 = v1.a();\n");
+            for k in 1..=n {
+                s.push_str(&format!("        r{k} = v1.b(r{});\n", k - 1));
+            }
+            s.push_str(&format!("        super(r{n});\n"));
+            s
+        };
+        assert_eq!(
+            inline_ctor_prefix(&chain(2), &|_| false).map(|(b, _)| b),
+            Some("        super(v1.b(v1.b(v1.a())));\n".to_string())
+        );
+        assert_eq!(inline_ctor_prefix(&chain(100), &|_| false), None);
+        assert_eq!(inline_ctor_prefix(&chain(100_000), &|_| false), None);
     }
 
     #[test]
@@ -13584,11 +14052,12 @@ mod tests {
         // Unique: numbered past a taken name or a keyword.
         let mut taken: HashSet<String> =
             ["i".to_string(), "i2".to_string(), "str5".to_string()].into();
-        assert_eq!(unique_name("i", &mut taken), "i3");
-        assert_eq!(unique_name("str5", &mut taken), "str6");
-        assert_eq!(unique_name("enum", &mut taken), "enum2");
-        assert_eq!(unique_name("x", &mut taken), "x");
-        assert_eq!(unique_name("x", &mut taken), "x2");
+        let mut tried = HashMap::new();
+        assert_eq!(unique_name("i", &mut taken, &mut tried), "i3");
+        assert_eq!(unique_name("str5", &mut taken, &mut tried), "str6");
+        assert_eq!(unique_name("enum", &mut taken, &mut tried), "enum2");
+        assert_eq!(unique_name("x", &mut taken, &mut tried), "x");
+        assert_eq!(unique_name("x", &mut taken, &mut tried), "x2");
         // Identifiers past literals and comments, members marked.
         let ids: Vec<(&str, bool)> = identifiers(
             "a.b(\"c d\", 'e') // f
@@ -13777,5 +14246,70 @@ mod tests {
             inline_lines(&mut lines, &mut HashMap::new(), &mut Vec::new(), &plan),
             Err(7)
         );
+    }
+
+    /// The passes' work bounded: steps past it are refused (and so are all after), as
+    /// `tidy_end` says; within it, none is; and outside a bound, none ever is.
+    #[test]
+    fn tidy_work_bounded() {
+        use super::Steps;
+        let before = super::tidy_begin(1000);
+        assert_eq!((0..usize::MAX).steps().count(), 1000);
+        assert!(!super::spend(0));
+        assert!(super::tidy_end(before));
+        let before = super::tidy_begin(1000);
+        assert_eq!((0..10).steps().count(), 10);
+        assert!(super::spend(990 - 1));
+        assert!(!super::tidy_end(before));
+        assert!(super::spend(1 << 40) && !super::spent());
+    }
+
+    /// Passes over many statements, each within the work: a declaration found its
+    /// assignment, a value its one reader and a name its number by what is kept of
+    /// those before, not by going over them again.
+    #[test]
+    fn tidy_passes_scale() {
+        let n = 200_000;
+        let body = |parts: &[&dyn Fn(usize) -> String]| {
+            let mut t = String::from("    void m() {\n");
+            for p in parts {
+                for k in 0..n {
+                    t.push_str(&p(k));
+                }
+            }
+            t.push_str("    }\n");
+            t
+        };
+        let t = std::time::Instant::now();
+        let text = body(&[
+            &|k| format!("        int r{k};\n"),
+            &|k| format!("        r{k} = f();\n"),
+            &|k| format!("        h(r{k});\n"),
+        ]);
+        let before = super::tidy_begin(super::TIDY_WORK);
+        let got = declare_at_assign(&text);
+        assert!(!super::tidy_end(before));
+        assert!(got.contains("\n        int r0 = f();\n") && !got.contains("int r0;"));
+        let text = body(&[&|k| format!("        int r{k} = f();\n        h(r{k}, r{k});\n")]);
+        let before = super::tidy_begin(super::TIDY_WORK);
+        let got = inline_single_use(&text, &HashSet::new());
+        assert!(!super::tidy_end(before));
+        assert_eq!(got, text);
+        let text = body(&[&|k| format!("        int r{k} = f();\n"), &|k| {
+            format!("        h(r{k});\n")
+        }]);
+        let before = super::tidy_begin(super::TIDY_WORK);
+        let got = inline_single_use(&text, &HashSet::new());
+        assert!(!super::tidy_end(before));
+        // (Each read not the next statement: none written there.)
+        assert_eq!(got, text);
+        let renames: Vec<(String, String)> =
+            (0..n).map(|k| (format!("r{k}"), "x".to_string())).collect();
+        let text = body(&[&|k| format!("        h(r{k});\n")]);
+        let before = super::tidy_begin(super::TIDY_WORK);
+        let (got, _) = renamed_keeping(&text, &renames, &HashSet::new());
+        assert!(!super::tidy_end(before));
+        assert!(got.contains("h(x);\n        h(x2);\n") && got.contains(&format!("h(x{n});")));
+        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
     }
 }

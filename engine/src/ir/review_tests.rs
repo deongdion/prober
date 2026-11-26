@@ -887,6 +887,35 @@ fn phi_bomb_is_refused() {
 }
 
 #[test]
+fn liveness_work_is_bounded() {
+    // Blocks one after another, each a branch to the next: gone over once, the register
+    // sets of 64 registers (2 words) are past a bound of 1 Mi words; of 16 (1), not.
+    let mut u: Vec<u16> = Vec::new();
+    for _ in 0..200_000 {
+        u.extend([0x0038, 2]);
+    }
+    u.push(0x000e);
+    let b = bytes(&u);
+    let live = |registers: u16| {
+        let it = item(&b, registers, 0, vec![]);
+        let cfg = Cfg::build(&it).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let effects: Vec<super::sem::Effect> = cfg
+            .insns
+            .iter()
+            .map(|i| {
+                let mut e = super::sem::Effect::default();
+                super::sem::effect(i, cfg.registers, &mut e);
+                e
+            })
+            .collect();
+        super::ssa::liveness(&cfg, &dom, &effects, 1 << 20).is_some()
+    };
+    assert!(!live(64));
+    assert!(live(16));
+}
+
+#[test]
 fn many_blocks_are_too_large() {
     let mut u: Vec<u16> = Vec::new();
     for _ in 0..300_000 {

@@ -73,6 +73,11 @@ pub struct Typed {
     readers: std::cell::OnceCell<Readers>,
     /// The values that may hold more than 0 or 1, made when first asked.
     not_bits: std::cell::OnceCell<HashSet<u32>>,
+    /// Per value, the parameter register it holds the value of on entry ([`param_roots`]),
+    /// made when first asked.
+    params: std::cell::OnceCell<Vec<Option<u32>>>,
+    /// The variables' names, made when first asked.
+    name_set: std::cell::OnceCell<HashSet<String>>,
 }
 
 /// A local variable of the code's table: its register, the range of code units it
@@ -168,7 +173,9 @@ impl Typed {
 
     /// Whether a variable of the body is named `name`.
     pub fn has_name(&self, name: &str) -> bool {
-        self.names.iter().any(|n| n == name)
+        self.name_set
+            .get_or_init(|| self.names.iter().cloned().collect())
+            .contains(name)
     }
 
     /// The text of register `reg` as instruction `offset` reads it (`def` false) or
@@ -214,7 +221,10 @@ impl Typed {
     /// read (code it did not reach).
     pub fn is_param(&self, offset: u32, reg: u32, param: u32) -> Option<bool> {
         let (_, _, v) = self.value(offset, reg, false, None)?;
-        Some(param_of(&self.cfg, &self.ssa, v) == Some(param))
+        let roots = self
+            .params
+            .get_or_init(|| param_roots(&self.cfg, &self.ssa));
+        Some(roots.get(v as usize).copied().flatten() == Some(param))
     }
 
     /// Per value, the instructions reading it (index, position among the reads) and the
@@ -254,6 +264,11 @@ impl Typed {
         self.not_bits.get_or_init(|| {
             let mut bad: HashSet<u32> = HashSet::new();
             let n = self.ssa.values.len();
+            // Each phi's place by its value.
+            let phi_of: HashMap<u32, u32> = (0u32..)
+                .zip(&self.ssa.phis)
+                .map(|(k, p)| (p.value, k))
+                .collect();
             for (v, val) in self.ssa.values.iter().enumerate() {
                 let v = v as u32;
                 // A copy whose sources are all there (a move reading one, a phi of its
@@ -268,12 +283,10 @@ impl Typed {
                             .and_then(|u| u.first())
                             .is_some_and(|&u| (u as usize) < n)
                     }
-                    Def::Phi(b) => self
-                        .ssa
-                        .block_phis
-                        .get(b as usize)
-                        .and_then(|r| self.ssa.phis.get(r.start as usize..r.end as usize))
-                        .and_then(|ps| ps.iter().find(|p| p.value == v))
+                    // (Its value's phi is one of its block's.)
+                    Def::Phi(_) => phi_of
+                        .get(&v)
+                        .and_then(|&k| self.ssa.phis.get(k as usize))
                         .is_some_and(|p| p.args.iter().all(|&a| (a as usize) < n)),
                     _ => false,
                 };
@@ -953,6 +966,8 @@ pub fn build(
         flow: flow.filter(|_| !flow_mismatch),
         flow_mismatch,
         readers: std::cell::OnceCell::new(),
+        params: std::cell::OnceCell::new(),
+        name_set: std::cell::OnceCell::new(),
         not_bits: std::cell::OnceCell::new(),
         at: cfg
             .insns
@@ -1016,41 +1031,92 @@ pub fn build(
     Some(typed)
 }
 
-/// The parameter register whose value on entry value `v` is, through the moves and phis
-/// copying it (every phi argument the same parameter's); `None` for any other value.
-fn param_of(cfg: &Cfg, ssa: &Ssa, v: u32) -> Option<u32> {
-    let mut seen = std::collections::HashSet::new();
-    let mut work = vec![v];
-    let mut found = None;
-    while let Some(v) = work.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
-        let val = ssa.values.get(v as usize)?;
-        match val.def {
+/// The parameter register each value is on entry, through the moves and phis copying it
+/// (every phi argument the same parameter's); `None` for any other value. Made at once:
+/// what each value may hold, joined from its
+/// sources (a parameter's register; none past two of them, or another source) until
+/// none changes, each value changing at most twice.
+fn param_roots(cfg: &Cfg, ssa: &Ssa) -> Vec<Option<u32>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Root {
+        Nothing,
+        Reg(u32),
+        Mixed,
+    }
+    let join = |a: Root, b: Root| match (a, b) {
+        (Root::Nothing, x) | (x, Root::Nothing) => x,
+        (Root::Reg(x), Root::Reg(y)) if x == y => a,
+        _ => Root::Mixed,
+    };
+    let n = ssa.values.len();
+    let mut root = vec![Root::Nothing; n];
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (v, val) in ssa.values.iter().enumerate() {
+        let source = match val.def {
             Def::Param => {
-                if found.is_some_and(|r| r != val.reg) {
-                    return None;
+                if let Some(r) = root.get_mut(v) {
+                    *r = Root::Reg(val.reg);
                 }
-                found = Some(val.reg);
+                continue;
             }
-            Def::Insn(i) if matches!(cfg.insns.get(i as usize)?.opcode, 0x01..=0x09) => {
-                let at = *ssa.use_at.get(i as usize)? as usize;
-                work.push(*ssa.uses.get(at)?);
+            Def::Insn(i)
+                if cfg
+                    .insns
+                    .get(i as usize)
+                    .is_some_and(|x| matches!(x.opcode, 0x01..=0x09)) =>
+            {
+                ssa.use_at
+                    .get(i as usize)
+                    .and_then(|&at| ssa.uses.get(at as usize))
             }
-            Def::Phi(b) => {
-                let r = ssa.block_phis.get(b as usize)?;
-                let phi = ssa
-                    .phis
-                    .get(r.start as usize..r.end as usize)?
-                    .iter()
-                    .find(|p| p.value == v)?;
-                work.extend(&phi.args);
+            Def::Phi(_) => continue,
+            _ => None,
+        };
+        match source.and_then(|&u| users.get_mut(u as usize)) {
+            Some(us) => us.push(v as u32),
+            None => {
+                if let Some(r) = root.get_mut(v) {
+                    *r = Root::Mixed;
+                }
             }
-            _ => return None,
         }
     }
-    found
+    for p in &ssa.phis {
+        for &a in &p.args {
+            match users.get_mut(a as usize) {
+                Some(us) => us.push(p.value),
+                None => {
+                    if let Some(r) = root.get_mut(p.value as usize) {
+                        *r = Root::Mixed;
+                    }
+                }
+            }
+        }
+    }
+    let mut work: Vec<u32> = (0..n as u32)
+        .filter(|&v| root.get(v as usize).is_some_and(|&r| r != Root::Nothing))
+        .collect();
+    while let Some(v) = work.pop() {
+        let Some(r) = root.get(v as usize).copied() else {
+            continue;
+        };
+        for &w in users.get(v as usize).map_or(&[][..], Vec::as_slice) {
+            let Some(old) = root.get_mut(w as usize) else {
+                continue;
+            };
+            let new = join(*old, r);
+            if new != *old {
+                *old = new;
+                work.push(w);
+            }
+        }
+    }
+    root.into_iter()
+        .map(|r| match r {
+            Root::Reg(x) => Some(x),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The next name of register `reg`'s variables (`r<reg>`, then `r<reg>_<n>`) that no
@@ -1131,7 +1197,12 @@ fn copy_sites(cfg: &Cfg, ssa: &Ssa, of: &[u32]) -> Vec<(Site, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Site, constant, copy_sites, fresh, param_of};
+    use super::{Site, constant, copy_sites, fresh, param_roots};
+
+    /// The root [`param_roots`] gives value `v`.
+    fn param_of(cfg: &Cfg, ssa: &Ssa, v: u32) -> Option<u32> {
+        param_roots(cfg, ssa).get(v as usize).copied().flatten()
+    }
     use crate::dex::{CatchHandler, CodeItem, TryBlock, insn::Insns};
     use crate::ir::{cfg::Cfg, dom::Dom, ssa::Ssa};
     use crate::types::kind::{D, F, I, J, L, Z};

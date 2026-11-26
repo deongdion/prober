@@ -116,6 +116,10 @@ struct Args {
     /// Most source text of one method body (0: no limit); the rest of it is left out.
     #[arg(long, value_name = "SIZE", default_value = "16M", value_parser = parse_size)]
     max_method_text: usize,
+    /// Most work tidying the text of one method may take (steps; 0: no limit); a method
+    /// past it is written untidied.
+    #[arg(long, value_name = "STEPS", default_value = "32M", value_parser = parse_size)]
+    max_tidy_work: usize,
     /// Print every failure and warning (default: the first 10 failures).
     #[arg(short, long)]
     verbose: bool,
@@ -366,6 +370,7 @@ fn run() -> anyhow::Result<i32> {
         text_limits: engine::driver::TextLimits {
             class: args.max_class_text,
             method: args.max_method_text,
+            tidy: args.max_tidy_work as u64,
         },
         progress: progress.clone(),
         output_dir: args.output_dir.clone().unwrap_or_default(),

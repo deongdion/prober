@@ -316,6 +316,11 @@ fn merge_by<'a>(cfg: &Cfg, ssa: &Ssa, key: &dyn Fn(u32) -> Option<Key<'a>>) -> V
                 for &d in defs(i as usize) {
                     let c = cand[d as usize];
                     if c != NONE {
+                        // (Checked before the edges are made.)
+                        if work + live.dense.len() as u64 > MAX_WORK {
+                            vars.too_large = true;
+                            break 'blocks;
+                        }
                         work += add(&mut adj, &live, c);
                         live.remove(c);
                     }
@@ -345,6 +350,10 @@ fn merge_by<'a>(cfg: &Cfg, ssa: &Ssa, key: &dyn Fn(u32) -> Option<Key<'a>>) -> V
             for p in &ssa.phis[r.start as usize..r.end as usize] {
                 let c = cand[p.value as usize];
                 if c != NONE {
+                    if work + live.dense.len() as u64 > MAX_WORK {
+                        vars.too_large = true;
+                        break 'blocks;
+                    }
                     work += add(&mut adj, &live, c);
                 }
             }

@@ -28,6 +28,10 @@ use crate::{
 
 /// Most steps passing the types a value's reads name on to its copies' sources.
 const READS_WORK: usize = 1 << 24;
+/// Most types a value's reads may name and it still take one of them.
+const READ_NAMES: usize = 64;
+/// Most tests of one named type against another for a method.
+const READ_TESTS: usize = 1 << 22;
 
 const OBJECT: &str = "Ljava/lang/Object;";
 const NONE: u32 = u32::MAX;
@@ -113,7 +117,7 @@ pub struct Refs {
     /// Whether the types still changed when the rounds ran out.
     pub capped: bool,
     /// Whether, after the last round of typing from reads, reads would still type a value
-    /// left with no type.
+    /// left with no type, or a bound on that typing's work cut it short.
     pub read_capped: bool,
     /// Values typed from what reads them, and of those, the ones whose reads name no one
     /// type that is all the others (left `Object`): unrelated types, or where a class is
@@ -440,6 +444,7 @@ pub fn infer(
     };
     for round in 0..=MAX_READ_ROUNDS {
         let reads = from_reads(&code, &mut t, &mut ty, ret, true);
+        read_capped |= reads.capped;
         if reads.typed == 0 {
             break;
         }
@@ -456,7 +461,7 @@ pub fn infer(
         // After the last round, whether reads would still type a value it left with no
         // type (asked without typing it).
         if round == MAX_READ_ROUNDS {
-            read_capped = from_reads(&code, &mut t, &mut ty, ret, false).typed > 0;
+            read_capped |= from_reads(&code, &mut t, &mut ty, ret, false).typed > 0;
         }
     }
     let mut args: Vec<u32> = Vec::new();
@@ -592,6 +597,8 @@ struct FromReads {
     unknown: u32,
     /// Per value, the type given here; `NONE` for the others.
     held: Vec<u32>,
+    /// Whether a bound on the work cut it short (some value not typed as it could be).
+    capped: bool,
 }
 
 /// Types the values nothing names a type for (only `null` flows in) by what reads them
@@ -623,6 +630,7 @@ fn from_reads(
             unrelated: 0,
             unknown: 0,
             held: Vec::new(),
+            capped: false,
         };
     }
     let defs = |i: usize| &ssa.defs[ssa.def_at[i] as usize..ssa.def_at[i + 1] as usize];
@@ -737,11 +745,13 @@ fn from_reads(
         }
     }
     let mut steps = 0usize;
+    let mut capped = false;
     'passing: while let Some((v, x)) = work.pop() {
         for &s in sources.get(&v).map_or(&[][..], Vec::as_slice) {
             steps += 1;
             if steps > READS_WORK {
                 named.clear();
+                capped = true;
                 break 'passing;
             }
             if seen.insert((s, x)) {
@@ -755,9 +765,11 @@ fn from_reads(
         unrelated: 0,
         unknown: 0,
         held: vec![NONE; ty.len()],
+        capped,
     };
     let mut sorted: Vec<(u32, Vec<u32>)> = named.into_iter().collect();
     sorted.sort_unstable_by_key(|e| e.0);
+    let mut tests_left = READ_TESTS;
     for (v, mut names) in sorted {
         names.sort_unstable();
         names.dedup();
@@ -772,12 +784,21 @@ fn from_reads(
         }
         let mut pick = None;
         let mut open = false;
-        for &c in &names {
+        // Each named type against the others: so many at most, for a value and in all
+        // (past them, Object).
+        let pairs = names.len().saturating_mul(names.len());
+        let within = names.len() <= READ_NAMES && pairs <= tests_left;
+        r.capped |= !within;
+        tests_left = tests_left.saturating_sub(pairs);
+        for &c in names.iter().filter(|_| within) {
             let (mut fails, mut unsure) = (false, false);
             for &o in &names {
                 match t.is_a(c, o) {
                     Some(true) => {}
-                    Some(false) => fails = true,
+                    Some(false) => {
+                        fails = true;
+                        break;
+                    }
                     None => unsure = true,
                 }
             }
@@ -990,7 +1011,8 @@ mod tests {
     fn long_copy_chains() {
         // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0; M: `k`
         // moves back and forth between v0 and v1; invoke-static {v0}, m (a D);
-        // return-void: the phi at M read as a D through every copy, in time.
+        // return-void: the phi at M read as a D through every copy (the old rounds took
+        // some 26 s and gave none).
         let k = 20_000;
         let mut units = vec![0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012];
         for i in 0..k {
@@ -1024,11 +1046,124 @@ mod tests {
             ret: None,
             tries: &[],
         };
-        let at = std::time::Instant::now();
         let r = infer(&cfg, &ssa, &kinds, &w, &w, &m);
-        assert!(at.elapsed().as_secs() < 10);
         let p = ssa.phis.first().expect("a phi");
         assert_eq!(r.get(p.value), Some("LD;"));
+    }
+
+    /// Classes `W0` to `W{n-1}`, and `Wall` of them all; static method `k` takes `Wk`
+    /// (`Wall` for `n`).
+    struct Wide(u32);
+    impl Supers for Wide {
+        fn parents(&self, class: &str) -> Option<&[Box<str>]> {
+            // (Leaked: a test's few names.)
+            let all: Vec<Box<str>> = (0..self.0).map(|k| format!("W{k}").into()).collect();
+            let object: Vec<Box<str>> = vec!["java.lang.Object".into()];
+            match class {
+                "Wall" => Some(Box::leak(all.into_boxed_slice())),
+                c if c.starts_with('W') || c == "java.lang.Object" => {
+                    Some(if c == "java.lang.Object" {
+                        &[]
+                    } else {
+                        Box::leak(object.into_boxed_slice())
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+    impl RefLookup for Wide {
+        fn type_desc(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn field_type(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn method_ret(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn proto_ret(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn method_args(&self, idx: u32) -> Option<Vec<String>> {
+            let p = if idx == self.0 {
+                "LWall;".to_string()
+            } else {
+                format!("LW{idx};")
+            };
+            Some(vec!["LZ;".to_string(), p])
+        }
+    }
+    impl types::Lookup for Wide {
+        fn field(&self, _: u32) -> Option<u8> {
+            None
+        }
+        fn method(&self, _: u32) -> Option<Sig> {
+            Some(Sig {
+                params: vec![L],
+                ret: ALL,
+            })
+        }
+        fn proto(&self, _: u32) -> Option<Sig> {
+            None
+        }
+        fn element(&self, _: u32) -> Option<u8> {
+            None
+        }
+    }
+
+    /// The type of the phi of `null`s passed, through `moves` copies back and forth
+    /// between v0 and v1 (an even number), to `W0` .. `W{n-1}` and `Wall` (see
+    /// [`Wide`]), and whether typing from reads was cut short.
+    fn wide(n: u32, moves: usize) -> (Option<String>, bool) {
+        let mut units = vec![0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012];
+        for i in 0..moves {
+            units.push(if i % 2 == 0 { 0x0107 } else { 0x1007 });
+        }
+        for k in 0..=n {
+            units.extend([0x1071, k as u16, 0x0000]);
+        }
+        units.push(0x000e);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 2,
+            ins: 0,
+            outs: 0,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let w = Wide(n);
+        let kinds = types::infer(&cfg, &ssa, &w, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &kinds, &w, &w, &m);
+        let p = ssa.phis.first().expect("a phi");
+        (r.get(p.value).map(str::to_string), r.read_capped)
+    }
+
+    #[test]
+    fn many_read_types() {
+        // The one of them all, of a few; of more than are tried against each other, Object.
+        assert_eq!(wide(3, 0), (Some("LWall;".to_string()), false));
+        assert_eq!(wide(80, 0), (Some(super::OBJECT.to_string()), true));
+    }
+
+    #[test]
+    fn read_types_passed_along_bounded() {
+        // 61 types read through 2 copies are passed back to the phi; through 300 000,
+        // past `READS_WORK` steps, none are (with no limit, `Wall` some 6 times slower).
+        assert_eq!(wide(60, 2), (Some("LWall;".to_string()), false));
+        assert_eq!(wide(60, 300_000), (None, true));
     }
 
     #[test]

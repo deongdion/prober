@@ -96,12 +96,12 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
             *w = *w && by_literal;
         }
     }
-    let locks: Vec<u32> = match owner {
+    let locks: std::collections::HashSet<u32> = match owner {
         Owner::This(r) => {
             if written.contains_key(&r) {
                 return None;
             }
-            vec![r]
+            [r].into_iter().collect()
         }
         // Not a parameter's register: it holds the argument until written.
         Owner::Class(_) => written
@@ -115,28 +115,29 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
     // Registers a move writes from a lock register or from one of these (a copy of a
     // copy), to none more, and those also written otherwise: the lock taken or released
     // through one may be the same.
-    let mut copies: Vec<u32> = locks.clone();
-    loop {
-        let more: Vec<u32> = cfg
-            .insns
-            .iter()
-            .filter(|i| {
-                matches!(i.opcode, 0x07..=0x09) && i.regs.get(1).is_some_and(|r| copies.contains(r))
-            })
-            .filter_map(|i| i.regs.first().copied())
-            .filter(|r| !copies.contains(r))
-            .collect();
-        if more.is_empty() {
-            break;
+    // (Each move followed once, from the registers it copies.)
+    let mut moves: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for i in cfg.insns.iter().filter(|i| matches!(i.opcode, 0x07..=0x09)) {
+        if let (Some(&d), Some(&s)) = (i.regs.first(), i.regs.get(1)) {
+            moves.entry(s).or_default().push(d);
         }
-        copies.extend(more);
     }
-    let mixed = |r: &u32| {
-        cfg.insns
-            .iter()
-            .any(|i| literal(i) && i.regs.first() == Some(r))
-            && !locks.contains(r)
-    };
+    let mut copies: std::collections::HashSet<u32> = locks.clone();
+    let mut work: Vec<u32> = locks.iter().copied().collect();
+    while let Some(r) = work.pop() {
+        for &d in moves.get(&r).map_or(&[][..], Vec::as_slice) {
+            if copies.insert(d) {
+                work.push(d);
+            }
+        }
+    }
+    let by_literal: std::collections::HashSet<u32> = cfg
+        .insns
+        .iter()
+        .filter(|i| literal(i))
+        .filter_map(|i| i.regs.first().copied())
+        .collect();
+    let mixed = |r: &u32| by_literal.contains(r) && !locks.contains(r);
     if cfg.insns.iter().any(|i| {
         matches!(i.opcode, 0x1d | 0x1e)
             && i.regs
@@ -253,7 +254,7 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
         return None;
     }
     // Lock registers nothing else reads: the class's literals loaded into them go too.
-    let mut read_otherwise: Vec<u32> = Vec::new();
+    let mut read_otherwise: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for insn in &cfg.insns {
         if own(insn, 0x1d) || own(insn, 0x1e) || !sem::effect(insn, cfg.registers, &mut e) {
             continue;
@@ -311,20 +312,28 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
             t.opcode == 0x27 && t.regs.first() == mv.regs.first() && range(t.offset).is_none()
         })
     };
+    // (A list shared by try items made once, shared still.)
+    let mut lists: std::collections::HashMap<usize, std::sync::Arc<[crate::dex::CatchHandler]>> =
+        std::collections::HashMap::new();
     let tries = code
         .tries
         .iter()
         .filter_map(|t| {
-            let handlers: Vec<_> = t
-                .handlers
-                .iter()
-                .filter(|h| !(h.type_.is_none() && rethrows(h.addr)))
-                .cloned()
-                .collect();
+            let key = std::sync::Arc::as_ptr(&t.handlers) as *const u8 as usize;
+            let handlers = lists
+                .entry(key)
+                .or_insert_with(|| {
+                    t.handlers
+                        .iter()
+                        .filter(|h| !(h.type_.is_none() && rethrows(h.addr)))
+                        .cloned()
+                        .collect()
+                })
+                .clone();
             (!handlers.is_empty()).then_some(TryBlock {
                 start: t.start,
                 count: t.count,
-                handlers: handlers.into(),
+                handlers,
             })
         })
         .collect();

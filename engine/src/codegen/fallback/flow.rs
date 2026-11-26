@@ -92,7 +92,7 @@ pub fn verify(plan: &Plan, cfg: &Cfg) -> Result<(), String> {
         None => return Err("no first block (empty, or nested too deep)".to_string()),
     }
     let mut seen = vec![0u32; cfg.blocks.len()];
-    let mut scopes: Vec<(bool, u32)> = Vec::new();
+    let mut scopes: HashMap<(bool, u32), u32> = HashMap::new();
     walk(&plan.nodes, cfg, &plan.uncaught, &mut seen, &mut scopes, 0)?;
     match seen.iter().position(|&k| k != 1) {
         Some(b) => Err(format!(
@@ -116,12 +116,27 @@ fn first_block(nodes: &[Node]) -> Option<u32> {
     None
 }
 
+/// The scopes `walk` is in, as the number of times each is open: one more of `s`.
+fn enter(scopes: &mut HashMap<(bool, u32), u32>, s: (bool, u32)) {
+    *scopes.entry(s).or_insert(0) += 1;
+}
+
+/// One fewer of `s`, gone at none.
+fn leave(scopes: &mut HashMap<(bool, u32), u32>, s: (bool, u32)) {
+    if let Some(k) = scopes.get_mut(&s) {
+        *k = k.saturating_sub(1);
+        if *k == 0 {
+            scopes.remove(&s);
+        }
+    }
+}
+
 fn walk(
     nodes: &[Node],
     cfg: &Cfg,
     uncaught: &HashSet<(u32, u32)>,
     seen: &mut [u32],
-    scopes: &mut Vec<(bool, u32)>,
+    scopes: &mut HashMap<(bool, u32), u32>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH + 1 {
@@ -147,8 +162,8 @@ fn walk(
                 }
                 for (t, x) in exits {
                     match x {
-                        Exit::Break(c) if c == t && scopes.contains(&(false, *c)) => {}
-                        Exit::Continue(h) if h == t && scopes.contains(&(true, *h)) => {}
+                        Exit::Break(c) if c == t && scopes.contains_key(&(false, *c)) => {}
+                        Exit::Continue(h) if h == t && scopes.contains_key(&(true, *h)) => {}
                         Exit::Inline(inner) if first_block(inner) == Some(*t) => {
                             walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
                         }
@@ -164,17 +179,17 @@ fn walk(
                 {
                     return Err(format!("labeled block {c} not followed by its code"));
                 }
-                scopes.push((false, *c));
+                enter(scopes, (false, *c));
                 walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
-                scopes.pop();
+                leave(scopes, (false, *c));
             }
             Node::Loop(h, inner) => {
                 if first_block(inner) != Some(*h) {
                     return Err(format!("loop {h} not starting with its head"));
                 }
-                scopes.push((true, *h));
+                enter(scopes, (true, *h));
                 walk(inner, cfg, uncaught, seen, scopes, depth + 1)?;
-                scopes.pop();
+                leave(scopes, (true, *h));
             }
         }
     }
@@ -262,15 +277,28 @@ fn plan_on(cfg: &Cfg, dom: &Dom, code: &CodeItem) -> Option<Vec<Node>> {
     }
     let (loop_of, parent) = loops(cfg, &order, &header)?;
     let shared = shared(cfg, code)?;
+    let thrown = cfg
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| {
+            blk.succs
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Exception)
+                .map(move |e| (b as u32, e.to))
+        })
+        .collect();
+    let span = spans(&parent)?;
     let p = Planner {
         shared,
+        thrown,
+        span,
         cfg,
         dom,
         order,
         forward,
         header,
         loop_of,
-        parent,
     };
     p.tree(0, 0)
 }
@@ -353,16 +381,33 @@ fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32
     for &h in &heads {
         *loop_of.get_mut(h as usize)? = h;
     }
-    let outermost = |parent: &[u32], mut x: u32| -> Option<u32> {
-        // Each step goes out one loop: at most as many steps as heads.
-        for _ in 0..=n {
-            let p = *parent.get(x as usize)?;
+    // Per head, a head of a loop around it (`NONE` for itself), the steps to the
+    // outermost one shortened as they are taken.
+    let mut top = vec![NONE; n];
+    let outermost = |top: &mut [u32], x: u32| -> Option<u32> {
+        // Each step goes out at least one loop: at most as many steps as heads.
+        let mut r = x;
+        let mut steps = 0;
+        loop {
+            let p = *top.get(r as usize)?;
             if p == NONE {
-                return Some(x);
+                break;
             }
-            x = p;
+            r = p;
+            steps += 1;
+            if steps > n {
+                return None;
+            }
         }
-        None
+        // Every head passed has the outermost one as its own.
+        let mut y = x;
+        while y != r {
+            let slot = top.get_mut(y as usize)?;
+            let next = *slot;
+            *slot = r;
+            y = next;
+        }
+        Some(r)
     };
     for &h in &heads {
         let blk = cfg.blocks.get(h as usize)?;
@@ -382,9 +427,10 @@ fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32
                 continue;
             }
             // In a loop already found (or this one): its outermost head joins this loop.
-            let x = outermost(&parent, l)?;
+            let x = outermost(&mut top, l)?;
             if x != h {
-                parent[x as usize] = h;
+                *parent.get_mut(x as usize)? = h;
+                *top.get_mut(x as usize)? = h;
                 let preds = &cfg.blocks.get(x as usize)?.preds;
                 work.extend(preds.iter().map(|&(p, _)| p));
             }
@@ -393,32 +439,69 @@ fn loops(cfg: &Cfg, order: &[u32], header: &[bool]) -> Option<(Vec<u32>, Vec<u32
     Some((loop_of, parent))
 }
 
+/// Per head, the first and last place of the heads in its loop (its own the first) in an
+/// order of the loops each inside the one around it: a loop holds another when its span
+/// holds the other's.
+fn spans(parent: &[u32]) -> Option<Vec<(u32, u32)>> {
+    let n = parent.len();
+    let mut kids: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (x, &p) in parent.iter().enumerate() {
+        if p == NONE {
+            roots.push(x as u32);
+        } else {
+            kids.get_mut(p as usize)?.push(x as u32);
+        }
+    }
+    let mut span = vec![(NONE, NONE); n];
+    let mut next = 0u32;
+    // Heads entered, with how many of their loops are done.
+    let mut stack: Vec<(u32, usize)> = Vec::new();
+    for r in roots {
+        stack.push((r, 0));
+        span.get_mut(r as usize)?.0 = next;
+        next += 1;
+        while let Some((x, k)) = stack.last_mut() {
+            let x = *x;
+            match kids.get(x as usize)?.get(*k) {
+                Some(&c) => {
+                    *k += 1;
+                    span.get_mut(c as usize)?.0 = next;
+                    next += 1;
+                    stack.push((c, 0));
+                }
+                None => {
+                    span.get_mut(x as usize)?.1 = next;
+                    stack.pop();
+                }
+            }
+        }
+    }
+    Some(span)
+}
+
 struct Planner<'a> {
     shared: HashSet<(u32, u32)>,
+    /// (block, successor) pairs joined by an exception edge.
+    thrown: HashSet<(u32, u32)>,
+    /// [`spans`] of the loop heads.
+    span: Vec<(u32, u32)>,
     cfg: &'a Cfg,
     dom: &'a Dom,
     order: Vec<u32>,
     forward: Vec<u32>,
     header: Vec<bool>,
     loop_of: Vec<u32>,
-    parent: Vec<u32>,
 }
 
 impl Planner<'_> {
     /// Whether `c` is in the loop headed by `h`.
     fn in_loop(&self, c: u32, h: u32) -> bool {
-        let mut x = self.loop_of.get(c as usize).copied().unwrap_or(NONE);
-        // Each step goes out one loop.
-        for _ in 0..=self.parent.len() {
-            if x == NONE {
-                return false;
-            }
-            if x == h {
-                return true;
-            }
-            x = self.parent.get(x as usize).copied().unwrap_or(NONE);
+        let x = self.loop_of.get(c as usize).copied().unwrap_or(NONE);
+        match (self.span.get(x as usize), self.span.get(h as usize)) {
+            (Some(&(xa, xb)), Some(&(ha, hb))) => x != NONE && ha <= xa && xb <= hb && ha != NONE,
+            _ => false,
         }
-        false
     }
 
     /// Whether `c`, dominated by `b`, is outside the loop `b` heads.
@@ -430,12 +513,7 @@ impl Planner<'_> {
     /// `t` with no other way in (a switch case too, in braces after its `case`), and not
     /// an exit of the loop `b` heads.
     fn inline(&self, b: u32, t: u32) -> bool {
-        let normal = self.cfg.blocks.get(b as usize).is_some_and(|blk| {
-            blk.succs
-                .iter()
-                .all(|e| e.to != t || e.kind != EdgeKind::Exception)
-        });
-        normal
+        !self.thrown.contains(&(b, t))
             && !self.exit_of(b, t)
             && !self.shared.contains(&(b, t))
             && self.dom.idom.get(t as usize) == Some(&b)
@@ -816,5 +894,45 @@ mod tests {
         let s = shape(&units, 1, 1, tries);
         // The handler is a join: its catch leaves the block before it.
         assert_eq!(s.as_deref(), Some("E (L3{0 (2;) b3;}3;);"));
+    }
+
+    /// `d` loops one in another, all their back edges from blocks a switch in the
+    /// innermost goes to: each loop around is found from the innermost one.
+    fn nested_loops(d: u32) -> Vec<u16> {
+        let mut u: Vec<u16> = vec![0x0000; d as usize];
+        let switch_at = d;
+        // packed-switch v0, and `return-void` past it.
+        u.extend([0x002b, 0, 0, 0x000e]);
+        for i in 0..d {
+            let rel = i.wrapping_sub(u.len() as u32);
+            u.extend([0x002a, rel as u16, (rel >> 16) as u16]);
+        }
+        if u.len() % 2 == 1 {
+            u.push(0x0000);
+        }
+        let rel = (u.len() as u32).wrapping_sub(switch_at);
+        u[switch_at as usize + 1] = rel as u16;
+        u[switch_at as usize + 2] = (rel >> 16) as u16;
+        u.extend([0x0100, d as u16, 0, 0]);
+        for i in 0..d {
+            let rel = (d + 4 + 3 * i).wrapping_sub(switch_at);
+            u.extend([rel as u16, (rel >> 16) as u16]);
+        }
+        u
+    }
+
+    #[test]
+    fn deep_loops() {
+        // Few: written, one in another.
+        let s = shape(&nested_loops(2), 1, 1, vec![]);
+        assert_eq!(
+            s.as_deref(),
+            Some("E (W0{0 (L5{L6{W1{1 b5 b6 (9 c1;);}}6 c0;}5;);});")
+        );
+        // Many: too deep to write, refused without going out each loop from the
+        // innermost one (some 2e9 steps).
+        let t = std::time::Instant::now();
+        assert_eq!(shape(&nested_loops(65_000), 1, 1, vec![]), None);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
     }
 }
