@@ -253,11 +253,11 @@ impl Typed {
     fn not_bits(&self) -> &HashSet<u32> {
         self.not_bits.get_or_init(|| {
             let mut bad: HashSet<u32> = HashSet::new();
+            let n = self.ssa.values.len();
             for (v, val) in self.ssa.values.iter().enumerate() {
                 let v = v as u32;
                 // A copy whose sources are all there (a move reading one, a phi of its
                 // block with values for arguments); any other is bad as it stands.
-                let n = self.ssa.values.len();
                 let copy = match val.def {
                     Def::Insn(i) => {
                         matches!(
