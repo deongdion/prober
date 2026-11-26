@@ -793,7 +793,7 @@ pub fn build(
     let dom = Dom::new(&cfg);
     let ssa = Ssa::try_build(&cfg, &dom)?;
     let dex = ctx.dex;
-    let sig = crate::types::Lookup::method(dex, method)?;
+    let sig = crate::types::own_sig(dex, method)?;
     let pk = crate::types::param_kinds(is_static, &sig);
     let kinds = crate::types::infer(&cfg, &ssa, dex, &pk, sig.ret);
     if !kinds.conflicts.is_empty() || kinds.unmodeled > 0 {

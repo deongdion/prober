@@ -4666,7 +4666,7 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         .ok()?
         .get(k)?;
     let element = ctx.raw_ty(t).trim_end_matches("[]");
-    let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method)?;
+    let key = call_key(ctx, method)?;
     let bit = u32::try_from(k).ok().and_then(|k| 1u64.checked_shl(k))?;
     let start = ctx.raw_ty(m.class);
     let mut todo = std::collections::VecDeque::from([start.to_string()]);
@@ -4676,6 +4676,10 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     while let Some(c) = todo.pop_front() {
         if seen.len() > 256 || !seen.insert(c.clone()) {
             continue;
+        }
+        // Each class's lookups go over its name and the key.
+        if !spend_key(c.len() + key.len()) {
+            return None;
         }
         let app = ctx.var_params.get(format!("{c}.{key}").as_str());
         // An app class of a platform class's name stands for it.
@@ -4732,7 +4736,7 @@ fn other_overloads(
     kind: u8,
     recv: Option<&str>,
 ) -> Vec<Box<str>> {
-    let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method) else {
+    let Some(key) = call_key(ctx, method) else {
         return Vec::new();
     };
     let name = key.split('(').next().unwrap_or("");
@@ -4773,7 +4777,7 @@ fn overload_casts(
     args: &[Option<String>],
 ) -> Vec<(usize, String)> {
     use crate::hierarchy::is_primitive;
-    let Some((key, _)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, method) else {
+    let Some(key) = call_key(ctx, method) else {
         return Vec::new();
     };
     let params = |k: &str| -> Vec<String> {
@@ -7899,6 +7903,69 @@ impl Render<'_> {
 #[cfg(test)]
 const TIDY_WORK: u64 = 32 << 20;
 
+/// Most work (each 32 bytes of a method key gone over) one method body's calls may do
+/// on the keys of the methods they call (see [`call_key`]), past which they are written
+/// as calls of methods not known.
+const KEY_WORK: u64 = 1 << 22;
+
+thread_local! {
+    /// Key work left: no bound outside [`write_body`].
+    static KEY_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Takes the work of going over `bytes` of keys from what is left; whether that much was
+/// left (none is, after a take that was not).
+fn spend_key(bytes: usize) -> bool {
+    KEY_LEFT.with(|c| {
+        let left = c.get();
+        let n = (bytes / 32 + 1) as u64;
+        if left < n {
+            c.set(0);
+            false
+        } else {
+            c.set(left - n);
+            true
+        }
+    })
+}
+
+/// The key of method `idx` a call names (see [`crate::hierarchy::method_key`]), while
+/// the key work left covers it; built at most once past the end of that work.
+fn call_key(ctx: &Ctx, idx: u32) -> Option<String> {
+    if KEY_LEFT.with(|c| c.get() == 0) {
+        return None;
+    }
+    let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, idx)?;
+    spend_key(key.len()).then_some(key)
+}
+
+/// The key work of one method body ([`KEY_WORK`], or what the body it is written in has
+/// left if less), charged to that enclosing body when this one ends.
+struct KeyWork {
+    before: u64,
+    start: u64,
+}
+
+impl KeyWork {
+    fn begin() -> KeyWork {
+        KEY_LEFT.with(|c| {
+            let before = c.get();
+            let start = before.min(KEY_WORK);
+            c.set(start);
+            KeyWork { before, start }
+        })
+    }
+}
+
+impl Drop for KeyWork {
+    fn drop(&mut self) {
+        KEY_LEFT.with(|c| {
+            let used = self.start.saturating_sub(c.get());
+            c.set(self.before.saturating_sub(used));
+        });
+    }
+}
+
 thread_local! {
     /// Work the text passes may still do: no bound outside [`tidy_begin`]'s.
     static TIDY_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
@@ -8127,6 +8194,7 @@ pub fn write_body(
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
+    let _keys = KeyWork::begin();
     let Some(targets) = targets(code) else {
         return (
             0,
@@ -9084,8 +9152,7 @@ pub fn write_body(
                     || s.contains(".super(")
                     || s.contains(".<init>(");
                 if !chained
-                    && let Some((key, _)) =
-                        crate::hierarchy::method_key(ctx.dex, ctx.orig_types, insn.index)
+                    && let Some(key) = call_key(ctx, insn.index)
                     && let Some(t) = ctx.hierarchy.throws_of(&raw_owner, &key)
                     && !t.is_empty()
                 {
@@ -10073,6 +10140,34 @@ pub(super) fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Ve
         (ctx.raw_ty(m.class).to_string(), ctx.ty(m.class).to_string()),
         params,
     )
+}
+
+#[cfg(test)]
+mod key_work_tests {
+    use super::{KEY_LEFT, KEY_WORK, KeyWork, spend_key};
+
+    #[test]
+    fn key_work_charged_to_the_enclosing_body() {
+        let outer = KeyWork::begin();
+        assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK);
+        // 319 bytes: 10 steps.
+        assert!(spend_key(319));
+        {
+            let _inner = KeyWork::begin();
+            assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK - 10);
+            assert!(spend_key(31));
+        }
+        assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK - 11);
+        assert!(spend_key(((KEY_WORK - 13) * 32) as usize));
+        assert!(spend_key(0));
+        // None is left: nothing more is taken.
+        assert!(!spend_key(0));
+        assert!(!spend_key(0));
+        assert_eq!(KEY_LEFT.with(|c| c.get()), 0);
+        drop(outer);
+        assert_eq!(KEY_LEFT.with(|c| c.get()), u64::MAX - KEY_WORK);
+        KEY_LEFT.with(|c| c.set(u64::MAX));
+    }
 }
 
 #[cfg(test)]

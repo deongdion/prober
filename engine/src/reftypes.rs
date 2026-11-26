@@ -37,7 +37,6 @@ const READ_TESTS: usize = 1 << 22;
 const OBJECT: &str = "Ljava/lang/Object;";
 const NONE: u32 = u32::MAX;
 
-/// Type descriptors of what instructions name.
 /// The types instructions name, by their indexes (types are named by [`Table`] once).
 pub trait RefLookup {
     /// Descriptor of type `idx`.
@@ -225,7 +224,7 @@ struct Table<'a> {
     norms: HashMap<u32, u32>,
     /// Each type of the dex file named: its type (`NONE` for a primitive or none) and
     /// whether it is wide.
-    dex_types: HashMap<u32, (u32, bool)>,
+    dex_types: HashMap<u32, Option<(u32, bool)>>,
     /// `Object`.
     object: u32,
     /// Work on supertypes left (see [`SUPER_WORK`]), and whether it ran out.
@@ -264,13 +263,14 @@ impl<'a> Table<'a> {
 
     /// Type `idx` of the dex file (see [`RefLookup`]): its type (`NONE` for a primitive
     /// or none) and whether it is wide, its name read once.
-    fn dex_type(&mut self, lk: &dyn RefLookup, idx: u32) -> (u32, bool) {
+    fn dex_type(&mut self, lk: &dyn RefLookup, idx: u32) -> Option<(u32, bool)> {
         if let Some(&r) = self.dex_types.get(&idx) {
             return r;
         }
-        let d = lk.type_desc(idx);
-        let wide = d.as_deref().is_some_and(|d| d.starts_with(['J', 'D']));
-        let r = (self.reference(d), wide);
+        let r = lk.type_desc(idx).map(|d| {
+            let wide = d.starts_with(['J', 'D']);
+            (self.reference(Some(d)), wide)
+        });
         self.dex_types.insert(idx, r);
         r
     }
@@ -548,7 +548,7 @@ fn infer_within(
     }
     for (i, insn) in cfg.insns.iter().enumerate() {
         let Some(&d) = defs(i).first() else { continue };
-        let mut of = |x: Option<u32>| x.map_or(NONE, |x| t.dex_type(lk, x).0);
+        let mut of = |x: Option<u32>| x.and_then(|x| t.dex_type(lk, x)).map_or(NONE, |r| r.0);
         let named = match insn.opcode {
             0x1a | 0x1b => t.intern("Ljava/lang/String;"),
             0x1c => t.intern("Ljava/lang/Class;"),
@@ -563,7 +563,7 @@ fn infer_within(
                 let mut caught = Vec::new();
                 for &ty in caught_at.get(&insn.offset).map_or(&[][..], Vec::as_slice) {
                     caught.push(match ty {
-                        Some(x) => t.dex_type(lk, x).0,
+                        Some(x) => t.dex_type(lk, x).map_or(NONE, |r| r.0),
                         None => t.intern("Ljava/lang/Throwable;"),
                     });
                 }
@@ -810,7 +810,8 @@ fn from_reads(
                 if let Some(&v) = us.first() {
                     let x = lk
                         .field_type(insn.index)
-                        .map_or(NONE, |x| t.dex_type(lk, x).0);
+                        .and_then(|x| t.dex_type(lk, x))
+                        .map_or(NONE, |r| r.0);
                     name(v, x);
                 }
             }
@@ -822,14 +823,22 @@ fn from_reads(
                 if matches!(insn.opcode, 0x71 | 0x77) {
                     args.remove(0);
                 }
-                // One slot per register, a wide parameter taking two.
+                // One slot per register, a wide parameter taking two; a type not read
+                // leaves the call out (where the next slots are is not known).
                 let mut slots: Vec<u32> = Vec::new();
+                let mut read = true;
                 for a in args {
-                    let (x, wide) = t.dex_type(lk, a);
+                    let Some((x, wide)) = t.dex_type(lk, a) else {
+                        read = false;
+                        break;
+                    };
                     slots.push(x);
                     if wide {
                         slots.push(NONE);
                     }
+                }
+                if !read {
+                    continue;
                 }
                 for (&v, x) in us.iter().zip(slots) {
                     name(v, x);
@@ -1042,13 +1051,13 @@ mod tests {
         fn field(&self, _: u32) -> Option<u8> {
             None
         }
-        fn method(&self, _: u32) -> Option<Sig> {
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
             Some(Sig {
                 params: vec![L],
                 ret: ALL,
             })
         }
-        fn proto(&self, _: u32) -> Option<Sig> {
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
             None
         }
         fn element(&self, idx: u32) -> Option<u8> {
@@ -1269,13 +1278,13 @@ mod tests {
         fn field(&self, _: u32) -> Option<u8> {
             None
         }
-        fn method(&self, _: u32) -> Option<Sig> {
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
             Some(Sig {
                 params: vec![L],
                 ret: ALL,
             })
         }
-        fn proto(&self, _: u32) -> Option<Sig> {
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
             None
         }
         fn element(&self, _: u32) -> Option<u8> {
@@ -1523,13 +1532,13 @@ mod tests {
         fn field(&self, _: u32) -> Option<u8> {
             Some(b'L')
         }
-        fn method(&self, _: u32) -> Option<Sig> {
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
             Some(Sig {
                 params: vec![L],
                 ret: ALL,
             })
         }
-        fn proto(&self, _: u32) -> Option<Sig> {
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
             None
         }
         fn element(&self, _: u32) -> Option<u8> {
@@ -1564,13 +1573,13 @@ mod tests {
         fn field(&self, _: u32) -> Option<u8> {
             None
         }
-        fn method(&self, _: u32) -> Option<Sig> {
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
             Some(Sig {
                 params: vec![J, L],
                 ret: ALL,
             })
         }
-        fn proto(&self, _: u32) -> Option<Sig> {
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
             None
         }
         fn element(&self, _: u32) -> Option<u8> {
@@ -1611,6 +1620,82 @@ mod tests {
         let r = infer(&cfg, &ssa, &kinds, &AfterWide, &World::new(), &m);
         let p = ssa.phis.first().expect("a phi");
         assert_eq!(r.get(p.value), Some("LA;"));
+    }
+
+    /// Static method 0 taking an `A` and a type not read (2) (class 1, `Z`).
+    struct Unread;
+    impl RefLookup for Unread {
+        fn type_desc(&self, idx: u32) -> Option<String> {
+            ["LA;", "LZ;"].get(idx as usize).map(|d| d.to_string())
+        }
+        fn field_type(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn method_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn proto_ret(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn method_args(&self, _: u32, most: usize) -> Option<Vec<u32>> {
+            Some(
+                [1].into_iter()
+                    .chain([0, 2].into_iter().take(most))
+                    .collect(),
+            )
+        }
+    }
+    impl types::Lookup for Unread {
+        fn field(&self, _: u32) -> Option<u8> {
+            None
+        }
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
+            Some(Sig {
+                params: vec![L, L],
+                ret: ALL,
+            })
+        }
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
+            None
+        }
+        fn element(&self, _: u32) -> Option<u8> {
+            None
+        }
+    }
+
+    #[test]
+    fn call_left_out_after_a_type_not_read() {
+        // As in `read_after_a_wide_parameter`, the phi passed as an `A` to a method with
+        // a parameter whose type is not read: the call is left out (where the slots after
+        // that one are is not known), and the phi not named.
+        let units = [
+            0x0112u16, 0x0138, 0x0004, 0x0012, 0x0228, 0x0012, 0x0212, 0x2071, 0x0000, 0x0020,
+            0x000e,
+        ];
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let code = CodeItem {
+            registers: 3,
+            ins: 0,
+            outs: 2,
+            debug_info_off: 0,
+            insns: Insns {
+                bytes: &bytes,
+                file_offset: 0,
+            },
+            tries: Vec::new(),
+        };
+        let cfg = Cfg::build(&code).expect("cfg");
+        let dom = Dom::new(&cfg);
+        let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
+        let kinds = types::infer(&cfg, &ssa, &Unread, &[], L);
+        let m = super::Method {
+            params: &[],
+            ret: None,
+            tries: &[],
+        };
+        let r = infer(&cfg, &ssa, &kinds, &Unread, &World::new(), &m);
+        let p = ssa.phis.first().expect("a phi");
+        assert_eq!(r.get(p.value), None);
     }
 
     #[test]

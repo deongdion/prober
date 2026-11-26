@@ -73,16 +73,20 @@ pub trait Lookup {
     /// First character of the field's type descriptor (`I`, `B`, `L`, `[`...); `None`
     /// if the field or its type cannot be read, or the descriptor is empty.
     fn field(&self, idx: u32) -> Option<u8>;
-    fn method(&self, idx: u32) -> Option<Sig>;
-    fn proto(&self, idx: u32) -> Option<Sig>;
+    /// Kinds of method `idx`'s signature, of no more than its first `most` parameters
+    /// (an instruction passing `n` registers reads `n + 1`: enough to tell one taking
+    /// more than it passes; the method's own signature, all of them).
+    fn method(&self, idx: u32, most: usize) -> Option<Sig>;
+    /// As [`Lookup::method`], of prototype `idx`.
+    fn proto(&self, idx: u32, most: usize) -> Option<Sig>;
     /// Kind of the elements of array type `idx`.
     fn element(&self, idx: u32) -> Option<u8>;
 }
 
-/// At most this many parameters of a method are read: an instruction passes no more
-/// than 255 registers, so one of more takes more than any passes (and it is taken as
-/// no call it makes).
-pub const MAX_SIG_PARAMS: usize = 256;
+/// Kinds of method `idx`'s own signature, written as its code is: every parameter.
+pub fn own_sig(dex: &DexFile, idx: u32) -> Option<Sig> {
+    Lookup::method(dex, idx, usize::MAX)
+}
 
 /// Kinds of the members and types a dex file's instructions name, each read from the
 /// first character or two of a descriptor (not going over the rest of it).
@@ -91,11 +95,11 @@ impl Lookup for DexFile {
         let f = DexFile::field(self, idx).ok()?;
         self.type_descriptor_byte(f.type_, 0).ok()?
     }
-    fn method(&self, idx: u32) -> Option<Sig> {
+    fn method(&self, idx: u32, most: usize) -> Option<Sig> {
         let m = DexFile::method(self, idx).ok()?;
-        Lookup::proto(self, m.proto)
+        Lookup::proto(self, m.proto, most)
     }
-    fn proto(&self, idx: u32) -> Option<Sig> {
+    fn proto(&self, idx: u32, most: usize) -> Option<Sig> {
         let p = DexFile::proto(self, idx).ok()?;
         let kind = |t: u32| -> Option<u8> {
             Some(
@@ -106,7 +110,7 @@ impl Lookup for DexFile {
         };
         let ret = kind(p.return_type)?;
         let mut params = Vec::new();
-        for t in self.type_list_head(p.parameters_off, MAX_SIG_PARAMS).ok()? {
+        for t in self.type_list_head(p.parameters_off, most).ok()? {
             params.push(kind(t)?);
         }
         Some(Sig { params, ret })
@@ -326,10 +330,16 @@ fn model(insn: &Insn, ret: u8, lk: &dyn Lookup, m: &mut Model) -> bool {
             }
         }
         0x6e..=0x72 | 0x74..=0x78 | 0xfa | 0xfb => {
+            // No more parameters than registers passed, and one past: a method taking
+            // more is no call this makes.
+            let most = insn
+                .range
+                .map_or(insn.reg_count as usize, |r| r.1 as usize)
+                .saturating_add(1);
             let sig = if op >= 0xfa {
-                lk.proto(insn.index2)
+                lk.proto(insn.index2, most)
             } else {
-                lk.method(insn.index)
+                lk.method(insn.index, most)
             };
             let Some(sig) = sig else { return false };
             if !matches!(op, 0x71 | 0x77) {
@@ -762,19 +772,40 @@ mod tests {
         ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
     };
 
+    #[test]
+    fn own_signature_read_whole() {
+        // Method 0 takes 300 ints: its own signature has them all, a call's no more than
+        // asked for.
+        let ints = [0u16; 300];
+        let dex = crate::dex::test_dex(
+            &[b"\x01I\0", b"\x01V\0"],
+            &[0, 1],
+            &[(1, &ints)],
+            &[(0, 0, 0)],
+        );
+        let all = super::own_sig(&dex, 0).expect("sig");
+        assert_eq!(all.params.len(), 300);
+        assert!(all.params.iter().all(|&k| k == super::of_type_char(b'I')));
+        assert_eq!(Lookup::method(&dex, 0, 4).map(|s| s.params.len()), Some(4));
+        assert_eq!(
+            Lookup::proto(&dex, 0, 299).map(|s| s.params.len()),
+            Some(299)
+        );
+    }
+
     /// Method 0 takes one parameter of kind `.0`; field 0's type starts with `.1`.
     struct Nothing(u8, u8);
     impl Lookup for Nothing {
         fn field(&self, _: u32) -> Option<u8> {
             Some(self.1)
         }
-        fn method(&self, _: u32) -> Option<Sig> {
+        fn method(&self, _: u32, _: usize) -> Option<Sig> {
             Some(Sig {
                 params: vec![self.0],
                 ret: ALL,
             })
         }
-        fn proto(&self, _: u32) -> Option<Sig> {
+        fn proto(&self, _: u32, _: usize) -> Option<Sig> {
             None
         }
         fn element(&self, _: u32) -> Option<u8> {
@@ -793,7 +824,7 @@ mod tests {
         (k.conflicts.len(), k.unmodeled)
     }
 
-    fn kinds(units: &[u16], registers: u16, ret: u8, lk: &Nothing) -> super::Kinds {
+    fn kinds(units: &[u16], registers: u16, ret: u8, lk: &dyn Lookup) -> super::Kinds {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let item = CodeItem {
             registers,
@@ -810,6 +841,22 @@ mod tests {
         let dom = Dom::new(&cfg);
         let ssa = Ssa::try_build(&cfg, &dom).expect("ssa");
         infer(&cfg, &ssa, lk, &[], ret)
+    }
+
+    #[test]
+    fn call_passing_fewer_than_the_method_takes() {
+        // Method 0 takes two ints: `const/4 v0, 0; invoke-static {v0}, m; return-void`
+        // passes one, and is no call of it; `invoke-static {v0, v0}, m` is.
+        let dex = crate::dex::test_dex(
+            &[b"\x01I\0", b"\x01V\0", b"\x01Z\0"],
+            &[0, 1, 2],
+            &[(1, &[0, 0])],
+            &[(2, 0, 0)],
+        );
+        let k = kinds(&[0x0012, 0x1071, 0x0000, 0x0000, 0x000e], 1, ALL, &dex);
+        assert_eq!(k.unmodeled, 1);
+        let k = kinds(&[0x0012, 0x2071, 0x0000, 0x0000, 0x000e], 1, ALL, &dex);
+        assert_eq!(k.unmodeled, 0);
     }
 
     #[test]
@@ -947,13 +994,13 @@ mod tests {
             fn field(&self, _: u32) -> Option<u8> {
                 None
             }
-            fn method(&self, _: u32) -> Option<Sig> {
+            fn method(&self, _: u32, _: usize) -> Option<Sig> {
                 Some(Sig {
                     params: vec![I, L],
                     ret: ALL,
                 })
             }
-            fn proto(&self, _: u32) -> Option<Sig> {
+            fn proto(&self, _: u32, _: usize) -> Option<Sig> {
                 None
             }
             fn element(&self, _: u32) -> Option<u8> {

@@ -672,7 +672,9 @@ impl DexFile {
     }
 
     /// Byte `at` of the descriptor of type `idx` (MUTF-8), read without going over the
-    /// rest of it; `None` past its end.
+    /// rest of it; `None` past its end. Only the bytes up to `at` are looked at: a
+    /// descriptor that runs to the file's end with no NUL still gives those (where
+    /// reading it whole is an error).
     pub fn type_descriptor_byte(&self, idx: u32, at: usize) -> Result<Option<u8>> {
         let s = self.type_string_idx(idx)?;
         if s >= self.strings.size {
@@ -1219,6 +1221,111 @@ mod tries_tests {
             read_tries(&d, 0, 1, 8).err().map(|e| e.kind),
             Some(DexErrorKind::HandlersTooMany)
         );
+    }
+}
+
+/// A dex of `strings` (each as written in the file: its length and bytes, the last one
+/// at the file's end), `types` (string indexes), `protos` (return type and parameter
+/// types) and `methods` (class, proto and name indexes).
+#[cfg(test)]
+pub(crate) fn test_dex(
+    strings: &[&[u8]],
+    types: &[u32],
+    protos: &[(u32, &[u16])],
+    methods: &[(u16, u16, u32)],
+) -> DexFile {
+    let mut d = vec![0u8; HEADER_SIZE];
+    let put = |d: &mut Vec<u8>, at: usize, v: u32| {
+        if let Some(b) = d.get_mut(at..at + 4) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    d[..8].copy_from_slice(b"dex\n035\0");
+    put(&mut d, 0x24, HEADER_SIZE as u32);
+    put(&mut d, 0x28, ENDIAN_CONSTANT);
+    let ids = |d: &mut Vec<u8>, at: usize, n: usize, item: usize| {
+        let off = d.len();
+        put(d, at, n as u32);
+        put(d, at + 4, if n == 0 { 0 } else { off as u32 });
+        d.resize(off + n * item, 0);
+        off
+    };
+    let s_off = ids(&mut d, 0x38, strings.len(), 4);
+    let t_off = ids(&mut d, 0x40, types.len(), 4);
+    let p_off = ids(&mut d, 0x48, protos.len(), 12);
+    let m_off = ids(&mut d, 0x58, methods.len(), 8);
+    for (i, &t) in types.iter().enumerate() {
+        put(&mut d, t_off + i * 4, t);
+    }
+    for (i, (ret, params)) in protos.iter().enumerate() {
+        put(&mut d, p_off + i * 12 + 4, *ret);
+        if !params.is_empty() {
+            while !d.len().is_multiple_of(4) {
+                d.push(0);
+            }
+            let off = d.len();
+            d.extend((params.len() as u32).to_le_bytes());
+            for p in *params {
+                d.extend(p.to_le_bytes());
+            }
+            put(&mut d, p_off + i * 12 + 8, off as u32);
+        }
+    }
+    for (i, &(class, proto, name)) in methods.iter().enumerate() {
+        let at = m_off + i * 8;
+        d[at..at + 2].copy_from_slice(&class.to_le_bytes());
+        d[at + 2..at + 4].copy_from_slice(&proto.to_le_bytes());
+        put(&mut d, at + 4, name);
+    }
+    for (i, s) in strings.iter().enumerate() {
+        let off = d.len() as u32;
+        put(&mut d, s_off + i * 4, off);
+        d.extend_from_slice(s);
+    }
+    let n = d.len() as u32;
+    put(&mut d, 0x20, n);
+    DexFile::parse("test".into(), d.into()).expect("test dex")
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::test_dex;
+
+    #[test]
+    fn descriptor_bytes() {
+        // `LA;`, the empty name, `[I`, and `Z` with no NUL at the file's end.
+        let dex = test_dex(
+            &[b"\x03LA;\0", b"\0\0", b"\x02[I\0", b"\x01Z"],
+            &[0, 1, 2, 3],
+            &[],
+            &[],
+        );
+        let at = |t, k| dex.type_descriptor_byte(t, k).ok();
+        assert_eq!(at(0, 0), Some(Some(b'L')));
+        assert_eq!(at(0, 2), Some(Some(b';')));
+        assert_eq!(at(0, 3), Some(None));
+        assert_eq!(at(0, 9), Some(None));
+        assert_eq!(at(1, 0), Some(None));
+        assert_eq!(at(2, 1), Some(Some(b'I')));
+        // Read only up to the byte asked for: the end is not looked for.
+        assert_eq!(at(3, 0), Some(Some(b'Z')));
+        assert_eq!(at(3, 1), None);
+        assert_eq!(at(4, 0), None);
+    }
+
+    #[test]
+    fn type_list_heads() {
+        let dex = test_dex(&[b"\x01I\0"], &[0], &[(0, &[0, 0, 0]), (0, &[])], &[]);
+        let off = dex.proto(0).expect("proto").parameters_off;
+        assert_eq!(dex.type_list(off).ok(), Some(vec![0, 0, 0]));
+        assert_eq!(dex.type_list_head(off, 2).ok(), Some(vec![0, 0]));
+        assert_eq!(dex.type_list_head(off, 0).ok(), Some(vec![]));
+        assert_eq!(dex.type_list_head(0, 5).ok(), Some(vec![]));
+        // A list running past the file (its size the last string's bytes) is not read,
+        // however few of its entries are asked for.
+        let last = dex.data.len() as u32 - 4;
+        assert!(dex.type_list_head(last, 1).is_err());
+        assert!(dex.type_list_head(last, 0).is_err());
     }
 }
 
