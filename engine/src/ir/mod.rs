@@ -455,7 +455,8 @@ mod tests {
             handlers: vec![CatchHandler {
                 type_: None,
                 addr: 5,
-            }],
+            }]
+            .into(),
         }];
         let c = code(
             &[0x1012, 0x0112, 0x10b3, 0x2012, 0x000f, 0x010d, 0x000f],

@@ -7585,7 +7585,7 @@ fn targets(code: &CodeItem) -> Option<BTreeSet<u32>> {
         }
     }
     for tr in &code.tries {
-        for h in &tr.handlers {
+        for h in tr.handlers.iter() {
             t.insert(h.addr);
         }
     }
@@ -7884,7 +7884,7 @@ pub fn write_body(
     for (ti, tr) in code.tries.iter().enumerate() {
         starts.entry(tr.start).or_default().push(ti);
         ends.entry(tr.start + tr.count as u32).or_default().push(ti);
-        for h in &tr.handlers {
+        for h in tr.handlers.iter() {
             let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
             let c = catches.entry(h.addr).or_default();
             if !c.contains(&t) {
@@ -9408,7 +9408,7 @@ pub fn write_body(
             continue;
         }
         let end = tr.start + tr.count as u32;
-        for h in &tr.handlers {
+        for h in tr.handlers.iter() {
             // Past the limit the class fails; stop writing.
             if out.len() > ctx.limit {
                 break 'tries;

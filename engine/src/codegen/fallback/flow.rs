@@ -668,7 +668,8 @@ mod tests {
             handlers: vec![CatchHandler {
                 type_: None,
                 addr: 0,
-            }],
+            }]
+            .into(),
         }];
         let units = [0x00db, 0x0100, 0x000f];
         let s = shape(&units, 1, 1, tries);
@@ -684,7 +685,7 @@ mod tests {
             vec![TryBlock {
                 start: 3,
                 count: 1,
-                handlers: vec![CatchHandler { type_: None, addr }],
+                handlers: vec![CatchHandler { type_: None, addr }].into(),
             }]
         };
         let units = [0x0138, 0x0003, 0x0112, 0x001e, 0x000e];
@@ -808,7 +809,8 @@ mod tests {
             handlers: vec![CatchHandler {
                 type_: None,
                 addr: 3,
-            }],
+            }]
+            .into(),
         }];
         let units = [0x00db, 0x0100, 0x000f, 0x000f];
         let s = shape(&units, 1, 1, tries);

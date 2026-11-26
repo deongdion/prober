@@ -579,7 +579,8 @@ mod tests {
             handlers: vec![CatchHandler {
                 type_: None,
                 addr: 6,
-            }],
+            }]
+            .into(),
         }];
         let units = [0x0012, 0x00db, 0x0100, 0x00db, 0x0100, 0x0128, 0x000f];
         let (ssa, v) = vars_by(&units, 1, tries, &int, &|_, _| {});

@@ -95,8 +95,19 @@ fn package_match(pattern: &str, class: &str) -> bool {
 }
 
 /// The nested classes written in one top-level class's writing, by dex, class def and
-/// whether as an enum constant's body: their text.
-type Memo = std::cell::RefCell<HashMap<(usize, u32, bool), String>>;
+/// whether as an enum constant's body: their text, kept to a size in all (`bytes`;
+/// `full` once one was not kept).
+#[derive(Default)]
+struct MemoTexts {
+    texts: HashMap<(usize, u32, bool), String>,
+    bytes: usize,
+    full: bool,
+}
+
+type Memo = std::cell::RefCell<MemoTexts>;
+
+/// Most text a [`Memo`] keeps.
+const MEMO_BYTES: usize = 64 << 20;
 
 /// A class that could not be emitted.
 #[derive(Debug)]
@@ -1489,17 +1500,32 @@ impl Program<'_> {
         memo: &Memo,
     ) -> Result<()> {
         let key = (di, def_idx, body);
-        if nested
-            && !count
-            && let Some(text) = memo.borrow().get(&key)
-        {
-            out.push_str(text);
-            return Ok(());
+        if nested && !count {
+            let m = memo.borrow();
+            if let Some(text) = m.texts.get(&key) {
+                out.push_str(text);
+                return Ok(());
+            }
+            // A second writing with the texts no longer kept: not written (it could take
+            // twice as long for each level of nesting).
+            if m.full {
+                return Err(Error::TextBudget);
+            }
         }
         let from = out.len();
         self.render_fresh(di, def_idx, nested, body, count, out, stats, failures, memo)?;
-        if nested && let Some(text) = out.get(from..) {
-            memo.borrow_mut().insert(key, text.to_string());
+        // Only constants' bodies are written twice, in simple mode only.
+        if nested
+            && self.simple
+            && let Some(text) = out.get(from..)
+        {
+            let mut m = memo.borrow_mut();
+            if m.bytes.saturating_add(text.len()) > MEMO_BYTES {
+                m.full = true;
+            } else {
+                m.bytes += text.len();
+                m.texts.insert(key, text.to_string());
+            }
         }
         Ok(())
     }
@@ -1591,6 +1617,9 @@ impl Program<'_> {
                         body,
                     });
                 }
+                // In a second writing (an enum constant's body), a nested class not
+                // written leaves the whole out: the first writing is used.
+                Err(error) if !count => return Err(error),
                 Err(error) => {
                     let class = self.dexes[cdi]
                         .class_def(cdef)

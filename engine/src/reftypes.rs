@@ -393,7 +393,7 @@ pub fn infer(
             0x0d => {
                 // The types the handlers at this address catch; catch-all is Throwable.
                 let mut caught = Vec::new();
-                for h in tries.iter().flat_map(|tr| &tr.handlers) {
+                for h in tries.iter().flat_map(|tr| tr.handlers.iter()) {
                     if h.addr == insn.offset {
                         let d = match h.type_ {
                             Some(x) => lk.type_desc(x),

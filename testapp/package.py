@@ -711,8 +711,6 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                       "1*} catch (Throwable unused) {"],
                   # An interface's: kept, the modifier left out (Java has none there).
                   "sources/t/smali/LockI.java": ["public static void m() {", "synchronized (cls) {"],
-                  # A block between the try taking the lock and its region: kept (it
-                  # runs holding it).
                   # A file name reserved on Windows, and the names its suffixes take
                   # given to classes of their own: a file each.
                   "sources/t/smali/_CON.java": ["public class CON {", "public static final int which = 1;"],
@@ -729,6 +727,8 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "sources/t/smali/éx_1.java": ["public static final int which = 3;"],
                   # Enums nested 24 deep: all written (in time).
                   "sources/t/smali/Deep.java": ["public enum A {", "public enum A_23 extends A.A_1.A_2.A_3.A_4.A_5.A_6.A_7.A_8.A_9.A_10.A_11.A_12.A_13.A_14.A_15.A_16.A_17.A_18.A_19.A_20.A_21.A_22 {"],
+                  # A block between the try taking the lock and its region: kept (it
+                  # runs holding it).
                   "sources/t/smali/LockGap.java": ["2*this.n = (held(obj) ? 1 : 0);", "2*monitor_enter(obj);"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),

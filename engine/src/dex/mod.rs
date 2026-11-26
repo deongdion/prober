@@ -135,7 +135,8 @@ pub struct CatchHandler {
 pub struct TryBlock {
     pub start: u32,
     pub count: u16,
-    pub handlers: Vec<CatchHandler>,
+    /// Shared by the try items naming the same list.
+    pub handlers: Arc<[CatchHandler]>,
 }
 
 pub struct CodeItem<'a> {
@@ -862,7 +863,7 @@ impl DexFile {
             if insns_size % 2 == 1 {
                 tries_off += 2;
             }
-            let tries = read_tries(&self.data, tries_off, tries_size)?;
+            let tries = read_tries(&self.data, tries_off, tries_size, insns_size)?;
             Ok(CodeItem {
                 registers,
                 ins,
@@ -935,9 +936,20 @@ fn params_offsets(dex: &DexFile) -> Vec<u32> {
 /// for each, the handlers in all are bounded like type lists (half the file plus 65536),
 /// or one long list shared by every try of a small file would take far more memory
 /// than the file (`HandlersTooMany`).
-fn read_tries(data: &[u8], tries_off: usize, tries_size: u16) -> ReadResult<Vec<TryBlock>> {
-    let limit = data.len() / 2 + (1 << 16);
+fn read_tries(
+    data: &[u8],
+    tries_off: usize,
+    tries_size: u16,
+    insns_size: usize,
+) -> ReadResult<Vec<TryBlock>> {
+    // Each list is read once, for all the try items naming it. A method's lists hold at
+    // most so many handlers in all: far more than any compiler writes for its code.
+    let limit = (1usize << 16)
+        .saturating_add(insns_size.saturating_mul(16))
+        .min(data.len() / 2 + (1 << 16));
     let mut total = 0usize;
+    let mut lists: std::collections::HashMap<usize, Arc<[CatchHandler]>> =
+        std::collections::HashMap::new();
     let mut tries = Vec::with_capacity(tries_size as usize);
     let handlers_off = tries_off + tries_size as usize * 8;
     for t in 0..tries_size as usize {
@@ -945,31 +957,14 @@ fn read_tries(data: &[u8], tries_off: usize, tries_size: u16) -> ReadResult<Vec<
         let start = u32_at(data, p)?;
         let count = u16_at(data, p + 4)?;
         let handler_off = u16_at(data, p + 6)? as usize;
-        let mut c = Cursor::new(data, handlers_off + handler_off);
-        let size = c.sleb128()?;
-        let n = size.unsigned_abs() as usize + usize::from(size <= 0);
-        total = total.saturating_add(n);
-        if total > limit {
-            return Err(ReadError {
-                offset: handlers_off + handler_off,
-                kind: DexErrorKind::HandlersTooMany,
-            });
-        }
-        let mut handlers = Vec::with_capacity(n.min(64));
-        for _ in 0..size.unsigned_abs() {
-            let type_ = c.uleb128()?;
-            let addr = c.uleb128()?;
-            handlers.push(CatchHandler {
-                type_: Some(type_),
-                addr,
-            });
-        }
-        if size <= 0 {
-            handlers.push(CatchHandler {
-                type_: None,
-                addr: c.uleb128()?,
-            });
-        }
+        let handlers = match lists.get(&handler_off) {
+            Some(l) => l.clone(),
+            None => {
+                let l = read_handlers(data, handlers_off + handler_off, &mut total, limit)?;
+                lists.insert(handler_off, l.clone());
+                l
+            }
+        };
         tries.push(TryBlock {
             start,
             count,
@@ -977,6 +972,41 @@ fn read_tries(data: &[u8], tries_off: usize, tries_size: u16) -> ReadResult<Vec<
         });
     }
     Ok(tries)
+}
+
+/// The catch handler list at `off`, its handlers counted in `total`: an error past `limit`.
+fn read_handlers(
+    data: &[u8],
+    off: usize,
+    total: &mut usize,
+    limit: usize,
+) -> ReadResult<Arc<[CatchHandler]>> {
+    let mut c = Cursor::new(data, off);
+    let size = c.sleb128()?;
+    let n = size.unsigned_abs() as usize + usize::from(size <= 0);
+    *total = total.saturating_add(n);
+    if *total > limit {
+        return Err(ReadError {
+            offset: off,
+            kind: DexErrorKind::HandlersTooMany,
+        });
+    }
+    let mut handlers = Vec::with_capacity(n.min(64));
+    for _ in 0..size.unsigned_abs() {
+        let type_ = c.uleb128()?;
+        let addr = c.uleb128()?;
+        handlers.push(CatchHandler {
+            type_: Some(type_),
+            addr,
+        });
+    }
+    if size <= 0 {
+        handlers.push(CatchHandler {
+            type_: None,
+            addr: c.uleb128()?,
+        });
+    }
+    Ok(handlers.into())
 }
 
 #[cfg(test)]
@@ -1001,16 +1031,36 @@ mod tries_tests {
 
     #[test]
     fn shared_lists() {
-        // A few tries sharing a list: read for each.
-        let t = read_tries(&shared(3, 2), 0, 3).ok();
+        // A few tries sharing a list: read once, for all.
+        let t = read_tries(&shared(3, 2), 0, 3, 8).ok();
         assert_eq!(t.as_ref().map(Vec::len), Some(3));
-        assert!(t.is_some_and(|t| t.iter().all(|t| t.handlers.len() == 2)));
-        // Every try of a small file sharing a long list: refused, not read.
+        assert!(
+            t.as_ref()
+                .is_some_and(|t| t.iter().all(|t| t.handlers.len() == 2))
+        );
+        assert!(t.is_some_and(|t| t.windows(2).all(|w| match w {
+            [a, b] => std::sync::Arc::ptr_eq(&a.handlers, &b.handlers),
+            _ => false,
+        })));
+        // Every try of a file sharing a long list: read once.
         let d = shared(u16::MAX, 60);
+        assert!(read_tries(&d, 0, u16::MAX, 8).is_ok());
+        // Each try naming a list of its own, overlapping in the bytes, far more handlers
+        // than the method's code calls for: refused, not read.
+        let n: u16 = 1500;
+        let mut d = Vec::new();
+        for t in 0..n {
+            d.extend_from_slice(&u32::from(t).to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&(t * 2).to_le_bytes());
+        }
+        d.extend(std::iter::repeat_n(0x3c, 60_000));
         assert_eq!(
-            read_tries(&d, 0, u16::MAX).err().map(|e| e.kind),
+            read_tries(&d, 0, n, 8).err().map(|e| e.kind),
             Some(DexErrorKind::HandlersTooMany)
         );
+        // The same with the code long enough: read.
+        assert!(read_tries(&d, 0, n, 8000).is_ok());
     }
 }
 

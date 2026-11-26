@@ -81,8 +81,9 @@ pub enum DexErrorKind {
     /// A method whose switches name far more targets than it has code (one large table
     /// shared by many switches); its body is left out.
     SwitchTargetsTooMany,
-    /// A method whose try items name far more handlers in all than the file could
-    /// plausibly hold (one long list shared by many tries); its body is left out.
+    /// A method whose try items' handler lists hold far more handlers in all than its
+    /// code calls for (lists overlapping in the file): its code item is not read, and
+    /// the class holding it is reported as failed.
     HandlersTooMany,
 }
 

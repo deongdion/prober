@@ -173,10 +173,6 @@ pub struct ClassNames {
     app: HashSet<Box<str>>,
 }
 
-/// The next `_n` suffix to try for each base name, so taking many names of one base is
-/// linear, not quadratic. Valid while the names taken only grow: every suffix below the
-/// one remembered was taken when it was passed and still is, so the first free one is the
-/// same as a search from 1.
 /// The key a file system telling names apart by neither case nor composed form gives
 /// path `s` (some take `ſ` for `s`, or a decomposed `é` for a composed one): composed
 /// (NFC), case mapped up and down (`ß` to `ss`, `K` to `k`: as one, or as more, names
@@ -188,6 +184,10 @@ pub(crate) fn fold(s: &str) -> String {
     composed.to_uppercase().to_lowercase().nfc().collect()
 }
 
+/// The next `_n` suffix to try for each base name, so taking many names of one base is
+/// linear, not quadratic. Valid while the names taken only grow: every suffix below the
+/// one remembered was taken when it was passed and still is, so the first free one is the
+/// same as a search from 1.
 #[derive(Default)]
 pub(crate) struct Suffixes(HashMap<String, u64>);
 

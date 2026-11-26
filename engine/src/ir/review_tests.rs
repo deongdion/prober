@@ -44,7 +44,7 @@ fn catch_all(start: u32, count: u16, addr: u32) -> TryBlock {
     TryBlock {
         start,
         count,
-        handlers: vec![CatchHandler { type_: None, addr }],
+        handlers: vec![CatchHandler { type_: None, addr }].into(),
     }
 }
 
@@ -931,4 +931,46 @@ fn wide_fan_dominators_are_quick() {
     eprintln!("fan 50000: {took:?}");
     assert!(took.as_secs_f64() < 1.0, "{took:?}");
     dom.verify(&cfg).unwrap();
+}
+
+/// `n` units of `monitor-enter v0` (each can throw) and `return-void`.
+fn throwing(n: usize) -> Vec<u8> {
+    let mut u = vec![0x001d_u16; n];
+    u.push(0x000e);
+    bytes(&u)
+}
+
+#[test]
+fn many_handlers() {
+    use super::cfg::CfgError;
+    let n = 5000;
+    let b = throwing(n);
+    let whole = |handlers: Vec<CatchHandler>| TryBlock {
+        start: 0,
+        count: n as u16,
+        handlers: handlers.into(),
+    };
+    // One handler named over and over: one edge from each block.
+    let same = vec![
+        CatchHandler {
+            type_: None,
+            addr: 0
+        };
+        100_000
+    ];
+    let cfg = Cfg::build(&item(&b, 1, 0, vec![whole(same)]));
+    assert!(cfg.is_ok_and(|c| c.blocks.iter().all(|b| b.succs.len() <= 2)));
+    // Handlers enough to give every block thousands of edges: refused.
+    let many = (0..4000)
+        .map(|a| CatchHandler {
+            type_: None,
+            addr: a,
+        })
+        .collect();
+    let cfg = Cfg::build(&item(&b, 1, 0, vec![whole(many)]));
+    assert!(matches!(cfg, Err(CfgError::TooLarge)));
+    // Ranges over one another, many times over the code: refused.
+    let over = (0..100).map(|_| catch_all(0, n as u16, 0)).collect();
+    let cfg = Cfg::build(&item(&b, 1, 0, over));
+    assert!(matches!(cfg, Err(CfgError::TooLarge)));
 }

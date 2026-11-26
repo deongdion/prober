@@ -84,6 +84,8 @@ const NONE: u32 = u32::MAX;
 /// 32 MiB), each block counting [`BLOCK_COST`] registers more for what it holds besides.
 const MAX_STATES: usize = 1 << 28;
 const BLOCK_COST: usize = 1024;
+/// Most successor edges a method's blocks may have in all (8 bytes each).
+const MAX_EDGES: usize = 1 << 24;
 
 impl Cfg {
     /// For every block, the slot of each of its successor edges in the successor's
@@ -200,11 +202,22 @@ impl Cfg {
         // Handlers of each instruction that can throw inside a try range.
         let mut handlers: Vec<Option<u32>> = vec![None; all.len()];
         let mut handler_sets: Vec<Vec<u32>> = Vec::new();
+        // The set (numbered from 1) last given each instruction as a handler: each set
+        // without repeats in time linear in its list.
+        let mut in_set = vec![0u32; all.len()];
+        // Instructions visited over all the ranges: as many as there are in valid code,
+        // where ranges do not overlap.
+        let mut visited = 0usize;
+        let most_visited = all.len().saturating_mul(4).saturating_add(1 << 16);
         for tr in &code.tries {
             let mut hs: Vec<u32> = Vec::new();
-            for h in &tr.handlers {
+            let stamp = handler_sets.len() as u32 + 1;
+            for h in tr.handlers.iter() {
                 let k = index_of(h.addr).ok_or(CfgError::Handler(tr.start))?;
-                if !hs.contains(&k) {
+                if let Some(seen) = in_set.get_mut(k as usize)
+                    && *seen != stamp
+                {
+                    *seen = stamp;
                     hs.push(k);
                 }
             }
@@ -218,6 +231,10 @@ impl Cfg {
             for k in first..all.len() {
                 if all[k].offset as u64 >= end {
                     break;
+                }
+                visited += 1;
+                if visited > most_visited {
+                    return Err(CfgError::TooLarge);
                 }
                 // Ranges do not overlap in valid code; the first wins otherwise.
                 if handlers[k].is_none() && sem::can_throw(all[k].opcode) {
@@ -254,6 +271,16 @@ impl Cfg {
             }
         }
         let nraw = starts.len() - 1;
+        // The edges to make, counted first: a handler set each block that can throw has
+        // edges to, not bounded by the blocks' count.
+        let edges = (0..nraw).fold(0usize, |n, b| {
+            let last = starts[b + 1] as usize - 1;
+            let thrown = handlers[last].map_or(0, |set| handler_sets[set as usize].len());
+            n.saturating_add(thrown + targets[last].len() + 1)
+        });
+        if edges > MAX_EDGES {
+            return Err(CfgError::TooLarge);
+        }
         // Successors of raw blocks; `falls_off` for a block running past the end.
         let mut raw_succs: Vec<Vec<Edge>> = vec![Vec::new(); nraw];
         let mut falls_off = vec![false; nraw];
@@ -261,9 +288,10 @@ impl Cfg {
             let last = starts[b + 1] as usize - 1;
             let i = &all[last];
             let succs = &mut raw_succs[b];
+            // (Handlers are told apart already: their edges are added without a look.)
             let mut add = |to: u32, kind: EdgeKind| {
                 let e = Edge { to, kind };
-                if !succs.contains(&e) {
+                if kind == EdgeKind::Exception || !succs.contains(&e) {
                     succs.push(e);
                 }
             };

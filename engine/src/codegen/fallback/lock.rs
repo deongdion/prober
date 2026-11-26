@@ -318,7 +318,7 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
             (!handlers.is_empty()).then_some(TryBlock {
                 start: t.start,
                 count: t.count,
-                handlers,
+                handlers: handlers.into(),
             })
         })
         .collect();
