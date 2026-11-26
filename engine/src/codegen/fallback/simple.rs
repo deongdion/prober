@@ -5808,13 +5808,16 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             .collect();
         let in_catch = |q: usize| wraps.iter().any(|&(h, e, _)| h < q && q < e);
         let gone = |p: usize| dropped.get(p).copied().unwrap_or(false);
-        // A statement of one line that does not jump, release or open a
-        // block: one a release may be followed by before leaving (the block then holds
-        // the lock through it, as other decompilers write it; what runs is the same). Not
-        // one calling a method that reads whether the lock is held.
+        // A statement of one line that does not jump, release or open a block, outside the
+        // statements a catch leaving the block wraps: one a release may be followed by
+        // before leaving. The block then holds the lock through it, as other decompilers
+        // write it: the same statements run in the same order, but a method it calls that
+        // reads whether the lock is held, or waits for a thread wanting it, may act
+        // otherwise; one calling such a method itself is not taken.
         let plain_stmt = |p: usize| {
             let t = line(p).trim();
             !gone(p)
+                && !wraps.iter().any(|&(h, _, k)| h < p && p < k)
                 && t.ends_with(';')
                 && !t.contains("monitor_")
                 && !["notify", "notifyAll", "wait", "holdsLock"]
@@ -10801,6 +10804,13 @@ mod tests {
             )),
             None
         );
+        // A release followed by statements a catch leaving the block wraps (the catch
+        // would release again): not.
+        let wrapped = c.replace(
+            "                monitor_exit(this);\n                return null;",
+            "                monitor_exit(this);\n                try {\n                    b(r0);\n                } catch (java.lang.Throwable e) {\n                    r2 = e;\n                    break L0010;\n                }\n                return null;",
+        );
+        assert_eq!(f(&wrapped), None);
         // The release retried in a loop throwing in it.
         let looped = c.replace(
             "        monitor_exit(this);\n        throw r2;\n",
