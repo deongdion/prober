@@ -3212,10 +3212,11 @@ fn record_once(
 }
 
 /// Body `body` of a method whose return type is `ret`, a type variable (or an array of
-/// one), with each `return x;` of a local `x` declared of another reference type (its
-/// erasure, as the instructions know it) written `return (ret) x;`: the unchecked
-/// cast a compiler leaves out. None when there is none.
-pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
+/// one), with each `return x;` of a local or a parameter `x` (parameters `names` of
+/// declared types `types`) declared of another reference type (its erasure, as the
+/// instructions know it) written `return (ret) x;`: the unchecked cast a compiler leaves
+/// out. None when there is none.
+pub fn cast_returns(body: &str, ret: &str, names: &[String], types: &[String]) -> Option<String> {
     let primitive = |t: &str| {
         matches!(
             t,
@@ -3237,6 +3238,9 @@ pub fn cast_returns(body: &str, ret: &str) -> Option<String> {
         {
             record_once(&mut decls, n.to_string(), t.to_string());
         }
+    }
+    for (n, t) in names.iter().zip(types) {
+        record_once(&mut decls, n.clone(), t.clone());
     }
     let mut changed = false;
     let mut out = String::with_capacity(body.len() + 16);
@@ -7754,7 +7758,22 @@ pub fn write_body(
                     _ => "",
                 };
                 let v = narrow(want, insn.offset, reg(0), u(0), Site::Store);
-                let _ = write!(s, "{}[{}] = {v};", u(1), u(2));
+                // A reference of a type Java does not store in the array's elements (one
+                // the verifier lets through, the store checking it as it runs): through
+                // `Object[]`, whose store checks the same; a cast of the value would throw
+                // another exception.
+                let raw = |r: u32| typed.as_ref().and_then(|t| t.raw_type_at(insn.offset, r));
+                let elem = raw(reg(1)).and_then(|a| a.strip_suffix("[]"));
+                let wide = insn.opcode == 0x4d
+                    && matches!(
+                        (raw(reg(0)), elem),
+                        (Some(v), Some(e)) if ctx.hierarchy.assignable(v, e) == Some(false)
+                    );
+                if wide {
+                    let _ = write!(s, "((java.lang.Object[]) {})[{}] = {v};", u(1), u(2));
+                } else {
+                    let _ = write!(s, "{}[{}] = {v};", u(1), u(2));
+                }
             }
             0x52..=0x58 => {
                 let _ = write!(s, "{} = {}.{};", d(0), u(1), field_name(ctx, insn.index));
@@ -10606,7 +10625,7 @@ mod tests {
     fn returns_cast() {
         let body = "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return r1;\n        }\n        return r3;\n";
         assert_eq!(
-            cast_returns(body, "T").as_deref(),
+            cast_returns(body, "T", &[], &[]).as_deref(),
             Some(
                 "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) r1;\n        }\n        return r3;\n"
             )
@@ -10615,36 +10634,58 @@ mod tests {
         assert!(
             cast_returns(
                 &body.replace("        T r3;\n", "        T r3;\n        // see r1;\n"),
-                "T"
+                "T",
+                &[],
+                &[]
             )
             .is_some_and(|b| b.contains("return (T) r1;"))
         );
         assert_eq!(
-            cast_returns("        java.lang.Object r1;\n        return r1;", "T").as_deref(),
+            cast_returns(
+                "        java.lang.Object r1;\n        return r1;",
+                "T",
+                &[],
+                &[]
+            )
+            .as_deref(),
             Some("        java.lang.Object r1;\n        return (T) r1;")
         );
         // A primitive, the type itself, a parameter, an expression, declared twice.
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return r2;"), "T"),
+            cast_returns(&body.replace("return r1;", "return r2;"), "T", &[], &[]),
             None
         );
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return v1;"), "T"),
+            cast_returns(&body.replace("return r1;", "return v1;"), "T", &[], &[]),
             None
         );
+        // A parameter: of the erased type, the type itself, a primitive.
+        let param = |t: &str| {
+            cast_returns(
+                &body.replace("return r1;", "return v1;"),
+                "T",
+                &["v1".to_string()],
+                &[t.to_string()],
+            )
+        };
+        assert!(param("java.lang.Object").is_some_and(|b| b.contains("return (T) v1;")));
+        assert_eq!(param("T"), None);
+        assert_eq!(param("int"), None);
         assert_eq!(
-            cast_returns(&body.replace("return r1;", "return r1.a;"), "T"),
+            cast_returns(&body.replace("return r1;", "return r1.a;"), "T", &[], &[]),
             None
         );
         assert_eq!(
             cast_returns(
                 &body.replace("        int r2;\n", "        int r1;\n        int r2;\n"),
-                "T"
+                "T",
+                &[],
+                &[]
             ),
             None
         );
         assert!(
-            cast_returns(body, "T[]")
+            cast_returns(body, "T[]", &[], &[])
                 .is_some_and(|b| b.contains("return (T[]) r1;") && b.contains("return (T[]) r3;"))
         );
     }

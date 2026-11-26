@@ -2542,8 +2542,16 @@ fn write_method(
             return Err(crate::Error::OutputLimit);
         }
         // A local of the erased type returned as a type variable: cast to it.
+        // The parameters as the header declares them (none when it cannot be read).
+        let (names, types) = out
+            .get(..start)
+            .and_then(simple::declared_params)
+            .map(|(n, t, _)| (n, t))
+            .unwrap_or_default();
         if let Some(rt) = gen_ret.as_deref().filter(|_| ret_var && failed.is_none())
-            && let Some(b) = out.get(start..).and_then(|b| simple::cast_returns(b, rt))
+            && let Some(b) = out
+                .get(start..)
+                .and_then(|b| simple::cast_returns(b, rt, &names, &types))
         {
             out.truncate(start);
             out.push_str(&b);

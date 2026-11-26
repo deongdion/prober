@@ -946,6 +946,10 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                                "r0 = (long[]) (java.lang.Object) v0;",
                                                "r0 = (java.lang.CharSequence) v0;",
                                                "r0 = (java.lang.Number) v0;", "2*r0 = (java.lang.Thread) v0;"],
+              # Stored where Java does not take it: through Object[]; a parameter of the
+              # erased type returned as a type variable: cast.
+              "sources/t/smali/StoreVia.java": ["2*((java.lang.Object[]) v1)[0] = v2;", "2*v1[0] = v2;",
+                                                "return (T) v0;", "return v0;"],
               # Where the package has a class named Object; an enum with constant bodies.
               "sources/t/obj/Cast.java": ["r0 = (java.lang.String) (java.lang.Object) v0;"],
               "sources/t/smali/CastEnum.java": ["r0 = (java.lang.Runnable) (java.lang.Object) v0;"],
