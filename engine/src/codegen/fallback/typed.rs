@@ -14,7 +14,7 @@
 //! branch; along an exception edge, before the throwing instruction (what the handler
 //! sees); from the entry, before the first statement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     cfg::{Cfg, EdgeKind},
@@ -31,6 +31,12 @@ use super::Ctx;
 use crate::dex::{CodeItem, insn::Insn};
 
 const NONE: u32 = u32::MAX;
+
+/// Per value, who reads it (see [`Typed::boolean_only`]).
+struct Readers {
+    insns: HashMap<u32, Vec<(u32, usize)>>,
+    phis: HashMap<u32, Vec<u32>>,
+}
 
 /// A method's variables as `simple` mode writes them.
 pub struct Typed {
@@ -63,6 +69,8 @@ pub struct Typed {
     pub flow: Option<super::flow::Plan>,
     /// Whether a plan was made but failed the edge check (and so is not used).
     pub flow_mismatch: bool,
+    /// Who reads each value, made when first asked.
+    readers: std::cell::OnceCell<Readers>,
 }
 
 /// A local variable of the code's table: its register, the range of code units it
@@ -207,58 +215,114 @@ impl Typed {
         Some(param_of(&self.cfg, &self.ssa, v) == Some(param))
     }
 
+    /// Per value, the instructions reading it (index, position among the reads) and the
+    /// phis taking it (their values); made once.
+    fn readers(&self) -> &Readers {
+        self.readers.get_or_init(|| {
+            let mut insns: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+            for i in 0..self.cfg.insns.len() as u32 {
+                for (j, &v) in self.operands(i, false).unwrap_or(&[]).iter().enumerate() {
+                    insns.entry(v).or_default().push((i, j));
+                }
+            }
+            let mut phis: HashMap<u32, Vec<u32>> = HashMap::new();
+            for p in &self.ssa.phis {
+                for &a in &p.args {
+                    phis.entry(a).or_default().push(p.value);
+                }
+            }
+            Readers { insns, phis }
+        })
+    }
+
+    /// Whether register `reg` as instruction `offset` reads it holds 0 or 1 only: a
+    /// literal 0 or 1, through the moves and phis copying it.
+    pub fn zero_one(&self, offset: u32, reg: u32) -> bool {
+        let Some((_, _, v)) = self.value(offset, reg, false, None) else {
+            return false;
+        };
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(&(_, x)) = self.lits.get(&v) {
+                if x == 0 || x == 1 {
+                    continue;
+                }
+                return false;
+            }
+            let Some(val) = self.ssa.values.get(v as usize) else {
+                return false;
+            };
+            match val.def {
+                Def::Insn(i)
+                    if matches!(
+                        self.cfg.insns.get(i as usize).map(|x| x.opcode),
+                        Some(0x01..=0x03)
+                    ) =>
+                {
+                    let Some(&u) = self.operands(i, false).and_then(|u| u.first()) else {
+                        return false;
+                    };
+                    todo.push(u);
+                }
+                Def::Phi(b) => {
+                    let Some(phi) = self
+                        .ssa
+                        .block_phis
+                        .get(b as usize)
+                        .and_then(|r| self.ssa.phis.get(r.start as usize..r.end as usize))
+                        .and_then(|ps| ps.iter().find(|p| p.value == v))
+                    else {
+                        return false;
+                    };
+                    todo.extend(&phi.args);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Whether the value instruction `offset` writes in register `reg` is read only as a
-    /// boolean, as zero or not: by a test against zero, a return when the method returns
-    /// a boolean (`ret_boolean`), stored to a boolean field or element, or passed where a
-    /// call takes a boolean (`arg_boolean`, by the call and the register slot among its
-    /// reads: the verifier takes there only a value it holds a boolean, of operands 0 or
-    /// 1); through the moves and phis copying it. Anything else (arithmetic, another
-    /// operator, a return of an int) may read it as the number it is.
+    /// boolean, as zero or not, through the moves and phis copying it: by a test against
+    /// zero, or passed where a call takes a boolean (`arg_boolean`, by the call and the
+    /// register slot among its reads: the verifier takes there only a value it holds a
+    /// boolean, of operands 0 or 1). Anything else may read it as the number it is: a
+    /// return or a store to a boolean field or element too (the verifier takes any int
+    /// there, so a caller or a reader may see 2), arithmetic, another operator.
     pub fn boolean_only(
         &self,
         offset: u32,
         reg: u32,
-        ret_boolean: bool,
         arg_boolean: &dyn Fn(&Insn, usize) -> bool,
     ) -> bool {
         let Some((_, _, v)) = self.value(offset, reg, true, None) else {
             return false;
         };
-        let mut seen = vec![v];
+        let readers = self.readers();
+        let mut seen: HashSet<u32> = HashSet::from([v]);
         let mut todo = vec![v];
         while let Some(v) = todo.pop() {
-            // Phis reading it: their values too.
-            for p in &self.ssa.phis {
-                if p.args.contains(&v) && !seen.contains(&p.value) {
-                    seen.push(p.value);
-                    todo.push(p.value);
+            for &p in readers.phis.get(&v).map(Vec::as_slice).unwrap_or(&[]) {
+                if seen.insert(p) {
+                    todo.push(p);
                 }
             }
-            for (i, insn) in self.cfg.insns.iter().enumerate() {
-                let Some(reads) = self.operands(i as u32, false) else {
+            for &(i, j) in readers.insns.get(&v).map(Vec::as_slice).unwrap_or(&[]) {
+                let Some(insn) = self.cfg.insns.get(i as usize) else {
                     return false;
                 };
-                let Some(k) = reads.iter().position(|&r| r == v) else {
-                    continue;
-                };
-                // Read once, in the first operand.
-                let once = k == 0 && reads.iter().filter(|&&r| r == v).count() == 1;
                 match insn.opcode {
                     0x38 | 0x39 => {}
-                    0x0f if ret_boolean => {}
-                    // A boolean stored: the value first.
-                    0x4e | 0x5c | 0x6a if once => {}
-                    0x6e..=0x72 | 0x74..=0x78
-                        if reads
-                            .iter()
-                            .enumerate()
-                            .all(|(j, &r)| r != v || arg_boolean(insn, j)) => {}
+                    0x6e..=0x72 | 0x74..=0x78 if arg_boolean(insn, j) => {}
                     0x01..=0x03 => {
-                        let Some(&d) = self.operands(i as u32, true).and_then(|d| d.first()) else {
+                        let Some(&d) = self.operands(i, true).and_then(|d| d.first()) else {
                             return false;
                         };
-                        if !seen.contains(&d) {
-                            seen.push(d);
+                        if seen.insert(d) {
                             todo.push(d);
                         }
                     }
@@ -864,6 +928,7 @@ pub fn build(
     let mut typed = Typed {
         flow: flow.filter(|_| !flow_mismatch),
         flow_mismatch,
+        readers: std::cell::OnceCell::new(),
         at: cfg
             .insns
             .iter()

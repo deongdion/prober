@@ -7208,7 +7208,6 @@ pub fn write_body(
         .unwrap_or_default();
     // Whether the value an instruction writes in a register is read only as a boolean
     // (see [`bool_expr`]).
-    let ret_boolean = ret_raw == "boolean";
     // Whether a call takes a boolean at register slot `j` of its reads (the receiver
     // first, a long or double two slots).
     let arg_boolean = |insn: &crate::dex::insn::Insn, j: usize| {
@@ -7227,7 +7226,7 @@ pub fn write_body(
     let boolean_only = |offset: u32, r: u32| {
         typed
             .as_ref()
-            .is_some_and(|t| t.boolean_only(offset, r, ret_boolean, &arg_boolean))
+            .is_some_and(|t| t.boolean_only(offset, r, &arg_boolean))
     };
     let empty: HashMap<u32, Vec<String>> = HashMap::new();
     let (before, after) = match &typed {
@@ -8037,9 +8036,17 @@ pub fn write_body(
                 let res = ty_of(insn.offset, reg(0), &d(0), true);
                 let xt = ty_of(insn.offset, reg(a), &u(a), false);
                 let yt = ty_of(insn.offset, reg(b), &u(b), false);
+                // Both 0 or 1 (each integral one: see [`bool_expr`]).
+                let bits = |r: usize, t: &Option<String>| {
+                    !integral_ty(t)
+                        || typed
+                            .as_ref()
+                            .is_some_and(|ty| ty.zero_one(insn.offset, reg(r)))
+                };
+                let bits = bits(a, &xt) && bits(b, &yt);
                 let (e, plain) = bool_expr(u(a), xt, u(b), yt, &res, op);
                 let e = match plain {
-                    Some(p) if !boolean_only(insn.offset, reg(0)) => p,
+                    Some(p) if !bits && !boolean_only(insn.offset, reg(0)) => p,
                     _ => e,
                 };
                 let _ = write!(s, "{} = {e};", d(0));
@@ -8061,9 +8068,14 @@ pub fn write_body(
                 } else if op == "+" && lit < 0 {
                     let _ = write!(s, "{} = {x} - {};", d(0), lit.unsigned_abs());
                 } else {
+                    let bits = (lit == 0 || lit == 1)
+                        && (!integral_ty(&xt)
+                            || typed
+                                .as_ref()
+                                .is_some_and(|ty| ty.zero_one(insn.offset, reg(1))));
                     let (e, plain) = bool_expr(u(1), xt, lit.to_string(), None, &res, op);
                     let e = match plain {
-                        Some(p) if !boolean_only(insn.offset, reg(0)) => p,
+                        Some(p) if !bits && !boolean_only(insn.offset, reg(0)) => p,
                         _ => e,
                     };
                     let _ = write!(s, "{} = {e};", d(0));
@@ -8760,6 +8772,11 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
     }
 }
 
+/// Whether type `t` is int or narrower.
+fn integral_ty(t: &Option<String>) -> bool {
+    matches!(t.as_deref(), Some("int" | "short" | "byte" | "char"))
+}
+
 /// The expression `x op y` (operands declared `xt` and `yt`) whose result is declared
 /// `res`. A boolean result of `&`, `|` or `^` with an integral operand: an integral
 /// value reaches a boolean (returned, stored) as itself, any value, so `|` is written
@@ -8767,10 +8784,11 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
 /// `&` and `^` on the values, `(x & y) != 0`, a boolean operand as 1 or 0. (A boolean
 /// field or array element keeps the low 8 bits stored: a value of 256 or more stored
 /// whole is read otherwise there.) Others: [`bool_operand`] for each. With the text,
-/// for the boolean ones, the operands as they are: what the caller writes unless the
-/// result is read only as a boolean (`Typed::boolean_only`): otherwise its value may be
-/// read as the number it is, more than 0 or 1, and Java has no type for it (a compiler
-/// sees the error).
+/// for the boolean ones, the operands as they are: what the caller writes unless each
+/// integral operand holds 0 or 1 only (`Typed::zero_one`: the result is 0 or 1 then,
+/// as written, wherever it is read) or the result is read only as a boolean
+/// (`Typed::boolean_only`): otherwise its value may be read as the number it is, more
+/// than 0 or 1, and Java has no type for it (a compiler sees the error).
 fn bool_expr(
     x: String,
     xt: Option<String>,

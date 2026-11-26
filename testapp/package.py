@@ -937,21 +937,26 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # Ints combined by `&` into a boolean: on the values, `!= 0` (BoolOp2: any
               # values, `^` and `|` too); a boolean constant 1 added to an int: `1`.
               "sources/t/smali/BoolOp.java": ["r0_1 = (r0 & r1) != 0;", "r1 = v2 + 1;"],
-              "sources/t/smali/BoolOp2.java": ["r0 = (v1 & v2) != 0;", "r1 = (v3 & v3) != 0;", "r0 = (v1 ^ (v2 ? 1 : 0)) != 0;",
-                                               "r0 = (v1 != 0) | false;", "r1 = (r0 & (v3 ? 1 : 0)) != 0;"],
+              "sources/t/smali/BoolOp2.java": ["r0 = (v1 & v2) != 0;", "r1 = v3 & v3;", "r0 = v1 ^ v2;",
+                                               "r0 = v1 | 0;", "r1 = r0 & v3;"],
               # Such a variable read as an int too: the operands as they are.
               "sources/t/smali/BoolOp3.java": ["r0 = r0 | v3;", "r0 = v2 & v3;", "return (r0 ? 1 : 0);",
                                                "r0 = v2 ^ 6;"],
               # Read otherwise than as a boolean through a move, a join or another operator:
               # as they are; read only as a boolean, also through a join: compared with 0.
-              "sources/t/smali/BoolOp4.java": ["r0_1 = r0 ^ r1;", "r0 = ((r0 ? 1 : 0) & v2) != 0;",
-                                               "r0_1 = (r0 != 0) | r1;", "r1 = v4 ^ r0;"],
+              "sources/t/smali/BoolOp4.java": ["r0_1 = r0 ^ r1;", "r0 = r0 & v2;",
+                                               "r0_1 = r0 | r1;", "r1 = v4 ^ r0;"],
+              # Returned or stored: as they are; operands 0 or 1 only (a literal too): compared
+              # with 0; a 2 joined in or a literal 2: as they are.
+              "sources/t/smali/BoolOp6.java": ["r0_1 = (r0 ^ r1) != 0;", "2*r0_1 = r0 ^ r1;", "r0 = v1 | v2;",
+                                               "r0 = v1 & v2;", "r0 = (v2 & v3) != 0;",
+                                               "r1 = (r0 ^ 1) != 0;", "r1 = r0 ^ 2;", "r1 = r0 & 1;"],
               # One way each: tested then returned; moved then returned as an int; a
               # boolean array's index; stored to a boolean array; passed as a boolean (after
               # a receiver and a long), as an int.
               "sources/t/smali/BoolOp5.java": ["r0_1 = ((r0 ? 1 : 0) ^ v2) != 0;", "r0_1 = r0 ^ v5;",
                                                "r0_1 = r0 & v4;", "r0_1 = r0 & v5;",
-                                               "r0_1 = r0 | (v4 != 0);",
+                                               "r0_1 = r0 | v4;",
                                                ">r0_1 = ((r0 ? 1 : 0) ^ v2) != 0;\nt.smali.BoolOp5.take(r0_1);",
                                                "r0_1 = ((r0 ? 1 : 0) & v5) != 0;", "r0_1 = r0 | v5;"],
               "sources/t/smali/Gctor.java": ["this((T) v2, \"x\");"],
