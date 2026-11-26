@@ -684,14 +684,16 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # one reaching the release by goto goes (i); a loop after the release (spin)
                   # and a release through a copy of this (j) or of a copy (k) keep it. A static one's on
                   # its class: left out (sa, sb); kept on another class (sc) or a register
-                  # written otherwise too (sd).
+                  # written otherwise too (sd) or a parameter's (pa).
                   "sources/t/smali/OwnLock.java": [
                       ">public synchronized void a() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "this.n = this.n + 1;" + chr(10) + "tick();" + chr(10) + "}",
                       ">public synchronized void i() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "tick();" + chr(10) + "}",
                       "6*synchronized (this) {", "5*monitor_enter(this);",
                       ">public static synchronized void sa() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}", ">public static synchronized void sb() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}",
-                      "synchronized (cls) {", "synchronized (cls2) {",
+                      "synchronized (cls) {", "synchronized (cls2) {", "monitor_enter(obj);",
                       "1*} catch (Throwable unused) {"],
+                  # An interface's: kept, the modifier left out (Java has none there).
+                  "sources/t/smali/LockI.java": ["public static void m() {", "synchronized (cls) {"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),
                   "return (i + i2) * 2;",

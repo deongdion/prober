@@ -7,7 +7,7 @@
 # (i) goes. Kept: a loop after the release (spin), a release through a copy of this (j)
 # or a copy of a copy (k). A static one's lock on its class literal: left out (sa; sb
 # loading it again to release); kept on another class (sc) or a register written
-# otherwise too (sd).
+# otherwise too (sd) or a parameter's (pa, locking the argument first).
 .class public Lt/smali/OwnLock;
 .super Ljava/lang/Object;
 .field public n:I
@@ -307,6 +307,21 @@
     move-exception v1
     monitor-exit v0
     throw v1
+.end method
+.method public static declared-synchronized pa(Ljava/lang/Object;)V
+    .registers 2
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    const-class p0, Lt/smali/OwnLock;
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v0
+    monitor-exit p0
+    throw v0
 .end method
 .method public static tick()V
     .registers 0

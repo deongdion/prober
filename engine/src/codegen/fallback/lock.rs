@@ -61,7 +61,7 @@ pub enum Owner {
 
 /// The code of a method that Java runs holding the lock on `owner` without the
 /// instructions taking it. The lock's registers: `this`'s, never written; or for the
-/// class, each written only by its literal (`const-class`). One `monitor-enter` on one
+/// class, each written only by its literal (`const-class`), not a parameter's. One `monitor-enter` on one
 /// of them that every path from the start reaches before anything anyone sees, and on
 /// every path from there exactly one `monitor-exit` on one, followed only by such
 /// instructions before leaving (a `return` or a `throw` leaving the method; no loop
@@ -103,9 +103,10 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
             }
             vec![r]
         }
+        // Not a parameter's register: it holds the argument until written.
         Owner::Class(_) => written
             .iter()
-            .filter(|&(_, &l)| l)
+            .filter(|&(&r, &l)| l && r < u32::from(code.registers.saturating_sub(code.ins)))
             .map(|(&r, _)| r)
             .collect(),
     };

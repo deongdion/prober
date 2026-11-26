@@ -2314,6 +2314,13 @@ fn write_method(
         } else {
             acc
         };
+        // An interface's method cannot be `synchronized` in Java: its code's own lock
+        // instructions (kept) are what lock it.
+        let shown = if class.is_interface {
+            shown & !(F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED)
+        } else {
+            shown
+        };
         modifiers(out, shown, true, false);
         // Instance interface methods with code are default methods.
         if class.is_interface
@@ -2440,7 +2447,9 @@ fn write_method(
     } else {
         lock::Owner::This(u32::from(code.registers.saturating_sub(code.ins)))
     };
-    let unlocked = (ctx.simple && acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0)
+    let unlocked = (ctx.simple
+        && !class.is_interface
+        && acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0)
         .then(|| lock::without_own_lock(&code, owner))
         .flatten();
     let code = match &unlocked {
