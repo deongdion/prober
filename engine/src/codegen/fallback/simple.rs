@@ -11065,24 +11065,16 @@ mod tests {
         let f = synchronized_block;
         // The block ending in a `throw` a catch leaving it wraps: thrown in the block.
         let z = "        L0010: {\n            monitor_enter(this);\n            try {\n                r0 = this.ok();\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            if (r0 == false) {\n                try {\n                    this.put();\n                } catch (java.lang.Throwable e) {\n                    r2 = e;\n                    break L0010;\n                }\n                monitor_exit(this);\n                return;\n            }\n            try {\n                r1 = \"m\";\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n            try {\n                r3 = new X(r1);\n                throw r3;\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                break L0010;\n            }\n        }\n        monitor_exit(this);\n        throw r2;\n";
-        let want = "        synchronized (this) {
-            r0 = this.ok();
-            if (r0 == false) {
-                this.put();
-                return;
-            }
-            r1 = \"m\";
-            r3 = new X(r1);
-            throw r3;
-        }
-";
+        let want = "        synchronized (this) {\n            r0 = this.ok();\n            if (r0 == false) {\n                this.put();\n                return;\n            }\n            r1 = \"m\";\n            r3 = new X(r1);\n            throw r3;\n        }\n";
         assert_eq!(f(z), Some((want.to_string(), "r2".to_string())));
         // Ending in a statement it wraps that completes normally: none.
+        assert_eq!(f(&z.replace("                throw r3;\n", "")), None);
+        // Ending in a try with another catch before the one leaving the block (it stays,
+        // and may complete normally): none.
         assert_eq!(
             f(&z.replace(
-                "                throw r3;
-",
-                ""
+                "                throw r3;\n            } catch (java.lang.Throwable e) {",
+                "                throw r3;\n            } catch (java.lang.RuntimeException e) {\n                r4 = e;\n            } catch (java.lang.Throwable e) {"
             )),
             None
         );
