@@ -11,6 +11,7 @@ use crate::signature as sig;
 pub(crate) mod enums;
 mod flow;
 pub mod imports;
+mod lock;
 pub(crate) mod outer;
 mod simple;
 mod typed;
@@ -2432,6 +2433,17 @@ fn write_method(
         return Ok(());
     };
     stats.methods_with_code += 1;
+    // A synchronized method's lock on `this`, taken by its instructions for the whole
+    // call: Java's for the method, left out.
+    let unlocked = (ctx.simple
+        && !is_static
+        && acc & (F::SYNCHRONIZED | F::DECLARED_SYNCHRONIZED) != 0)
+        .then(|| lock::without_own_lock(&code, u32::from(code.registers.saturating_sub(code.ins))))
+        .flatten();
+    let code = match &unlocked {
+        Some(u) => u.code(&code),
+        None => code,
+    };
     out.push_str(" {\n");
     let this = code.registers.saturating_sub(code.ins);
     let note = Note::Registers {

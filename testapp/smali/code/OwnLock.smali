@@ -1,0 +1,179 @@
+# A synchronized method taking the lock on this for the whole call in its code: the
+# instructions left out (Java takes it for the method). Kept where they do more: a call
+# after the release (run without the lock) or before the lock is taken, a return
+# without the release, a call that may throw with the lock held and no handler for any
+# exception, this overwritten, the method not synchronized. A handler releasing it and
+# throwing into another range (h: one returning) stays.
+.class public Lt/smali/OwnLock;
+.super Ljava/lang/Object;
+.field public n:I
+.method public declared-synchronized a()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized b()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized c()V
+    .registers 3
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized d()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    if-eqz v0, :early
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :early
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized e()V
+    .registers 3
+    monitor-enter p0
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized f()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    const/4 p0, 0x0
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public g()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    iget v0, p0, Lt/smali/OwnLock;->n:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lt/smali/OwnLock;->n:I
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    :try_start2
+    monitor-exit p0
+    :try_end2
+    .catchall {:try_start2 .. :try_end2} :handler
+    throw v1
+.end method
+.method public declared-synchronized h()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit p0
+    :try_start3
+    throw v1
+    :try_end3
+    .catchall {:try_start3 .. :try_end3} :swallow
+    :swallow
+    return-void
+.end method
+.method public static tick()V
+    .registers 0
+    return-void
+.end method
