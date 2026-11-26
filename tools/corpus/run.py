@@ -36,6 +36,31 @@ def class_file(root, cls):
     return os.path.join(root, "sources", *parts) + ".java"
 
 
+def own_code(code, cls):
+    """The code of class `cls` in `code` (its top-level class's file): for a nested one,
+    its block alone, written as a top-level class, as jadx's tests check one (they make
+    it top-level and write it by itself). The whole file for a top-level class, or a
+    nested one not found by name (an anonymous one)."""
+    lines = code.split("\n")
+    lo, hi, pad = 0, len(lines), 0
+    for name in cls.split("$")[1:]:
+        head = re.compile(r"^( *)(?:[\w@.<>,\[\] ]+ )?(?:class|interface|enum|@interface|record) "
+                          + re.escape(name) + r"\b")
+        at = next(((i, m) for i in range(lo, hi) if (m := head.match(lines[i]))), None)
+        if at is None:
+            return code
+        i, m = at
+        ind = m.group(1)
+        end = next((j for j in range(i + 1, hi) if lines[j].startswith(ind + "}")), None)
+        if end is None:
+            return code
+        lo, hi, pad = i, end + 1, len(ind)
+    if pad == 0 and lo == 0:
+        return code
+    return "\n".join(l[pad:] if l.startswith(" " * pad) else l.lstrip(" ")
+                     for l in lines[lo:hi]) + "\n"
+
+
 def count(code, text):
     """Occurrences of `text`, overlapping ones too."""
     n, at = 0, code.find(text)
@@ -117,7 +142,8 @@ def main():
                     if not path or not os.path.isfile(path):
                         status = "no output"
                     else:
-                        failed = check(open(path, encoding="utf-8", errors="replace").read(), t["asserts"])
+                        code = open(path, encoding="utf-8", errors="replace").read()
+                        failed = check(own_code(code, t["class"]), t["asserts"])
                         status = "pass" if not failed else "fail"
                 if t.get("nyi"):
                     status = "nyi " + status
