@@ -680,10 +680,13 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
               "files": {
                   # A synchronized method's own lock on this, taken for the whole call: left
                   # out; kept where its instructions do more (b to g), and a handler throwing into
-                  # another range (h).
+                  # another range (h);
+                  # one reaching the release by goto goes (i); a loop after the release (spin)
+                  # and a release through a copy of this (j) keep it.
                   "sources/t/smali/OwnLock.java": [
                       ">public synchronized void a() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "this.n = this.n + 1;" + chr(10) + "tick();" + chr(10) + "}",
-                      "5*synchronized (this) {", "1*monitor_enter(this);",
+                      ">public synchronized void i() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "tick();" + chr(10) + "}",
+                      "6*synchronized (this) {", "3*monitor_enter(this);",
                       "1*} catch (Throwable unused) {"],
                   "sources/t/smali/Inl.java": [
                   ">package t.smali;" + chr(10) + chr(10) + "import java.lang.invoke.MethodHandle;" + chr(10) + "import java.util.List;" + chr(10),

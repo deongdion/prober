@@ -54,12 +54,17 @@ enum Lock {
 /// `this_reg`, never written) without the instructions taking it: one `monitor-enter`
 /// on it that every path from the start reaches before anything anyone sees, and on
 /// every path from there exactly one `monitor-exit` on it, followed only by such
-/// instructions before leaving (a `return` or a `throw` leaving the method). Every
+/// instructions before leaving (a `return` or a `throw` leaving the method; no loop
+/// among them, which would run on without the lock where Java holds it). Every
 /// instruction that can throw while the lock is held is in a range with a handler for
 /// any exception (the lock is not left held by an exception leaving the method). A
 /// handler for any exception that moves the exception, releases the lock and throws it
 /// out of the method (in no range) is taken out of its ranges: the exception leaves as
-/// it did, the lock released with it by Java. None when the code does not show that.
+/// it did, the lock released with it by Java (the instructions after the move maybe
+/// reached by `goto`, as one release shared by handlers). A lock instruction on a copy
+/// of `this` moved from its register makes it None; one on `this` reached otherwise (a
+/// field holding it) is taken as on another object. None when the code does not show
+/// that.
 pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> {
     let cfg = Cfg::build(code).ok()?;
     // Code no path reaches: not looked at, so not judged.
@@ -73,6 +78,21 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         }
     }
     let own = |i: &Insn, op: u8| i.opcode == op && i.regs.first() == Some(&this_reg);
+    // Copies of `this` by a move: the lock taken or released through one is the same.
+    let copies: Vec<u32> = cfg
+        .insns
+        .iter()
+        .filter(|i| matches!(i.opcode, 0x07..=0x09) && i.regs.get(1) == Some(&this_reg))
+        .filter_map(|i| i.regs.first().copied())
+        .collect();
+    if cfg.insns.iter().any(|i| {
+        matches!(i.opcode, 0x1d | 0x1e)
+            && i.regs
+                .first()
+                .is_some_and(|r| *r != this_reg && copies.contains(r))
+    }) {
+        return None;
+    }
     if cfg.insns.iter().filter(|i| own(i, 0x1d)).count() != 1 {
         return None;
     }
@@ -91,6 +111,8 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         *s = Some(Lock::Before);
     }
     let mut steps = 0usize;
+    // Edges taken with the lock released, for loops among them.
+    let mut released: Vec<(u32, u32)> = Vec::new();
     while let Some(b) = work.pop() {
         steps += 1;
         if steps > 4 * cfg.blocks.len() + 64 {
@@ -141,6 +163,9 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
                 },
                 EdgeKind::Normal | EdgeKind::Synthetic => s,
             };
+            if next == Lock::Released {
+                released.push((b, edge.to));
+            }
             let slot = at.get_mut(edge.to as usize)?;
             match *slot {
                 Some(had) if had != next => return None,
@@ -156,6 +181,9 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
     if at.iter().any(Option::is_none) || !at.contains(&Some(Lock::Held)) {
         return None;
     }
+    if has_loop(&released) {
+        return None;
+    }
     let mut bytes = code.insns.bytes.to_vec();
     for insn in cfg.insns.iter().filter(|i| own(i, 0x1d) || own(i, 0x1e)) {
         let k = insn.offset as usize * 2;
@@ -163,11 +191,22 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
     }
     // A handler that moves the exception, releases the lock and throws it out.
     let rethrows = |addr: u32| -> bool {
-        let read = |a: u32| code.insns.decode(a).ok();
+        // The instruction at `a`, past `goto`s.
+        let read = |a: u32| {
+            let mut at = a;
+            for _ in 0..16 {
+                let i = code.insns.decode(at).ok()?;
+                if !matches!(i.opcode, 0x28..=0x2a) {
+                    return Some(i);
+                }
+                at = at.checked_add_signed(i.target)?;
+            }
+            None
+        };
         let Some(mv) = read(addr).filter(|i| i.opcode == 0x0d) else {
             return false;
         };
-        let Some(ex) = read(addr + 1).filter(|i| own(i, 0x1e)) else {
+        let Some(ex) = read(mv.offset + 1).filter(|i| own(i, 0x1e)) else {
             return false;
         };
         read(ex.offset + 1).is_some_and(|t| {
@@ -192,4 +231,55 @@ pub fn without_own_lock(code: &CodeItem<'_>, this_reg: u32) -> Option<Unlocked> 
         })
         .collect();
     Some(Unlocked { bytes, tries })
+}
+
+/// Whether the edges `edges` make a loop.
+fn has_loop(edges: &[(u32, u32)]) -> bool {
+    use std::collections::HashMap;
+    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in edges {
+        next.entry(a).or_default().push(b);
+    }
+    // 1: on the path being followed; 2: done.
+    let mut mark: HashMap<u32, u8> = HashMap::new();
+    for &(start, _) in edges {
+        if mark.contains_key(&start) {
+            continue;
+        }
+        let mut stack: Vec<(u32, usize)> = vec![(start, 0)];
+        mark.insert(start, 1);
+        while let Some(&mut (n, ref mut k)) = stack.last_mut() {
+            let succ = next.get(&n).and_then(|v| v.get(*k)).copied();
+            *k += 1;
+            match succ {
+                Some(m) => match mark.get(&m) {
+                    Some(1) => return true,
+                    Some(_) => {}
+                    None => {
+                        mark.insert(m, 1);
+                        stack.push((m, 0));
+                    }
+                },
+                None => {
+                    mark.insert(n, 2);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_loop;
+
+    #[test]
+    fn loops() {
+        assert!(!has_loop(&[]));
+        assert!(!has_loop(&[(1, 2), (2, 3), (1, 3)]));
+        assert!(has_loop(&[(1, 2), (2, 1)]));
+        assert!(has_loop(&[(4, 4)]));
+        assert!(has_loop(&[(1, 2), (2, 3), (3, 2)]));
+    }
 }

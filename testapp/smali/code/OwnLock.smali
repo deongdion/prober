@@ -3,7 +3,8 @@
 # after the release (run without the lock) or before the lock is taken, a return
 # without the release, a call that may throw with the lock held and no handler for any
 # exception, this overwritten, the method not synchronized. A handler releasing it and
-# throwing into another range (h: one returning) stays.
+# throwing into another range (h: one returning) stays; one reaching the release by goto
+# (i) goes. Kept: a loop after the release (spin), a release through a copy of this (j).
 .class public Lt/smali/OwnLock;
 .super Ljava/lang/Object;
 .field public n:I
@@ -172,6 +173,55 @@
     .catchall {:try_start3 .. :try_end3} :swallow
     :swallow
     return-void
+.end method
+.method public declared-synchronized i()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :tail
+    monitor-exit p0
+    throw v1
+    :handler
+    move-exception v1
+    goto :tail
+.end method
+.method public declared-synchronized spin()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    :loop
+    goto :loop
+    :handler
+    move-exception v1
+    monitor-exit p0
+    throw v1
+.end method
+.method public declared-synchronized j()V
+    .registers 3
+    monitor-enter p0
+    :try_start
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    move-object v0, p0
+    monitor-exit v0
+    invoke-static {}, Lt/smali/OwnLock;->tick()V
+    monitor-enter v0
+    monitor-exit p0
+    :try_end
+    .catchall {:try_start .. :try_end} :handler
+    return-void
+    :handler
+    move-exception v1
+    monitor-exit p0
+    throw v1
 .end method
 .method public static tick()V
     .registers 0
