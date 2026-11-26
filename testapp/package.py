@@ -936,6 +936,16 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
               # A constructor call `this(..)` with it: cast; two constructors of the number: left.
               # Ints combined by `&` into a boolean: on the values, `!= 0` (BoolOp2: any
               # values, `^` and `|` too); a boolean constant 1 added to an int: `1`.
+              # A cast Java does not take from the value's type: through Object; others as
+              # they are.
+              "sources/t/smali/CastVia.java": ["3*r0 = (java.lang.String) (Object) v0;",
+                                               "r0 = (java.lang.Runnable) (Object) v0;",
+                                               "r0 = (java.lang.Thread) v0;", "2*r0 = (java.lang.Comparable) v0;",
+                                               "r0 = (java.lang.Integer) v0;", "r0 = (java.lang.String) v0;",
+                                               "r0 = (java.lang.Integer[]) (Object) v0;",
+                                               "r0 = (long[]) (Object) v0;",
+                                               "r0 = (java.lang.CharSequence) v0;",
+                                               "r0 = (java.lang.Number) v0;", "2*r0 = (java.lang.Thread) v0;"],
               "sources/t/smali/BoolOp.java": ["r0_1 = (r0 & r1) != 0;", "r1 = v2 + 1;"],
               "sources/t/smali/BoolOp2.java": ["r0 = (v1 & v2) != 0;", "r1 = v3 & v3;", "r0 = v1 ^ v2;",
                                                "r0 = v1 | 0;", "r1 = r0 & v3;"],

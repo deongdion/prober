@@ -826,6 +826,51 @@ impl Hierarchy {
         if unknown { None } else { Some(false) }
     }
 
+    /// Access flags of class `c`, the app's as Java declares them or the platform's; None
+    /// for a class neither has.
+    fn flags(&self, c: &str) -> Option<u32> {
+        match self.app.get(c) {
+            Some(a) => Some(a.access.0),
+            None => self.clsp.get(c).map(|p| p.flags),
+        }
+    }
+
+    /// Whether Java takes a cast from reference type `from` to reference type `to` (raw,
+    /// `[]` for arrays) at all (JLS 5.5.1, the erasures): one way or the other a widening
+    /// conversion; between two classes only that; a class and an interface unless the
+    /// class is final and does not implement it; two interfaces always; an array and a
+    /// class or interface only as a widening. `Some(false)` only when known not to; None
+    /// when a class on the way is unknown.
+    pub fn castable(&self, from: &str, to: &str) -> Option<bool> {
+        const INTERFACE: u32 = 0x200;
+        const FINAL: u32 = 0x10;
+        let up = self.assignable(from, to);
+        let down = self.assignable(to, from);
+        if up == Some(true) || down == Some(true) {
+            return Some(true);
+        }
+        if up.is_none() || down.is_none() {
+            return None;
+        }
+        match (from.strip_suffix("[]"), to.strip_suffix("[]")) {
+            (Some(f), Some(t)) => {
+                if is_primitive(f) || is_primitive(t) {
+                    return Some(false);
+                }
+                return self.castable(f, t);
+            }
+            (Some(_), None) | (None, Some(_)) => return Some(false),
+            (None, None) => {}
+        }
+        let (f, t) = (self.flags(from)?, self.flags(to)?);
+        Some(match (f & INTERFACE != 0, t & INTERFACE != 0) {
+            (false, false) => false,
+            (false, true) => f & FINAL == 0,
+            (true, false) => t & FINAL == 0,
+            (true, true) => true,
+        })
+    }
+
     fn parents_of(&self, c: &str) -> &[Box<str>] {
         match self.app.get(c) {
             Some(a) => &a.parents,

@@ -7531,7 +7531,18 @@ pub fn write_body(
                 let _ = write!(s, "monitor_exit({});", u(0));
             }
             0x1f => {
-                let _ = write!(s, "{} = ({}) {};", d(0), ctx.ty(insn.index), u(0));
+                // A cast Java does not take from the value's type (an interface to a final
+                // class not implementing it, two unrelated classes): through `Object`, as
+                // the instruction checks the value whatever it was.
+                let to = ctx.raw_ty(insn.index);
+                let from = typed
+                    .as_ref()
+                    .and_then(|t| t.raw_type_at(insn.offset, reg(0)));
+                let via = match from {
+                    Some(f) if ctx.hierarchy.castable(f, to) == Some(false) => "(Object) ",
+                    _ => "",
+                };
+                let _ = write!(s, "{} = ({}) {via}{};", d(0), ctx.ty(insn.index), u(0));
             }
             0x20 => {
                 let _ = write!(s, "{} = {} instanceof {};", d(0), u(1), ctx.ty(insn.index));
