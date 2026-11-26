@@ -6220,6 +6220,110 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
     found
 }
 
+/// Text `text` with one copy `u = t;` (or `T u = t;`) of a temporary right before a
+/// lock's release and `throw u;`, `u` a temporary read nowhere else, written as
+/// `throw t;`: nothing between sets `t`. Also first in the loop retrying the release
+/// (`while (true) { u = t; try { release } catch (.. e) { t = e; continue; } break; }
+/// throw u;`): `t` is set only to go round again, where `u` is set anew. The text and
+/// `u`; None when there is none.
+fn rethrow_copy(text: &str) -> Option<(String, String)> {
+    if !spend_text(text) {
+        return None;
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let quiet = |l: &str| {
+        let t = l.trim();
+        t.is_empty()
+            || t.starts_with("//")
+            || (t.starts_with("/*") && t.find("*/").is_some_and(|e| e + 2 == t.len()))
+    };
+    let line = |k: usize| lines.get(k).copied().unwrap_or("");
+    let next = |k: usize| (k..lines.len()).steps().find(|&q| !quiet(line(q)));
+    for (k, l) in steps(lines.iter().enumerate()) {
+        let t = l.trim();
+        let Some((u, v)) = t.strip_suffix(';').and_then(|r| r.split_once(" = ")) else {
+            continue;
+        };
+        let u = u.strip_prefix("java.lang.Throwable ").unwrap_or(u);
+        if !is_temp(u) || !is_temp(v) || u == v {
+            continue;
+        }
+        let release = |l: &str| {
+            let t = l.trim();
+            t.starts_with("monitor_exit(") && t.ends_with(");")
+        };
+        // The loop's label, when the copy opens a loop retrying the release.
+        let looped = (0..k)
+            .rev()
+            .steps()
+            .find(|&q| !quiet(line(q)))
+            .map(|q| line(q).trim())
+            .and_then(|w| {
+                if w == "while (true) {" {
+                    Some(None)
+                } else {
+                    w.strip_suffix(": while (true) {").map(Some)
+                }
+            });
+        let h = match looped {
+            None => {
+                let Some(e) = next(k + 1) else {
+                    continue;
+                };
+                if !release(line(e)) {
+                    continue;
+                }
+                next(e + 1)
+            }
+            Some(label) => (|| {
+                let mut at = k;
+                let mut step = || {
+                    at = next(at + 1)?;
+                    Some(line(at).trim())
+                };
+                let (again, out) = match label {
+                    Some(c) => (format!("continue {c};"), format!("break {c};")),
+                    None => ("continue;".to_string(), "break;".to_string()),
+                };
+                (step()? == "try {").then_some(())?;
+                release(step()?).then_some(())?;
+                let e = step()?
+                    .strip_prefix("} catch (java.lang.Throwable ")?
+                    .strip_suffix(") {")?
+                    .to_string();
+                (step()? == format!("{v} = {e};")).then_some(())?;
+                (step()? == again).then_some(())?;
+                (step()? == "}").then_some(())?;
+                (step()? == out).then_some(())?;
+                (step()? == "}").then_some(())?;
+                next(at + 1)
+            })(),
+        };
+        let Some(h) = h else {
+            continue;
+        };
+        if line(h).trim() != format!("throw {u};") || reads_of(text, u).len() != 2 {
+            continue;
+        }
+        if !spend_text(text) {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        for (q, x) in lines.iter().enumerate() {
+            if q == k {
+                continue;
+            }
+            if q == h {
+                out.push_str(&x.replace(&format!("throw {u};"), &format!("throw {v};")));
+            } else {
+                out.push_str(x);
+            }
+        }
+        return Some((out, u.to_string()));
+    }
+    None
+}
+
 /// Text `text` with one `try` that is a statement of another `try` with the same
 /// catches (the same statements, but for their parameters' names), each leaving by a
 /// jump and throwing nothing, written as its statements: what they throw that the
@@ -9705,6 +9809,14 @@ pub fn write_body(
             }
         }
         let mut copies: Vec<String> = Vec::new();
+        // The exception a lock's release rethrows copied first: thrown itself.
+        while copies.len() < 256
+            && !spent()
+            && let Some((b, v)) = rethrow_copy(&body)
+        {
+            body = b;
+            copies.push(v);
+        }
         while copies.len() < 256 && !spent() {
             let folded = synchronized_block(&body)
                 .or_else(|| {
@@ -10224,8 +10336,8 @@ mod tests {
         inline_ctor_prefix, interface_init, label_heads_out, late_new, literal_fits, named_params,
         names_word, object_super_first, outside_literals, prologue_call, prologue_method,
         quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, redundant_try,
-        rethrow_in_catch, rethrow_wrapped, rewhile, sneaky_method, sneaky_throws, split_args,
-        synchronized_block, this_alias, unguard, without_last_return, without_literals,
+        rethrow_copy, rethrow_in_catch, rethrow_wrapped, rewhile, sneaky_method, sneaky_throws,
+        split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
         without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
@@ -12459,6 +12571,55 @@ mod tests {
             &t.replace("            throw r1;\n", "            r2 = 0;\n")
         ));
         assert!(!ends(&t.replace("} catch (c.F e) {", "} finally {")));
+    }
+
+    #[test]
+    fn rethrow_copies() {
+        let a = "        r2 = r1;\n        monitor_exit(r0);\n        throw r2;\n";
+        let w = "        monitor_exit(r0);\n        throw r1;\n";
+        assert_eq!(rethrow_copy(a), Some((w.to_string(), "r2".to_string())));
+        let d = a.replace("        r2 = r1;", "        java.lang.Throwable r2 = r1;");
+        assert_eq!(rethrow_copy(&d), Some((w.to_string(), "r2".to_string())));
+        // Read again, not right before the release, not a release, not thrown: none.
+        assert_eq!(rethrow_copy(&format!("{a}        f(r2);\n")), None);
+        assert_eq!(
+            rethrow_copy(&a.replace("        monitor_exit(r0);", "        r1 = r3;")),
+            None
+        );
+        assert_eq!(
+            rethrow_copy(&a.replace("monitor_exit(r0);", "f(r0);")),
+            None
+        );
+        assert_eq!(rethrow_copy(&a.replace("throw r2;", "return;")), None);
+        // First in the loop retrying the release.
+        let l = "        while (true) {\n            r2 = r1;\n            try {\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                continue;\n            }\n            break;\n        }\n        throw r2;\n";
+        assert_eq!(
+            rethrow_copy(l),
+            Some(("        while (true) {\n            try {\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                continue;\n            }\n            break;\n        }\n        throw r1;\n".to_string(), "r2".to_string()))
+        );
+        let labeled = l
+            .replace("while (true)", "C: while (true)")
+            .replace("continue;", "continue C;")
+            .replace("break;", "break C;");
+        assert!(rethrow_copy(&labeled).is_some());
+        // The catch setting the copy, or more in the loop: none.
+        assert_eq!(
+            rethrow_copy(&l.replace("                r1 = e;", "                r2 = e;")),
+            None
+        );
+        assert_eq!(
+            rethrow_copy(&l.replace("            break;", "            f();\n            break;")),
+            None
+        );
+        assert_eq!(rethrow_copy(&l.replace("continue;", "continue C;")), None);
+        assert_eq!(
+            rethrow_copy(&l.replace("                r1 = e;", "                r3 = e;")),
+            None
+        );
+        assert_eq!(
+            rethrow_copy(&l.replace("            break;", "            return;")),
+            None
+        );
     }
 
     #[test]

@@ -856,6 +856,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   "sources/t/smali/Untidy.java": ["int iF = f();", "int iF2 = f();", "0*int r0;"],
                   # Enums nested 24 deep: all written (in time).
                   "sources/t/smali/Deep.java": ["public enum A {", "public enum A_23 extends A.A_1.A_2.A_3.A_4.A_5.A_6.A_7.A_8.A_9.A_10.A_11.A_12.A_13.A_14.A_15.A_16.A_17.A_18.A_19.A_20.A_21.A_22 {"],
+                  # A release rethrowing a copy of the exception, also in its retry loop:
+                  # synchronized blocks.
+                  "sources/t/smali/LockCopy.java": ["0*monitor_enter", "2*synchronized (obj) {"],
                   # A block between the try taking the lock and its region: kept (it
                   # runs holding it).
                   "sources/t/smali/LockGap.java": ["2*this.n = (held(obj) ? 1 : 0);", "2*monitor_enter(obj);"],
