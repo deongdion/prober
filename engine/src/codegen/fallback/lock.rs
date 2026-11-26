@@ -167,7 +167,8 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
     let mut steps = 0usize;
     // Edges taken with the lock released, for loops among them.
     let mut released: Vec<(u32, u32)> = Vec::new();
-    // Whether the lock is taken on some path (maybe released in the same block).
+    // Whether the lock is taken on some path (maybe released in the same block). With
+    // every block reached and one lock taken, it is: kept as a guard.
     let mut taken = false;
     while let Some(b) = work.pop() {
         steps += 1;

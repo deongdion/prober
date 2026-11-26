@@ -5617,12 +5617,22 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             && !w.contains("new ")
     };
     // A line throwing nothing.
-    let throws_nothing = |t: &str| {
-        let jump = ["break", "continue", "return"].iter().any(|w| {
+    // A jump of no value or a plain one.
+    let jump_of = |t: &str| {
+        ["break", "continue", "return"].iter().any(|w| {
             t.strip_prefix(w)
                 .and_then(|r| r.strip_suffix(';'))
                 .is_some_and(|r| r.is_empty() || (r.starts_with(' ') && plain(r)))
-        });
+        })
+    };
+    // A one-line `if (c) s;`: its condition and statement.
+    fn one_line(t: &str) -> Option<(&str, &str)> {
+        t.strip_prefix("if (")
+            .filter(|r| !r.ends_with('{'))
+            .and_then(|r| r.rsplit_once(") "))
+    }
+    let throws_nothing = |t: &str| {
+        let jump = jump_of(t) || one_line(t).is_some_and(|(c, j)| plain(c) && jump_of(j));
         let test = t
             .strip_prefix("if (")
             .or_else(|| t.strip_prefix("} else if ("))
@@ -5648,6 +5658,9 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             .and_then(|r| r.strip_suffix(") {"));
         if let Some(cond) = header {
             return !cond.contains('(');
+        }
+        if let Some((cond, then)) = one_line(t) {
+            return !cond.contains('(') && !then.contains('(') && !then.starts_with("throw ");
         }
         !t.starts_with("throw ")
             && (!t.contains('(')
@@ -6529,7 +6542,8 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
 /// indentation `d`, cannot complete normally: the last returns, throws, breaks or
 /// continues out (a `break` of a label in `inner`, one of the blocks in between, does
 /// not), or is an `if` whose branches all end so with an `else`, a `while (true)` no
-/// `break` leaves, or a labeled or `synchronized` block ending so.
+/// `break` leaves, a labeled or `synchronized` block ending so, or a `try` (no
+/// `finally`) whose statements and catches all end so (JLS 14.22).
 fn ends_abruptly(lines: &[&str], from: usize, to: usize, d: usize, inner: &[&str]) -> bool {
     ends_abruptly_at(lines, from, to, d, inner, 0)
 }
@@ -6629,6 +6643,29 @@ fn ends_abruptly_at(
     }
     if head.starts_with("synchronized (") && head.ends_with(") {") {
         return body(h, q, inner);
+    }
+    if head.starts_with("} catch (") {
+        // A `try` (no `finally`) whose statements and catches all end so.
+        if !body(h, q, inner) {
+            return false;
+        }
+        let mut close = h;
+        for _ in 0..256 {
+            let Some(h2) = header(close) else {
+                return false;
+            };
+            let head2 = line(h2).trim();
+            if !body(h2, close, inner) {
+                return false;
+            }
+            if head2 == "try {" {
+                return true;
+            }
+            if !head2.starts_with("} catch (") {
+                return false;
+            }
+            close = h2;
+        }
     }
     false
 }
@@ -11650,6 +11687,22 @@ mod tests {
         assert!(f(&a.replace("java.lang.Throwable e", "c.D e")).is_empty());
         // A `try` taking them first: covered.
         assert_eq!(f(&a.replace("java.lang.Throwable e", "c.E e")).len(), 1);
+        // A one-line `if` of a jump: its test calling, not; of variables, taken.
+        assert!(
+            f(&a.replace(
+                "                return;\n",
+                "                if (r3.x()) break L0010;\n                return;\n"
+            ))
+            .is_empty()
+        );
+        assert_eq!(
+            f(&a.replace(
+                "                return;\n",
+                "                if (r3 == null) break L0010;\n                return;\n"
+            ))
+            .len(),
+            1
+        );
         // Not after a block taking a lock: none.
         assert!(f(&a.replace("                monitor_enter(r0);\n", "")).is_empty());
         // Last in the loop retrying the release: its catches out of it.
@@ -11729,6 +11782,22 @@ mod tests {
             ))
             .is_empty()
         );
+        // A one-line `if` of a jump, its test of variables: taken; of a call: not.
+        assert_eq!(
+            f(&a.replace(
+                "                return;\n",
+                "                if (r3 == null) break L0010;\n                return;\n"
+            ))
+            .len(),
+            1
+        );
+        assert!(
+            f(&a.replace(
+                "                return;\n",
+                "                if (r3.x()) break L0010;\n                return;\n"
+            ))
+            .is_empty()
+        );
         // One throwing nothing: taken.
         assert_eq!(
             f(&a.replace(
@@ -11738,6 +11807,24 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn try_ending_abruptly() {
+        let ends = |t: &str| {
+            let lines: Vec<&str> = t.split_inclusive('\n').collect();
+            ends_abruptly(&lines, 0, lines.len(), 8, &[])
+        };
+        let t = "        try {\n            throw r1;\n        } catch (c.E e) {\n            break L0010;\n        } catch (c.F e) {\n            return;\n        }\n";
+        assert!(ends(t));
+        // A catch, or the statements, completing normally; a `finally`: not.
+        assert!(!ends(
+            &t.replace("            return;\n", "            r2 = 0;\n")
+        ));
+        assert!(!ends(
+            &t.replace("            throw r1;\n", "            r2 = 0;\n")
+        ));
+        assert!(!ends(&t.replace("} catch (c.F e) {", "} finally {")));
     }
 
     #[test]
