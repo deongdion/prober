@@ -778,8 +778,12 @@ impl Hierarchy {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut queue: VecDeque<&str> = VecDeque::from([class]);
         while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) || seen.len() > 256 {
+            if !seen.insert(c) {
                 continue;
+            }
+            // Past the bound every class left is passed over.
+            if seen.len() > 256 {
+                break;
             }
             let methods = match self.app.get(c) {
                 Some(a) => a.methods.len(),
@@ -817,7 +821,11 @@ impl Hierarchy {
                 }
             }
             if name != "<init>" {
-                queue.extend(self.parents_of(c).iter().map(|p| &**p));
+                let parents = self.parents_of(c);
+                if !work(parents.len()) {
+                    return None;
+                }
+                queue.extend(parents.iter().map(|p| &**p));
             }
         }
         Some(keys)
@@ -933,7 +941,14 @@ impl Hierarchy {
     /// chain from `class` declares first, when it is not abstract; otherwise each that
     /// every abstract declaration (on the chain and on the interfaces reached) allows.
     /// None when a class on the way is unknown or none is found.
-    pub fn throws_of(&self, class: &str, key: &str) -> Option<Vec<Box<str>>> {
+    /// Its work (each class looked in, by its name's and the key's length, and each
+    /// supertype queued) is taken by `work`: None once that refuses some.
+    pub fn throws_of(
+        &self,
+        class: &str,
+        key: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<Box<str>>> {
         let key_hash = hash128(key);
         let mut found: Vec<Vec<Box<str>>> = Vec::new();
         // The superclass chain.
@@ -945,6 +960,9 @@ impl Hierarchy {
         }
         for _ in 0..256 {
             chain.push(cur);
+            if !work(cur.len()) {
+                return None;
+            }
             if let Some((flags, t)) = self.declared(cur, key, key_hash).ok()? {
                 if flags & F::ABSTRACT == 0 {
                     return Some(t);
@@ -959,18 +977,35 @@ impl Hierarchy {
             cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
         }
         // The interfaces of every class on the chain, and theirs.
-        let mut queue: VecDeque<&str> = chain
-            .iter()
-            .flat_map(|c| self.parents_of(c).iter().skip(1).map(|p| &**p))
-            .collect();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        for c in &chain {
+            let parents = self.parents_of(c);
+            if !work(parents.len()) {
+                return None;
+            }
+            queue.extend(parents.iter().skip(1).map(|p| &**p));
+        }
         let mut seen: HashSet<&str> = HashSet::new();
         while let Some(i) = queue.pop_front() {
-            if !seen.insert(i) || seen.len() > 4096 {
+            if !seen.insert(i) {
                 continue;
+            }
+            // Past the bound every interface left is passed over.
+            if seen.len() > 4096 {
+                break;
+            }
+            if !work(i.len()) {
+                return None;
             }
             match self.declared(i, key, key_hash).ok()? {
                 Some((_, t)) => found.push(t),
-                None => queue.extend(self.parents_of(i).iter().map(|p| &**p)),
+                None => {
+                    let parents = self.parents_of(i);
+                    if !work(parents.len()) {
+                        return None;
+                    }
+                    queue.extend(parents.iter().map(|p| &**p));
+                }
             }
         }
         let (first, rest) = found.split_first()?;
@@ -1124,17 +1159,38 @@ mod tests {
             "a.I".into(),
             class(&["java.lang.Object"], &[("m()", F::ABSTRACT, io)]),
         );
+        // K declares m() abstract, throwing nothing, and implements I.
+        app.insert(
+            "a.K".into(),
+            class(&["java.lang.Object", "a.I"], &[("m()", F::ABSTRACT, &[])]),
+        );
         let h = Hierarchy {
             app,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
         };
         // A constructor is the class's own: B declares none.
-        assert_eq!(h.throws_of("a.B", "<init>(int)"), None);
-        assert_eq!(h.throws_of("a.A", "<init>(int)").map(|t| t.len()), Some(1));
+        let all = |_: usize| true;
+        assert_eq!(h.throws_of("a.B", "<init>(int)", &all), None);
+        assert_eq!(
+            h.throws_of("a.A", "<init>(int)", &all).map(|t| t.len()),
+            Some(1)
+        );
         // A's concrete m() implements I's: nothing thrown.
-        assert_eq!(h.throws_of("a.B", "m()"), Some(Vec::new()));
-        assert_eq!(h.throws_of("a.I", "m()").map(|t| t.len()), Some(1));
+        assert_eq!(h.throws_of("a.B", "m()", &all), Some(Vec::new()));
+        assert_eq!(h.throws_of("a.I", "m()", &all).map(|t| t.len()), Some(1));
+        // Its work refused: none.
+        assert_eq!(h.throws_of("a.I", "m()", &|_| false), None);
+        assert_eq!(h.throws_of("a.B", "m()", &|n| n < 3), None);
+        // The work: K looked in (3), its supertypes queued (2), I looked in (3); what
+        // both declare thrown, nothing.
+        let used = std::cell::Cell::new(0usize);
+        let k = h.throws_of("a.K", "m()", &|n| {
+            used.set(used.get() + n);
+            true
+        });
+        assert_eq!(k, Some(Vec::new()));
+        assert_eq!(used.get(), 3 + 2 + 3);
     }
 
     #[test]
@@ -1260,8 +1316,8 @@ mod tests {
         assert_eq!(all.map(|k| k.len()), Some(4));
         // Each class's name and methods: B (3 bytes, 2), A (3, 6), I (3, 2) and Object
         // (16, none: not known); and the keys of the shape, B's two (6, 7), A's (6, 8)
-        // and I's (7, 7).
-        assert_eq!(used.get(), 5 + 9 + 5 + 16 + 13 + 14 + 14);
+        // and I's (7, 7); and the supertypes queued, B's two and A's and I's one each.
+        assert_eq!(used.get(), 5 + 9 + 5 + 16 + 13 + 14 + 14 + 4);
         for most in [0, 1, used.get() - 1] {
             let left = std::cell::Cell::new(most);
             let within = h.overload_keys("a.B", "m", 1, "a.Z", &|n| {

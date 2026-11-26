@@ -689,6 +689,20 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
                                                "public static int mfor(java.lang.Character v1) {",
                                                "public static int mfor_1(java.lang.String v1) {"]}})
 # Tidying out of work: the body as before it, every pass's change dropped.
+# Out of lookup work from the first call: calls written as of methods not known, the
+# parameters of a wildcard type left uncast (what tells overloads apart is not all known).
+cases.append({"name": "-m simple --max-lookups", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.RawUse"],
+              "only": ["t.smali.RawUse"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/RawUse.java": ["t.smali.RawUse.take(v1);", "0*(java.util.List) v1",
+                                                        "0*(java.lang.Object) v1"]}})
+# Out of lookup work between two calls of overloads (the amount tuned to this method: the
+# first call's types read, the second's not): neither cast, as by the first alone the
+# second would call `pick(List)`.
+cases.append({"name": "-m simple --max-lookups, partway", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "100", "--class", "t.smali.RawPart"],
+              "only": ["t.smali.RawPart"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/RawPart.java": ["2*t.smali.RawPart.pick(v0);", "0*(java.util.List) v0"]}})
 cases.append({"name": "-m restructure --max-tidy-work", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "restructure", "--max-tidy-work", "1", "--class", "t.smali.Untidy"],
               "only": ["t.smali.Untidy"], "skip_bodies": True,

@@ -68,6 +68,9 @@ pub struct TextLimits {
     pub class: usize,
     pub method: usize,
     pub tidy: u64,
+    /// Bytes of names each dex's calls may go over looking up the methods they call;
+    /// None: by its text (see [`crate::input::TextBudget::lookups`]).
+    pub lookups: Option<u64>,
 }
 
 impl Default for TextLimits {
@@ -79,6 +82,7 @@ impl Default for TextLimits {
             class: 64 << 20,
             method: 16 << 20,
             tidy: 32 << 20,
+            lookups: None,
         }
     }
 }
@@ -1034,12 +1038,17 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 std::sync::Arc::new(TextBudget::new(
                     16 << 10,
                     counted(d.byte_len() as u64, d.weight()),
+                    opts.text_limits.lookups,
                 ))
             }));
         }
         if opts.sources && !class_files.is_empty() {
             let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
-            let texts = TextBudget::new(4 << 20, counted(class_bytes, class_weight));
+            let texts = TextBudget::new(
+                4 << 20,
+                counted(class_bytes, class_weight),
+                opts.text_limits.lookups,
+            );
             let (files, failed) = crate::jvm::render_all(&class_files, &texts, opts.text_limits);
             let taken: HashSet<String> = planned
                 .iter()
@@ -1207,6 +1216,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
                 &mut report,
                 progress,
             )?;
+            lookups_out(&mut report, &dexes, &dex_texts);
             report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0 + resources_ms;
             report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return Ok(report);
@@ -1253,10 +1263,31 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             })
             .collect();
         report.failures.extend(jvm_failures);
+        lookups_out(&mut report, &dexes, &dex_texts);
         report.timings.emit_ms = t2.elapsed().as_secs_f64() * 1000.0 + resources_ms;
         report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(report)
     })
+}
+
+/// A warning for each dex (sub-dexes of one container once) whose lookup work ran out.
+fn lookups_out(
+    report: &mut Report,
+    dexes: &[DexFile],
+    texts: &[std::sync::Arc<crate::input::TextBudget>],
+) {
+    let mut last: Option<&std::sync::Arc<crate::input::TextBudget>> = None;
+    for (d, t) in dexes.iter().zip(texts) {
+        if last.is_some_and(|l| std::sync::Arc::ptr_eq(l, t)) {
+            continue;
+        }
+        last = Some(t);
+        if t.lookups().left() == 0 {
+            report.warnings.push(crate::input::Warning::LookupsOut {
+                dex: d.name().to_string(),
+            });
+        }
+    }
 }
 
 /// Writes every resource file under `root`, in parallel.

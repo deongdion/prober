@@ -41,6 +41,11 @@ pub enum Warning {
     /// Dex data outside the entries Android loads (root `classes*.dex` of an APK or
     /// `<module>/dex/classes*.dex` of a bundle); it is decompiled after them.
     ExtraDex { dex: String },
+    /// The work the dex's calls may do looking up the methods they call ran out (see
+    /// [`TextBudget::lookups`]): calls written after it as of methods not known (no
+    /// casts picking among overloads, no exceptions they declare), which ones depending
+    /// on the order classes were written in.
+    LookupsOut { dex: String },
 }
 
 #[derive(Default)]
@@ -142,13 +147,13 @@ pub(crate) struct TextBudget {
 
 impl TextBudget {
     /// `base` plus 64 times the `code` bytes, for each (real dex files write at most
-    /// 8.2 times their size).
-    pub(crate) fn new(base: u64, code: u64) -> TextBudget {
+    /// 8.2 times their size); `lookups` (else by the text) for [`Self::lookups`].
+    pub(crate) fn new(base: u64, code: u64, lookups: Option<u64>) -> TextBudget {
         let total = base.saturating_add(code.saturating_mul(64));
         TextBudget {
             written: Budget::new(total),
             wasted: Budget::new(total),
-            lookups: Budget::new(total.saturating_mul(LOOKUPS_PER_TEXT)),
+            lookups: Budget::new(lookups.unwrap_or_else(|| total.saturating_mul(LOOKUPS_PER_TEXT))),
         }
     }
 

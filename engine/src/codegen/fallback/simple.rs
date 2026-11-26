@@ -4674,7 +4674,11 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     // The bounds the nearest declaration gives parameter `k`, once found.
     let mut bounds: Option<Option<&[Box<str>]>> = None;
     while let Some(c) = todo.pop_front() {
-        if seen.len() > 256 || !seen.insert(c.clone()) {
+        // Past the bound every class left is passed over.
+        if seen.len() > 256 {
+            break;
+        }
+        if !seen.insert(c.clone()) {
             continue;
         }
         // Each class's lookups go over its name and the key.
@@ -4704,13 +4708,12 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
                     .map(|(_, cs)| &cs[..])
             }));
         }
-        todo.extend(
-            ctx.hierarchy
-                .parents(&c)
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.to_string()),
-        );
+        let parents = ctx.hierarchy.parents(&c).unwrap_or_default();
+        // Each supertype queued is copied.
+        if !look(ctx, parents.iter().map(|p| p.len() + 1).sum()) {
+            return None;
+        }
+        todo.extend(parents.iter().map(|p| p.to_string()));
     }
     match bounds.flatten() {
         Some(cs) => cs
@@ -8175,6 +8178,9 @@ pub fn write_body(
     let mut lines: Vec<Line> = Vec::new();
     // The methods the instructions call, for `raw_uses`.
     let mut calls: Vec<Called> = Vec::new();
+    // Whether `calls` has every call (none left out for the lookup work): what tells
+    // overloads apart needs them all.
+    let mut calls_whole = true;
     let mut jumps: HashMap<u32, Jump> = HashMap::new();
     let mut copy_after_branch = false;
     // Per handler offset, the variable taking its caught exception.
@@ -8920,6 +8926,8 @@ pub fn write_body(
                         _ => name.clone(),
                     };
                     calls.push((called, ps, ctx.ty(p.return_type).to_string()));
+                } else {
+                    calls_whole = false;
                 }
                 // Receiver, then one or two registers per parameter.
                 let mut it = regs.iter().enumerate();
@@ -9132,7 +9140,7 @@ pub fn write_body(
                     || s.contains(".<init>(");
                 if !chained
                     && let Some(key) = call_key(ctx, insn.index)
-                    && let Some(t) = ctx.hierarchy.throws_of(&raw_owner, &key)
+                    && let Some(t) = ctx.hierarchy.throws_of(&raw_owner, &key, &|n| look(ctx, n))
                     && !t.is_empty()
                 {
                     let t = t.iter().map(|r| ctx.names.display(r).into()).collect();
@@ -9881,8 +9889,10 @@ pub fn write_body(
         {
             body = b;
         }
-        // Such a parameter stored, returned or passed: as its raw type.
-        if let Some((names, types, _)) = declared_params(out)
+        // Such a parameter stored, returned or passed: as its raw type (each call's
+        // known, or no cast told by them).
+        if calls_whole
+            && let Some((names, types, _)) = declared_params(out)
             && let Some(b) = raw_uses(
                 &body,
                 &head,
@@ -10110,11 +10120,18 @@ pub(super) fn method_parts(
         );
     };
     let name = ctx.dex.string(m.name).unwrap_or_default();
-    let name =
-        crate::rename::code_ident(ctx.members.method_lazy(ctx.raw_ty(m.class), &name, || {
-            crate::members::method_descriptor(ctx.dex, ctx.orig_types, idx).unwrap_or_default()
-        }))
-        .into_owned();
+    // The name it is renamed to, looked up within the lookup work (past it, the dex's).
+    let renamed = ctx.members.method_within(
+        ctx.raw_ty(m.class),
+        &name,
+        || {
+            let left = usize::try_from(ctx.lookups.left()).unwrap_or(usize::MAX);
+            let d = crate::members::method_descriptor_within(ctx.dex, ctx.orig_types, idx, left)?;
+            look(ctx, d.len()).then_some(d)
+        },
+        &|n| look(ctx, n),
+    );
+    let name = crate::rename::code_ident(renamed.unwrap_or(&name)).into_owned();
     let params = ctx
         .dex
         .proto(m.proto)

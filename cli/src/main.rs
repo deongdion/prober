@@ -120,6 +120,11 @@ struct Args {
     /// body, its finish and its restructuring each; text past it is written untidied.
     #[arg(long, value_name = "STEPS", default_value = "32M", value_parser = parse_size)]
     max_tidy_work: usize,
+    /// Most bytes of names each dex's calls may go over looking up the methods they call
+    /// (default: four times the text it may write); calls past it are written without
+    /// overload casts or declared exceptions.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    max_lookups: Option<usize>,
     /// Print every failure and warning (default: the first 10 failures).
     #[arg(short, long)]
     verbose: bool,
@@ -371,6 +376,7 @@ fn run() -> anyhow::Result<i32> {
             class: args.max_class_text,
             method: args.max_method_text,
             tidy: args.max_tidy_work as u64,
+            lookups: args.max_lookups.map(|n| n as u64),
         },
         progress: progress.clone(),
         output_dir: args.output_dir.clone().unwrap_or_default(),
@@ -607,6 +613,11 @@ fn warning_text(w: &Warning) -> String {
         Warning::ExtraDex { dex } => {
             format!("{dex}: not loaded by Android (outside classes*.dex), decompiled anyway")
         }
+        Warning::LookupsOut { dex } => {
+            format!(
+                "{dex}: ran out of work looking up called methods; later calls written without overload casts or declared exceptions"
+            )
+        }
         _ => format!("{w:?}"),
     }
 }
@@ -628,6 +639,7 @@ fn warning_json(w: &Warning) -> serde_json::Value {
             serde_json::json!({"kind": "skipped_entry", "error": error.to_string()})
         }
         Warning::ExtraDex { dex } => serde_json::json!({"kind": "extra_dex", "dex": dex}),
+        Warning::LookupsOut { dex } => serde_json::json!({"kind": "lookups_out", "dex": dex}),
         _ => serde_json::json!({"kind": "other", "debug": format!("{w:?}")}),
     }
 }

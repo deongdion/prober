@@ -844,6 +844,31 @@ impl MemberNames {
         self.method(class, name, &sig())
     }
 
+    /// Like [`method_lazy`](Self::method_lazy), its work (each class looked in, by its
+    /// name's, `name`'s and the descriptor's length, and each supertype queued) taken by
+    /// `work`: None when `sig` gives none or `work` refuses some.
+    pub fn method_within<'a>(
+        &'a self,
+        class: &str,
+        name: &'a str,
+        sig: impl FnOnce() -> Option<String>,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<&'a str> {
+        if !self.renamed_method_names.contains(name) {
+            return Some(name);
+        }
+        let sig = sig()?;
+        self.resolve_within(
+            &self.methods,
+            &self.renamed_method_names,
+            class,
+            name,
+            &sig,
+            work,
+        )
+        .map(|r| r.unwrap_or(name))
+    }
+
     fn resolve<'a>(
         &'a self,
         table: &'a HashMap<String, Box<str>>,
@@ -852,8 +877,22 @@ impl MemberNames {
         name: &str,
         sig: &str,
     ) -> Option<&'a str> {
+        self.resolve_within(table, renamed, class, name, sig, &|_| true)
+            .flatten()
+    }
+
+    /// [`Self::resolve`] within `work`: None once it refuses some.
+    fn resolve_within<'a>(
+        &'a self,
+        table: &'a HashMap<String, Box<str>>,
+        renamed: &HashSet<Box<str>>,
+        class: &str,
+        name: &str,
+        sig: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<Option<&'a str>> {
         if !renamed.contains(name) {
-            return None;
+            return Some(None);
         }
         let mut queue = std::collections::VecDeque::from([class.to_string()]);
         let mut seen = HashSet::new();
@@ -861,15 +900,21 @@ impl MemberNames {
             if !seen.insert(c.clone()) {
                 continue;
             }
+            if !work(c.len() + name.len() + sig.len()) {
+                return None;
+            }
             let k = key(&c, name, sig);
             if self.declared.contains(&k) {
-                return table.get(&k).map(|s| &**s);
+                return Some(table.get(&k).map(|s| &**s));
             }
             if let Some(ps) = self.parents.get(c.as_str()) {
+                if !work(ps.iter().map(|p| p.len() + 1).sum()) {
+                    return None;
+                }
                 queue.extend(ps.iter().map(|p| p.to_string()));
             }
         }
-        None
+        Some(None)
     }
 }
 
@@ -1082,4 +1127,84 @@ impl Groups {
 /// Method descriptor `(params)ret` in raw Java names, as used by [`MemberNames::method`].
 pub fn method_descriptor(dex: &DexFile, types: &[Box<str>], method_idx: u32) -> Option<String> {
     method_sig(dex, types, method_idx).map(|(_, sig, _)| sig)
+}
+
+/// [`method_descriptor`], when it is no longer than `most` bytes (None otherwise, its
+/// parameters read only as far as that).
+pub fn method_descriptor_within(
+    dex: &DexFile,
+    types: &[Box<str>],
+    method_idx: u32,
+    most: usize,
+) -> Option<String> {
+    let m = dex.method(method_idx).ok()?;
+    let p = dex.proto(m.proto).ok()?;
+    // Each parameter takes at least a byte of it.
+    let params = dex
+        .type_list_head(p.parameters_off, most.saturating_add(1))
+        .ok()?;
+    let ty = |i: u32| types.get(i as usize).map(|s| &**s).unwrap_or("?");
+    // Brackets, each parameter's name and the commas between them, the return type.
+    let len = params
+        .iter()
+        .fold(2 + ty(p.return_type).len(), |n, t| {
+            n.saturating_add(ty(*t).len()).saturating_add(1)
+        })
+        .saturating_sub(usize::from(!params.is_empty()));
+    if len > most {
+        return None;
+    }
+    method_descriptor(dex, types, method_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemberNames, key, method_descriptor_within};
+
+    #[test]
+    fn renamed_within_work() {
+        // a.B extends a.A, whose m(int) is renamed `n`.
+        let mut m = MemberNames::default();
+        let k = key("a.A", "m", "(int)void");
+        m.methods.insert(k.clone(), "n".into());
+        m.declared.insert(k);
+        m.renamed_method_names.insert("m".into());
+        m.parents.insert("a.B".into(), vec!["a.A".into()]);
+        let sig = || Some("(int)void".to_string());
+        let all = |_: usize| true;
+        assert_eq!(m.method_within("a.B", "m", sig, &all), Some("n"));
+        assert_eq!(m.method_lazy("a.B", "m", || "(int)void".into()), "n");
+        // Not renamed anywhere: no descriptor asked for.
+        assert_eq!(m.method_within("a.B", "x", || None, &all), Some("x"));
+        // No descriptor, or the work refused: none.
+        assert_eq!(m.method_within("a.B", "m", || None, &all), None);
+        assert_eq!(m.method_within("a.B", "m", sig, &|_| false), None);
+        // The work: B looked in (3 + 1 + 9), its supertype queued (3 + 1), A (13).
+        let used = std::cell::Cell::new(0usize);
+        let n = m.method_within("a.B", "m", sig, &|n| {
+            used.set(used.get() + n);
+            true
+        });
+        assert_eq!(n, Some("n"));
+        assert_eq!(used.get(), 13 + 4 + 13);
+        assert_eq!(m.method_within("a.B", "m", sig, &|n| n < 13), None);
+    }
+
+    #[test]
+    fn descriptors_within() {
+        // (int, int)void, 13 bytes; ()void, 6.
+        let dex = crate::dex::test_dex(
+            &[b"\x01I\0", b"\x01V\0", b"\x03LZ;\0", b"\x01m\0"],
+            &[0, 1, 2],
+            &[(1, &[0, 0]), (1, &[])],
+            &[(2, 0, 3), (2, 1, 3)],
+        );
+        let types: Vec<Box<str>> = vec!["int".into(), "void".into(), "Z".into()];
+        let d = |idx, most| method_descriptor_within(&dex, &types, idx, most);
+        assert_eq!(d(0, usize::MAX).as_deref(), Some("(int,int)void"));
+        assert_eq!(d(0, 13).as_deref(), Some("(int,int)void"));
+        assert_eq!(d(0, 12), None);
+        assert_eq!(d(1, 6).as_deref(), Some("()void"));
+        assert_eq!(d(1, 5), None);
+    }
 }
