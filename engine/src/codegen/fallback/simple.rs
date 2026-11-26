@@ -5573,9 +5573,10 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
     let next = |from: usize| (from..lines.len()).find(|&q| !quiet(line(q)));
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     // The types the catches of the `try` opening at `p` take (each `|` part), their
-    // lines with the parameters named alike, and the line of the first catch; None when
-    // they are not written so.
-    let catches = |p: usize| -> Option<(Vec<&str>, Vec<String>, usize)> {
+    // lines with the parameters named alike, the line of the first catch and the one
+    // closing the last; None when they are not written so.
+    type Catches<'t> = (Vec<&'t str>, Vec<String>, usize, usize);
+    let catches = |p: usize| -> Option<Catches<'_>> {
         let c = ind(line(p));
         let first = (p + 1..lines.len()).find(|&q| !quiet(line(q)) && ind(line(q)) <= c)?;
         let mut at = first;
@@ -5589,7 +5590,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             let t = l.trim();
             if t == "}" {
                 text.push(t.to_string());
-                return (!types.is_empty()).then_some((types, text, first));
+                return (!types.is_empty()).then_some((types, text, first, at));
             }
             let (list, e) = t
                 .strip_prefix("} catch (")?
@@ -5682,17 +5683,12 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         if ind(line(q)) != bp + 4 || !rethrow.is_some_and(is_temp) {
             continue;
         }
-        let Some((outer, outer_text, first)) = catches(p) else {
+        let Some((outer, outer_text, first, close_b)) = catches(p) else {
             continue;
         };
         if next(q + 1) != Some(first) {
             continue;
         }
-        let Some(close_b) = (first..lines.len())
-            .find(|&k| !quiet(line(k)) && ind(line(k)) == bp && line(k).trim() == "}")
-        else {
-            continue;
-        };
         // Last in the loop retrying the release (its catches then out of it), or not.
         let in_loop = (|| {
             let w = (0..p)
@@ -5700,11 +5696,27 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
                 .find(|&k| !quiet(line(k)) && ind(line(k)) < bp)?;
             let t = line(w).trim();
             let c = next(close_b + 1)?;
-            (ind(line(w)) + 4 == bp
+            let looped = ind(line(w)) + 4 == bp
                 && (t == "while (true) {" || t.ends_with(": while (true) {"))
                 && ind(line(c)) + 4 == bp
-                && line(c).trim() == "}")
-                .then_some((w, c))
+                && line(c).trim() == "}";
+            // Each catch leaving, by no jump of the loop (they go out of it).
+            let label = t.strip_suffix(": while (true) {");
+            let heads: Vec<usize> = (first..close_b)
+                .filter(|&k| ind(line(k)) == bp && line(k).trim().starts_with("} catch ("))
+                .collect();
+            let leave = heads.iter().enumerate().all(|(n, &h)| {
+                let to = heads.get(n + 1).copied().unwrap_or(close_b);
+                ends_abruptly(&lines, h + 1, to, bp + 4, &[])
+            });
+            let loop_jump = (first..close_b).any(|k| {
+                let t = line(k).trim();
+                matches!(t, "break;" | "continue;")
+                    || label.is_some_and(|l| {
+                        t == format!("break {l};") || t == format!("continue {l};")
+                    })
+            });
+            (looped && leave && !loop_jump).then_some((w, c))
         })();
         let b = match in_loop {
             Some(_) => bp - 4,
@@ -5743,7 +5755,11 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
             let a = (0..close)
                 .rev()
                 .find(|&k| !quiet(line(k)) && ind(line(k)) <= b && line(k).trim() == "try {")?;
-            let (_, a_text, a_first) = catches(a)?;
+            let (_, a_text, a_first, a_close) = catches(a)?;
+            // Right before the block: its last line the one before it.
+            if a_close != close {
+                return None;
+            }
             let enter = (a + 1..a_first).rev().find(|&k| !quiet(line(k)))?;
             let e = line(enter).trim();
             let takes = ind(line(enter)) == b + 4
@@ -5762,7 +5778,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
         }
         // A `try` taking first what those catches take.
         let takes_first = |h: usize| {
-            catches(h).is_some_and(|(inner, _, _)| {
+            catches(h).is_some_and(|(inner, _, _, _)| {
                 inner.contains(&"java.lang.Throwable") || outer.iter().all(|t| inner.contains(t))
             })
         };
@@ -5841,7 +5857,7 @@ fn rethrow_wrapped(text: &str, checked: &dyn Fn(&str) -> bool) -> Vec<String> {
 /// what the `try` is in, as before, and each catch leaves (it cannot complete normally),
 /// so what follows the `try` runs only after its statements, as the lock's taking does.
 /// None when there is none.
-fn enter_after_try(text: &str) -> Option<String> {
+fn enter_after_try(text: &str, checked: &dyn Fn(&str) -> bool) -> Option<String> {
     const CATCHES_NPE: [&str; 4] = [
         "java.lang.Throwable",
         "java.lang.Exception",
@@ -5884,7 +5900,9 @@ fn enter_after_try(text: &str) -> Option<String> {
             let head = line(at).trim();
             let Some(ty) = head
                 .strip_prefix("} catch (")
-                .and_then(|r| r.split(' ').next())
+                .and_then(|r| r.strip_suffix(") {"))
+                .and_then(|r| r.rsplit_once(' '))
+                .map(|(ty, _)| ty)
             else {
                 break;
             };
@@ -5894,6 +5912,7 @@ fn enter_after_try(text: &str) -> Option<String> {
             };
             if ind(line(next)) != t
                 || ty.contains('|')
+                || !checked(ty)
                 || CATCHES_NPE
                     .iter()
                     .any(|c| *c == ty || c.rsplit('.').next() == ty.rsplit('.').next())
@@ -8957,14 +8976,6 @@ pub fn write_body(
     if let Some(b) = late_new(&body, &|t| late_calls.get(t).cloned().flatten()) {
         body = b;
     }
-    // A lock taken last in a `try` whose catches cannot take what taking it throws: taken
-    // after the `try` (for a `synchronized` block below).
-    for _ in 0..256 {
-        match enter_after_try(&body) {
-            Some(b) => body = b,
-            None => break,
-        }
-    }
     // A lock taken and released around statements: a `synchronized` block. One whose
     // rethrow is in a `try` of checked catches: with that `try` around it all.
     let checked = |t: &str| {
@@ -8983,6 +8994,14 @@ pub fn write_body(
         }
         false
     };
+    // A lock taken last in a `try` whose checked catches cannot take what taking it throws: taken
+    // after the `try` (for a `synchronized` block below).
+    for _ in 0..256 {
+        match enter_after_try(&body, &checked) {
+            Some(b) => body = b,
+            None => break,
+        }
+    }
     let mut copies: Vec<String> = Vec::new();
     while copies.len() < 256 {
         let folded = synchronized_block(&body).or_else(|| {
@@ -11499,10 +11518,34 @@ mod tests {
         // Not after a block taking a lock: none.
         assert!(f(&a.replace("                monitor_enter(r0);\n", "")).is_empty());
         // Last in the loop retrying the release: its catches out of it.
-        let l = "        L0010: {\n            monitor_enter(r0);\n            try {\n                f();\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                break L0010;\n            }\n            return;\n        }\n        while (true) {\n            try {\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                continue;\n            }\n            try {\n                throw r1;\n            } catch (c.E e) {\n                r2 = e;\n            }\n        }\n";
+        let l = "        L0010: {\n            monitor_enter(r0);\n            try {\n                f();\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                break L0010;\n            }\n            return;\n        }\n        while (true) {\n            try {\n                monitor_exit(r0);\n            } catch (java.lang.Throwable e) {\n                r1 = e;\n                continue;\n            }\n            try {\n                throw r1;\n            } catch (c.E e) {\n                r2 = e;\n                return;\n            }\n        }\n";
         assert_eq!(
             f(l),
-            vec!["        try {\n            L0010: {\n                monitor_enter(r0);\n                try {\n                    f();\n                    monitor_exit(r0);\n                } catch (java.lang.Throwable e) {\n                    r1 = e;\n                    break L0010;\n                }\n                return;\n            }\n            while (true) {\n                try {\n                    monitor_exit(r0);\n                } catch (java.lang.Throwable e) {\n                    r1 = e;\n                    continue;\n                }\n                throw r1;\n            }\n        } catch (c.E e) {\n            r2 = e;\n        }\n".to_string()]
+            vec!["        try {\n            L0010: {\n                monitor_enter(r0);\n                try {\n                    f();\n                    monitor_exit(r0);\n                } catch (java.lang.Throwable e) {\n                    r1 = e;\n                    break L0010;\n                }\n                return;\n            }\n            while (true) {\n                try {\n                    monitor_exit(r0);\n                } catch (java.lang.Throwable e) {\n                    r1 = e;\n                    continue;\n                }\n                throw r1;\n            }\n        } catch (c.E e) {\n            r2 = e;\n            return;\n        }\n".to_string()]
+        );
+        // A catch jumping by the loop's label: none (it goes out of it).
+        let labeled = l
+            .replace("        while (true) {", "        C0001: while (true) {")
+            .replace(
+                "                r2 = e;\n                return;",
+                "                r2 = e;\n                break C0001;",
+            );
+        assert!(f(&labeled).is_empty());
+        assert_eq!(f(&labeled.replace("break C0001;", "return;")).len(), 1);
+        // A catch completing normally, or jumping in the loop: none (it goes out of it).
+        assert!(
+            f(&l.replace(
+                "                r2 = e;\n                return;\n",
+                "                r2 = e;\n"
+            ))
+            .is_empty()
+        );
+        assert!(
+            f(&l.replace(
+                "                return;\n            }\n        }",
+                "                continue;\n            }\n        }"
+            ))
+            .is_empty()
         );
     }
 
@@ -11528,6 +11571,14 @@ mod tests {
             ))
             .is_empty()
         );
+        // A block between the `try` taking it and the labeled one: none.
+        assert!(
+            f(&a.replace(
+                "            L0020: {\n",
+                "            if (z) {\n                r5 = 1;\n            }\n            L0020: {\n"
+            ))
+            .is_empty()
+        );
         // One throwing nothing: taken.
         assert_eq!(
             f(&a.replace(
@@ -11541,7 +11592,7 @@ mod tests {
 
     #[test]
     fn enter_after_tries() {
-        let f = enter_after_try;
+        let f = |t: &str| enter_after_try(t, &|c: &str| c.starts_with("android."));
         let a = "        try {\n            r0 = this.lock;\n            monitor_enter(r0);\n        } catch (android.os.RemoteException e) {\n            break L0010;\n        }\n        L0020: {\n            r1 = 1;\n        }\n";
         assert_eq!(
             f(a).as_deref(),
@@ -11563,6 +11614,21 @@ mod tests {
         // A catch that may take it, one completing normally, not last: none.
         assert_eq!(
             f(&a.replace("android.os.RemoteException", "java.lang.Exception")),
+            None
+        );
+        // Several types in one, an unchecked one: none.
+        assert_eq!(
+            f(&a.replace(
+                "android.os.RemoteException e",
+                "android.os.RemoteException | android.os.X e"
+            )),
+            None
+        );
+        assert_eq!(
+            f(&a.replace(
+                "android.os.RemoteException",
+                "java.lang.IllegalStateException"
+            )),
             None
         );
         assert_eq!(
