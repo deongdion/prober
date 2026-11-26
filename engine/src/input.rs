@@ -125,6 +125,9 @@ const MAX_RESERVE: u64 = 64 << 20;
 const BUDGET_BASE: u64 = 64 << 20;
 const BUDGET_RATIO: u64 = 64;
 
+/// Bytes of names looked up per byte of text a unit of code may write.
+const LOOKUPS_PER_TEXT: u64 = 4;
+
 /// Source text a unit of code (one dex, or all class files) may write: what written
 /// classes take, and apart from it what attempts that fail take. Each unit has its own,
 /// none shared: a unit that writes far beyond its size uses up only its own, and its
@@ -133,6 +136,8 @@ const BUDGET_RATIO: u64 = 64;
 pub(crate) struct TextBudget {
     written: Budget,
     wasted: Budget,
+    /// Work its calls may do looking up the methods they call (see [`Self::lookups`]).
+    lookups: Budget,
 }
 
 impl TextBudget {
@@ -143,7 +148,15 @@ impl TextBudget {
         TextBudget {
             written: Budget::new(total),
             wasted: Budget::new(total),
+            lookups: Budget::new(total.saturating_mul(LOOKUPS_PER_TEXT)),
         }
+    }
+
+    /// Bytes of names its method bodies' calls may go over looking up the methods they
+    /// call (keys, overloads, the supertypes declaring them): [`LOOKUPS_PER_TEXT`] times
+    /// the text. Real calls go over about a key each, under the text they write.
+    pub(crate) fn lookups(&self) -> &Budget {
+        &self.lookups
     }
 
     /// Text a class may still write.
@@ -165,7 +178,7 @@ impl TextBudget {
 /// Bytes the entries read from one input may still take. Entries that overlap in the
 /// archive, or many entries each under the per-entry limits, are refused beyond it.
 #[derive(Debug)]
-pub(crate) struct Budget(std::sync::atomic::AtomicU64);
+pub struct Budget(std::sync::atomic::AtomicU64);
 
 impl Budget {
     /// A budget of `total` bytes.

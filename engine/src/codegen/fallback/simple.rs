@@ -4678,7 +4678,7 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
             continue;
         }
         // Each class's lookups go over its name and the key.
-        if !spend_key(c.len() + key.len()) {
+        if !look(ctx, c.len() + key.len()) {
             return None;
         }
         let app = ctx.var_params.get(format!("{c}.{key}").as_str());
@@ -4750,13 +4750,15 @@ fn other_overloads(
             .filter(|t| {
                 *t != owner
                     && !t.ends_with("[]")
+                    && look(ctx, t.len() + owner.len())
                     && ctx.hierarchy.assignable(t, owner) == Some(true)
             })
             .unwrap_or(owner),
         _ => owner,
     };
     ctx.hierarchy
-        .overload_keys(class, name, arity, from)
+        .overload_keys(class, name, arity, from, &|n| look(ctx, n))
+        .unwrap_or_default()
         .into_iter()
         .filter(|k| **k != *key)
         .collect()
@@ -4792,6 +4794,16 @@ fn overload_casts(
         }
     };
     let called = params(&key);
+    // Each test of one type against another goes over both names; once the work is out,
+    // no cast is made.
+    let out = std::cell::Cell::new(false);
+    let assignable = |a: &str, b: &str| -> Option<bool> {
+        if out.get() || !look(ctx, a.len() + b.len()) {
+            out.set(true);
+            return None;
+        }
+        ctx.hierarchy.assignable(a, b)
+    };
     // An unknown argument fits as its parameter does.
     let fits = |ps: &[String], args: &[Option<String>]| {
         ps.len() == args.len()
@@ -4802,11 +4814,14 @@ fn overload_casts(
                     if is_primitive(a) || is_primitive(p) {
                         widens(a, p)
                     } else {
-                        ctx.hierarchy.assignable(a, p) != Some(false)
+                        assignable(a, p) != Some(false)
                     }
                 }
             })
     };
+    if !look(ctx, others.iter().map(|k| k.len()).sum()) {
+        return Vec::new();
+    }
     let others: Vec<Vec<String>> = others.iter().map(|k| params(k)).collect();
     let mut now = args.to_vec();
     // Java picks, of the methods that fit, the one whose every parameter's type goes
@@ -4816,7 +4831,7 @@ fn overload_casts(
             if is_primitive(x) || is_primitive(y) {
                 widens(x, y)
             } else {
-                ctx.hierarchy.assignable(x, y) == Some(true)
+                assignable(x, y) == Some(true)
             }
         })
     };
@@ -7903,69 +7918,6 @@ impl Render<'_> {
 #[cfg(test)]
 const TIDY_WORK: u64 = 32 << 20;
 
-/// Most work (each 32 bytes of a method key gone over) one method body's calls may do
-/// on the keys of the methods they call (see [`call_key`]), past which they are written
-/// as calls of methods not known.
-const KEY_WORK: u64 = 1 << 22;
-
-thread_local! {
-    /// Key work left: no bound outside [`write_body`].
-    static KEY_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
-}
-
-/// Takes the work of going over `bytes` of keys from what is left; whether that much was
-/// left (none is, after a take that was not).
-fn spend_key(bytes: usize) -> bool {
-    KEY_LEFT.with(|c| {
-        let left = c.get();
-        let n = (bytes / 32 + 1) as u64;
-        if left < n {
-            c.set(0);
-            false
-        } else {
-            c.set(left - n);
-            true
-        }
-    })
-}
-
-/// The key of method `idx` a call names (see [`crate::hierarchy::method_key`]), while
-/// the key work left covers it; built at most once past the end of that work.
-fn call_key(ctx: &Ctx, idx: u32) -> Option<String> {
-    if KEY_LEFT.with(|c| c.get() == 0) {
-        return None;
-    }
-    let (key, _) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, idx)?;
-    spend_key(key.len()).then_some(key)
-}
-
-/// The key work of one method body ([`KEY_WORK`], or what the body it is written in has
-/// left if less), charged to that enclosing body when this one ends.
-struct KeyWork {
-    before: u64,
-    start: u64,
-}
-
-impl KeyWork {
-    fn begin() -> KeyWork {
-        KEY_LEFT.with(|c| {
-            let before = c.get();
-            let start = before.min(KEY_WORK);
-            c.set(start);
-            KeyWork { before, start }
-        })
-    }
-}
-
-impl Drop for KeyWork {
-    fn drop(&mut self) {
-        KEY_LEFT.with(|c| {
-            let used = self.start.saturating_sub(c.get());
-            c.set(self.before.saturating_sub(used));
-        });
-    }
-}
-
 thread_local! {
     /// Work the text passes may still do: no bound outside [`tidy_begin`]'s.
     static TIDY_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
@@ -7995,6 +7947,23 @@ pub(super) fn spent() -> bool {
 /// Text `t` gone over whole: its share of the work, and whether it was left.
 fn spend_text(t: &str) -> bool {
     spend(t.len() / 32 + 1)
+}
+
+/// Spends `n` bytes of the work the dex's calls may do looking up the methods they call
+/// (keys, overloads, the supertypes declaring them; see
+/// [`crate::input::TextBudget::lookups`]): whether that much was left. Past it, a call
+/// is written as one of a method not known (no casts picking it, no exceptions it
+/// declares).
+fn look(ctx: &Ctx, n: usize) -> bool {
+    ctx.lookups.spend(n as u64)
+}
+
+/// The key of method `idx` a call names (see [`crate::hierarchy::method_key`]), while
+/// the lookup work left covers it (built no longer than that).
+fn call_key(ctx: &Ctx, idx: u32) -> Option<String> {
+    let left = usize::try_from(ctx.lookups.left()).unwrap_or(usize::MAX);
+    let (key, _) = crate::hierarchy::method_key_within(ctx.dex, ctx.orig_types, idx, left)?;
+    look(ctx, key.len()).then_some(key)
 }
 
 /// Starts the passes of one method with `work` to do (steps of their searches, each a
@@ -8194,7 +8163,6 @@ pub fn write_body(
     out: &mut String,
     stats: &mut super::Stats,
 ) -> (u64, Option<crate::dex::reader::ReadError>) {
-    let _keys = KeyWork::begin();
     let Some(targets) = targets(code) else {
         return (
             0,
@@ -8254,7 +8222,11 @@ pub fn write_body(
         .iter()
         .filter(|(r, _)| Some(*r) != this_reg)
         .map(|(_, n)| n.as_str())
-        .zip(param_types(ctx, method))
+        .zip(
+            param_types(ctx, method, usize::MAX)
+                .into_iter()
+                .map(str::to_string),
+        )
         .collect();
     // An operand `text` (register `reg` read at `offset`) going where a `want` value
     // goes: cast when `want` is byte, short or char and the operand's variable is a wider
@@ -8314,17 +8286,18 @@ pub fn write_body(
     // Whether a call takes a boolean at register slot `j` of its reads (the receiver
     // first, a long or double two slots).
     let arg_boolean = |insn: &crate::dex::insn::Insn, j: usize| {
-        let mut slots: Vec<String> = Vec::new();
+        // Slot `j` is of one of the first `j + 1` parameters.
+        let mut slots: Vec<&str> = Vec::new();
         if !matches!(insn.opcode, 0x71 | 0x77) {
-            slots.push(String::new());
+            slots.push("");
         }
-        for t in param_types(ctx, insn.index) {
-            if matches!(t.as_str(), "long" | "double") {
-                slots.push(String::new());
+        for t in param_types(ctx, insn.index, j.saturating_add(1)) {
+            if matches!(t, "long" | "double") {
+                slots.push("");
             }
             slots.push(t);
         }
-        slots.get(j).is_some_and(|t| t == "boolean")
+        slots.get(j).is_some_and(|t| *t == "boolean")
     };
     let boolean_only = |offset: u32, r: u32| {
         typed
@@ -8580,7 +8553,7 @@ pub fn write_body(
             }
             0x71 if edit.is_some_and(|e| e.values_at.contains(&insn.offset)) => {
                 if let Some(rr) = result_reg {
-                    let (_, owner, _) = method_parts(ctx, insn.index);
+                    let (_, owner, _) = method_parts(ctx, insn.index, 0);
                     let _ = write!(s, "{} = {}.values();", var(rr.1, rr.0, true), owner.1);
                     skip_next = true;
                 }
@@ -8927,15 +8900,21 @@ pub fn write_body(
                     insn.opcode - 0x6e
                 };
                 let regs = args(&insn);
-                let (name, owner, wide) = method_parts(ctx, insn.index);
+                // No more parameters than registers passed, and one past: a method taking
+                // more is no call this makes.
+                let most = regs.len().saturating_add(1);
+                let (name, owner, wide) = method_parts(ctx, insn.index, most);
                 if let Ok(m) = ctx.dex.method(insn.index)
                     && let Ok(p) = ctx.dex.proto(m.proto)
+                    && let Ok(l) = ctx.dex.type_list_head(p.parameters_off, most)
+                    // Its types' names copied: taken from the lookup work.
+                    && look(
+                        ctx,
+                        l.iter().map(|t| ctx.ty(*t).len()).sum::<usize>()
+                            + ctx.ty(p.return_type).len(),
+                    )
                 {
-                    let ps = ctx
-                        .dex
-                        .type_list(p.parameters_off)
-                        .map(|l| l.iter().map(|t| ctx.ty(*t).to_string()).collect())
-                        .unwrap_or_default();
+                    let ps = l.iter().map(|t| ctx.ty(*t).to_string()).collect();
                     let called = match name.as_str() {
                         "<init>" => format!("<init> {}", ctx.ty(m.class)),
                         _ => name.clone(),
@@ -8952,11 +8931,11 @@ pub fn write_body(
                 let mut a = Vec::new();
                 // Each argument's register.
                 let mut arg_regs: Vec<u32> = Vec::new();
-                let param_raw = param_types(ctx, insn.index);
+                let param_raw = param_types(ctx, insn.index, most);
                 for (k, w) in wide.iter().enumerate() {
                     if let Some((j, x)) = it.next() {
                         arg_regs.push(*x);
-                        let want = param_raw.get(k).map(String::as_str).unwrap_or("");
+                        let want = param_raw.get(k).copied().unwrap_or("");
                         a.push(narrow(
                             want,
                             insn.offset,
@@ -9014,13 +8993,13 @@ pub fn write_body(
                             }
                             // A `null` cast to its parameter's type is of that type.
                             if x.ends_with(") null") {
-                                return param_raw.get(k).cloned();
+                                return param_raw.get(k).map(|s| s.to_string());
                             }
                             Some(
                                 typed
                                     .as_ref()
                                     .and_then(|t| t.raw_type_at(insn.offset, r))
-                                    .or_else(|| param_raw.get(k).map(String::as_str))
+                                    .or_else(|| param_raw.get(k).copied())
                                     .unwrap_or("")
                                     .to_string(),
                             )
@@ -9848,8 +9827,8 @@ pub fn write_body(
         && let Some(t) = throw_only(&body, &param_names, &names, &types)
         && ctx
             .hierarchy
-            .overload_keys(sup, "<init>", 0, class_raw)
-            .is_empty()
+            .overload_keys(sup, "<init>", 0, class_raw, &|n| look(ctx, n))
+            .is_some_and(|k| k.is_empty())
         {
             // The first name free (helpers of the class, its methods and its supertypes').
             let first = helpers.borrow().len();
@@ -9857,7 +9836,9 @@ pub fn write_body(
                 .map(|k| format!("$prologue${k}"))
                 .find(|n| helper_free(ctx, class_raw, helpers, n));
             let key = (1..=255).find_map(|n| {
-                let keys = ctx.hierarchy.overload_keys(sup, "<init>", n, class_raw);
+                let keys = ctx
+                    .hierarchy
+                    .overload_keys(sup, "<init>", n, class_raw, &|n| look(ctx, n))?;
                 match keys.as_slice() {
                     [k] => Some(k.clone()),
                     _ => None,
@@ -10093,12 +10074,16 @@ fn literal_fits(text: &str, want: &str) -> bool {
 }
 
 /// Raw type names of the parameters of method `idx` (empty when not readable).
-fn param_types(ctx: &Ctx, idx: u32) -> Vec<String> {
+fn param_types<'a>(ctx: &Ctx<'a>, idx: u32, most: usize) -> Vec<&'a str> {
     ctx.dex
         .method(idx)
         .and_then(|m| ctx.dex.proto(m.proto))
-        .and_then(|p| ctx.dex.type_list(p.parameters_off))
-        .map(|l| l.iter().map(|t| ctx.raw_ty(*t).to_string()).collect())
+        .and_then(|p| ctx.dex.type_list_head(p.parameters_off, most))
+        .map(|l| {
+            l.iter()
+                .map(|t| ctx.orig_types.get(*t as usize).map_or("?", |s| &**s))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -10110,8 +10095,13 @@ fn field_raw(ctx: &Ctx, idx: u32) -> String {
         .unwrap_or_default()
 }
 
-/// Name, (raw, shown) owner, and for each parameter whether it takes two registers.
-pub(super) fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Vec<bool>) {
+/// Name, (raw, shown) owner, and for each of its first `most` parameters whether it
+/// takes two registers.
+pub(super) fn method_parts(
+    ctx: &Ctx,
+    idx: u32,
+    most: usize,
+) -> (String, (String, String), Vec<bool>) {
     let Ok(m) = ctx.dex.method(idx) else {
         return (
             format!("method@{idx}"),
@@ -10128,7 +10118,7 @@ pub(super) fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Ve
     let params = ctx
         .dex
         .proto(m.proto)
-        .and_then(|p| ctx.dex.type_list(p.parameters_off))
+        .and_then(|p| ctx.dex.type_list_head(p.parameters_off, most))
         .map(|l| {
             l.iter()
                 .map(|t| matches!(ctx.raw_ty(*t), "long" | "double"))
@@ -10140,34 +10130,6 @@ pub(super) fn method_parts(ctx: &Ctx, idx: u32) -> (String, (String, String), Ve
         (ctx.raw_ty(m.class).to_string(), ctx.ty(m.class).to_string()),
         params,
     )
-}
-
-#[cfg(test)]
-mod key_work_tests {
-    use super::{KEY_LEFT, KEY_WORK, KeyWork, spend_key};
-
-    #[test]
-    fn key_work_charged_to_the_enclosing_body() {
-        let outer = KeyWork::begin();
-        assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK);
-        // 319 bytes: 10 steps.
-        assert!(spend_key(319));
-        {
-            let _inner = KeyWork::begin();
-            assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK - 10);
-            assert!(spend_key(31));
-        }
-        assert_eq!(KEY_LEFT.with(|c| c.get()), KEY_WORK - 11);
-        assert!(spend_key(((KEY_WORK - 13) * 32) as usize));
-        assert!(spend_key(0));
-        // None is left: nothing more is taken.
-        assert!(!spend_key(0));
-        assert!(!spend_key(0));
-        assert_eq!(KEY_LEFT.with(|c| c.get()), 0);
-        drop(outer);
-        assert_eq!(KEY_LEFT.with(|c| c.get()), u64::MAX - KEY_WORK);
-        KEY_LEFT.with(|c| c.set(u64::MAX));
-    }
 }
 
 #[cfg(test)]

@@ -84,6 +84,8 @@ pub struct Ctx<'a> {
     /// Per method, the parameters a cast `null` does not fit (restructure mode, see
     /// [`var_params`]).
     pub var_params: &'a std::collections::HashMap<Box<str>, crate::clsp::ParamVars>,
+    /// Work of the dex's calls looking up the methods they call (see `simple::look`).
+    pub lookups: &'a crate::input::Budget,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -1505,7 +1507,7 @@ pub fn write_class(
             .iter()
             .chain(&data.virtual_methods)
             .filter(|m| m.access_flags & F::STATIC == 0)
-            .map(|m| simple::method_parts(ctx, m.method).0)
+            .map(|m| simple::method_parts(ctx, m.method, 0).0)
             .collect()
     });
     let class = ClassInfo {

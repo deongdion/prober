@@ -1797,6 +1797,7 @@ impl Program<'_> {
             generic_members: self.generic_members,
             annotation_targets: self.annotation_targets,
             var_params: self.var_params,
+            lookups: self.dex_texts[di].lookups(),
             hidden: &[],
         }
     }

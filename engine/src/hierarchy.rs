@@ -301,12 +301,36 @@ pub fn method_key(
     types: &[Box<str>],
     method_idx: u32,
 ) -> Option<(String, Box<str>)> {
+    method_key_within(dex, types, method_idx, usize::MAX)
+}
+
+/// [`method_key`], when the key is no longer than `most` bytes (None otherwise, its
+/// parameters read only as far as that).
+pub fn method_key_within(
+    dex: &DexFile,
+    types: &[Box<str>],
+    method_idx: u32,
+    most: usize,
+) -> Option<(String, Box<str>)> {
     let m = dex.method(method_idx).ok()?;
     let p = dex.proto(m.proto).ok()?;
-    let params = dex.type_list(p.parameters_off).ok()?;
+    // Each parameter takes at least a byte of the key.
+    let params = dex
+        .type_list_head(p.parameters_off, most.saturating_add(1))
+        .ok()?;
     let name = dex.string(m.name).ok()?;
     let ty = |i: u32| types.get(i as usize).map(|s| &**s).unwrap_or("?");
-    let mut key = String::with_capacity(name.len() + 16);
+    // Name, brackets, each parameter's name and the commas between them.
+    let len = params
+        .iter()
+        .fold(name.len().saturating_add(2), |n, t| {
+            n.saturating_add(ty(*t).len()).saturating_add(1)
+        })
+        .saturating_sub(usize::from(!params.is_empty()));
+    if len > most {
+        return None;
+    }
+    let mut key = String::with_capacity(len);
     key.push_str(&name);
     key.push('(');
     for (k, t) in params.iter().enumerate() {
@@ -738,21 +762,31 @@ impl Hierarchy {
     /// The keys (`name(param,types)`, raw) of the methods called `name` with `arity`
     /// parameters that class `class` and its supertypes declare (constructors: the class
     /// alone) as members of `class` that class `from` (raw, the caller) can access (see
-    /// [`Self::declares`]): each once, in no particular order.
+    /// [`Self::declares`]): each once, in no particular order. Its work (bytes of names
+    /// and methods gone over) is taken by `work`: None once that refuses some.
     pub fn overload_keys(
         &self,
         class: &str,
         name: &str,
         arity: usize,
         from: &str,
-    ) -> Vec<Box<str>> {
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<Box<str>>> {
         let want = (hash128(name), arity);
         let mut keys: Vec<Box<str>> = Vec::new();
+        let mut taken: HashSet<&str> = HashSet::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut queue: VecDeque<&str> = VecDeque::from([class]);
         while let Some(c) = queue.pop_front() {
             if !seen.insert(c) || seen.len() > 256 {
                 continue;
+            }
+            let methods = match self.app.get(c) {
+                Some(a) => a.methods.len(),
+                None => self.clsp.get(c).map_or(0, |p| p.methods.len()),
+            };
+            if !work(c.len().saturating_add(methods)) {
+                return None;
             }
             let found: Vec<&str> = match self.app.get(c) {
                 Some(a) => a
@@ -774,7 +808,11 @@ impl Hierarchy {
                     .unwrap_or_default(),
             };
             for k in found {
-                if !keys.iter().any(|x| **x == *k) && self.declares(c, k, class, from) {
+                if !work(k.len()) {
+                    return None;
+                }
+                if !taken.contains(k) && self.declares(c, k, class, from) {
+                    taken.insert(k);
                     keys.push(k.into());
                 }
             }
@@ -782,7 +820,7 @@ impl Hierarchy {
                 queue.extend(self.parents_of(c).iter().map(|p| &**p));
             }
         }
-        keys
+        Some(keys)
     }
 
     /// Whether a value of reference type `from` (raw, `[]` for arrays) can be assigned to
@@ -1110,6 +1148,30 @@ mod tests {
     }
 
     #[test]
+    fn keys_within() {
+        // m(int, int) of class Z: key `m(int,int)`, 10 bytes; and m(): `m()`, 3.
+        let dex = crate::dex::test_dex(
+            &[b"\x01I\0", b"\x01V\0", b"\x03LZ;\0", b"\x01m\0"],
+            &[0, 1, 2],
+            &[(1, &[0, 0]), (1, &[])],
+            &[(2, 0, 3), (2, 1, 3)],
+        );
+        let types: Vec<Box<str>> = vec!["int".into(), "void".into(), "Z".into()];
+        let key = |most| super::method_key_within(&dex, &types, 0, most).map(|k| k.0);
+        assert_eq!(key(usize::MAX).as_deref(), Some("m(int,int)"));
+        assert_eq!(key(10).as_deref(), Some("m(int,int)"));
+        assert_eq!(key(9), None);
+        assert_eq!(key(0), None);
+        let bare = |most| super::method_key_within(&dex, &types, 1, most).map(|k| k.0);
+        assert_eq!(bare(3).as_deref(), Some("m()"));
+        assert_eq!(bare(2), None);
+        assert_eq!(
+            super::method_key(&dex, &types, 0).map(|k| (k.0, k.1)),
+            Some(("m(int,int)".to_string(), "void".into()))
+        );
+    }
+
+    #[test]
     fn overload_counts() {
         let mut app = HashMap::new();
         app.insert(
@@ -1156,26 +1218,59 @@ mod tests {
         assert_eq!(h.overloads("x.Unknown", "m", 1), 0);
         // Their keys, each once, of the members the caller can access (not A's private
         // one as B's, nor package-private ones from another package).
-        let mut keys = h.overload_keys("a.B", "m", 1, "a.Z");
+        let mut keys = h
+            .overload_keys("a.B", "m", 1, "a.Z", &|_| true)
+            .expect("keys");
         keys.sort();
         assert_eq!(
             keys.iter().map(|k| &**k).collect::<Vec<_>>(),
             ["m(byte)", "m(char)", "m(int)", "m(long)"]
         );
-        assert!(h.overload_keys("a.B", "<init>", 1, "a.Z").is_empty());
-        let mut keys = h.overload_keys("a.B", "m", 1, "b.Z");
+        assert!(
+            h.overload_keys("a.B", "<init>", 1, "a.Z", &|_| true)
+                .is_some_and(|k| k.is_empty())
+        );
+        let mut keys = h
+            .overload_keys("a.B", "m", 1, "b.Z", &|_| true)
+            .expect("keys");
         keys.sort();
         assert_eq!(
             keys.iter().map(|k| &**k).collect::<Vec<_>>(),
             ["m(byte)", "m(char)"]
         );
-        let mut keys = h.overload_keys("a.A", "m", 1, "a.A");
+        let mut keys = h
+            .overload_keys("a.A", "m", 1, "a.A", &|_| true)
+            .expect("keys");
         keys.sort();
         assert_eq!(
             keys.iter().map(|k| &**k).collect::<Vec<_>>(),
             ["m(int)", "m(short)"]
         );
-        assert_eq!(h.overload_keys("a.A", "m", 1, "a.Z").len(), 1);
+        assert_eq!(
+            h.overload_keys("a.A", "m", 1, "a.Z", &|_| true)
+                .map(|k| k.len()),
+            Some(1)
+        );
+        // Their work: the names and methods gone over, refused past what is given.
+        let used = std::cell::Cell::new(0usize);
+        let all = h.overload_keys("a.B", "m", 1, "a.Z", &|n| {
+            used.set(used.get() + n);
+            true
+        });
+        assert_eq!(all.map(|k| k.len()), Some(4));
+        // Each class's name and methods: B (3 bytes, 2), A (3, 6), I (3, 2) and Object
+        // (16, none: not known); and the keys of the shape, B's two (6, 7), A's (6, 8)
+        // and I's (7, 7).
+        assert_eq!(used.get(), 5 + 9 + 5 + 16 + 13 + 14 + 14);
+        for most in [0, 1, used.get() - 1] {
+            let left = std::cell::Cell::new(most);
+            let within = h.overload_keys("a.B", "m", 1, "a.Z", &|n| {
+                let ok = n <= left.get();
+                left.set(left.get().saturating_sub(n));
+                ok
+            });
+            assert!(within.is_none(), "{most}");
+        }
         // Assignable: by superclass or interface; arrays by element; unknown: None.
         assert_eq!(h.assignable("a.B", "a.I"), Some(true));
         assert_eq!(h.assignable("a.B", "a.A"), Some(true));
