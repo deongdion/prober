@@ -529,6 +529,20 @@ cases.append({"name": "-m restructure null to overloads, members", "input": "jav
                   "return e.m((Number & Runnable) null);",
               ]}})
 
+cases.append({"name": "-m restructure synchronized in a try", "input": "java-api26.apk", "ref": None,
+              **J26, "args": ["-m", "restructure", "--class", "t.code.SyncTry"],
+              "only": ["t.code.SyncTry"], "skip_bodies": True,
+              "files": {"sources/t/code/SyncTry.java": [
+                  # The lock taken last in a try of a checked catch, or of the same catches
+                  # as the rethrow's: the try around the synchronized block.
+                  ">try {" + chr(10) + "synchronized (l) {" + chr(10) + "// line 17",
+                  ">try {" + chr(10) + "synchronized (obj) {" + chr(10) + "// line 29",
+                  ">return z;" + chr(10) + "} catch (IOException e4) {",
+                  ">return i2;" + chr(10) + "} catch (Throwable th3) {",
+                  # Nested: not yet.
+                  "1*monitor_enter(obj);", "1*monitor_enter(obj2);",
+              ]},
+})
 cases.append({"name": "-m restructure arguments to overloads", "input": "java-api26.apk", "ref": None,
               **J26, "args": ["-m", "restructure", "--class", "t.code.ArgOver"],
               "only": ["t.code.ArgOver"], "skip_bodies": True,
