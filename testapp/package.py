@@ -705,6 +705,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                       "6*synchronized (this) {", "5*monitor_enter(this);",
                       ">public static synchronized void sa() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}", ">public static synchronized void sb() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}",
                       "synchronized (cls) {", "synchronized (cls2) {", "monitor_enter(obj);",
+                      # Nothing between: left out too.
+                      ">public synchronized void ee() {" + chr(10) + "/* registers: 1, ins: 1, outs: 0, this: v0 */" + chr(10) + "}",
+                      ">public synchronized Object me() {" + chr(10) + "/* registers: 1, ins: 1, outs: 0, this: v0 */" + chr(10) + "return this;" + chr(10) + "}",
                       "1*} catch (Throwable unused) {"],
                   # An interface's: kept, the modifier left out (Java has none there).
                   "sources/t/smali/LockI.java": ["public static void m() {", "synchronized (cls) {"],

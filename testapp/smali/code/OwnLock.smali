@@ -323,6 +323,19 @@
     monitor-exit p0
     throw v0
 .end method
+# Taken and released with nothing between (one block): left out too (ee, me).
+.method public declared-synchronized ee()V
+    .registers 1
+    monitor-enter p0
+    monitor-exit p0
+    return-void
+.end method
+.method public declared-synchronized me()Ljava/lang/Object;
+    .registers 1
+    monitor-enter p0
+    monitor-exit p0
+    return-object p0
+.end method
 .method public static tick()V
     .registers 0
     return-void

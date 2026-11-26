@@ -167,6 +167,8 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
     let mut steps = 0usize;
     // Edges taken with the lock released, for loops among them.
     let mut released: Vec<(u32, u32)> = Vec::new();
+    // Whether the lock is taken on some path (maybe released in the same block).
+    let mut taken = false;
     while let Some(b) = work.pop() {
         steps += 1;
         if steps > 4 * cfg.blocks.len() + 64 {
@@ -186,6 +188,7 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
                     return None;
                 }
                 s = Lock::Held;
+                taken = true;
                 thrown = None;
                 continue;
             }
@@ -236,7 +239,7 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
         }
     }
     // Every block reached; the lock taken on the way.
-    if at.iter().any(Option::is_none) || !at.contains(&Some(Lock::Held)) {
+    if at.iter().any(Option::is_none) || !taken {
         return None;
     }
     if has_loop(&released) {
