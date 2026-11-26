@@ -115,7 +115,8 @@ pub struct Refs {
     pub joins: u32,
     /// Of those, the ones that became `Object` because a class on the way is unknown.
     pub unknown_joins: u32,
-    /// Whether the types still changed when the rounds ran out.
+    /// Whether the types still changed when the rounds ran out, or the work on
+    /// supertypes did (see [`SUPER_WORK`]).
     pub capped: bool,
     /// Whether, after the last round of typing from reads, reads would still type a value
     /// left with no type, or a bound on that typing's work cut it short.
@@ -137,11 +138,11 @@ impl Refs {
     }
 }
 
-/// What one type is: its superclass chain (itself first) and all its supertypes, as Java
-/// names; and whether every class on the way is known.
+/// What one type is: its superclass chain (itself first) and all its supertypes (itself
+/// included), as types of a [`Table`]; and whether every class on the way is known.
 struct Supertypes {
-    chain: Vec<Box<str>>,
-    all: HashSet<Box<str>>,
+    chain: Vec<u32>,
+    all: HashSet<u32>,
     known: bool,
 }
 
@@ -155,40 +156,16 @@ const MAX_SUPERS: usize = 256;
 /// supertypes of one type.
 const MAX_PARENTS: usize = 1 << 14;
 
-fn supertypes(sup: &dyn Supers, desc: &str) -> Supertypes {
-    if desc.starts_with('[') {
-        // Every array is an Object, a Cloneable and a Serializable.
-        let all = [
-            "java.lang.Object",
-            "java.lang.Cloneable",
-            "java.io.Serializable",
-        ];
-        return Supertypes {
-            chain: vec!["java.lang.Object".into()],
-            all: all.iter().map(|&c| c.into()).collect(),
-            known: true,
-        };
-    }
-    let class = descriptor_to_java(desc);
-    let (all, mut known) = ancestors(sup, &class);
-    let mut chain: Vec<Box<str>> = Vec::new();
-    let mut cur: Option<Box<str>> = Some(class.into());
-    while let Some(c) = cur {
-        if chain.len() >= MAX_SUPERS {
-            known = false;
-            break;
-        }
-        cur = sup.parents(&c).and_then(|p| p.first()).cloned();
-        chain.push(c);
-    }
-    Supertypes { chain, all, known }
-}
+/// The most work on supertypes one method may take (parents looked at, and supertypes
+/// joins weigh against each other): past it, types not yet worked out are unknown.
+const SUPER_WORK: usize = 1 << 24;
 
 /// Supertypes of `class` (Java name), itself included; and whether all were known (not
-/// where more than [`MAX_SUPERS`] are, or more than [`MAX_PARENTS`] parents are named on
-/// the way).
-fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
+/// where more than [`MAX_SUPERS`] are, or more than [`MAX_PARENTS`] parents, or `work`,
+/// are looked at on the way). Each parent looked at takes one of `work`.
+fn ancestors(sup: &dyn Supers, class: &str, work: &mut usize) -> (Vec<Box<str>>, bool) {
     let mut seen: HashSet<Box<str>> = HashSet::from([class.into()]);
+    let mut order: Vec<Box<str>> = vec![class.into()];
     let mut known = true;
     let mut looked = 0usize;
     let mut queue: VecDeque<Box<str>> = VecDeque::from([class.into()]);
@@ -197,10 +174,11 @@ fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
             Some(ps) => {
                 for p in ps {
                     looked += 1;
-                    if looked > MAX_PARENTS {
+                    if looked > MAX_PARENTS || *work == 0 {
                         known = false;
                         break 'classes;
                     }
+                    *work -= 1;
                     if seen.contains(p) {
                         continue;
                     }
@@ -209,6 +187,7 @@ fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
                         break 'classes;
                     }
                     seen.insert(p.clone());
+                    order.push(p.clone());
                     queue.push_back(p.clone());
                 }
             }
@@ -216,7 +195,7 @@ fn ancestors(sup: &dyn Supers, class: &str) -> (HashSet<Box<str>>, bool) {
             None => {}
         }
     }
-    (seen, known)
+    (order, known)
 }
 
 struct Table<'a> {
@@ -225,11 +204,34 @@ struct Table<'a> {
     sup: &'a dyn Supers,
     /// Joins already made, by the sorted types joined.
     joined: HashMap<Vec<u32>, (u32, bool)>,
-    /// The supertypes of each class type asked of.
+    /// The supertypes of each type asked of, and the element type of each array of
+    /// references.
     supers: HashMap<u32, Rc<Supertypes>>,
+    elems: HashMap<u32, u32>,
+    /// `Object`.
+    object: u32,
+    /// Work on supertypes left (see [`SUPER_WORK`]), and whether it ran out.
+    work: usize,
+    out_of_work: bool,
 }
 
-impl Table<'_> {
+impl<'a> Table<'a> {
+    fn new(sup: &'a dyn Supers) -> Self {
+        let mut t = Table {
+            names: Vec::new(),
+            index: HashMap::new(),
+            sup,
+            joined: HashMap::new(),
+            supers: HashMap::new(),
+            elems: HashMap::new(),
+            object: 0,
+            work: SUPER_WORK,
+            out_of_work: false,
+        };
+        t.object = t.intern(OBJECT);
+        t
+    }
+
     fn intern(&mut self, d: &str) -> u32 {
         if let Some(&i) = self.index.get(d) {
             return i;
@@ -248,39 +250,86 @@ impl Table<'_> {
         }
     }
 
+    /// Whether type `t` is an array.
+    fn array(&self, t: u32) -> bool {
+        self.names
+            .get(t as usize)
+            .is_some_and(|d| d.starts_with('['))
+    }
+
+    /// The element type of array type `t`, when that is a reference.
+    fn elem(&mut self, t: u32) -> Option<u32> {
+        if let Some(&e) = self.elems.get(&t) {
+            return Some(e);
+        }
+        let d = self.names.get(t as usize)?.strip_prefix('[')?;
+        if !d.starts_with(['L', '[']) {
+            return None;
+        }
+        let d = d.to_string();
+        let e = self.intern(&d);
+        self.elems.insert(t, e);
+        Some(e)
+    }
+
+    /// The supertypes of type `t`, worked out once.
+    fn supers_of(&mut self, t: u32) -> Rc<Supertypes> {
+        if let Some(st) = self.supers.get(&t) {
+            return st.clone();
+        }
+        let d = self.names.get(t as usize).cloned().unwrap_or_default();
+        let st = if d.starts_with('[') {
+            // Every array is an Object, a Cloneable and a Serializable.
+            let all = [OBJECT, "Ljava/lang/Cloneable;", "Ljava/io/Serializable;"];
+            Supertypes {
+                chain: vec![self.object],
+                all: all.iter().map(|c| self.intern(c)).collect(),
+                known: true,
+            }
+        } else {
+            let class = descriptor_to_java(&d);
+            let (names, mut known) = ancestors(self.sup, &class, &mut self.work);
+            let mut chain = Vec::new();
+            let mut cur: Option<Box<str>> = Some(class.into());
+            while let Some(c) = cur {
+                if chain.len() >= MAX_SUPERS || self.work == 0 {
+                    known = false;
+                    break;
+                }
+                self.work -= 1;
+                cur = self.sup.parents(&c).and_then(|p| p.first()).cloned();
+                chain.push(self.intern(&class_descriptor(&c)));
+            }
+            Supertypes {
+                chain,
+                all: names
+                    .iter()
+                    .map(|c| self.intern(&class_descriptor(c)))
+                    .collect(),
+                known,
+            }
+        };
+        self.out_of_work |= self.work == 0;
+        let st = Rc::new(st);
+        self.supers.insert(t, st.clone());
+        st
+    }
+
     /// Whether a value of type `t` is also of type `s`; `None` where an unknown class
     /// leaves it open.
     fn is_a(&mut self, t: u32, s: u32) -> Option<bool> {
-        if t == s {
+        if t == s || s == self.object {
             return Some(true);
         }
-        let (x, y) = (
-            self.names[t as usize].clone(),
-            self.names[s as usize].clone(),
-        );
-        if &*y == OBJECT {
-            return Some(true);
-        }
-        match (x.strip_prefix('['), y.strip_prefix('[')) {
-            (Some(ex), Some(ey)) => {
-                if ex.starts_with(['L', '[']) && ey.starts_with(['L', '[']) {
-                    let (a, b) = (self.intern(ex), self.intern(ey));
-                    self.is_a(a, b)
-                } else {
-                    Some(false)
-                }
-            }
-            (_, Some(_)) => Some(false),
+        match (self.array(t), self.array(s)) {
+            (true, true) => match (self.elem(t), self.elem(s)) {
+                (Some(a), Some(b)) => self.is_a(a, b),
+                _ => Some(false),
+            },
+            (_, true) => Some(false),
             _ => {
-                let st = match self.supers.get(&t) {
-                    Some(st) => st.clone(),
-                    None => {
-                        let st = Rc::new(supertypes(self.sup, &x));
-                        self.supers.insert(t, st.clone());
-                        st
-                    }
-                };
-                if st.all.contains(&*descriptor_to_java(&y)) {
+                let st = self.supers_of(t);
+                if st.all.contains(&s) {
                     Some(true)
                 } else {
                     st.known.then_some(false)
@@ -304,69 +353,76 @@ impl Table<'_> {
         if let Some(&r) = self.joined.get(&set) {
             return r;
         }
-        let names: Vec<Box<str>> = set
-            .iter()
-            .map(|&i| self.names[i as usize].clone())
-            .collect();
-        let r = if names.iter().any(|d| &**d == OBJECT) {
-            (self.intern(OBJECT), true)
-        } else if names
-            .iter()
-            .all(|d| d.starts_with("[L") || d.starts_with("[["))
-        {
+        let elems: Option<Vec<u32>> = set.iter().map(|&t| self.elem(t)).collect();
+        let r = if set.contains(&self.object) {
+            (self.object, true)
+        } else if let Some(elems) = elems {
             // Arrays of references: arrays of what their elements join to.
-            let elems: Vec<u32> = names.iter().map(|d| self.intern(&d[1..])).collect();
             let (e, known) = self.join(&elems);
-            let d = format!("[{}", self.names[e as usize]);
+            let d = format!("[{}", self.names.get(e as usize).map_or("", |d| &**d));
             (self.intern(&d), known)
         } else {
-            let (c, known) = common(self.sup, &names);
-            let d = format!("L{};", c.replace('.', "/"));
-            (self.intern(&d), known)
+            self.common(&set)
         };
         self.joined.insert(set, r);
         r
     }
+
+    /// The closest class or interface all of `types` are: their nearest common
+    /// superclass; if that is `Object`, the one common interface no other common one
+    /// extends; else `Object`.
+    fn common(&mut self, types: &[u32]) -> (u32, bool) {
+        let object = self.object;
+        let st: Vec<Rc<Supertypes>> = types.iter().map(|&t| self.supers_of(t)).collect();
+        let known = st.iter().all(|s| s.known);
+        let Some((first, rest)) = st.split_first() else {
+            return (object, known);
+        };
+        let in_all = |c: &u32| rest.iter().all(|s| s.all.contains(c));
+        // A common class is on every chain, so the first one's nearest common is the
+        // nearest.
+        if let Some(&c) = first.chain.iter().find(|c| in_all(c))
+            && c != object
+        {
+            return (c, true);
+        }
+        let mut shared: Vec<u32> = first
+            .all
+            .iter()
+            .copied()
+            .filter(|&c| c != object && in_all(&c))
+            .collect();
+        shared.sort_unstable();
+        // Each against each other: out of work, not known.
+        let weighed = shared.len().saturating_mul(shared.len());
+        if weighed > self.work {
+            self.work = 0;
+            self.out_of_work = true;
+            return (object, false);
+        }
+        self.work -= weighed;
+        let above: Vec<Rc<Supertypes>> = shared.iter().map(|&d| self.supers_of(d)).collect();
+        let nearest: Vec<u32> = shared
+            .iter()
+            .copied()
+            .filter(|&c| {
+                !shared
+                    .iter()
+                    .zip(&above)
+                    .any(|(&d, a)| d != c && a.all.contains(&c))
+            })
+            .collect();
+        match nearest[..] {
+            // A supertype not known may hide a nearer common one.
+            [one] => (one, known),
+            _ => (object, known),
+        }
+    }
 }
 
-/// The closest class or interface all of `types` (descriptors) are, as a Java name: their
-/// nearest common superclass; if that is `Object`, the one common interface no other
-/// common one extends; else `Object`.
-fn common(sup: &dyn Supers, types: &[Box<str>]) -> (String, bool) {
-    let st: Vec<Supertypes> = types.iter().map(|d| supertypes(sup, d)).collect();
-    let known = st.iter().all(|s| s.known);
-    let Some((first, rest)) = st.split_first() else {
-        return ("java.lang.Object".to_string(), known);
-    };
-    let in_all = |c: &str| rest.iter().all(|s| s.all.contains(c));
-    // A common class is on every chain, so the first one's nearest common is the nearest.
-    if let Some(c) = first.chain.iter().find(|c| in_all(c))
-        && &**c != "java.lang.Object"
-    {
-        return (c.to_string(), true);
-    }
-    let shared: Vec<&str> = first
-        .all
-        .iter()
-        .map(|c| &**c)
-        .filter(|&c| c != "java.lang.Object" && in_all(c))
-        .collect();
-    let above: Vec<HashSet<Box<str>>> = shared.iter().map(|&d| ancestors(sup, d).0).collect();
-    let nearest: Vec<&str> = shared
-        .iter()
-        .copied()
-        .filter(|&c| {
-            !shared
-                .iter()
-                .zip(&above)
-                .any(|(&d, a)| d != c && a.contains(c))
-        })
-        .collect();
-    match nearest[..] {
-        // A supertype not known may hide a nearer common one.
-        [one] => (one.to_string(), known),
-        _ => ("java.lang.Object".to_string(), known),
-    }
+/// The descriptor of class `c` (Java name).
+fn class_descriptor(c: &str) -> String {
+    format!("L{};", c.replace('.', "/"))
 }
 
 /// What the method itself says about its values.
@@ -387,15 +443,23 @@ pub fn infer(
     sup: &dyn Supers,
     m: &Method,
 ) -> Refs {
+    infer_within(cfg, ssa, kinds, lk, sup, m, SUPER_WORK)
+}
+
+/// [`infer`], with `work` on supertypes at most (see [`SUPER_WORK`]).
+fn infer_within(
+    cfg: &Cfg,
+    ssa: &Ssa,
+    kinds: &Kinds,
+    lk: &dyn RefLookup,
+    sup: &dyn Supers,
+    m: &Method,
+    work: usize,
+) -> Refs {
     let Method { params, ret, tries } = *m;
     let n = ssa.values.len();
-    let mut t = Table {
-        names: Vec::new(),
-        index: HashMap::new(),
-        sup,
-        joined: HashMap::new(),
-        supers: HashMap::new(),
-    };
+    let mut t = Table::new(sup);
+    t.work = work;
     let mut ty = vec![NONE; n];
     // Parameter registers, from `registers - ins` up, a wide parameter taking two.
     let mut param_at: HashMap<u32, u32> = HashMap::new();
@@ -523,7 +587,7 @@ pub fn infer(
         names: t.names,
         joins,
         unknown_joins,
-        capped,
+        capped: capped || t.out_of_work,
         read_capped,
         from_reads: from_reads_typed,
         read_conflicts,
@@ -854,12 +918,12 @@ fn from_reads(
 #[cfg(test)]
 mod tests {
     use super::{RefLookup, Supers, infer};
-    use std::collections::HashMap;
     use crate::{
         dex::{CodeItem, insn::Insns},
         ir::{cfg::Cfg, dom::Dom, ssa::Ssa},
         types::{self, Sig, kind::*},
     };
+    use std::collections::HashMap;
 
     const TYPES: [&str; 6] = ["LA;", "LB;", "LD;", "[LA;", "[LB;", "LU;"];
 
@@ -976,6 +1040,18 @@ mod tests {
     /// The type of the one phi of a method returning `ret`, and the count of values whose
     /// reads named no one type.
     fn phi_typed(units: &[u16], registers: u16, ret: Option<&str>) -> (Option<String>, u32) {
+        let (t, n, _) = phi_typed_within(units, registers, ret, super::SUPER_WORK);
+        (t, n)
+    }
+
+    /// [`phi_typed`] with `work` on supertypes at most, and whether the types were left
+    /// short.
+    fn phi_typed_within(
+        units: &[u16],
+        registers: u16,
+        ret: Option<&str>,
+        work: usize,
+    ) -> (Option<String>, u32, bool) {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let code = CodeItem {
             registers,
@@ -999,9 +1075,13 @@ mod tests {
             ret,
             tries: &[],
         };
-        let r = infer(&cfg, &ssa, &k, &w, &w, &m);
+        let r = super::infer_within(&cfg, &ssa, &k, &w, &w, &m, work);
         let p = ssa.phis.first().expect("a phi");
-        (r.get(p.value).map(str::to_string), r.read_conflicts)
+        (
+            r.get(p.value).map(str::to_string),
+            r.read_conflicts,
+            r.capped,
+        )
     }
 
     /// The types of all phis of a method returning `ret`.
@@ -1177,7 +1257,11 @@ mod tests {
         };
         let r = infer(&cfg, &ssa, &kinds, &w, &w, &m);
         let p = ssa.phis.first().expect("a phi");
-        (r.get(p.value).map(str::to_string), r.read_capped, r.read_conflicts)
+        (
+            r.get(p.value).map(str::to_string),
+            r.read_capped,
+            r.read_conflicts,
+        )
     }
 
     #[test]
@@ -1213,9 +1297,9 @@ mod tests {
         m.insert("Again".into(), vec![Box::<str>::from("I0"); 60_000]);
         m.insert("java.lang.Object".into(), Vec::new());
         let w = Counted(m, std::cell::Cell::new(0));
-        let (all, known) = super::ancestors(&w, "Many");
+        let (all, known) = super::ancestors(&w, "Many", &mut usize::MAX.clone());
         assert!(!known && all.len() <= super::MAX_SUPERS);
-        let (all, known) = super::ancestors(&w, "Again");
+        let (all, known) = super::ancestors(&w, "Again", &mut usize::MAX.clone());
         assert!(!known && all.len() <= 3);
         // A class of 200 interfaces, each of `K` and Object: known, all of them, each
         // once.
@@ -1232,16 +1316,10 @@ mod tests {
                 .collect(),
             std::cell::Cell::new(0),
         );
-        let (all, known) = super::ancestors(&few, "Few");
+        let (all, known) = super::ancestors(&few, "Few", &mut usize::MAX.clone());
         assert!(known && all.len() == 203);
         // Asked of again and again: worked out once.
-        let mut t = super::Table {
-            names: Vec::new(),
-            index: Default::default(),
-            sup: &few,
-            joined: Default::default(),
-            supers: Default::default(),
-        };
+        let mut t = super::Table::new(&few);
         let (a, b) = (t.intern("LFew;"), t.intern("LI7;"));
         let c = t.intern("LI300;");
         for _ in 0..1000 {
@@ -1249,6 +1327,68 @@ mod tests {
             assert_eq!(t.is_a(a, c), Some(false));
         }
         assert!(few.1.get() < 1000);
+        // Out of work on supertypes: those not worked out yet are not known.
+        let mut t = super::Table::new(&few);
+        t.work = 100;
+        let (a, b) = (t.intern("LFew;"), t.intern("LI7;"));
+        let c = t.intern("LI300;");
+        assert_eq!(t.is_a(a, c), None);
+        assert!(t.out_of_work);
+        // (What was seen still is: a partial set says what it holds.)
+        assert_eq!(t.is_a(a, b), Some(true));
+        // A join weighing 100 common interfaces against each other: none nearest, Object
+        // (known); out of work for that, Object not known.
+        // (Object the superclass: first.)
+        let mut js = object();
+        js.extend(names("J", 100));
+        let two = Counted(
+            [("A".to_string(), js.clone()), ("B".to_string(), js)]
+                .into_iter()
+                .chain((0..100).map(|k| (format!("J{k}"), object())))
+                .chain([("java.lang.Object".to_string(), Vec::new())])
+                .collect(),
+            std::cell::Cell::new(0),
+        );
+        let join = |work: usize| {
+            let mut t = super::Table::new(&two);
+            t.work = work;
+            let (a, b) = (t.intern("LA;"), t.intern("LB;"));
+            let (j, known) = t.join(&[a, b]);
+            (t.names[j as usize].to_string(), known, t.out_of_work)
+        };
+        let obj = super::OBJECT.to_string();
+        assert_eq!(join(1 << 20), (obj.clone(), true, false));
+        assert_eq!(join(5000), (obj, false, true));
+        // Interfaces `J{i}` each extending those before it, classes `A0` .. `A199` of
+        // them all, joined two by two: the supertypes of each type worked out once.
+        let mut m: HashMap<String, Vec<Box<str>>> = HashMap::new();
+        for i in 0..250 {
+            let mut ps = object();
+            ps.extend(names("J", i));
+            m.insert(format!("J{i}"), ps);
+        }
+        let mut js = object();
+        js.extend(names("J", 250));
+        for k in 0..200 {
+            m.insert(format!("A{k}"), js.clone());
+        }
+        m.insert("java.lang.Object".into(), Vec::new());
+        let chained = Counted(m, std::cell::Cell::new(0));
+        let mut t = super::Table::new(&chained);
+        let ids: Vec<u32> = (0..20).map(|k| t.intern(&format!("LA{k};"))).collect();
+        t.join(ids.get(..2).unwrap_or_default());
+        let first = chained.1.get();
+        for (i, &a) in ids.iter().enumerate() {
+            for &b in ids.get(i + 1..).unwrap_or_default() {
+                t.join(&[a, b]);
+            }
+        }
+        // (Each class's own, the interfaces' already worked out.)
+        assert!(
+            chained.1.get() - first < 20 * 300,
+            "{first} {}",
+            chained.1.get()
+        );
     }
 
     #[test]
@@ -1283,6 +1423,12 @@ mod tests {
             phi_typed(&call(1, 0x0011), 2, Some("LA;")),
             (Some("LA;".into()), 0)
         );
+        // ... with no work on supertypes to tell: Object, and the types left short.
+        assert_eq!(
+            phi_typed_within(&call(1, 0x0011), 2, Some("LA;"), 0),
+            (Some("Ljava/lang/Object;".into()), 0, true)
+        );
+        assert!(!phi_typed_within(&call(1, 0x0011), 2, Some("LA;"), 1 << 10).2);
         // const/4 v1, 0; if-eqz v1, L; const/4 v0, 0; goto M; L: const/4 v0, 0;
         // M: if-eqz v1, N; new-instance v0, A; N: return-object v0: the phi of nulls at M
         // flows into the phi at N, which new-instance makes an A.
@@ -1341,13 +1487,7 @@ mod tests {
         let mut c = vec![0; types.len()];
         let mut i = 0;
         let mut each = |order: &[usize]| {
-            let mut t = super::Table {
-                names: Vec::new(),
-                index: Default::default(),
-                sup: &w,
-                joined: Default::default(),
-                supers: Default::default(),
-            };
+            let mut t = super::Table::new(&w);
             let ids: Vec<u32> = order.iter().map(|&k| t.intern(types[k])).collect();
             let (j, known) = t.join(&ids);
             let r = (t.names[j as usize].to_string(), known);
