@@ -438,7 +438,7 @@ impl<'a> Table<'a> {
         shared.sort_unstable();
         // Each against each other: out of work, not known.
         let weighed = shared.len().saturating_mul(shared.len());
-        if weighed > self.work {
+        if weighed >= self.work {
             self.work = 0;
             self.out_of_work = true;
             return (object, false);
@@ -664,16 +664,8 @@ fn settle(
                 continue;
             };
             let next = if cfg.insns[i].opcode == 0x46 {
-                match t.names.get(ty[u as usize] as usize) {
-                    Some(a) => match a.strip_prefix('[') {
-                        Some(e) => {
-                            let e = e.to_string();
-                            t.reference(Some(e))
-                        }
-                        None => NONE,
-                    },
-                    None => NONE,
-                }
+                // (Worked out once for each array type.)
+                t.elem(ty[u as usize]).unwrap_or(NONE)
             } else {
                 ty[u as usize]
             };
@@ -777,12 +769,9 @@ fn from_reads(
     let ret = t.reference(ret.map(str::to_string));
     for (i, insn) in cfg.insns.iter().enumerate() {
         let us = uses(i);
-        let mut name = |t: &mut Table, v: u32, d: Option<String>| {
-            if untyped(v) {
-                let x = t.reference(d);
-                if x != NONE {
-                    named.entry(v).or_default().push(x);
-                }
+        let mut name = |v: u32, x: u32| {
+            if x != NONE && untyped(v) {
+                named.entry(v).or_default().push(x);
             }
         };
         match insn.opcode {
@@ -795,22 +784,17 @@ fn from_reads(
             }
             0x27 => {
                 if let Some(&v) = us.first() {
-                    name(t, v, Some("Ljava/lang/Throwable;".to_string()));
+                    name(v, t.intern("Ljava/lang/Throwable;"));
                 }
             }
             0x4d => {
                 if let (Some(&v), Some(&a)) = (us.first(), us.get(1)) {
-                    let elem = t
-                        .names
-                        .get(ty[a as usize] as usize)
-                        .and_then(|d| d.strip_prefix('['))
-                        .map(str::to_string);
-                    name(t, v, elem);
+                    name(v, t.elem(ty[a as usize]).unwrap_or(NONE));
                 }
             }
             0x5b | 0x69 => {
                 if let Some(&v) = us.first() {
-                    name(t, v, lk.field_type(insn.index));
+                    name(v, t.reference(lk.field_type(insn.index)));
                 }
             }
             0x6e..=0x72 | 0x74..=0x78 => {
@@ -830,7 +814,7 @@ fn from_reads(
                     }
                 }
                 for (&v, d) in us.iter().zip(slots) {
-                    name(t, v, d);
+                    name(v, t.reference(d));
                 }
             }
             // A copy reads its source as what the copy is: a typed copy names its type,
