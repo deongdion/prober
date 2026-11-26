@@ -148,13 +148,19 @@ pub fn without_own_lock(code: &CodeItem<'_>, owner: Owner) -> Option<Unlocked> {
     if cfg.insns.iter().filter(|i| own(i, 0x1d)).count() != 1 {
         return None;
     }
-    let range = |off: u32| {
-        code.tries
-            .iter()
-            .find(|t| off >= t.start && off - t.start < u32::from(t.count))
+    // Each range found by a search; each one's catch-all seen once.
+    let index = crate::dex::TryIndex::new(&code.tries);
+    let all: Vec<bool> = code
+        .tries
+        .iter()
+        .map(|t| t.handlers.iter().any(|h| h.type_.is_none()))
+        .collect();
+    let range = |off: u32| index.find(&code.tries, off).and_then(|k| code.tries.get(k));
+    let caught_all = |off: u32| {
+        index
+            .find(&code.tries, off)
+            .is_some_and(|k| all.get(k) == Some(&true))
     };
-    let caught_all =
-        |off: u32| range(off).is_some_and(|t| t.handlers.iter().any(|h| h.type_.is_none()));
     // Nothing anyone sees: `nop`, a move or a constant of a register, a `goto`; the
     // class's own literal (the class is loaded: its method runs).
     let inert =

@@ -95,13 +95,12 @@ fn package_match(pattern: &str, class: &str) -> bool {
 }
 
 /// The nested classes written in one top-level class's writing, by dex, class def and
-/// whether as an enum constant's body: their text, kept to a size in all (`bytes`;
-/// `full` once one was not kept).
+/// whether as an enum constant's body: their text (none for one not written), kept to a
+/// size in all (`bytes`).
 #[derive(Default)]
 struct MemoTexts {
-    texts: HashMap<(usize, u32, bool), String>,
+    texts: HashMap<(usize, u32, bool), Option<String>>,
     bytes: usize,
-    full: bool,
 }
 
 type Memo = std::cell::RefCell<MemoTexts>;
@@ -1478,14 +1477,16 @@ impl Program<'_> {
     ) -> Result<()> {
         let memo = Memo::default();
         self.render_as(
-            di, def_idx, nested, false, true, out, stats, failures, &memo,
+            di, def_idx, nested, false, true, true, out, stats, failures, &memo,
         )
     }
 
     /// `render_as`, a nested class not taken from the budget (`count` false) written as it
     /// already was in this class's writing: an enum's constant bodies are written twice,
     /// so each one's nested enums are (twice each, again), and so on — twice as much text
-    /// for each level deeper without it.
+    /// for each level deeper without it. Without `fresh` (in such a second writing) it is
+    /// only written so: left out as it was, or, not kept, the writing fails for want of
+    /// room.
     #[allow(clippy::too_many_arguments)]
     fn render_as(
         &self,
@@ -1494,6 +1495,7 @@ impl Program<'_> {
         nested: bool,
         body: bool,
         count: bool,
+        fresh: bool,
         out: &mut String,
         stats: &mut Stats,
         failures: &mut Vec<ClassFailure>,
@@ -1501,33 +1503,33 @@ impl Program<'_> {
     ) -> Result<()> {
         let key = (di, def_idx, body);
         if nested && !count {
-            let m = memo.borrow();
-            if let Some(text) = m.texts.get(&key) {
-                out.push_str(text);
-                return Ok(());
-            }
-            // A second writing with the texts no longer kept: not written (it could take
-            // twice as long for each level of nesting).
-            if m.full {
-                return Err(Error::TextBudget);
+            match memo.borrow().texts.get(&key) {
+                Some(Some(text)) => {
+                    out.push_str(text);
+                    return Ok(());
+                }
+                // Left out of the first writing: out of this one too.
+                Some(None) => return Err(Error::OutputLimit),
+                // Not kept: not written (it could take twice as long for each level of
+                // nesting).
+                None if !fresh => return Err(Error::TextBudget),
+                None => {}
             }
         }
         let from = out.len();
-        self.render_fresh(di, def_idx, nested, body, count, out, stats, failures, memo)?;
+        let written =
+            self.render_fresh(di, def_idx, nested, body, count, out, stats, failures, memo);
         // Only constants' bodies are written twice, in simple mode only.
-        if nested
-            && self.simple
-            && let Some(text) = out.get(from..)
-        {
+        if nested && self.simple {
+            let text = written.as_ref().ok().and_then(|()| out.get(from..));
             let mut m = memo.borrow_mut();
-            if m.bytes.saturating_add(text.len()) > MEMO_BYTES {
-                m.full = true;
-            } else {
-                m.bytes += text.len();
-                m.texts.insert(key, text.to_string());
+            let len = text.map_or(0, str::len);
+            if m.bytes.saturating_add(len) <= MEMO_BYTES {
+                m.bytes += len;
+                m.texts.insert(key, text.map(str::to_string));
             }
         }
-        Ok(())
+        written
     }
 
     /// `render_as` itself; with `body`, the class is written as an enum constant's body (see
@@ -1562,7 +1564,7 @@ impl Program<'_> {
             let mut cs = Stats::default();
             let written = self
                 .render_as(
-                    cdi, cdef, true, false, count, &mut s, &mut cs, failures, memo,
+                    cdi, cdef, true, false, count, count, &mut s, &mut cs, failures, memo,
                 )
                 .and_then(|()| {
                     // Indenting it grows it; that is taken from its own dex's budget.
@@ -1602,6 +1604,7 @@ impl Program<'_> {
                                 true,
                                 true,
                                 false,
+                                count,
                                 &mut b,
                                 &mut Stats::default(),
                                 &mut Vec::new(),

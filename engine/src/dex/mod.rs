@@ -139,6 +139,57 @@ pub struct TryBlock {
     pub handlers: Arc<[CatchHandler]>,
 }
 
+/// The try item whose range holds an offset, the first in order as a search of them all
+/// finds: by a binary search when the ranges holding anything do not overlap (as in
+/// valid code); by that search among a few that do; none among many that do.
+pub struct TryIndex {
+    /// Indices of the try items holding anything, by start.
+    order: Vec<usize>,
+    /// Whether those overlap.
+    overlap: bool,
+}
+
+/// Most try items gone over one by one for an offset (their ranges overlapping).
+const TRIES_SEARCHED: usize = 256;
+
+impl TryIndex {
+    pub fn new(tries: &[TryBlock]) -> TryIndex {
+        let mut order: Vec<usize> = (0..tries.len())
+            .filter(|&k| tries.get(k).is_some_and(|t| t.count > 0))
+            .collect();
+        order.sort_by_key(|&k| tries.get(k).map_or(0, |t| t.start));
+        let end = |k: usize| {
+            tries
+                .get(k)
+                .map_or(0, |t| t.start as u64 + u64::from(t.count))
+        };
+        let start = |k: usize| tries.get(k).map_or(0, |t| t.start as u64);
+        let overlap = order
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if end(*a) > start(*b)));
+        TryIndex { order, overlap }
+    }
+
+    /// The index in `tries` (the items this was made from) of the one holding `off`.
+    pub fn find(&self, tries: &[TryBlock], off: u32) -> Option<usize> {
+        let holds = |k: usize| {
+            tries
+                .get(k)
+                .is_some_and(|t| off >= t.start && off - t.start < u32::from(t.count))
+        };
+        if self.overlap {
+            return (tries.len() <= TRIES_SEARCHED)
+                .then(|| (0..tries.len()).find(|&k| holds(k)))
+                .flatten();
+        }
+        let n = self
+            .order
+            .partition_point(|&k| tries.get(k).is_some_and(|t| t.start <= off));
+        let k = *self.order.get(n.checked_sub(1)?)?;
+        holds(k).then_some(k)
+    }
+}
+
 pub struct CodeItem<'a> {
     pub registers: u16,
     pub ins: u16,
@@ -984,12 +1035,17 @@ fn read_tries(
     Ok(tries)
 }
 
-/// The catch handler list at `off`: an error when it holds more than `room` handlers.
+/// Most handlers in one list: far more than the catches any try is written with (a
+/// list is gone over for each instruction its try holds, in places).
+const MAX_LIST: usize = 1 << 10;
+
+/// The catch handler list at `off`: an error when it holds more than `room` handlers (or
+/// [`MAX_LIST`]).
 fn read_handlers(data: &[u8], off: usize, room: usize) -> ReadResult<Arc<[CatchHandler]>> {
     let mut c = Cursor::new(data, off);
     let size = c.sleb128()?;
     let n = size.unsigned_abs() as usize + usize::from(size <= 0);
-    if n > room {
+    if n > room.min(MAX_LIST) {
         return Err(ReadError {
             offset: off,
             kind: DexErrorKind::HandlersTooMany,
@@ -1015,8 +1071,47 @@ fn read_handlers(data: &[u8], off: usize, room: usize) -> ReadResult<Arc<[CatchH
 
 #[cfg(test)]
 mod tries_tests {
-    use super::read_tries;
+    use super::{CatchHandler, TryBlock, TryIndex, read_tries};
     use crate::DexErrorKind;
+
+    fn tr(start: u32, count: u16) -> TryBlock {
+        TryBlock {
+            start,
+            count,
+            handlers: vec![CatchHandler {
+                type_: None,
+                addr: 0,
+            }]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn try_index() {
+        // Out of order, one holding nothing: found by a search, as one by one.
+        let t = vec![tr(10, 5), tr(0, 4), tr(4, 0), tr(20, 1)];
+        let ix = TryIndex::new(&t);
+        let found: Vec<_> = (0..25).map(|o| ix.find(&t, o)).collect();
+        let one_by_one: Vec<_> = (0..25)
+            .map(|o| {
+                (0..t.len()).find(|&k| o >= t[k].start && o - t[k].start < u32::from(t[k].count))
+            })
+            .collect();
+        assert_eq!(found, one_by_one);
+        assert_eq!(ix.find(&t, 3), Some(1));
+        assert_eq!(ix.find(&t, 4), None);
+        assert_eq!(ix.find(&t, 14), Some(0));
+        // Overlapping: the first, among a few; none among many.
+        let t = vec![tr(0, 10), tr(5, 10)];
+        assert_eq!(TryIndex::new(&t).find(&t, 7), Some(0));
+        assert_eq!(TryIndex::new(&t).find(&t, 12), Some(1));
+        let t: Vec<TryBlock> = (0..300).map(|k| tr(k, 10)).collect();
+        assert_eq!(TryIndex::new(&t).find(&t, 7), None);
+        // Many holding nothing, within another's range: not taken as overlapping.
+        let mut t: Vec<TryBlock> = (0..300).map(|k| tr(k, 0)).collect();
+        t.push(tr(0, 400));
+        assert_eq!(TryIndex::new(&t).find(&t, 150), Some(300));
+    }
 
     /// `n` try items all sharing one list of `size` catch-all-free handlers.
     fn shared(n: u16, size: u8) -> Vec<u8> {
@@ -1070,6 +1165,13 @@ mod tries_tests {
         );
         // The same with the code long enough: read.
         assert!(read_tries(&d, 0, n, 8000).is_ok());
+        // One list of 2000 handlers, with code enough for them: refused (too long a list).
+        let mut d = vec![0, 0, 0, 0, 1, 0, 0, 0, 0xd0, 0x0f];
+        d.extend(std::iter::repeat_n(0, 4000));
+        assert_eq!(
+            read_tries(&d, 0, 1, 100_000).err().map(|e| e.kind),
+            Some(DexErrorKind::HandlersTooMany)
+        );
         // One list saying it holds a million handlers: refused before it is read.
         let mut d = vec![0, 0, 0, 0, 1, 0, 0, 0];
         d.extend_from_slice(&[0xc0, 0x84, 0x3d]);

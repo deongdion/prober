@@ -7881,14 +7881,14 @@ pub fn write_body(
     let mut starts: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut ends: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut catches: HashMap<u32, Vec<&str>> = HashMap::new();
+    let mut seen_catch: HashSet<(u32, &str)> = HashSet::new();
     for (ti, tr) in code.tries.iter().enumerate() {
         starts.entry(tr.start).or_default().push(ti);
         ends.entry(tr.start + tr.count as u32).or_default().push(ti);
         for h in tr.handlers.iter() {
             let t = h.type_.map(|i| ctx.ty(i)).unwrap_or("Throwable");
-            let c = catches.entry(h.addr).or_default();
-            if !c.contains(&t) {
-                c.push(t);
+            if seen_catch.insert((h.addr, t)) {
+                catches.entry(h.addr).or_default().push(t);
             }
         }
     }
@@ -9062,6 +9062,34 @@ pub fn write_body(
         .as_ref()
         .and_then(|t| Some((t.cfg(), t.flow.as_ref()?)));
     let flow = flow.map(|(cfg, plan)| (cfg, &plan.nodes, plan));
+    // The catches of each try item (a type caught again, as a catch-all's `Throwable`,
+    // is caught by the first: no `catch`), each list gone over once; the item holding an
+    // offset found by a search.
+    let try_index = crate::dex::TryIndex::new(&code.tries);
+    let mut by_list: HashMap<usize, std::rc::Rc<Vec<(String, u32)>>> = HashMap::new();
+    let caught_by: Vec<std::rc::Rc<Vec<(String, u32)>>> = code
+        .tries
+        .iter()
+        .map(|tr| {
+            let key = std::sync::Arc::as_ptr(&tr.handlers) as *const u8 as usize;
+            by_list
+                .entry(key)
+                .or_insert_with(|| {
+                    let mut seen = HashSet::new();
+                    std::rc::Rc::new(
+                        tr.handlers
+                            .iter()
+                            .map(|h| {
+                                let ty = h.type_.map_or("java.lang.Throwable", |i| ctx.ty(i));
+                                (ty.to_string(), h.addr)
+                            })
+                            .filter(|(ty, _)| seen.insert(ty.clone()))
+                            .collect(),
+                    )
+                })
+                .clone()
+        })
+        .collect();
     let render = |lines: &[Line], jumps: &HashMap<u32, Jump>, head: &str| match (flow, &failed) {
         (Some((cfg, nodes, plan)), None) if !copy_after_branch => {
             let mut r = Render {
@@ -9077,23 +9105,8 @@ pub fn write_body(
                 lines: lines.iter().map(|l| (l.offset, l)).collect(),
                 jumps,
                 catches: &|o| {
-                    let tr = code
-                        .tries
-                        .iter()
-                        .find(|t| t.start <= o && o < t.start + t.count as u32)?;
-                    let mut seen = HashSet::new();
-                    Some(
-                        tr.handlers
-                            .iter()
-                            .map(|h| {
-                                let ty = h.type_.map_or("java.lang.Throwable", |i| ctx.ty(i));
-                                (ty.to_string(), h.addr)
-                            })
-                            // A type caught again (a catch-all is `Throwable`) is caught
-                            // by the first: no `catch`.
-                            .filter(|(ty, _)| seen.insert(ty.clone()))
-                            .collect(),
-                    )
+                    let k = try_index.find(&code.tries, o)?;
+                    caught_by.get(k).map(|c| c.to_vec())
                 },
                 caught: &caught,
                 folded: &folded,
