@@ -8012,9 +8012,10 @@ pub fn write_body(
                 let op = binop(insn.opcode);
                 let (a, b) = if insn.opcode >= 0xb0 { (0, 1) } else { (1, 2) };
                 let res = ty_of(insn.offset, reg(0), &d(0), true);
-                let x = bool_operand(u(a), ty_of(insn.offset, reg(a), &u(a), false), &res, op);
-                let y = bool_operand(u(b), ty_of(insn.offset, reg(b), &u(b), false), &res, op);
-                let _ = write!(s, "{} = {x} {op} {y};", d(0));
+                let xt = ty_of(insn.offset, reg(a), &u(a), false);
+                let yt = ty_of(insn.offset, reg(b), &u(b), false);
+                let e = bool_expr(u(a), xt, u(b), yt, &res, op);
+                let _ = write!(s, "{} = {e};", d(0));
             }
             0xd0..=0xe2 => {
                 let lit = insn.literal;
@@ -8025,15 +8026,16 @@ pub fn write_body(
                         [(insn.opcode - 0xd8) as usize]
                 };
                 let res = ty_of(insn.offset, reg(0), &d(0), true);
-                let x = bool_operand(u(1), ty_of(insn.offset, reg(1), &u(1), false), &res, op);
+                let xt = ty_of(insn.offset, reg(1), &u(1), false);
+                let x = bool_operand(u(1), xt.clone(), &res, op);
                 if op == "-" {
                     // rsub: literal minus register.
                     let _ = write!(s, "{} = {lit} - {x};", d(0));
                 } else if op == "+" && lit < 0 {
                     let _ = write!(s, "{} = {x} - {};", d(0), lit.unsigned_abs());
                 } else {
-                    let y = bool_operand(lit.to_string(), None, &res, op);
-                    let _ = write!(s, "{} = {x} {op} {y};", d(0));
+                    let e = bool_expr(u(1), xt, lit.to_string(), None, &res, op);
+                    let _ = write!(s, "{} = {e};", d(0));
                 }
             }
             _ => {
@@ -8727,19 +8729,59 @@ fn static_field(ctx: &Ctx, idx: u32) -> String {
     }
 }
 
+/// The expression `x op y` (operands declared `xt` and `yt`) whose result is declared
+/// `res`. A boolean result of `&`, `|` or `^` with an integral operand: an integral
+/// value reaches a boolean (returned, stored) as itself, any value, so `|` is written
+/// with each integral operand `x != 0` (true when either is not 0, as the value), and
+/// `&` and `^` on the values, `(x & y) != 0`, a boolean operand as 1 or 0. (A boolean
+/// field or array element keeps the low 8 bits stored: a value of 256 or more stored
+/// whole is read otherwise there.) Others: [`bool_operand`] for each.
+fn bool_expr(
+    x: String,
+    xt: Option<String>,
+    y: String,
+    yt: Option<String>,
+    res: &Option<String>,
+    op: &str,
+) -> String {
+    let integral =
+        |t: &Option<String>| matches!(t.as_deref(), Some("int" | "short" | "byte" | "char"));
+    let mixed = res.as_deref() == Some("boolean")
+        && matches!(op, "&" | "|" | "^")
+        && (integral(&xt) || integral(&yt));
+    if !mixed {
+        let x = bool_operand(x, xt, res, op);
+        let y = bool_operand(y, yt, res, op);
+        return format!("{x} {op} {y}");
+    }
+    let boolean = |t: &Option<String>| t.as_deref() == Some("boolean");
+    if op == "|" {
+        let each = |v: String, t: &Option<String>| match v.as_str() {
+            "0" => "false".to_string(),
+            "1" => "true".to_string(),
+            _ if boolean(t) => v,
+            _ => format!("({v} != 0)"),
+        };
+        return format!("{} | {}", each(x, &xt), each(y, &yt));
+    }
+    let value = |v: String, t: &Option<String>| match v.as_str() {
+        "true" => "1".to_string(),
+        "false" => "0".to_string(),
+        _ if boolean(t) => format!("({v} ? 1 : 0)"),
+        _ => v,
+    };
+    format!("({} {op} {}) != 0", value(x, &xt), value(y, &yt))
+}
+
 /// Operand `text` (declared `have`) of operator `op` whose result is declared `res`,
 /// where boolean and int meet: in a boolean `&`, `|` or `^` a literal 0 or 1 is
-/// `false` or `true`, and an integral operand `x != 0` (the verifier takes a boolean
-/// result of such an operator only from operands that are 0 or 1); in an int result a
-/// boolean is 1 or 0 (a literal one written so). Otherwise unchanged.
+/// `false` or `true`; in an int result a boolean is 1 or 0 (a literal one written so).
+/// Otherwise unchanged.
 fn bool_operand(text: String, have: Option<String>, res: &Option<String>, op: &str) -> String {
     let logical = matches!(op, "&" | "|" | "^");
     match (res.as_deref(), have.as_deref()) {
         (Some("boolean"), _) if logical && text == "0" => "false".to_string(),
         (Some("boolean"), _) if logical && text == "1" => "true".to_string(),
-        (Some("boolean"), Some("int" | "short" | "byte" | "char")) if logical => {
-            format!("({text} != 0)")
-        }
         (Some("int" | "long" | "short" | "byte" | "char"), Some("boolean")) => {
             match text.as_str() {
                 "1" | "true" => "1".to_string(),
@@ -8832,13 +8874,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Called, Prologue, VarSlots, argument_prologues, bool_int, bool_operand, calls_unqualified,
-        cast_returns, cast_uses, catchable, checked_calls, ctor_call_split, declared_params,
-        default_args, ends_abruptly, inert_before, inline_ctor_prefix, interface_init,
-        label_heads_out, late_new, literal_fits, names_word, object_super_first, outside_literals,
-        prologue_call, prologue_method, quiet_super_first, raw_receivers, raw_type, raw_uses,
-        record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws, split_args,
-        synchronized_block, this_alias, unguard, without_last_return, without_literals,
+        Called, Prologue, VarSlots, argument_prologues, bool_expr, bool_int, bool_operand,
+        calls_unqualified, cast_returns, cast_uses, catchable, checked_calls, ctor_call_split,
+        declared_params, default_args, ends_abruptly, inert_before, inline_ctor_prefix,
+        interface_init, label_heads_out, late_new, literal_fits, names_word, object_super_first,
+        outside_literals, prologue_call, prologue_method, quiet_super_first, raw_receivers,
+        raw_type, raw_uses, record_once, rethrow_in_catch, rewhile, sneaky_method, sneaky_throws,
+        split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
         without_vars,
     };
     use super::{Jump, JumpKind, Line, inline_lines, place, primary};
@@ -10253,11 +10295,9 @@ mod tests {
                 op,
             )
         };
-        // A boolean result of a logical operator: literals, integral operands.
+        // A boolean result of a logical operator: literals.
         assert_eq!(b("1", None, "boolean", "&"), "true");
         assert_eq!(b("0", Some("int"), "boolean", "|"), "false");
-        assert_eq!(b("r1", Some("int"), "boolean", "&"), "(r1 != 0)");
-        assert_eq!(b("r1", Some("char"), "boolean", "^"), "(r1 != 0)");
         assert_eq!(b("r1", Some("boolean"), "boolean", "&"), "r1");
         assert_eq!(b("r1", Some("long"), "boolean", "&"), "r1");
         assert_eq!(b("r1", Some("int"), "boolean", "+"), "r1");
@@ -10268,6 +10308,57 @@ mod tests {
         assert_eq!(b("0", Some("boolean"), "int", "|"), "0");
         assert_eq!(b("false", Some("boolean"), "byte", "-"), "0");
         assert_eq!(b("r1", Some("int"), "int", "+"), "r1");
+        // A whole boolean expression with an integral operand: `|` per operand, `&` and `^`
+        // on the values (2 & 1 is false).
+        let e = |x: &str, xt: &str, y: &str, yt: Option<&str>, res: &str, op: &str| {
+            bool_expr(
+                x.to_string(),
+                Some(xt.to_string()),
+                y.to_string(),
+                yt.map(str::to_string),
+                &Some(res.to_string()),
+                op,
+            )
+        };
+        assert_eq!(
+            e("r0", "int", "r1", Some("int"), "boolean", "&"),
+            "(r0 & r1) != 0"
+        );
+        assert_eq!(
+            e("r0", "char", "r1", Some("boolean"), "boolean", "^"),
+            "(r0 ^ (r1 ? 1 : 0)) != 0"
+        );
+        assert_eq!(e("r0", "int", "1", None, "boolean", "^"), "(r0 ^ 1) != 0");
+        assert_eq!(
+            e("r0", "byte", "true", None, "boolean", "&"),
+            "(r0 & 1) != 0"
+        );
+        assert_eq!(
+            e("r0", "boolean", "false", None, "boolean", "&"),
+            "r0 & false"
+        );
+        assert_eq!(
+            e("r0", "int", "r1", Some("boolean"), "boolean", "|"),
+            "(r0 != 0) | r1"
+        );
+        assert_eq!(
+            e("r0", "short", "0", None, "boolean", "|"),
+            "(r0 != 0) | false"
+        );
+        assert_eq!(
+            e("r0", "int", "1", None, "boolean", "|"),
+            "(r0 != 0) | true"
+        );
+        assert_eq!(
+            e("r0", "boolean", "r1", Some("int"), "boolean", "&"),
+            "((r0 ? 1 : 0) & r1) != 0"
+        );
+        assert_eq!(e("r0", "int", "r1", Some("int"), "int", "&"), "r0 & r1");
+        assert_eq!(e("r0", "int", "r1", Some("int"), "boolean", "+"), "r0 + r1");
+        assert_eq!(
+            e("r0", "long", "r1", Some("long"), "boolean", "&"),
+            "r0 & r1"
+        );
     }
 
     #[test]
