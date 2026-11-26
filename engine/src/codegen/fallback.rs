@@ -2551,11 +2551,12 @@ fn write_method(
         if let Some(rt) = gen_ret.as_deref().filter(|_| ret_var && failed.is_none())
             && let Some(b) = out.get(start..).and_then(|b| {
                 // A compiler checks the cast against the erasure where the local's type
-                // is not that or below it. To a class (an array of one) the instructions
-                // return only what it takes, as the verifier checks, so that check
-                // passes; to an interface (an array of one; or a type not known) the
-                // verifier lets any reference through, and the check could throw where
-                // the instructions did not: only from a type known to take it.
+                // is not that or below it. To a class the instructions return only what
+                // it takes, as the verifier checks (one it cannot resolve aside, whose
+                // code then does not compile either), so that check passes. To an
+                // interface the verifier lets any reference through, and the check could
+                // throw where the instructions did not; an array of one it checks, but
+                // treated alike here (fewer casts only): from a type known to take it.
                 let erased = ctx.raw_ty(proto.return_type);
                 let class =
                     ctx.hierarchy.is_interface(erased.trim_end_matches("[]")) == Some(false);
