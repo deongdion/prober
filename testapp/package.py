@@ -1156,6 +1156,11 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                             ">this.n = r1_1;" + chr(10) + "}" + chr(10) + "this.notify();",
                                             ">synchronized (this) {", ">if (r0 == 0) {" + chr(10) + "return -1;",
                                             "~monitor_", "!java.lang.Throwable r2;"],
+              # A call after an early release, before leaving: in the block; `notify()`
+              # there: left. The release retried in a loop throwing in it.
+              "sources/t/smali/SyncE.java": [">synchronized (this) {", ">if (r0 == 0) {" + chr(10) + "this.hashCode();" + chr(10) + "return;",
+                                             "~monitor_"],
+              "sources/t/smali/SyncN.java": ["monitor_enter(this);", "this.notify();"],
               # A finally's exception rethrown itself in its catch; its copy not declared.
               "sources/t/smali/Fin.java": [">} catch (java.lang.Throwable e) {" + chr(10) + "v2.close();" + chr(10) + "throw e;",
                                            "~throw r1", "!java.lang.Throwable r1;"],

@@ -5634,8 +5634,14 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             .filter(|l| !quiet(l))
             .map(str::trim)
             .collect();
-        let Some(rt) = tail
-            .last()
+        // `throw t;` last, or last in the loop retrying the release that ends it.
+        let thrown_at = if tail.last() == Some(&"}") {
+            tail.len().checked_sub(2)
+        } else {
+            tail.len().checked_sub(1)
+        };
+        let Some(rt) = thrown_at
+            .and_then(|k| tail.get(k))
             .and_then(|l| l.strip_prefix("throw "))
             .and_then(|r| r.strip_suffix(';'))
         else {
@@ -5664,6 +5670,22 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
                             && *th == throw_t
                     })
                 })
+            }
+            // The `throw` in the loop: `while (true) { try { release } catch (.. e) { t =
+            // e; continue; } throw t; }`.
+            // (The catch's setting is told by the reads of `t` below.)
+            [w, tr, ex, ca, _, cont, close, _, close2] => {
+                let again = match w.strip_suffix(": while (true) {") {
+                    Some(c) => format!("continue {c};"),
+                    None => "continue;".to_string(),
+                };
+                w.ends_with("while (true) {")
+                    && ca.starts_with("} catch (java.lang.Throwable ")
+                    && *tr == "try {"
+                    && *ex == exit
+                    && *cont == again
+                    && *close == "}"
+                    && *close2 == "}"
             }
             _ => false,
         };
@@ -5785,12 +5807,39 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
             })
             .collect();
         let in_catch = |q: usize| wraps.iter().any(|&(h, e, _)| h < q && q < e);
+        let gone = |p: usize| dropped.get(p).copied().unwrap_or(false);
+        // A statement of one line that does not jump, release or open a
+        // block: one a release may be followed by before leaving (the block then holds
+        // the lock through it, as other decompilers write it; what runs is the same). Not
+        // one calling a method that reads whether the lock is held.
+        let plain_stmt = |p: usize| {
+            let t = line(p).trim();
+            !gone(p)
+                && t.ends_with(';')
+                && !t.contains("monitor_")
+                && !["notify", "notifyAll", "wait", "holdsLock"]
+                    .iter()
+                    .any(|w| names_word(t, w))
+                && ![
+                    "return", "throw", "break", "continue", "if", "for", "while", "do", "switch",
+                    "case", "default", "else", "try", "synchronized",
+                ]
+                .iter()
+                .any(|w| {
+                    t.strip_prefix(w)
+                        .is_some_and(|r| r.starts_with([' ', ';', '(', ':', '{']))
+                })
+                // Not a labeled statement.
+                && !t
+                    .split_once(": ")
+                    .is_some_and(|(l, _)| word_name(l))
+        };
+        // (A line of those right after one at another depth: none, a `}` coming between.)
         let released_before = |q: usize| {
             (m + 1..q)
                 .rev()
                 .find(|&p| {
-                    !quiet(line(p))
-                        && !(dropped.get(p).copied().unwrap_or(false) && line(p).trim() != exit)
+                    !quiet(line(p)) && !(gone(p) && line(p).trim() != exit) && !plain_stmt(p)
                 })
                 .is_some_and(|p| line(p).trim() == exit)
         };
@@ -5856,8 +5905,9 @@ fn synchronized_block(text: &str) -> Option<(String, String)> {
         }
         // The other releases are followed by leaving.
         let early_ok = exits.iter().filter(|&&k| k != f).all(|&k| {
-            let next =
-                (k + 1..j).find(|&q| !quiet(line(q)) && !dropped.get(q).copied().unwrap_or(false));
+            let next = (k + 1..j).find(|&q| {
+                !quiet(line(q)) && !dropped.get(q).copied().unwrap_or(false) && !plain_stmt(q)
+            });
             next.is_some_and(|q| {
                 let s = line(q).trim();
                 let returned = s.strip_prefix("return ").and_then(|r| r.strip_suffix(';'));
@@ -10716,6 +10766,81 @@ mod tests {
             )),
             None
         );
+        // An early release followed by statements of one line, then leaving: they stay in
+        // the block; one opening a block, or jumping, between: not.
+        let after = c.replace(
+            "                monitor_exit(this);\n                return null;",
+            "                monitor_exit(this);\n                // line 9\n                b(r0);\n                return null;",
+        );
+        let want = "        synchronized (this) {\n            r0 = this.ok();\n            if (r0 == false) {\n                // line 9\n                b(r0);\n                return null;\n            }\n            r1 = this.get();\n        }\n        return r1;\n";
+        assert_eq!(f(&after), Some((want.to_string(), "r2".to_string())));
+        for between in [
+            "if (r0) {\n                }",
+            "monitor_exit(this);",
+            "throw r2;",
+            "for (;;) b();",
+            "if (r0) return;",
+            "C2: x();",
+            "do b(); while (r0);",
+            "this.notify();",
+            "r1.wait(5L);",
+            "x = java.lang.Thread.holdsLock(this);",
+            "r1 = new t.A() {\n                    void f() {\n                    }\n                };",
+        ] {
+            let b = c.replace(
+                "                monitor_exit(this);\n                return null;",
+                &format!("                monitor_exit(this);\n                {between}\n                return null;"),
+            );
+            assert_eq!(f(&b), None, "{between}");
+        }
+        // Statements before a release without one after: leaving holds the lock.
+        assert_eq!(
+            f(&c.replace(
+                "                monitor_exit(this);\n                return null;",
+                "                b(r0);\n                return null;",
+            )),
+            None
+        );
+        // The release retried in a loop throwing in it.
+        let looped = c.replace(
+            "        monitor_exit(this);\n        throw r2;\n",
+            "        while (true) {\n            try {\n                monitor_exit(this);\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                continue;\n            }\n            throw r2;\n        }\n",
+        );
+        let want_c = "        synchronized (this) {\n            r0 = this.ok();\n            if (r0 == false) {\n                return null;\n            }\n            r1 = this.get();\n        }\n        return r1;\n";
+        assert_eq!(f(&looped), Some((want_c.to_string(), "r2".to_string())));
+        let labeled = looped
+            .replace("        while (true) {", "        C1: while (true) {")
+            .replace("                continue;", "                continue C1;");
+        assert_eq!(f(&labeled), Some((want_c.to_string(), "r2".to_string())));
+        for bad in [
+            ("                continue;", "                break;"),
+            (
+                "            throw r2;\n        }",
+                "            throw r1;\n        }",
+            ),
+            (
+                "                r2 = e;\n                continue;",
+                "                r3 = e;\n                continue;",
+            ),
+            (
+                "\n            }\n            throw r2;",
+                "\n            } finally {\n            }\n            throw r2;",
+            ),
+            (
+                "            } catch (java.lang.Throwable e) {\n                r2 = e;\n                continue;",
+                "            } catch (t.X e) {\n                r2 = e;\n                continue;",
+            ),
+            (
+                "            try {\n                monitor_exit(this);\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                continue;",
+                "            if (r0) {\n                monitor_exit(this);\n            } catch (java.lang.Throwable e) {\n                r2 = e;\n                continue;",
+            ),
+            (
+                "                continue;\n            }\n            throw r2;",
+                "                continue;\n            } catch (t.Y e2) {\n            throw r2;",
+            ),
+        ] {
+            assert_eq!(f(&looped.replace(bad.0, bad.1)), None, "{bad:?}");
+        }
         // A catch after others: only it goes.
         let multi = a
             .replace(
