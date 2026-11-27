@@ -663,6 +663,9 @@ cases.append({"name": "-m simple", "input": "java-api26.apk", "ref": None, **J26
                   "~get_1(",
                   "public int compareTo(t.over.b.Derived o /* v2 */) {",
                   "~compareTo(java.lang.Object",
+                  # The method a bridge left out calls overrides what the bridge did.
+                  ">@Override // java.lang.Comparable" + chr(10)
+                  + "public int compareTo(t.over.b.Derived o /* v2 */) {",
               ],
               "sources/t/nest/Nesting.java": [
                   "/* synthetic bridge */ static int m$$Nest$fgetvalue(t.nest.Nesting v0) {",

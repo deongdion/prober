@@ -1376,11 +1376,43 @@ impl Overrides {
     pub fn is_empty(&self) -> bool {
         self.owners.is_empty()
     }
+
+    /// These and `other`'s owners (each once), with the widest access of them all.
+    pub fn merge(&mut self, other: Overrides) {
+        for o in other.owners {
+            if !self.owners.contains(&o) {
+                let first = self.owners.is_empty();
+                self.owners.push(o);
+                if first || access_rank(other.access) > access_rank(self.access) {
+                    self.access = other.access;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overrides_merged() {
+        let mut a = Overrides::default();
+        a.add("p.A", F::PROTECTED);
+        let mut b = Overrides::default();
+        b.add("p.A", F::PROTECTED);
+        b.add("java.lang.Comparable", F::PUBLIC);
+        a.merge(b);
+        assert_eq!(a.owners, vec!["p.A".into(), "java.lang.Comparable".into()]);
+        assert_eq!(a.access, F::PUBLIC);
+        // Into none: the other's, as it is.
+        let mut none = Overrides::default();
+        let mut c = Overrides::default();
+        c.add("p.B", 0);
+        none.merge(c);
+        assert_eq!(none.owners, vec![Box::<str>::from("p.B")]);
+        assert_eq!(none.access, 0);
+    }
 
     fn class(parents: &[&str], methods: &[(&str, u32, &[&str])]) -> AppClass {
         let mut methods: Vec<AppMethod> = methods

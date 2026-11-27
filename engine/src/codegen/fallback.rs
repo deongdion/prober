@@ -1110,7 +1110,7 @@ pub fn write_class(
                                 && written_generic(ctx, &annotations, &scope, callee)
                                 && bridges_generic(ctx, orig, m, gens)
                         };
-                        !plain_bridge(ctx, m, orig, &generic)
+                        plain_bridge(ctx, m, orig, &generic).is_none()
                     })
                     .collect()
             };
@@ -1575,7 +1575,30 @@ pub fn write_class(
             .map(|f| simple::own_field_name(ctx, f.field))
             .collect(),
     };
+    // The bridges left out (simple mode), each by the method it calls: that one overrides
+    // what they override (the reference merges them, the bridge's overrides kept).
+    let mut bridged: std::collections::HashMap<u32, Vec<&EncodedMethod>> =
+        std::collections::HashMap::new();
+    if ctx.simple {
+        for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+            if enum_plan
+                .as_ref()
+                .is_some_and(|p| p.methods.contains(&m.method))
+            {
+                continue;
+            }
+            let generic = |callee: u32| {
+                data.virtual_methods.iter().any(|v| v.method == callee)
+                    && written_generic(ctx, &annotations, &scope, callee)
+                    && bridges_generic(ctx, ctx.raw_ty(def.class), m, &generic_supers)
+            };
+            if let Some(called) = plain_bridge(ctx, m, ctx.raw_ty(def.class), &generic) {
+                bridged.entry(called).or_default().push(m);
+            }
+        }
+    }
     let class = ClassInfo {
+        bridged: &bridged,
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
         simple,
@@ -1600,12 +1623,7 @@ pub fn write_class(
         {
             continue;
         }
-        let generic = |callee: u32| {
-            data.virtual_methods.iter().any(|v| v.method == callee)
-                && written_generic(ctx, &annotations, &scope, callee)
-                && bridges_generic(ctx, class.raw, m, &generic_supers)
-        };
-        if ctx.simple && plain_bridge(ctx, m, class.raw, &generic) {
+        if bridged.values().flatten().any(|b| b.method == m.method) {
             stats.bridges += 1;
             continue;
         }
@@ -2009,6 +2027,8 @@ struct ClassInfo<'a> {
     instance_names: Option<&'a std::collections::HashSet<String>>,
     /// Fields whose reads a test may skip (see [`simple::PlainFields`]).
     plain_fields: &'a simple::PlainFields,
+    /// The bridges left out (simple mode), by the method each calls.
+    bridged: &'a std::collections::HashMap<u32, Vec<&'a EncodedMethod>>,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -2076,7 +2096,8 @@ fn default_value(ty: &str) -> &'static str {
     }
 }
 
-/// Whether `m` is a bridge a compiler writes again from what the output declares:
+/// The method `m` calls when it is a bridge a compiler writes again from what the output
+/// declares:
 /// synthetic, flagged a bridge, its code only the call of a method of the same name in
 /// class `raw` (with moves, casts, the result and a return around it), taking the same
 /// parameter types (only the return type differs) or as many when `generic` accepts the
@@ -2086,36 +2107,42 @@ fn default_value(ty: &str) -> &'static str {
 /// stands for the supertype's generic method, which the declaration makes a compiler
 /// bridge again. Otherwise a bridge taking other parameter types stands for
 /// a generic signature the output does not have: it stays.
-fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: &dyn Fn(u32) -> bool) -> bool {
+fn plain_bridge(
+    ctx: &Ctx,
+    m: &EncodedMethod,
+    raw: &str,
+    generic: &dyn Fn(u32) -> bool,
+) -> Option<u32> {
     // An instance method, not private (a bridge overrides), calling another method.
     if m.access_flags & (F::BRIDGE | F::SYNTHETIC) != F::BRIDGE | F::SYNTHETIC
         || m.access_flags & (F::STATIC | F::PRIVATE) != 0
         || m.code_off == 0
     {
-        return false;
+        return None;
     }
     let (Ok(own), Ok(code)) = (ctx.dex.method(m.method), ctx.dex.code_item(m.code_off)) else {
-        return false;
+        return None;
     };
     let mut calls = 0;
+    let mut called = 0;
     for item in code.insns.iter() {
         let insn = match item {
             Ok(crate::dex::insn::Item::Insn(i)) => i,
             Ok(crate::dex::insn::Item::Payload(..)) => continue,
-            Err(_) => return false,
+            Err(_) => return None,
         };
         match insn.opcode {
             0x01..=0x0c | 0x0e..=0x11 | 0x1f => {}
             // invoke-virtual or -interface (the method it stands for is overridable).
             0x6e | 0x72 | 0x74 | 0x78 => {
                 let Ok(callee) = ctx.dex.method(insn.index) else {
-                    return false;
+                    return None;
                 };
                 if insn.index == m.method
                     || callee.name != own.name
                     || ctx.raw_ty(callee.class) != raw
                 {
-                    return false;
+                    return None;
                 }
                 let params = |proto: u32| {
                     ctx.dex
@@ -2126,14 +2153,15 @@ fn plain_bridge(ctx: &Ctx, m: &EncodedMethod, raw: &str, generic: &dyn Fn(u32) -
                 match (params(own.proto), params(callee.proto)) {
                     (Some(a), Some(b)) if a == b || (a.len() == b.len() && generic(insn.index)) => {
                     }
-                    _ => return false,
+                    _ => return None,
                 }
                 calls += 1;
+                called = insn.index;
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    calls == 1
+    (calls == 1).then_some(called)
 }
 
 fn write_method(
@@ -2236,9 +2264,20 @@ fn write_method(
 
     let mut hide: &[&str] = &[];
     if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
-        let ov = ctx
+        let mut ov = ctx
             .hierarchy
             .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
+        // And what the bridges left out for it override.
+        for b in class.bridged.get(&m.method).into_iter().flatten() {
+            if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, b.method) {
+                ov.merge(ctx.hierarchy.overridden_in(
+                    ctx.raw_ty(mid.class),
+                    &key,
+                    &ret,
+                    b.access_flags,
+                ));
+            }
+        }
         if !ov.is_empty() {
             let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
             let _ = writeln!(
