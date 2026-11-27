@@ -217,7 +217,12 @@ impl CodeCache {
         // marked first): another session may lock a new one there, so this one, not
         // that file, is not held.
         if gone(&lock) {
-            return Ok(None);
+            if !left_gone(&lock, &lock_path) {
+                return Ok(None);
+            }
+            // A mark left (its removal failed, or the process died): this is the file
+            // the name has, held by this session only; unmarked and used.
+            lock.set_len(0).map_err(io(&lock_path))?;
         }
         let code_path = dir.join("code.bin");
         let index_path = dir.join("index.bin");
@@ -247,11 +252,13 @@ impl CodeCache {
         let _ = index.set_modified(std::time::SystemTime::now());
         let index_end = index_end.max(MAGIC.len() as u64);
         let own = code_end + index_end;
-        let budget = size.saturating_sub(evict(
-            root,
-            key,
-            size.saturating_sub(own.saturating_add(LOOK_AGAIN_BYTES)),
-        ));
+        // (None emptied for size when this one alone is past it: that gives no room.)
+        let target = if own >= size {
+            u64::MAX
+        } else {
+            size.saturating_sub(own.saturating_add(LOOK_AGAIN_BYTES))
+        };
+        let budget = size.saturating_sub(evict(root, key, target));
         let reader = File::open(&code_path).map_err(io(&code_path))?;
         let found = entries.len();
         Ok(Some(CodeCache {
@@ -504,6 +511,20 @@ fn gone(file: &File) -> bool {
     f.seek(SeekFrom::Start(0)).is_ok() && f.read_exact(&mut buf).is_ok() && buf == GONE
 }
 
+/// Whether lock `held` (held, marked [`GONE`]) is the file at `path` now, left marked:
+/// the file there is as long as the mark (a lock made anew is empty, and one a session
+/// took is emptied) and a second handle of it cannot take its lock (this one has it).
+/// Its bytes are not read: a lock held keeps other handles from reading them, on some
+/// systems.
+fn left_gone(held: &File, path: &Path) -> bool {
+    let _ = held;
+    let Ok(other) = OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    other.metadata().is_ok_and(|m| m.len() == GONE.len() as u64)
+        && matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
 /// Whether directory `path` holds a `lock` only, changed longer ago than
 /// [`EMPTIED_KEPT`].
 fn emptied_long_ago(path: &Path) -> bool {
@@ -524,8 +545,8 @@ fn emptied_long_ago(path: &Path) -> bool {
 /// left. Directories left of stores emptied a while ago ([`EMPTIED_KEPT`] since: a
 /// `lock` only) are removed, their lock held (a session opening one meanwhile finds the
 /// lock it holds gone and goes without). A store is a directory (not a link) named as a
-/// key, with a `lock` and an `index.bin` of this format; nothing else is touched. One whose lock another session
-/// holds (or that cannot be opened) is left; one held by no one is emptied while this
+/// key, with a `lock` and an `index.bin` of this format; nothing else is touched. One
+/// whose lock another session holds (or that cannot be opened) is left; one held by no one is emptied while this
 /// holds its lock (its directory and `lock` left: removing a lock another session may
 /// have taken since would let a third take the store beside it).
 fn evict(root: &Path, keep: &str, size: u64) -> u64 {
@@ -553,11 +574,18 @@ fn evict(root: &Path, keep: &str, size: u64) -> u64 {
                 .write(true)
                 .open(path.join("lock"))
                 && lock.try_lock().is_ok()
+                // Not one removed by another meanwhile (this handle opened before): the
+                // name may be a new lock another session holds.
+                && !gone(&lock)
                 && lock.set_len(0).and_then(|()| lock.write_all(GONE)).is_ok()
-                && fs::remove_file(path.join("lock")).is_ok()
             {
-                drop(lock);
-                let _ = fs::remove_dir(&path);
+                if fs::remove_file(path.join("lock")).is_ok() {
+                    drop(lock);
+                    let _ = fs::remove_dir(&path);
+                } else {
+                    // Not removed: unmarked, so the key is not kept from its store.
+                    let _ = lock.set_len(0);
+                }
             }
             continue;
         }
@@ -807,13 +835,53 @@ mod tests {
     }
 
     #[test]
-    fn lock_marked_gone_not_held() {
-        // A session that opened the lock of a directory being removed, and takes it once
-        // the removal lets go: it holds a file no one else will, so it goes without.
-        let r = root("anew");
+    fn emptied_long_ago_dir_removed() {
+        let r = root("dirgone");
+        let old = r.join(OLD);
+        fs::create_dir_all(&old).unwrap();
+        let lock = File::create(old.join("lock")).unwrap();
+        lock.set_modified(std::time::SystemTime::now() - EMPTIED_KEPT * 2)
+            .unwrap();
+        drop(lock);
+        drop(CodeCache::open(&r, NEW, DEFAULT_SIZE).unwrap().unwrap());
+        assert!(!old.exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn mark_left_cleared() {
+        // A lock left marked (no session removing it): the store is opened, unmarked.
+        let r = root("left");
         fs::create_dir_all(r.join(OLD)).unwrap();
         fs::write(r.join(OLD).join("lock"), GONE).unwrap();
-        assert!(CodeCache::open(&r, OLD, DEFAULT_SIZE).unwrap().is_none());
+        let c = CodeCache::open(&r, OLD, DEFAULT_SIZE).unwrap().unwrap();
+        drop(c);
+        assert_eq!(fs::read(r.join(OLD).join("lock")).unwrap(), b"");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn lock_marked_gone_not_held() {
+        // A session's lock, marked and removed by an emptying, another made there since:
+        // not the file there (the session goes without); left there: it is.
+        let r = root("anew");
+        let path = r.join(OLD).join("lock");
+        fs::create_dir_all(r.join(OLD)).unwrap();
+        let mut held = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        held.try_lock().unwrap();
+        held.write_all(GONE).unwrap();
+        assert!(gone(&held));
+        assert!(left_gone(&held, &path));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert!(!left_gone(&held, &path));
+        drop(held);
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -832,9 +900,9 @@ mod tests {
         lock.set_modified(std::time::SystemTime::now() - EMPTIED_KEPT * 2)
             .unwrap();
         drop(lock);
-        drop(CodeCache::open(&r, NEW, 0).unwrap().unwrap());
+        drop(CodeCache::open(&r, NEW, 16).unwrap().unwrap());
         assert!(!r.join(OLD).join("index.bin").exists());
-        drop(CodeCache::open(&r, NEW, 0).unwrap().unwrap());
+        drop(CodeCache::open(&r, NEW, 16).unwrap().unwrap());
         assert!(r.join(OLD).join("lock").exists());
         let _ = fs::remove_dir_all(&r);
     }
@@ -862,8 +930,7 @@ mod tests {
         assert!(!old.join("lock").exists());
         assert!(gone(&early));
         drop(early);
-        let _ = fs::remove_dir(&old);
-        assert!(!old.exists());
+        assert!(!old.join("lock").exists());
         assert!(held.join("lock").exists());
         drop(_new);
         let _ = fs::remove_dir_all(&r);
@@ -878,7 +945,7 @@ mod tests {
         }
         // Its texts gone, its index left (a removal cut short): still a store, emptied.
         fs::remove_file(r.join(OLD).join("code.bin")).unwrap();
-        let _new = CodeCache::open(&r, NEW, 0).unwrap().unwrap();
+        let _new = CodeCache::open(&r, NEW, 16).unwrap().unwrap();
         assert!(!r.join(OLD).join("index.bin").exists());
         drop(_new);
         let _ = fs::remove_dir_all(&r);

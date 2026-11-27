@@ -105,17 +105,27 @@ fn main() {
         "TEST".into(),
         "BENCH".into(),
     ];
-    if let Ok(text) = fs::read_to_string(manifest_dir.join("..").join("Cargo.toml")) {
-        for line in text.lines() {
-            if let Some(name) = line
-                .trim()
-                .strip_prefix("[profile.")
-                .and_then(|l| l.strip_suffix(']'))
-            {
-                let name = name.to_uppercase().replace('-', "_");
-                if !profiles.contains(&name) {
-                    profiles.push(name);
-                }
+    // The profiles the workspace's manifest and Cargo's configuration define (read as
+    // TOML: `[profile.x]`, `profile.x.opt-level = …`, comments and all).
+    let mut defined = vec![manifest_dir.join("..").join("Cargo.toml")];
+    for dir in [manifest_dir.join(".."), manifest_dir.clone()] {
+        defined.push(dir.join(".cargo").join("config.toml"));
+        defined.push(dir.join(".cargo").join("config"));
+    }
+    for path in defined {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(table) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        let Some(defs) = table.get("profile").and_then(|p| p.as_table()) else {
+            continue;
+        };
+        for name in defs.keys() {
+            let name = name.to_uppercase().replace('-', "_");
+            if !profiles.contains(&name) {
+                profiles.push(name);
             }
         }
     }
