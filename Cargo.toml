@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["engine", "cli", "gui", "tools/bench"]
+members = ["engine", "cli", "gui", "mcp", "tools/bench"]
 
 [workspace.package]
 version = "0.0.1"

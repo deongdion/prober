@@ -1933,6 +1933,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "engine",
+ "serde_json",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
