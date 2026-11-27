@@ -14,11 +14,6 @@ pub mod imports;
 mod lock;
 pub(crate) mod outer;
 mod simple;
-
-/// Puts this thread's state of writing back to its start (after a panic in writing).
-pub(crate) fn reset_after_panic() {
-    simple::tidy_reset();
-}
 mod typed;
 use crate::{
     Result,
@@ -32,6 +27,11 @@ use crate::{
         value::{EncodedValue, read_array_body},
     },
 };
+
+/// Puts this thread's state of writing back to its start (after a panic in writing).
+pub(crate) fn reset_after_panic() {
+    simple::tidy_reset();
+}
 
 /// Per-dex lookup context. `types` holds Java names for every type id.
 pub struct Ctx<'a> {

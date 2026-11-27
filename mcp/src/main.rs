@@ -4,12 +4,14 @@
 //! Messages are JSON-RPC 2.0, one per line on stdin and stdout; anything else this
 //! writes goes to stderr. `mcp [input]` opens `input` first. Lines are read on a thread
 //! of their own, so while a tool runs (a search) the server still takes its cancelling,
-//! answers pings and tells its progress; other requests wait for it, in order.
+//! answers pings and tells its progress; other requests wait for it, in order. The input
+//! closing is the client shutting down (the protocol's way for stdio): a tool running
+//! then stops unanswered, and the server ends.
 
 mod protocol;
 mod tools;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,28 +22,25 @@ use serde_json::Value;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// The lines read (as bytes: one not UTF-8 is answered as unreadable), those put off
-/// while a tool ran, the requests cancelled before they ran (ids as JSON text), and
-/// where answers go.
+/// while a tool ran, whether the input closed while one ran, and where answers go.
 struct Io {
     lines: mpsc::Receiver<Vec<u8>>,
     held: VecDeque<Vec<u8>>,
-    cancelled: HashSet<String>,
+    closed: bool,
     out: std::io::Stdout,
     /// The progress last told of the request running, and when.
     progressed: Option<(Instant, usize)>,
 }
 
 impl Io {
-    /// The next line to answer: put off ones first; a request cancelled before it ran
-    /// is passed over (it takes no answer).
+    /// The next line to answer: put off ones first; none once the input closed while a
+    /// tool ran (the client shutting down, as the protocol has it for stdio: what was
+    /// put off is dropped).
     fn next(&mut self) -> Option<Vec<u8>> {
-        loop {
-            let line = self.held.pop_front().or_else(|| self.lines.recv().ok())?;
-            match protocol::request_id(&line) {
-                Some(id) if self.cancelled.remove(&id.to_string()) => {}
-                _ => return Some(line),
-            }
+        if self.closed {
+            return None;
         }
+        self.held.pop_front().or_else(|| self.lines.recv().ok())
     }
 
     fn write(&mut self, text: &str) -> std::io::Result<()> {
@@ -58,16 +57,25 @@ impl protocol::Meanwhile for Io {
             let line = match self.lines.try_recv() {
                 Ok(l) => l,
                 Err(mpsc::TryRecvError::Empty) => break,
-                // Input closed: the client is gone, nothing to run for.
+                // Input closed: the client shuts down, nothing to run for.
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.closed = true;
                     cancelled = true;
                     break;
                 }
             };
             match protocol::seen(&line, id) {
                 protocol::Seen::Cancel => cancelled = true,
+                // A request put off, cancelled: dropped (it takes no answer). Of one not
+                // put off (answered already, or never sent), nothing to do.
                 protocol::Seen::CancelOther(other) => {
-                    self.cancelled.insert(other.to_string());
+                    if let Some(at) = self
+                        .held
+                        .iter()
+                        .position(|l| protocol::request_id(l).as_ref() == Some(&other))
+                    {
+                        self.held.remove(at);
+                    }
                 }
                 // Its writing failing, the client is gone: nothing to run for.
                 protocol::Seen::Answer(a) => cancelled |= self.write(&a).is_err(),
@@ -119,7 +127,7 @@ fn main() -> anyhow::Result<()> {
     let mut io = Io {
         lines,
         held: VecDeque::new(),
-        cancelled: HashSet::new(),
+        closed: false,
         out: std::io::stdout(),
         progressed: None,
     };

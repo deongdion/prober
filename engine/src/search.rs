@@ -112,16 +112,27 @@ pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<H
             // The whole line, or a part of a long one from a little before the match (from
             // the match when that would leave its end out; as long as it may be near the
             // line's end).
-            let from = if line.len() <= LINE_TEXT {
-                0
+            let ceil = |mut b: usize| {
+                while b < line.len() && !line.is_char_boundary(b) {
+                    b += 1;
+                }
+                b
+            };
+            let (from, to) = if line.len() <= LINE_TEXT {
+                (0, line.len())
             } else {
                 let mut from = m.start().saturating_sub(BEFORE);
                 if m.end() > from + LINE_TEXT {
                     from = m.start();
                 }
-                floor(from.min(line.len() - LINE_TEXT))
+                if from + LINE_TEXT >= line.len() {
+                    // To the line's end, its start rounded up to a character's.
+                    (ceil(line.len() - LINE_TEXT), line.len())
+                } else {
+                    let from = floor(from);
+                    (from, floor(from + LINE_TEXT))
+                }
             };
-            let to = floor(line.len().min(from + LINE_TEXT));
             let text_start = chars(from);
             let start = chars(m.start());
             let end = chars(m.end());
@@ -211,6 +222,15 @@ mod tests {
             (LINE_TEXT, 1007 - LINE_TEXT)
         );
         assert!(h[0].text.contains("needle!"));
+        // Near the end of a line of wide characters: the last one in, the part no longer
+        // than LINE_TEXT bytes.
+        let wide = matcher(&query("한", false, false, 1000)).unwrap();
+        let h = find_in(&"한".repeat(200), &wide, "a.B", 1000);
+        let last = h.last().unwrap();
+        assert!(last.text.ends_with('한') && last.text.len() <= LINE_TEXT);
+        let part: Vec<char> = last.text.chars().collect();
+        assert_eq!(part[last.start - last.text_start], '한');
+        assert_eq!(last.text_start + part.len(), 200);
         // A match longer than the part after BEFORE: the part starts at it.
         let long = matcher(&query("x{350}", true, false, 10)).unwrap();
         let line = format!("{}{}", "a".repeat(600), "x".repeat(350));

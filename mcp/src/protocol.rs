@@ -35,7 +35,7 @@ impl Meanwhile for Quiet {
 pub enum Seen {
     /// Its cancelling.
     Cancel,
-    /// The cancelling of another request (id), not yet run.
+    /// The cancelling of another request (id): one put off, if it is.
     CancelOther(Value),
     /// A ping, answered now (this).
     Answer(String),
