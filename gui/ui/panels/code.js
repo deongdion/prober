@@ -90,6 +90,8 @@ export function mountCode(host) {
 
   /** How many times what is shown was asked to change (a class shown, an input opened). */
   let moves = 0;
+  /** How many lookups of a declaration go on. */
+  let lookups = 0;
 
   /**
    * Opens the declaration of what `key` names, of class `raw`: in that class's file, else
@@ -104,8 +106,18 @@ export function mountCode(host) {
     const stale = () => moves !== at || current !== tab;
     const supersOf = (c) => (display.has(c) ? classes.get(display.get(c))?.supers ?? [] : undefined);
     loading.hidden = false;
-    const found = await declaringClass(raw, key, supersOf, (c) => marksOf(topOf(c)), stale);
-    if (found === undefined) return;
+    lookups++;
+    let found;
+    try {
+      found = await declaringClass(raw, key, supersOf, (c) => marksOf(topOf(c)), stale);
+    } finally {
+      lookups--;
+    }
+    // Left undone: what it asked for not kept, unless another lookup still goes on.
+    if (found === undefined) {
+      if (lookups === 0) asked.clear();
+      return;
+    }
     loading.hidden = true;
     const target = found ?? { raw, key };
     // Of the files asked for to find it, that shown only kept (the others not to be held).

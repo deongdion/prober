@@ -55,13 +55,17 @@ export async function declaringClass(raw, key, supersOf, marksOf, stale = () => 
   const chain = new Set();
   for (let c = raw; c !== undefined && !chain.has(c); c = supersOf(c)?.[0]) chain.add(c);
   const found = [];
+  // The supertypes of those found (less specific: not looked in).
+  const above = new Set();
   for (const c of lookupOrder(raw, method, supersOf)) {
+    if (above.has(c)) continue;
     const own = `${kind}${c}${rest}`;
     const marks = await marksOf(c);
     if (stale()) return undefined;
     if (!marks.some((m) => m.declared && m.key === own)) continue;
     if (!method || chain.has(c)) return { raw: c, key: own };
     found.push(c);
+    for (const u of lookupOrder(c, true, supersOf)) if (u !== c) above.add(u);
   }
   const extended = (c) => found.some((o) => o !== c && lookupOrder(o, true, supersOf).includes(c));
   const best = found.find((c) => !extended(c));

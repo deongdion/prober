@@ -200,17 +200,7 @@ impl CodeCache {
             move |source| Error::Io { path, source }
         };
         let lock_path = dir.join("lock");
-        // Locked; once more when not its own (an emptying marked and removed it between
-        // opening and locking it: a new one may be there), else held by another session.
-        let mut taken = None;
-        for _ in 0..2 {
-            let lock = open_lock(&dir, &lock_path, &mut || {})?;
-            taken = take_lock(lock, &lock_path).map_err(io(&lock_path))?;
-            if taken.is_some() {
-                break;
-            }
-        }
-        let Some(lock) = taken else {
+        let Some(lock) = lock_store(&dir, &lock_path, &mut || {})? else {
             return Ok(None);
         };
         let code_path = dir.join("code.bin");
@@ -403,18 +393,41 @@ fn record(raw: &str, e: &Entry) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The lock of store directory `dir` (`lock_path`), opened (see [`open_lock`]) and locked;
+/// once more when not its own (an emptying marked and removed it between opening and
+/// locking it: a new one may be there). None when another session holds it. `before_take`
+/// runs before each locking (a test's emptying).
+fn lock_store(dir: &Path, lock_path: &Path, before_take: &mut dyn FnMut()) -> Result<Option<File>> {
+    for _ in 0..2 {
+        let lock = open_lock(dir, lock_path, &mut || Ok(()))?;
+        before_take();
+        let taken = take_lock(lock, lock_path).map_err(|source| Error::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        })?;
+        if taken.is_some() {
+            return Ok(taken);
+        }
+    }
+    Ok(None)
+}
+
 /// The lock file `lock_path` of store directory `dir`, both made if need be: the directory,
 /// then the lock; made again (three times at most) when the directory is gone between the
 /// two (an emptying removed it, left empty long), or is being removed (where a removal
 /// waits for others' handles, making a file in it is denied meanwhile: a moment later).
-/// `between` runs between the two (a test's emptying).
-fn open_lock(dir: &Path, lock_path: &Path, between: &mut dyn FnMut()) -> Result<File> {
+/// `between` runs between the two (a test's emptying; its error taken for the lock's).
+fn open_lock(
+    dir: &Path,
+    lock_path: &Path,
+    between: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<File> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
     let mut tries: u64 = 0;
     loop {
         let made = fs::create_dir_all(dir).map_err(|e| (dir, e));
         let opened = made.and_then(|()| {
-            between();
+            between().map_err(|e| (lock_path, e))?;
             OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -983,6 +996,7 @@ mod tests {
                 removed += 1;
                 fs::remove_dir(&dir).unwrap();
             }
+            Ok(())
         };
         assert!(open_lock(&dir, &lock, &mut remove).is_ok());
         assert_eq!(removed, 3);
@@ -992,9 +1006,53 @@ mod tests {
         let mut always = || {
             calls += 1;
             fs::remove_dir(&dir).unwrap();
+            Ok(())
         };
         assert!(open_lock(&dir, &lock, &mut always).is_err());
         assert_eq!(calls, 4);
+        // Denied (a directory being removed) three times: then made; four times: that
+        // error.
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mut n = 0;
+        let mut thrice = || {
+            n += 1;
+            if n <= 3 { Err(denied()) } else { Ok(()) }
+        };
+        assert!(open_lock(&dir, &lock, &mut thrice).is_ok());
+        assert_eq!(n, 4);
+        let mut n = 0;
+        let mut ever = || {
+            n += 1;
+            Err(denied())
+        };
+        let Err(Error::Io { path, source }) = open_lock(&dir, &lock, &mut ever) else {
+            panic!("denied");
+        };
+        assert_eq!(
+            (path, source.kind(), n),
+            (lock.clone(), std::io::ErrorKind::PermissionDenied, 4)
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn lock_taken_again_when_replaced() {
+        // The lock removed and made again between opening and locking it (an emptying's
+        // mark, then another session's making): the new one locked.
+        let r = root("lock-replaced");
+        let dir = r.join("0123456789abcdef0123456789abcdef");
+        let lock = dir.join("lock");
+        let mut first = true;
+        let mut replace = || {
+            if std::mem::take(&mut first) {
+                fs::remove_file(&lock).unwrap();
+                fs::write(&lock, b"").unwrap();
+            }
+        };
+        let taken = lock_store(&dir, &lock, &mut replace).unwrap();
+        assert!(taken.is_some());
+        assert!(!first);
+        drop(taken);
         let _ = fs::remove_dir_all(&r);
     }
 

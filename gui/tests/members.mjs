@@ -61,10 +61,23 @@ assert.equal(await declaringClass("Sub", "m:Sub.gone()V", supersOf, marksOf), nu
   };
   const mOf = (c) => Promise.resolve(ms[c] ?? []);
   for (const raw of ["Sub2", "Sub3"]) {
-    assert.deepEqual(await declaringClass(raw, `m:${raw}.run()V`, of, mOf), {
+    const asked = [];
+    const counted = (c) => (asked.push(c), mOf(c));
+    assert.deepEqual(await declaringClass(raw, `m:${raw}.run()V`, of, counted), {
       raw: "B",
       key: "m:B.run()V",
     });
+    // Those B extends are not asked for once B is found before them.
+    if (raw === "Sub3") assert.deepEqual(asked, ["Sub3", "Base3", "A", "B"]);
+  }
+  // `S implements C`, `C extends B2 extends A2`: C found, B2 and A2 not asked for.
+  {
+    const s2 = { S: ["java.lang.Object", "C"], C: ["java.lang.Object", "B2"], B2: ["java.lang.Object", "A2"], A2: ["java.lang.Object"] };
+    const ms2 = { C: [{ declared: true, key: "m:C.r()V" }], A2: [{ declared: true, key: "m:A2.r()V" }] };
+    const asked = [];
+    const got = await declaringClass("S", "m:S.r()V", (c) => s2[c], (c) => (asked.push(c), Promise.resolve(ms2[c] ?? [])));
+    assert.deepEqual(got, { raw: "C", key: "m:C.r()V" });
+    assert.deepEqual(asked, ["S", "C"]);
   }
 }
 // Something else shown while waiting: undefined, no more asked for.
