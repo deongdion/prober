@@ -106,24 +106,126 @@ export function scan(text) {
     // keep it; anything else brings none. A condition is read as terms joined by `||`,
     // each of operands joined by `&&` (`cur` the operand being read: its `!`s, whether
     // only they came so far, whether it is no condition of these, and its variables).
-    // A statement `if (c)`, `while (c)` or `for (…; c; …)` in a block makes those `c`
-    // brings when false known after it, to the end of the block.
+    // A statement of a block makes known after it, to the end of the block, what its
+    // condition brings as it may complete (see `bringAfter`).
+    // (Variables are kept as joined lists, `{ l, r }` or a token or null: joining is
+    // then of a constant time, however deep the brackets.)
+    const join = (a, b) => (a === null ? b : b === null ? a : { l: a, r: b });
     const brackets = [];
-    const operand = () => ({ neg: 0, plain: true, other: false, T: [], F: [] });
+    const operand = () => ({ neg: 0, plain: true, other: false, T: null, F: null });
     const endOperand = (b) => {
       const o = b.cur;
-      const [T, F] = o.other ? [[], []] : o.neg % 2 ? [o.F, o.T] : [o.T, o.F];
+      const [T, F] = o.other ? [null, null] : o.neg % 2 ? [o.F, o.T] : [o.T, o.F];
       b.terms[b.terms.length - 1].push({ T, F });
       b.cur = operand();
     };
     // What the condition in bracket `b` (read so far) brings when true and when false.
     const finish = (b) => {
       endOperand(b);
-      if (b.bad) return { T: [], F: [] };
-      const terms = b.terms.map((ops) => ops.length === 1 ? ops[0] : { T: ops.flatMap((o) => o.T), F: [] });
+      if (b.bad) return { T: null, F: null };
+      const terms = b.terms.map((ops) =>
+        ops.length === 1 ? ops[0] : { T: ops.reduce((a, o) => join(a, o.T), null), F: null });
       if (terms.length === 1) return terms[0];
-      return { T: [], F: terms.flatMap((o) => o.F) };
+      return { T: null, F: terms.reduce((a, o) => join(a, o.F), null) };
     };
+    // The token closing each bracket or brace (by where it opens), and the end of the
+    // statement that starts at `k` (a block's brace; else its `;`, or a block's brace it
+    // ends with: `if (c) { }`, but not `x = new int[] { };`, `try { } catch`, `do { }
+    // while`).
+    const pair = [];
+    {
+      const open = [];
+      for (let k = 0; k < sig.length; k++) {
+        const x = sig[k].s;
+        if (x === "(" || x === "[" || x === "{") open.push(k);
+        else if (x === ")" || x === "]" || x === "}") {
+          const o = open.pop();
+          if (o !== undefined) pair[o] = k;
+        }
+      }
+    }
+    const last = sig.length - 1;
+    const GOES_ON = new Set([")", ";", ",", ".", "else", "catch", "finally", "while"]);
+    const stmtEnd = (k) => {
+      if (sig[k]?.s === "{") return pair[k] ?? last;
+      for (let m = k; m < sig.length; m++) {
+        const x = sig[m].s;
+        if (x === "(" || x === "[" || x === "{") {
+          if (pair[m] === undefined) return last;
+          const after = sig[pair[m] + 1];
+          if (x === "{" && !(after && GOES_ON.has(after.s))) return pair[m];
+          m = pair[m];
+        } else if (x === ";") return m;
+        else if (x === ")" || x === "]" || x === "}") return m - 1;
+      }
+      return last;
+    };
+    const JUMPS = new Set(["return", "throw", "break", "continue", "yield"]);
+    // Whether the statement at `k` cannot complete normally, as far as is seen: one that
+    // jumps, or a block whose last statement is one.
+    const abrupt = (k) => {
+      for (let n = 0; n < 64; n++) {
+        const t = sig[k];
+        if (!t) return false;
+        if (t.s !== "{") return t.kind === "word" && JUMPS.has(t.s);
+        const e = pair[k] ?? last;
+        let at = -1;
+        for (let m = k + 1; m < e; m = Math.max(m + 1, stmtEnd(m) + 1)) at = m;
+        if (at < 0) return false;
+        k = at;
+      }
+      return false;
+    };
+    const LOOPS = new Set(["for", "while", "do", "switch"]);
+    // Whether the statements from `from` to `to` hold a `break` of the loop they are the
+    // body of (`label` its label, if any; `nested`: of a loop in it, where only a
+    // `break` of that label is).
+    const breaks = (from, to, label, nested) => {
+      for (let m = from; m <= to && m < sig.length; m++) {
+        const t = sig[m];
+        if (t.kind !== "word") continue;
+        if (t.s === "break") {
+          const n = sig[m + 1];
+          if ((!nested && n?.s === ";") || (label !== null && n?.s === label)) return true;
+        } else if (LOOPS.has(t.s) && sig[m - 1]?.s !== ".") {
+          const e = stmtEnd(m);
+          if (label !== null && breaks(m + 1, e, label, true)) return true;
+          m = e;
+        }
+      }
+      return false;
+    };
+    const labelOf = (k) => (sig[k - 1]?.s === ":" && isName(sig[k - 2]) ? sig[k - 2].s : null);
+    // The condition of the statement whose keyword is at `stmt` (an `if`, a `while`, a
+    // `do`'s `while` at `kw`, or a `for`: its brackets `b`, closing at `j`) read: its
+    // variables known after it as the reference language has it. After `if (c) S`, what
+    // `c` brings when false if S cannot complete normally; with `else T`, that if T can,
+    // or what it brings when true if S can and T cannot. After a loop with no `break` of
+    // its own, what its condition brings when false. (Whether a statement can complete
+    // normally is seen from its last statement only.)
+    const bringAfter = (b, stmt, kw, j) => {
+      if (b.after === "if") {
+        const r = finish(b);
+        const end = stmtEnd(j + 1);
+        const then = abrupt(j + 1);
+        if (sig[end + 1]?.s !== "else") {
+          if (then) knownAfter(r.F);
+        } else {
+          const other = abrupt(end + 2);
+          if (then && !other) knownAfter(r.F);
+          else if (!then && other) knownAfter(r.T);
+        }
+        return;
+      }
+      const F = b.after === "for" ? b.forF : finish(b).F;
+      const label = labelOf(stmt);
+      const body = stmt === kw ? [j + 1, stmtEnd(j + 1)] : [stmt + 1, kw - 1];
+      if (F && !breaks(body[0], body[1], label, false)) knownAfter(F);
+    };
+    // The `do`s whose `while` is still to come (where, and in how many blocks), and the
+    // `do` of each `while` that ends one.
+    const dos = [];
+    const doOf = new Map();
     const restart = (b) => {
       b.terms = [[]];
       b.cur = operand();
@@ -136,7 +238,12 @@ export function scan(text) {
       return !before || before.s === "{" || before.s === "}" || before.s === ";" || before.s === ":";
     };
     const knownAfter = (vars) => {
-      for (const v of vars) v.decl = "local";
+      const todo = vars === null || vars === undefined ? [] : [vars];
+      while (todo.length > 0) {
+        const v = todo.pop();
+        if (v.s === undefined) todo.push(v.l, v.r);
+        else v.decl = "local";
+      }
     };
     const typeGoesOn = (t) =>
       isName(t) || t.s === "final" || t.s === "." || t.s === "<" || t.s === ">" ||
@@ -187,18 +294,23 @@ export function scan(text) {
           const pb = brackets.length > base ? brackets[brackets.length - 1] : null;
           if (b?.group && pb) {
             const r = finish(b);
-            pb.cur.T.push(...r.T);
-            pb.cur.F.push(...r.F);
+            pb.cur.T = join(pb.cur.T, r.T);
+            pb.cur.F = join(pb.cur.F, r.F);
           }
           if (pb) pb.cur.plain = false;
-          if ((b?.after === "if" || b?.after === "while") && inBlock(b.at - 1)) {
-            knownAfter(finish(b).F);
+          if (b?.after === "if" || b?.after === "while" || b?.after === "for") {
+            const kw = b.at - 1;
+            const stmt = doOf.get(kw) ?? kw;
+            if (inBlock(stmt)) bringAfter(b, stmt, kw, j);
           }
           if (paren < list) list = -1;
           if (record !== null && paren < record.at) record = null;
         } else if (t.s === "{" || t.s === "}") {
           if (t.s === "{") blocks.push({ cls: head, base: paren, at: j });
-          else blocks.pop();
+          else {
+            blocks.pop();
+            while (dos.length > 0 && dos[dos.length - 1].depth > blocks.length) dos.pop();
+          }
           head = false;
           angle = 0;
           typeParams = -1;
@@ -243,9 +355,7 @@ export function scan(text) {
             // (The second of `&&`, `||`.)
           } else if (t.s === ";") {
             // A for's: its condition (between the semicolons) read.
-            if (cb.after === "for" && cb.slot++ === 1 && inBlock(cb.at - 1)) {
-              knownAfter(finish(cb).F);
-            }
+            if (cb.after === "for" && cb.slot++ === 1) cb.forF = finish(cb).F;
             restart(cb);
           } else if (t.s === "!" && cb.cur.plain && !(next?.s === "=" && adjacent(t, next))) {
             cb.cur.neg++;
@@ -278,6 +388,12 @@ export function scan(text) {
       if (KEYWORDS.has(t.s)) {
         if (CLASS_HEADS.has(t.s) && prev?.s !== ".") head = true;
         if (t.s === "case") inCase = true;
+        if (t.s === "do") dos.push({ at: j, depth: blocks.length });
+        // A `do`'s `while`: after its body, in as many blocks.
+        if (t.s === "while" && (prev?.s === "}" || prev?.s === ";") &&
+          dos[dos.length - 1]?.depth === blocks.length) {
+          doOf.set(j, dos.pop().at);
+        }
         // Its variable is known in the body or the statement after (as a parameter),
         // or after a statement as its condition brings it (see `brackets`).
         if (t.s === "instanceof") {
@@ -309,11 +425,11 @@ export function scan(text) {
       // pattern's), and a case's: known to the end of the block it is in.
       if (pattern !== null) {
         t.decl = "param";
-        pattern.owner?.cur.T.push(t);
+        if (pattern.owner) pattern.owner.cur.T = join(pattern.owner.cur.T, t);
         pattern = null;
       } else if (record !== null && paren >= record.at) {
         t.decl = "param";
-        record.owner?.cur.T.push(t);
+        if (record.owner) record.owner.cur.T = join(record.owner.cur.T, t);
       }
       else if (inCase) t.decl = "local";
       else if (paren > base) t.decl = "param";
