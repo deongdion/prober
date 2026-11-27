@@ -107,8 +107,11 @@ export function mountCode(host) {
     const found = await declaringClass(raw, key, supersOf, (c) => marksOf(topOf(c)), stale);
     if (found === undefined) return;
     loading.hidden = true;
-    if (found) show(found.raw, null, null, found.key);
-    else show(raw, null, null, key);
+    const target = found ?? { raw, key };
+    // Of the files asked for to find it, that shown only kept (the others not to be held).
+    const shown = topOf(target.raw);
+    for (const top of [...asked.keys()]) if (top !== shown) asked.delete(top);
+    show(target.raw, null, null, target.key);
   }
 
   /** The raw name of the top-level class of class `raw`'s file. */
@@ -206,8 +209,10 @@ export function mountCode(host) {
       );
     }
     // (One asked for already to find a declaration: its answer.)
-    const code = asked.get(top) ?? api.classCode(top);
+    // (One asked for already that failed: asked again.)
+    const kept = asked.get(top);
     asked.delete(top);
+    const code = kept ? kept.catch(() => api.classCode(top)) : api.classCode(top);
     return code.then(
       (r) => ({
         text: r ? unbroken(r.text) : `// No class ${top} in this input.`,

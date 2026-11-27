@@ -42,6 +42,31 @@ assert.deepEqual(await declaringClass("Sub", "f:Sub.K:I", supersOf, marksOf), {
   key: "f:Side.K:I",
 });
 assert.equal(await declaringClass("Sub", "m:Sub.gone()V", supersOf, marksOf), null);
+
+// Of the interfaces declaring a method, the most specific: `Sub2 implements A, B`, `B extends
+// A`, both declaring `run` (B's a default); and through a superclass's interface,
+// `Sub3 extends Base3 implements A`, `Base3 implements B`.
+{
+  const sup = {
+    Sub2: ["java.lang.Object", "A", "B"],
+    Sub3: ["Base3", "A"],
+    Base3: ["java.lang.Object", "B"],
+    A: ["java.lang.Object"],
+    B: ["java.lang.Object", "A"],
+  };
+  const of = (c) => sup[c];
+  const ms = {
+    A: [{ declared: true, key: "m:A.run()V" }],
+    B: [{ declared: true, key: "m:B.run()V" }],
+  };
+  const mOf = (c) => Promise.resolve(ms[c] ?? []);
+  for (const raw of ["Sub2", "Sub3"]) {
+    assert.deepEqual(await declaringClass(raw, `m:${raw}.run()V`, of, mOf), {
+      raw: "B",
+      key: "m:B.run()V",
+    });
+  }
+}
 // Something else shown while waiting: undefined, no more asked for.
 let asked = 0;
 const counted = (c) => (asked++, marksOf(c));

@@ -41,19 +41,29 @@ export function lookupOrder(raw, method, supersOf, limit = 64) {
 
 /**
  * The class declaring what `key` (`f:`/`m:` + raw class name + the rest, see
- * api.classCode) names, of class `raw`, and its key as of that class: the first class of
- * `lookupOrder` whose file's marks (`marksOf(c)`, a promise) have its declaration. Null
- * when none has; undefined when `stale()` became true while waiting (the answer no longer
- * wanted).
+ * api.classCode) names, of class `raw`, and its key as of that class, as found in the
+ * files' marks (`marksOf(c)`, a promise): a field's, the first class of `lookupOrder`
+ * declaring it; a method's, the first of the class and its superclasses declaring it, else
+ * of the interfaces declaring it the most specific (one no other of them extends; the first
+ * of those). Null when none has; undefined when `stale()` became true while waiting (the
+ * answer no longer wanted).
  */
 export async function declaringClass(raw, key, supersOf, marksOf, stale = () => false) {
   const kind = key.slice(0, 2);
+  const method = kind === "m:";
   const rest = key.slice(2 + raw.length);
-  for (const c of lookupOrder(raw, kind === "m:", supersOf)) {
+  const chain = new Set();
+  for (let c = raw; c !== undefined && !chain.has(c); c = supersOf(c)?.[0]) chain.add(c);
+  const found = [];
+  for (const c of lookupOrder(raw, method, supersOf)) {
     const own = `${kind}${c}${rest}`;
     const marks = await marksOf(c);
     if (stale()) return undefined;
-    if (marks.some((m) => m.declared && m.key === own)) return { raw: c, key: own };
+    if (!marks.some((m) => m.declared && m.key === own)) continue;
+    if (!method || chain.has(c)) return { raw: c, key: own };
+    found.push(c);
   }
-  return null;
+  const extended = (c) => found.some((o) => o !== c && lookupOrder(o, true, supersOf).includes(c));
+  const best = found.find((c) => !extended(c));
+  return best === undefined ? null : { raw: best, key: `${kind}${best}${rest}` };
 }
