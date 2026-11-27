@@ -3,7 +3,7 @@
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
-import { highlight } from "../core/highlight.js";
+import { highlight, scan } from "../core/highlight.js";
 
 // Past this much text, shown plain (highlighting it would stall the window).
 const HIGHLIGHT_MAX = 2 << 20;
@@ -95,51 +95,41 @@ export function mountCode(host) {
   }
 
   /**
-   * Scrolls to where nested class `raw` is declared in the file shown: the head of each
-   * class it is nested in found in turn, so two nested classes of one simple name are
-   * told apart.
+   * Scrolls to where nested class `raw` is declared in the file shown (as the scan of its
+   * text found the classes' bodies, so two nested classes of one simple name are told
+   * apart).
    */
   function toDeclaration(raw) {
     const name = display.get(raw) ?? raw;
     const topName = display.get(current.raw) ?? current.raw;
-    if (!name.startsWith(topName + ".")) return;
-    const lines = current.text.split("\n");
-    let at = lines.findIndex((l) => head(topName.slice(topName.lastIndexOf(".") + 1)).test(l));
-    for (const part of name.slice(topName.length + 1).split(".")) {
-      if (at < 0) break;
-      const h = head(part);
-      const next = lines.findIndex((l, i) => i > at && h.test(l));
-      at = next;
-    }
+    const path = name.slice(topName.lastIndexOf(".") + 1);
+    current.decls ??= scan(current.text).decls;
+    const offset = current.decls.get(path);
     const src = code.querySelector(".source");
-    if (at < 0 || !src) return;
+    if (offset === undefined || !src) return;
+    let at = 0;
+    for (let i = current.text.indexOf("\n"); i >= 0 && i < offset; i = current.text.indexOf("\n", i + 1)) at++;
     const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
     code.scrollTop = Math.max(0, at * lineHeight - code.clientHeight / 3);
     flash(at, lineHeight);
   }
 
-  /** A line declaring a class of simple name `short`. */
-  function head(short) {
-    const s = short.replace(/[$]/g, "\\$");
-    return new RegExp(`^\\s*(?:[\\w@.<>,\\[\\] ]+ )?(?:class|interface|enum|@interface|record) ${s}(?![\\w$])`);
-  }
-
   /**
    * The class a word in the file of class `top` (its text `text`) names, as Java finds it
-   * (see `highlight` for `where`); its raw name, or undefined when it names none of the
-   * input.
+   * (see `scan` for `where`); its raw name, or undefined when it names none of the input.
    *
-   * A word after dots names the class of the whole qualified name (`a.b.C`, or `C` of a
-   * class named by its first word, as `Outer.Inner`); one after a value (`this.f`) names
-   * none. A simple name is looked up as Java does: a class of the file (of two the same,
-   * the least nested), then the one imported by that name (and no other, even when that
-   * one is not of the input), then one of the file's package, of a package imported
-   * whole, or of `java.lang`. A lower-case word (an obfuscated class's name may be one,
-   * as may a field's or a method's) is taken for a class only where a type goes: before
-   * a name it declares, `.`, `[]`, `<` or `...`, after `new`, or alone in brackets (a cast).
+   * After dots it names the class of the whole qualified name (`a.b.C`; or, its first
+   * word a class's simple name, a member of that class, as `Outer.Inner`); after a value
+   * (`this.f`, `m().f`) none. A simple name is looked up as Java does: a member class of
+   * each class whose body it is in, the innermost first, or one of those classes; then
+   * the class imported by that name (and no other, even when that one is not of the
+   * input); then one of the file's package; then one of a package imported whole or of
+   * `java.lang`. A lower-case word (an obfuscated class's name may be one, as may a
+   * field's or a method's) is taken for a class only where a type goes.
    */
   function resolver(text, top) {
     const topName = display.get(top) ?? top;
+    const prefix = topName.slice(0, topName.lastIndexOf(".") + 1);
     const pkg = text.match(/^package ([\w.$]+);/m)?.[1] ?? "";
     const single = new Map();
     const whole = [];
@@ -147,18 +137,15 @@ export function mountCode(host) {
       if (m[2]) whole.push(m[1]);
       else single.set(m[1].slice(m[1].lastIndexOf(".") + 1), m[1]);
     }
-    // The file's own classes by simple name (of two the same, the least nested).
-    const own = new Map([[topName.slice(topName.lastIndexOf(".") + 1), [top, 0]]]);
-    for (const [n, c] of classes) {
-      if (c.top !== top || c.raw === top) continue;
-      const s = n.slice(n.lastIndexOf(".") + 1);
-      const depth = n.split(".").length;
-      if (!own.has(s) || own.get(s)[1] > depth) own.set(s, [c.raw, depth]);
-    }
-    const cache = new Map();
-    const simple = (w) => {
-      if (cache.has(w)) return cache.get(w);
-      let raw = own.get(w)?.[0];
+    const simple = (w, scope) => {
+      let raw;
+      for (let k = scope.length; k > 0 && raw === undefined; k--) {
+        const outer = scope.slice(0, k).join(".");
+        raw = classes.get(`${prefix}${outer}.${w}`)?.raw;
+      }
+      if (raw === undefined && (scope[0] ?? topName.slice(prefix.length)) === w) {
+        raw = classes.get(prefix + w)?.raw;
+      }
       if (raw === undefined) {
         const tries = single.has(w)
           ? [single.get(w)]
@@ -168,28 +155,32 @@ export function mountCode(host) {
           if (raw !== undefined) break;
         }
       }
-      cache.set(w, raw);
       return raw;
     };
+    // Answers by scope (the scan shares one array among the words of a body), then by
+    // qualified word.
+    const cache = new WeakMap();
     return (w, where) => {
+      if (where.qualifier === null || (!/^[A-Z]/.test(w) && !where.typePos)) return undefined;
+      let known = cache.get(where.scope);
+      if (!known) cache.set(where.scope, (known = new Map()));
+      const key = where.qualifier + w;
+      if (!known.has(key)) known.set(key, find(w, where));
+      return known.get(key);
+    };
+
+    function find(w, where) {
       if (where.qualifier) {
         const qualified = where.qualifier + w;
-        const whole = classes.get(qualified)?.raw;
-        if (whole !== undefined) return whole;
+        const named = classes.get(qualified)?.raw;
+        if (named !== undefined) return named;
         const [first, ...rest] = qualified.split(".");
-        const outer = simple(first);
+        const outer = simple(first, where.scope);
         if (outer === undefined) return undefined;
         return classes.get([display.get(outer) ?? outer, ...rest].join("."))?.raw;
       }
-      const raw = simple(w);
-      if (raw === undefined || /^[A-Z]/.test(w) || where.isNew) return raw;
-      const after = where.after;
-      // `a x`, `a.m()`, `a[]`, `a<T>`, `a...`; or `(a) x`, a cast.
-      const typeGoes =
-        /^(?:\s+(?!(?:instanceof|return|throw|else|case)\b)[A-Za-z_$]|\.|\[\]|<)/.test(after) ||
-        (where.prev === "(" && /^\)\s*(?!(?:instanceof|return|throw|else)\b)[\w$("'!~-]/.test(after));
-      return typeGoes ? raw : undefined;
-    };
+      return simple(w, where.scope);
+    }
   }
 
   function notes(r) {
@@ -237,10 +228,14 @@ export function mountCode(host) {
     const lines = tab.text.split("\n").length;
     const nums = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
     tab.resolve ??= resolver(tab.text, tab.raw);
-    const body =
-      tab.text.length > HIGHLIGHT_MAX
-        ? tab.text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c])
-        : highlight(tab.text, tab.resolve);
+    let body;
+    if (tab.text.length > HIGHLIGHT_MAX) {
+      body = tab.text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+    } else {
+      const h = highlight(tab.text, tab.resolve);
+      body = h.html;
+      tab.decls = h.decls;
+    }
     code.innerHTML = `<pre class="gutter">${nums}</pre><pre class="source">${body}</pre>`;
     notice.innerHTML = "";
     for (const n of tab.notes ?? []) {

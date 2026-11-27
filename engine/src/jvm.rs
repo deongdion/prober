@@ -983,14 +983,7 @@ pub fn render(
     } else {
         cf.access
     };
-    let simple = match cf.outer() {
-        Some((_, s)) if !s.is_empty() => crate::rename::code_ident(&s).into_owned(),
-        _ => java_name(&cf.name)
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_string(),
-    };
+    let simple = simple_name(cf);
     if indent == 0
         && let Some((pkg, _)) = java_name(&cf.name).rsplit_once('.')
     {
@@ -1190,10 +1183,31 @@ pub struct RenderedFile {
     /// Dotted name of the top-level class, as in the input (not as written in code): it
     /// matches dex classes, `--class` and the index.
     pub name: String,
-    /// Dotted binary names (`a.B$C`) of the classes nested in it, at any depth, as in the
-    /// input.
-    pub nested: Vec<String>,
+    /// The classes nested in it, at any depth, each after the one it is a member of.
+    pub nested: Vec<NestedClass>,
     pub text: String,
+}
+
+/// A class written inside another's file.
+pub struct NestedClass {
+    /// Dotted binary name (`a.B$C`), as in the input.
+    pub name: String,
+    /// Name as written in the output: its outer class's, a dot, and its simple name as
+    /// its head writes it (an outer class found by `InnerClasses`, not by the name).
+    pub display: String,
+}
+
+/// The simple name a class's head writes: from `InnerClasses` for a member class, else
+/// the last part of its name.
+fn simple_name(cf: &ClassFile<'_>) -> String {
+    match cf.outer() {
+        Some((_, s)) if !s.is_empty() => crate::rename::code_ident(&s).into_owned(),
+        _ => java_name(&cf.name)
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 /// Renders every top-level class with its nested ones; each takes its text from `budget`.
@@ -1280,11 +1294,15 @@ pub(crate) fn render_all(
                 return Err((cf.name.clone(), ClassErrorKind::OutputLimit));
             }
             let mut nested = Vec::new();
-            let mut stack = vec![cf.name.as_str()];
-            while let Some(n) = stack.pop() {
+            let mut stack = vec![(cf.name.as_str(), cf.name.replace('/', "."))];
+            while let Some((n, display)) = stack.pop() {
                 for c in children.get(n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    nested.push(c.name.replace('/', "."));
-                    stack.push(&c.name);
+                    let d = format!("{display}.{}", simple_name(c));
+                    nested.push(NestedClass {
+                        name: c.name.replace('/', "."),
+                        display: d.clone(),
+                    });
+                    stack.push((&c.name, d));
                 }
             }
             Ok(RenderedFile {

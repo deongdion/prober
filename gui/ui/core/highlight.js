@@ -1,6 +1,17 @@
-// Java text to HTML with spans by kind of token. A lexer of the language's surface only
-// (comments, strings, characters, numbers, words); names that start upper-case are taken
-// as types. Words that name a class of the input are marked with it, to be followed.
+// Java text to HTML with spans by kind of token, and where its classes are declared.
+//
+// One pass over the tokens (comments, strings, characters, annotations, numbers, words,
+// punctuation), in time linear in the text. Names that start upper-case are shown as
+// types. Each word not a keyword (and each annotation) is told where it stands, for
+// `classOf` to say which class of the input it names (to be followed):
+//   qualifier  the words and dots before it (`a.b.` of `a.b.C`), "" for none, or null when
+//              it follows a dot after a value (`x.m().f`, `a[0].f`, `this.f`): a member;
+//   typePos    whether a type goes there: before a name it declares (`a x`), `.`, `[]`;
+//              after `new`, `instanceof`, `throws`, `extends`, `implements` and the commas
+//              of their lists; inside type arguments (`List<a>`); in an annotation; alone
+//              in brackets before a value (a cast);
+//   scope      the simple names of the classes whose bodies it is in, outermost first.
+// Comments are skipped for all this.
 
 const KEYWORDS = new Set((
   "abstract assert boolean break byte case catch char class const continue default do " +
@@ -10,52 +21,164 @@ const KEYWORDS = new Set((
   "var record yield sealed permits non-sealed true false null"
 ).split(" "));
 
+// Keywords a type follows, and those whose list of types goes on after commas.
+const TYPE_AFTER = new Set(["new", "instanceof", "throws", "extends", "implements", "permits"]);
+const TYPE_LIST = new Set(["throws", "extends", "implements", "permits"]);
+// Words a bracketed condition follows (`if (a) x` is no cast).
+const CONDITION = new Set(["if", "while", "for", "switch", "catch", "synchronized", "try"]);
+// Keywords that are values, which may follow a cast.
+const VALUE_WORDS = new Set(["this", "super", "new", "null", "true", "false"]);
+const CLASS_HEADS = new Set(["class", "interface", "enum", "record", "@interface"]);
+
 const TOKEN = new RegExp([
   "(/\\*[\\s\\S]*?(?:\\*/|$))", // 1 block comment
   "(//[^\\n]*)", // 2 line comment
   "(\"(?:[^\"\\\\\\n]|\\\\.)*\"?)", // 3 string
   "('(?:[^'\\\\\\n]|\\\\.)*'?)", // 4 character
-  "(@[A-Za-z_$][\\w$.]*)", // 5 annotation
+  "(@[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*)", // 5 annotation
   "\\b(0[xX][0-9a-fA-F_]+[lL]?|\\d[\\d_]*(?:\\.[\\d_]*)?(?:[eE][+-]?\\d+)?[fFdDlL]?)\\b", // 6 number
   "([A-Za-z_$][\\w$]*)", // 7 word
+  "([^\\s\\w$])", // 8 punctuation
 ].join("|"), "g");
+
+// Most words of a qualified class name.
+const MAX_PARTS = 32;
+
+const KIND = [null, "com", "com", "str", "str", "ann", "num", "word", "punct"];
 
 const escape = (s) =>
   s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-// The words with dots right before a word (`a.b.` of `a.b.C`), and what comes after it.
-const QUALIFIER = /(?:[A-Za-z_$][\w$]*\s*\.\s*)+$/;
+/**
+ * The tokens of `text` ({ kind, s, i }; a word or an annotation not a keyword with
+ * `word` and `where`, see above), and where its classes are declared: their paths of
+ * simple names (`Main.In`) to the offsets of their names.
+ */
+export function scan(text) {
+  const tokens = [];
+  for (const m of text.matchAll(TOKEN)) {
+    let k = 1;
+    while (m[k] === undefined) k++;
+    tokens.push({ kind: KIND[k], s: m[0], i: m.index });
+  }
+  const sig = tokens.filter((t) => t.kind !== "com");
+  const decls = new Map();
+  const scopes = []; // { name, depth }
+  let scope = [];
+  let depth = 0;
+  let pending = null; // a class declared, its body not yet open
+  let typeList = false;
+  let typeArgs = 0;
+  const isName = (t) => t?.kind === "word" && !KEYWORDS.has(t.s);
+  for (let j = 0; j < sig.length; j++) {
+    const t = sig[j];
+    const prev = sig[j - 1];
+    const next = sig[j + 1];
+    if (t.kind === "punct") {
+      if (t.s === "{") {
+        if (pending !== null) {
+          scopes.push({ name: pending, depth });
+          scope = scopes.map((s) => s.name);
+        }
+        pending = null;
+        depth++;
+        typeList = false;
+        typeArgs = 0;
+      } else if (t.s === "}") {
+        depth--;
+        if (scopes.length && scopes[scopes.length - 1].depth === depth) {
+          scopes.pop();
+          scope = scopes.map((s) => s.name);
+        }
+        typeArgs = 0;
+      } else if (t.s === ";") {
+        pending = null;
+        typeList = false;
+        typeArgs = 0;
+      } else if (t.s === "<" && (prev?.kind === "word" || prev?.s === ".") && prev.i + prev.s.length === t.i) {
+        // Type arguments: written right after their type (a comparison has spaces).
+        typeArgs++;
+      } else if (t.s === ">" && typeArgs > 0) {
+        typeArgs--;
+      } else if (t.s === "(" || t.s === "=") {
+        typeList = false;
+      }
+      continue;
+    }
+    if (t.kind === "ann") {
+      if (t.s === "@interface") {
+        if (next?.kind === "word") pending = next.s;
+        continue;
+      }
+      const name = t.s.slice(1);
+      const dot = name.lastIndexOf(".");
+      t.word = name.slice(dot + 1);
+      t.where = { qualifier: name.slice(0, dot + 1), typePos: true, scope };
+      continue;
+    }
+    if (t.kind !== "word") continue;
+    if (KEYWORDS.has(t.s)) {
+      if (CLASS_HEADS.has(t.s) && next?.kind === "word" && prev?.s !== ".") pending = next.s;
+      if (TYPE_LIST.has(t.s)) typeList = true;
+      continue;
+    }
+    // Its qualifier: the chain of the word before the dot before it, if a name's (and
+    // short enough to name a class: longer chains are taken for members, keeping the
+    // pass linear).
+    let qualifier = "";
+    t.parts = 1;
+    if (prev?.s === ".") {
+      const before = sig[j - 2];
+      const named = isName(before) && before.chain !== undefined && before.parts < MAX_PARTS;
+      qualifier = named ? before.chain : null;
+      t.parts = named ? before.parts + 1 : MAX_PARTS;
+    }
+    t.chain = qualifier === null ? undefined : qualifier + t.s + ".";
+    const after = sig[j + 2];
+    const cast =
+      prev?.s === "(" &&
+      next?.s === ")" &&
+      !(sig[j - 2]?.kind === "word" && (CONDITION.has(sig[j - 2].s) || isName(sig[j - 2]))) &&
+      (isName(after) || VALUE_WORDS.has(after?.s) || after?.kind === "num" || after?.kind === "str" ||
+        after?.s === "(" || after?.s === "!" || after?.s === "~");
+    const typePos =
+      (prev?.kind === "word" && TYPE_AFTER.has(prev.s)) ||
+      (typeList && prev?.s === ",") ||
+      typeArgs > 0 ||
+      isName(next) ||
+      next?.s === "." ||
+      (next?.s === "[" && after?.s === "]") ||
+      cast;
+    t.word = t.s;
+    t.where = { qualifier, typePos, scope };
+    if (pending === t.s && CLASS_HEADS.has(prev?.s)) decls.set([...scope, t.s].join("."), t.i);
+  }
+  return { tokens, decls };
+}
 
 /**
- * HTML of `text`. `classOf(word, where)` gives the raw name of the class a word names (or
- * undefined), `where` being { qualifier (the words and dots before it, spaces out, as
- * `a.b.`), after (the text after it, a little), isNew (written after `new`), prev (the
- * last character before it that is not a space) }.
+ * HTML of `text`, and where its classes are declared (see `scan`). `classOf(word, where)`
+ * gives the raw name of the class a word names, or undefined.
  */
 export function highlight(text, classOf) {
+  const { tokens, decls } = scan(text);
   let out = "";
   let last = 0;
-  for (const m of text.matchAll(TOKEN)) {
-    out += escape(text.slice(last, m.index));
-    last = m.index + m[0].length;
-    const t = escape(m[0]);
-    if (m[1] || m[2]) out += `<span class="com">${t}</span>`;
-    else if (m[3] || m[4]) out += `<span class="str">${t}</span>`;
-    else if (m[5]) out += `<span class="ann">${t}</span>`;
-    else if (m[6]) out += `<span class="num">${t}</span>`;
-    else if (KEYWORDS.has(m[0])) out += `<span class="kw">${t}</span>`;
-    else {
-      const before = text.slice(Math.max(0, m.index - 256), m.index);
-      const raw = classOf(m[0], {
-        qualifier: (before.match(QUALIFIER)?.[0] ?? "").replace(/\s/g, ""),
-        after: text.slice(last, last + 64),
-        isNew: /\bnew\s+$/.test(before),
-        prev: before.match(/(\S)\s*$/)?.[1] ?? "",
-      });
-      if (raw !== undefined) out += `<span class="ty name" data-raw="${escape(raw)}">${t}</span>`;
-      else if (/^[A-Z]/.test(m[0])) out += `<span class="ty">${t}</span>`;
-      else out += t;
-    }
+  for (const t of tokens) {
+    out += escape(text.slice(last, t.i));
+    last = t.i + t.s.length;
+    const e = escape(t.s);
+    const raw = t.where ? classOf(t.word, t.where) : undefined;
+    const link = (cls) => `<span class="${cls} name" data-raw="${escape(raw)}">${e}</span>`;
+    if (t.kind === "com") out += `<span class="com">${e}</span>`;
+    else if (t.kind === "str") out += `<span class="str">${e}</span>`;
+    else if (t.kind === "num") out += `<span class="num">${e}</span>`;
+    else if (t.kind === "ann") out += raw !== undefined ? link("ann") : `<span class="ann">${e}</span>`;
+    else if (t.kind === "punct") out += e;
+    else if (KEYWORDS.has(t.s)) out += `<span class="kw">${e}</span>`;
+    else if (raw !== undefined) out += link("ty");
+    else if (/^[A-Z]/.test(t.s)) out += `<span class="ty">${e}</span>`;
+    else out += e;
   }
-  return out + escape(text.slice(last));
+  return { html: out + escape(text.slice(last)), decls };
 }
