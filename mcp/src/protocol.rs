@@ -18,6 +18,11 @@ pub trait Meanwhile {
     /// While request `id` runs (`done` of `total` steps, its progress asked for with
     /// `token`): takes the messages come meanwhile, and tells whether it is cancelled.
     fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool;
+
+    /// Before a tool is called for request `id`: takes the messages come meanwhile, and
+    /// tells whether it is not to run (cancelled already, as one of a batch may be; or
+    /// the input closed: the client shutting down).
+    fn dropped(&mut self, id: &Value) -> bool;
 }
 
 /// Nothing comes meanwhile (one line answered alone, in tests).
@@ -27,6 +32,10 @@ pub struct Quiet;
 #[cfg(test)]
 impl Meanwhile for Quiet {
     fn check(&mut self, _: &Value, _: Option<&Value>, _: usize, _: usize) -> bool {
+        false
+    }
+
+    fn dropped(&mut self, _: &Value) -> bool {
         false
     }
 }
@@ -188,6 +197,9 @@ fn one(server: &mut Server, message: Value, meanwhile: &mut dyn Meanwhile) -> Op
                 .get("_meta")
                 .and_then(|m| m.get("progressToken"))
                 .cloned();
+            if meanwhile.dropped(&id) {
+                return None;
+            }
             let mut cancelled = false;
             let answered = server.call(name, &args, &mut |done, total| {
                 cancelled |= meanwhile.check(&id, token.as_ref(), done, total);

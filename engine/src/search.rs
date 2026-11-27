@@ -121,7 +121,8 @@ pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<H
             let (from, to) = if line.len() <= LINE_TEXT {
                 (0, line.len())
             } else {
-                let mut from = m.start().saturating_sub(BEFORE);
+                // (At a character first, so the lengths below are the part's.)
+                let mut from = floor(m.start().saturating_sub(BEFORE));
                 if m.end() > from + LINE_TEXT {
                     from = m.start();
                 }
@@ -129,7 +130,6 @@ pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<H
                     // To the line's end, its start rounded up to a character's.
                     (ceil(line.len() - LINE_TEXT), line.len())
                 } else {
-                    let from = floor(from);
                     (from, floor(from + LINE_TEXT))
                 }
             };
@@ -231,6 +231,18 @@ mod tests {
         let part: Vec<char> = last.text.chars().collect();
         assert_eq!(part[last.start - last.text_start], '한');
         assert_eq!(last.text_start + part.len(), 200);
+        // Wide characters before a match nearly as long as the part after BEFORE: the
+        // part still holds all of it.
+        let near = matcher(&query("ax{320}b", true, false, 10)).unwrap();
+        let line = format!(
+            "{}a{}b{}",
+            "é".repeat(100),
+            "x".repeat(320),
+            "b".repeat(100)
+        );
+        let h = find_in(&line, &near, "a.B", 10);
+        let part = h[0].text.chars().count();
+        assert!(h[0].text_start <= h[0].start && h[0].end <= h[0].text_start + part);
         // A match longer than the part after BEFORE: the part starts at it.
         let long = matcher(&query("x{350}", true, false, 10)).unwrap();
         let line = format!("{}{}", "a".repeat(600), "x".repeat(350));

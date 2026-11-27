@@ -99,11 +99,8 @@ export function scan(text) {
     // of brackets it opened at.
     let pattern = null;
     let record = null;
-    // Of each bracket open: the word before it, and how many brackets up to it (it too)
-    // have a `!` before them.
+    // Of each bracket open: the token before it, and where it is.
     const brackets = [];
-    const negated = (from) =>
-      (brackets[brackets.length - 1]?.neg ?? 0) - (brackets[from - 1]?.neg ?? 0) > 0;
     const typeGoesOn = (t) =>
       isName(t) || t.s === "final" || t.s === "." || t.s === "<" || t.s === ">" ||
       t.s === "?" || t.s === "[" || t.s === "]" || t.s === "&" ||
@@ -134,7 +131,9 @@ export function scan(text) {
       const base = top?.base ?? 0;
       if (pattern !== null && !typeGoesOn(t)) {
         // A record pattern's brackets.
-        if (t.s === "(" && isName(prev)) record = { kind: pattern, at: paren + 1 };
+        if (t.s === "(" && (isName(prev) || (prev.s === ">" && prev.closes))) {
+          record = { kind: pattern, at: paren + 1 };
+        }
         pattern = null;
       }
       if (t.kind === "punct") {
@@ -142,11 +141,18 @@ export function scan(text) {
           paren++;
           brackets.push({
             after: prev?.s,
-            neg: (brackets[brackets.length - 1]?.neg ?? 0) + (prev?.s === "!" ? 1 : 0),
+            at: j,
+            // Pattern variables to be known after the statement if this bracket proves
+            // to be the whole condition (see `instanceof`).
+            pats: null,
           });
         } else if (t.s === ")") {
           paren = Math.max(0, paren - 1);
-          brackets.pop();
+          const b = brackets.pop();
+          // Not the whole condition (`!(x instanceof Foo f) && c`): known in it only.
+          if (b?.pats && sig[j + 1]?.s !== b.pats.end) {
+            for (const v of b.pats.vars) v.decl = "param";
+          }
           if (paren < list) list = -1;
           if (record !== null && paren < record.at) record = null;
         } else if (t.s === "{" || t.s === "}") {
@@ -194,15 +200,31 @@ export function scan(text) {
         continue;
       }
       if (t.kind !== "word") continue;
+      // A case's guard word (after a pattern's name or its record's bracket), no name.
+      if (inCase && t.s === "when" && (isName(prev) || prev?.s === ")")) {
+        t.guard = true;
+        continue;
+      }
       if (KEYWORDS.has(t.s)) {
         if (CLASS_HEADS.has(t.s) && prev?.s !== ".") head = true;
         if (t.s === "case") inCase = true;
-        // Under a `!(` of an `if` or a `while` (its brackets the statement's first), the
-        // variable is known after the statement (`if (!(x instanceof Foo f)) return;
-        // f.go();`): to the end of the block; else in the body or the statement after.
+        // Right in a `!(...)` that is the whole condition of an `if`, a `while` or a `for`
+        // (`if (!(x instanceof Foo f)) return; f.go();`), the variable is known after
+        // the statement: to the end of the block (taken back when the bracket closes
+        // with more of the condition after it). Else in the body or the statement after.
         if (t.s === "instanceof") {
-          const head = brackets[base]?.after;
-          pattern = negated(base) && (head === "if" || head === "while") ? "local" : "param";
+          const head = brackets[base];
+          const inner = brackets[brackets.length - 1];
+          const before = inner && sig[inner.at - 2];
+          const whole = brackets.length - base === 2 && sig[inner.at - 1]?.s === "!" &&
+            ((head.after === "if" || head.after === "while") ? before?.s === "(" && inner.at - 2 === head.at
+              : head.after === "for" && before?.s === ";") &&
+            // (Of an `else if`, an else's statement: nothing comes after it in its block.)
+            sig[head.at - 2]?.s !== "else";
+          if (whole) {
+            inner.pats ??= { end: head.after === "for" ? ";" : ")", vars: [] };
+            pattern = "local";
+          } else pattern = "param";
         }
         continue;
       }
@@ -231,8 +253,12 @@ export function scan(text) {
       // pattern's), and a case's: known to the end of the block it is in.
       if (pattern !== null) {
         t.decl = pattern;
+        if (pattern === "local") brackets[brackets.length - 1]?.pats?.vars.push(t);
         pattern = null;
-      } else if (record !== null && paren >= record.at) t.decl = record.kind;
+      } else if (record !== null && paren >= record.at) {
+        t.decl = record.kind;
+        if (record.kind === "local") brackets[record.at - 2]?.pats?.vars.push(t);
+      }
       else if (inCase) t.decl = "local";
       else if (paren > base) t.decl = "param";
       else if (top.cls) {

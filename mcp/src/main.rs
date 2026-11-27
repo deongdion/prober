@@ -4,9 +4,11 @@
 //! Messages are JSON-RPC 2.0, one per line on stdin and stdout; anything else this
 //! writes goes to stderr. `mcp [input]` opens `input` first. Lines are read on a thread
 //! of their own, so while a tool runs (a search) the server still takes its cancelling,
-//! answers pings and tells its progress; other requests wait for it, in order. The input
-//! closing is the client shutting down (the protocol's way for stdio): a tool running
-//! then stops unanswered, and the server ends.
+//! answers pings and tells its progress; other requests wait for it, in order (a
+//! request of a batch may be cancelled before its turn too). The input closing is the
+//! client shutting down (the protocol's way for stdio): a tool running then stops
+//! unanswered, none is called after it (even of lines read before), and the server
+//! ends; a client keeps its input open until it has its answers.
 
 mod protocol;
 mod tools;
@@ -26,6 +28,9 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 struct Io {
     lines: mpsc::Receiver<Vec<u8>>,
     held: VecDeque<Vec<u8>>,
+    /// Requests cancelled while the line being answered is (ids), not among the held:
+    /// of its batch, if it is one (forgotten with it).
+    cancels: Vec<Value>,
     closed: bool,
     out: std::io::Stdout,
     /// The progress last told of the request running, and when.
@@ -40,18 +45,13 @@ impl Io {
         if self.closed {
             return None;
         }
+        self.cancels.clear();
         self.held.pop_front().or_else(|| self.lines.recv().ok())
     }
 
-    fn write(&mut self, text: &str) -> std::io::Result<()> {
-        let mut out = self.out.lock();
-        writeln!(out, "{text}")?;
-        out.flush()
-    }
-}
-
-impl protocol::Meanwhile for Io {
-    fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool {
+    /// Takes the lines come while request `id` is answered: whether it is cancelled (or
+    /// the input closed).
+    fn take(&mut self, id: &Value) -> bool {
         let mut cancelled = false;
         loop {
             let line = match self.lines.try_recv() {
@@ -66,15 +66,19 @@ impl protocol::Meanwhile for Io {
             };
             match protocol::seen(&line, id) {
                 protocol::Seen::Cancel => cancelled = true,
-                // A request put off, cancelled: dropped (it takes no answer). Of one not
-                // put off (answered already, or never sent), nothing to do.
+                // A request put off, cancelled: dropped (it takes no answer). One not put
+                // off may be of the batch being answered; else it was answered already
+                // (or never sent): nothing to do.
                 protocol::Seen::CancelOther(other) => {
-                    if let Some(at) = self
+                    match self
                         .held
                         .iter()
                         .position(|l| protocol::request_id(l).as_ref() == Some(&other))
                     {
-                        self.held.remove(at);
+                        Some(at) => {
+                            self.held.remove(at);
+                        }
+                        None => self.cancels.push(other),
                     }
                 }
                 // Its writing failing, the client is gone: nothing to run for.
@@ -82,6 +86,30 @@ impl protocol::Meanwhile for Io {
                 protocol::Seen::Later => self.held.push_back(line),
             }
         }
+        cancelled || self.closed
+    }
+
+    fn write(&mut self, text: &str) -> std::io::Result<()> {
+        let mut out = self.out.lock();
+        writeln!(out, "{text}")?;
+        out.flush()
+    }
+}
+
+impl protocol::Meanwhile for Io {
+    fn dropped(&mut self, id: &Value) -> bool {
+        let gone = self.take(id);
+        match self.cancels.iter().position(|c| c == id) {
+            Some(at) => {
+                self.cancels.remove(at);
+                true
+            }
+            None => gone,
+        }
+    }
+
+    fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool {
+        let mut cancelled = self.take(id);
         // Progress told each second, when it went on (it only ever grows).
         if let Some(token) = token
             && self
@@ -127,6 +155,7 @@ fn main() -> anyhow::Result<()> {
     let mut io = Io {
         lines,
         held: VecDeque::new(),
+        cancels: Vec::new(),
         closed: false,
         out: std::io::stdout(),
         progressed: None,
