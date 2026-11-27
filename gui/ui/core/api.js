@@ -17,6 +17,12 @@ export const api = {
   isOpen: () => invoke("is_open"),
   /** A class's file: { text, failures, lookups_out }, or null when there is no such class. */
   classText: (raw) => invoke("class_text", { raw }),
+  /**
+   * A class's file and where it names what: { text, failures, lookups_out, marks: [{ start,
+   * end (UTF-16 units), declared, kind ("class", "field", "method"), class (raw), key }] },
+   * or null when there is no such class. A key is the same at every place naming one thing.
+   */
+  classCode: (raw) => invoke("class_code", { raw }),
   classSmali: (raw) => invoke("class_smali", { raw }),
   /**
    * Searches the input's code (the search before is cancelled); `onMessage` gets

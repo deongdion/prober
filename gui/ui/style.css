@@ -175,6 +175,9 @@ input:focus { border-color: var(--accent); }
 .source .flash { background: var(--hit); }
 .source .name { cursor: pointer; }
 .source .name:hover { text-decoration: underline; color: var(--accent); }
+/* A member's declaration links nowhere (yet: its uses, later). */
+.source .member.decl { cursor: text; }
+.source .member.decl:hover { text-decoration: none; color: inherit; }
 .loading { position: absolute; top: 12px; right: 16px; color: var(--muted); }
 .kw { color: var(--kw); }
 .str { color: var(--str); }

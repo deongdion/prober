@@ -930,17 +930,30 @@ export function scan(text) {
 
 /**
  * HTML of `text`, and where its classes are declared (see `scan`). `classOf(word, where)`
- * gives the raw name of the class a word names, or undefined.
+ * gives the raw name of the class a word names, or undefined. `marks` (as the engine
+ * gives them: { start, end, kind, class, key, declared }, in order) name what a word
+ * names first: a class's, linked to it; a field's or a method's, linked by its key.
  */
-export function highlight(text, classOf) {
+export function highlight(text, classOf, marks = []) {
   const { tokens, decls } = scan(text);
+  // Marks by where they end (an annotation's token holds its `@` and qualifier).
+  const byEnd = new Map(marks.map((m) => [m.end, m]));
   let out = "";
   let last = 0;
   for (const t of tokens) {
     out += escape(text.slice(last, t.i));
     last = t.i + t.s.length;
     const e = escape(t.s);
-    const raw = t.where ? classOf(t.word, t.where) : undefined;
+    const mark = byEnd.get(last);
+    const marked = mark !== undefined && mark.start >= t.i;
+    if (marked && mark.kind !== "class" && t.kind === "word") {
+      const decl = mark.declared ? " decl" : "";
+      out += `<span class="member name${decl}" data-class="${escape(mark.class)}" data-key="${escape(mark.key)}">${e}</span>`;
+      continue;
+    }
+    const raw = marked && mark.kind === "class"
+      ? mark.class
+      : t.where ? classOf(t.word, t.where) : undefined;
     const link = (cls) => `<span class="${cls} name" data-raw="${escape(raw)}">${e}</span>`;
     if (t.kind === "com") out += `<span class="com">${e}</span>`;
     else if (t.kind === "str") out += `<span class="str">${e}</span>`;

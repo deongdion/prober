@@ -1,6 +1,6 @@
 // Tabs of files, each a top-level class's as written (or its smali, with the smali of the
 // classes nested in it), highlighted, with line numbers and a find bar. A click on a class
-// name opens that class (in its file's tab).
+// name opens that class (in its file's tab); on a field's or a method's, its declaration.
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
@@ -77,6 +77,8 @@ export function mountCode(host) {
   });
 
   on("open-class", (raw) => show(raw));
+  // A member's declaration: { class (raw name of its class), key (see api.classCode) }.
+  on("open-member", ({ class: raw, key }) => show(raw, null, null, key));
   // A place in a class's file: { raw (its top-level class), line (from 1), start, end }.
   on("open-at", ({ raw, line }) => show(raw, line));
 
@@ -86,10 +88,11 @@ export function mountCode(host) {
 
   /**
    * Shows class `raw`: its file's tab (opened if need be, in the view of the tab shown), in
-   * view `kind` when given, at line `line` (from 1) of its Java when given, else at its
-   * declaration if nested.
+   * view `kind` when given, at line `line` (from 1) of its Java when given, at the
+   * declaration of what `key` names when given (in its Java), else at its declaration if
+   * nested.
    */
-  async function show(raw, line = null, kind = null) {
+  async function show(raw, line = null, kind = null, key = null) {
     const name = display.get(raw);
     const top = (name !== undefined && classes.get(name)?.top) || raw;
     if (current) viewOf(current).scroll = code.scrollTop;
@@ -99,7 +102,7 @@ export function mountCode(host) {
       tab = { raw: top, title: shown.slice(shown.lastIndexOf(".") + 1), view: current?.view ?? "java" };
       tabs.push(tab);
     }
-    if (line !== null) tab.view = "java";
+    if (line !== null || key !== null) tab.view = "java";
     else if (kind !== null) tab.view = kind;
     current = tab;
     renderTabs();
@@ -118,6 +121,7 @@ export function mountCode(host) {
     loading.hidden = true;
     renderCode(tab);
     if (line !== null) toLine(line - 1);
+    else if (key !== null) toMark(key);
     else if (raw !== top) toDeclaration(raw);
   }
 
@@ -140,8 +144,15 @@ export function mountCode(host) {
         (e) => ({ text: `# Could not disassemble ${top}:\n# ${e}`, notes: [] }),
       );
     }
-    return api.classText(top).then(
-      (r) => ({ text: r ? unbroken(r.text) : `// No class ${top} in this input.`, notes: r ? notes(r) : [] }),
+    // (Its marks failing, its text without them.)
+    const code = api.classCode(top).catch(() => api.classText(top).then((r) => r && { ...r, marks: [] }));
+    return code.then(
+      (r) => ({
+        text: r ? unbroken(r.text) : `// No class ${top} in this input.`,
+        notes: r ? notes(r) : [],
+        // Those naming what the input has (a class of the platform has no file to show).
+        marks: r ? r.marks.filter((m) => display.has(m.class)) : [],
+      }),
       (e) => ({ text: `// Could not decompile ${top}:\n// ${e}`, notes: [] }),
     );
   }
@@ -153,6 +164,17 @@ export function mountCode(host) {
     const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
     code.scrollTop = Math.max(0, at * lineHeight - code.clientHeight / 3);
     flash(at, lineHeight);
+  }
+
+  /** Scrolls to the line where what `key` names is declared in the Java shown, if there. */
+  function toMark(key) {
+    const v = viewOf(current);
+    const m = v.marks?.find((m) => m.declared && m.key === key);
+    if (!m || !code.querySelector(".source")) return false;
+    let at = 0;
+    for (let i = v.text.indexOf("\n"); i >= 0 && i < m.start; i = v.text.indexOf("\n", i + 1)) at++;
+    toLine(at);
+    return true;
   }
 
   /**
@@ -168,6 +190,8 @@ export function mountCode(host) {
       if (head && code.querySelector(".source")) toLine(head.line);
       return;
     }
+    // Where the engine marked it declared; else where the scan found it.
+    if (toMark(`c:${raw}`)) return;
     const name = display.get(raw) ?? raw;
     const topName = display.get(current.raw) ?? current.raw;
     const path = name.slice(topName.lastIndexOf(".") + 1);
@@ -330,7 +354,7 @@ export function mountCode(host) {
       body = highlightSmali(v.text, (raw) => display.has(raw));
     } else {
       v.resolve ??= resolver(v.text, tab.raw);
-      const h = highlight(v.text, v.resolve);
+      const h = highlight(v.text, v.resolve, v.marks);
       body = h.html;
       v.decls = h.decls;
     }
@@ -352,6 +376,9 @@ export function mountCode(host) {
   code.addEventListener("click", (e) => {
     const n = e.target.closest(".name");
     if (n?.dataset.raw !== undefined) emit("open-class", n.dataset.raw);
+    else if (n?.dataset.key !== undefined && !n.classList.contains("decl")) {
+      emit("open-member", { class: n.dataset.class, key: n.dataset.key });
+    }
   });
 
   // Find: each match's line flashed in turn.

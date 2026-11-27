@@ -101,6 +101,72 @@ pub struct ClassText {
     lookups_out: bool,
 }
 
+/// A class's file as written, and where it names a class, field or method.
+#[derive(Serialize)]
+pub struct ClassCode {
+    text: String,
+    failures: Vec<Failure>,
+    lookups_out: bool,
+    /// In order of place, none overlapping.
+    marks: Vec<CodeMark>,
+}
+
+/// A name in a file and what it names.
+#[derive(Serialize)]
+pub struct CodeMark {
+    /// Its place in the text, in UTF-16 units (as the window's strings count).
+    start: usize,
+    end: usize,
+    /// Where that is declared, not used.
+    declared: bool,
+    /// `class`, `field` or `method`.
+    kind: &'static str,
+    /// Raw name of the class it is (`class`) or is of.
+    class: String,
+    /// What it names, the same for every place naming it: `c:<class>`,
+    /// `f:<class>.<name>:<type>` or `m:<class>.<name><descriptor>` (raw, as in the dex).
+    key: String,
+}
+
+/// The marks of `text` (places in bytes, in order) with places in UTF-16 units.
+fn code_marks(text: &str, marks: Vec<engine::meta::Mark>) -> Vec<CodeMark> {
+    use engine::meta::Node;
+    let mut out = Vec::with_capacity(marks.len());
+    // Bytes and units counted so far, along the text once.
+    let (mut byte, mut unit) = (0usize, 0usize);
+    let mut to_units = |at: usize| {
+        if let Some(part) = text.get(byte..at) {
+            unit += part.encode_utf16().count();
+            byte = at;
+        }
+        unit
+    };
+    for m in marks {
+        let start = to_units(m.start);
+        let end = to_units(m.end);
+        let (kind, class, key) = match m.node {
+            Node::Class(c) => ("class", c.clone(), format!("c:{c}")),
+            Node::Field { class, name, ty } => {
+                let key = format!("f:{class}.{name}:{ty}");
+                ("field", class, key)
+            }
+            Node::Method { class, name, desc } => {
+                let key = format!("m:{class}.{name}{desc}");
+                ("method", class, key)
+            }
+        };
+        out.push(CodeMark {
+            start,
+            end,
+            declared: m.declared,
+            kind,
+            class,
+            key,
+        });
+    }
+    out
+}
+
 /// The smali of a class's file, and the line (from 0) heading each class in it.
 #[derive(Serialize)]
 pub struct Smali {
@@ -262,6 +328,28 @@ pub async fn class_text(state: State<'_, Open>, raw: String) -> Result<Option<Cl
     }))
 }
 
+/// The file written for class `raw` of the input open and where it names what; None when
+/// it has no such class.
+#[tauri::command]
+pub async fn class_code(state: State<'_, Open>, raw: String) -> Result<Option<ClassCode>, String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("no input open")?;
+    let code = tauri::async_runtime::spawn_blocking(move || session.class_meta(&raw))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| engine::error_chain(&e))?;
+    Ok(code.map(|(t, meta)| ClassCode {
+        failures: failures(&t.failures),
+        marks: code_marks(&t.text, meta.marks),
+        text: t.text,
+        lookups_out: t.lookups_out,
+    }))
+}
+
 /// The smali of the file of class `raw` of the input open (its top-level class's, then
 /// those nested in it); None when it has no such class or it was read from a class file.
 #[tauri::command]
@@ -411,4 +499,44 @@ pub fn startup_input() -> Option<String> {
     std::env::args_os()
         .nth(1)
         .map(|a| std::path::PathBuf::from(a).display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::meta::{Mark, Node};
+
+    #[test]
+    fn marks_in_utf16_units() {
+        // `é` two bytes, one unit; `😀` four bytes, two units.
+        let text = "é 😀 Ab cd";
+        let mark = |start, end, node| Mark {
+            start,
+            end,
+            node,
+            declared: false,
+        };
+        let a = text.find("Ab").unwrap();
+        let c = text.find("cd").unwrap();
+        let marks = code_marks(
+            text,
+            vec![
+                mark(a, a + 2, Node::Class("p.Ab".into())),
+                mark(
+                    c,
+                    c + 2,
+                    Node::Method {
+                        class: "p.Ab".into(),
+                        name: "cd".into(),
+                        desc: "()V".into(),
+                    },
+                ),
+            ],
+        );
+        let units: Vec<(usize, usize, &str)> = marks
+            .iter()
+            .map(|m| (m.start, m.end, m.key.as_str()))
+            .collect();
+        assert_eq!(units, [(5, 7, "c:p.Ab"), (8, 10, "m:p.Ab.cd()V")]);
+    }
 }

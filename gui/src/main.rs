@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
             api::open,
             api::is_open,
             api::class_text,
+            api::class_code,
             api::class_smali,
             api::search,
             api::cancel_search
