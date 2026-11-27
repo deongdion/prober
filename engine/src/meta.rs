@@ -1,0 +1,1723 @@
+//! Where the file written for a class names what: the classes, fields and methods it
+//! declares (at the name in each declaration), and those its code refers to (at the
+//! name in each use).
+//!
+//! The writing rewrites its text in passes after it is first written (names shortened,
+//! values put where they are read, lines joined), so places are read off the text it
+//! gives in the end: it is read as Java tokens, its declarations found by the shape of
+//! the class bodies, and each name matched to what the bytecode declares and refers to
+//! ([`Known`]). A name is marked only when one thing matches it: in a method's code,
+//! what that method's bytecode refers to by that name (and, for a call, that number of
+//! arguments) first, then what the file's does; a name that could be of several things
+//! (two overloads of one count called from one method, two classes of one simple name)
+//! is left unmarked, not guessed.
+
+use std::collections::{HashMap, HashSet};
+
+/// A class, field or method, by its names as in the input.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Node {
+    /// A class by its raw name (`a.b.Outer$Inner`).
+    Class(String),
+    /// A field of `class` (raw) by its name and type descriptor.
+    Field {
+        class: String,
+        name: String,
+        ty: String,
+    },
+    /// A method of `class` (raw) by its name (`<init>` for a constructor) and descriptor.
+    Method {
+        class: String,
+        name: String,
+        desc: String,
+    },
+}
+
+/// A place of a file's text (`start..end`, in bytes) that names `node`: where it is
+/// declared, or where it is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub start: usize,
+    pub end: usize,
+    pub node: Node,
+    pub declared: bool,
+}
+
+/// A field or method a class declares, as written.
+#[derive(Debug, Clone)]
+pub struct Member {
+    /// Its name as written (a constructor's is its class's simple name).
+    pub shown: String,
+    pub node: Node,
+    /// The number of its parameters (none for a field).
+    pub params: usize,
+    /// The simple names of its parameters' types as written (`int`, `String`, `Entry`),
+    /// to tell overloads of one count apart.
+    pub param_types: Vec<String>,
+}
+
+/// A class written in the file.
+#[derive(Debug, Clone)]
+pub struct Declared {
+    pub raw: String,
+    /// Its whole name as written (`a.b.Outer.Inner`).
+    pub shown: String,
+    /// The class it is written in (raw); None for the top-level class.
+    pub outer: Option<String>,
+    /// Its fields and methods (constructors included; not `<clinit>`).
+    pub members: Vec<Member>,
+}
+
+/// Something the file's bytecode refers to: a method once for each call of a method's
+/// code, in the order of its bytecode (see [`Known::refs`]), else once from each.
+#[derive(Debug, Clone)]
+pub struct Referred {
+    /// Its name as written: a class's whole (`a.b.Outer.Inner`), a member's own.
+    pub shown: String,
+    pub node: Node,
+    /// The number of a method's parameters.
+    pub params: usize,
+    /// The method whose code refers to it (None for a class's own types: supertypes,
+    /// the types of its fields and of its methods' parameters).
+    pub from: Option<Node>,
+}
+
+/// What a file's text is matched to.
+#[derive(Debug, Clone, Default)]
+pub struct Known {
+    pub classes: Vec<Declared>,
+    pub refs: Vec<Referred>,
+}
+
+/// The places of a file's text, and how many names there were to mark.
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    /// In order of place, none overlapping.
+    pub marks: Vec<Mark>,
+    /// Names in declarations and code that may name a class, field or method (not
+    /// keywords, nor the names of locals and parameters), marked or not.
+    pub names: usize,
+    /// The places (`start..end`) of those not marked, in order.
+    pub missed: Vec<(usize, usize)>,
+}
+
+/// The places of `text` (a file written for a class) that `known` matches. `class_named`
+/// gives the raw name of a class of the input by its whole name as written, for one the
+/// text names (imported, or of its package) that `known` does not.
+pub fn marks(text: &str, known: &Known, class_named: &dyn Fn(&str) -> Option<String>) -> Meta {
+    let toks = lex(text);
+    let idx = Index::new(text, &toks, known);
+    let mut w = Walk {
+        text,
+        toks: &toks,
+        known,
+        idx: &idx,
+        class_named,
+        out: Meta::default(),
+        named: Vec::new(),
+        tvars: HashMap::new(),
+        scope: Vec::new(),
+        calls: HashMap::new(),
+    };
+    w.tvars = w.type_vars();
+    w.class_level(0, toks.len(), None);
+    w.out.marks.sort_by_key(|m| m.start);
+    w.out.marks.dedup_by(|b, a| a.start == b.start);
+    w.named.sort_unstable();
+    w.named.dedup();
+    w.out.names = w.named.len();
+    let marked: HashSet<usize> = w.out.marks.iter().map(|m| m.start).collect();
+    w.out.missed = w
+        .named
+        .iter()
+        .filter_map(|&i| toks.get(i))
+        .filter(|t| !marked.contains(&t.start))
+        .map(|t| (t.start, t.end))
+        .collect();
+    w.out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ident,
+    Punct,
+    Literal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tok {
+    kind: Kind,
+    start: usize,
+    end: usize,
+}
+
+/// Java's tokens of `text` (comments left out), each by its place: names, literals
+/// (numbers, strings, characters) and punctuation (`::`, `->` and `...` as one, else one
+/// character each).
+fn lex(text: &str) -> Vec<Tok> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // Outside literals and comments, a character not ASCII is of a name (letters, and
+    // marks: `e` and a combining accent).
+    let ident_char = |c: char| {
+        c.is_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && !c.is_whitespace())
+    };
+    let push = |out: &mut Vec<Tok>, kind, start, end| out.push(Tok { kind, start, end });
+    while let Some(c) = text.get(i..).and_then(|s| s.chars().next()) {
+        let start = i;
+        let rest = &text[i..];
+        if c.is_whitespace() {
+            i += c.len_utf8();
+        } else if rest.starts_with("//") {
+            i = rest.find('\n').map_or(b.len(), |n| i + n);
+        } else if rest.starts_with("/*") {
+            i = rest
+                .get(2..)
+                .and_then(|r| r.find("*/"))
+                .map_or(b.len(), |n| i + n + 4);
+        } else if rest.starts_with("\"\"\"") {
+            i = rest
+                .get(3..)
+                .and_then(|r| r.find("\"\"\""))
+                .map_or(b.len(), |n| i + n + 6);
+            push(&mut out, Kind::Literal, start, i);
+        } else if c == '"' || c == '\'' {
+            let q = c as u8;
+            i += 1;
+            while let Some(&x) = b.get(i) {
+                i += if x == b'\\' { 2 } else { 1 };
+                if x == q || x == b'\n' {
+                    break;
+                }
+            }
+            i = i.min(b.len());
+            push(&mut out, Kind::Literal, start, i);
+        } else if c.is_ascii_digit() || (c == '.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            // A number: digits, letters (`0x`, `L`, `f`, exponents), `.`, `_`, and a sign
+            // after an exponent's letter (not a hexadecimal digit `e`).
+            let hex = rest.starts_with("0x") || rest.starts_with("0X");
+            i += 1;
+            while let Some(&x) = b.get(i) {
+                let prev = b.get(i - 1).copied().unwrap_or(0);
+                let signed = (x == b'+' || x == b'-')
+                    && (matches!(prev, b'p' | b'P') || (!hex && matches!(prev, b'e' | b'E')));
+                if x.is_ascii_alphanumeric() || x == b'.' || x == b'_' || signed {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            push(&mut out, Kind::Literal, start, i);
+        } else if ident_char(c) {
+            i += c.len_utf8();
+            while let Some(x) = text.get(i..).and_then(|s| s.chars().next()) {
+                if !ident_char(x) {
+                    break;
+                }
+                i += x.len_utf8();
+            }
+            push(&mut out, Kind::Ident, start, i);
+        } else {
+            i += if rest.starts_with("...") {
+                3
+            } else if rest.starts_with("::") || rest.starts_with("->") {
+                2
+            } else {
+                c.len_utf8()
+            };
+            push(&mut out, Kind::Punct, start, i);
+        }
+    }
+    out
+}
+
+const KEYWORDS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "var",
+    "yield",
+    "record",
+    "sealed",
+    "permits",
+];
+
+const PRIMITIVES: &[&str] = &[
+    "boolean", "byte", "char", "short", "int", "long", "float", "double", "void", "var",
+];
+
+/// The class a member is of (None: a class).
+fn member_class(node: &Node) -> Option<&str> {
+    match node {
+        Node::Field { class, .. } | Node::Method { class, .. } => Some(class),
+        Node::Class(_) => None,
+    }
+}
+
+fn keyword(w: &str) -> bool {
+    KEYWORDS.contains(&w)
+}
+
+/// The last part of a whole name as written (`Inner` of `a.b.Outer.Inner`).
+fn simple_of(shown: &str) -> &str {
+    shown.rsplit('.').next().unwrap_or(shown)
+}
+
+fn is_field(n: &Node) -> bool {
+    matches!(n, Node::Field { .. })
+}
+
+/// The one item, if there is exactly one.
+fn unique<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
+    let one = it.next()?;
+    it.next().is_none().then_some(one)
+}
+
+/// The one node of `rs`, if they are all of one.
+fn one_node<'k>(rs: impl Iterator<Item = &'k Referred>) -> Option<&'k Node> {
+    let mut found: Option<&Node> = None;
+    for r in rs {
+        match found {
+            Some(n) if *n != r.node => return None,
+            _ => found = Some(&r.node),
+        }
+    }
+    found
+}
+
+/// What the text's names are looked up in.
+struct Index<'k> {
+    /// Classes of the file or that it refers to, by whole name as written, and by
+    /// simple name.
+    by_whole: HashMap<&'k str, &'k str>,
+    /// The other way: raw name -> whole name as written.
+    shown_of: HashMap<&'k str, &'k str>,
+    by_simple: HashMap<&'k str, Vec<&'k str>>,
+    /// The text's imports (`import a.b.C;`): simple name -> whole name.
+    imports: HashMap<String, String>,
+    /// Its package (empty for none).
+    package: String,
+    /// Members referred to, by name as written.
+    methods: HashMap<&'k str, Vec<&'k Referred>>,
+    fields: HashMap<&'k str, Vec<&'k Referred>>,
+    /// The methods each method calls by a name and number of arguments, in the order of
+    /// its bytecode (one entry a call).
+    calls: HashMap<(&'k Node, &'k str, usize), Vec<&'k Node>>,
+}
+
+impl<'k> Index<'k> {
+    fn new(text: &str, toks: &[Tok], known: &'k Known) -> Index<'k> {
+        let mut idx = Index {
+            by_whole: HashMap::new(),
+            shown_of: HashMap::new(),
+            by_simple: HashMap::new(),
+            imports: HashMap::new(),
+            package: String::new(),
+            methods: HashMap::new(),
+            fields: HashMap::new(),
+            calls: HashMap::new(),
+        };
+        let add = |idx: &mut Index<'k>, shown: &'k str, raw: &'k str| {
+            idx.by_whole.entry(shown).or_insert(raw);
+            idx.shown_of.entry(raw).or_insert(shown);
+            let v = idx.by_simple.entry(simple_of(shown)).or_default();
+            if !v.contains(&raw) {
+                v.push(raw);
+            }
+        };
+        for c in &known.classes {
+            add(&mut idx, &c.shown, &c.raw);
+        }
+        for r in &known.refs {
+            match &r.node {
+                Node::Class(raw) => add(&mut idx, &r.shown, raw),
+                Node::Field { .. } => idx.fields.entry(&r.shown).or_default().push(r),
+                Node::Method { .. } => {
+                    if let Some(from) = &r.from {
+                        idx.calls
+                            .entry((from, &r.shown, r.params))
+                            .or_default()
+                            .push(&r.node);
+                    }
+                    let v = idx.methods.entry(&r.shown).or_default();
+                    if !v.iter().any(|o| o.node == r.node && o.from == r.from) {
+                        v.push(r);
+                    }
+                }
+            }
+        }
+        // `package a.b;` and `import a.b.C;` (before the class).
+        let word = |t: &Tok| &text[t.start..t.end];
+        let mut i = 0;
+        while let Some(head) = toks.get(i).map(word) {
+            if head != "package" && head != "import" {
+                break;
+            }
+            let mut j = i + 1;
+            let mut name = String::new();
+            let mut is_static = false;
+            while let Some(w) = toks.get(j).map(word) {
+                if w == ";" {
+                    break;
+                }
+                if w == "static" && name.is_empty() {
+                    is_static = true;
+                } else {
+                    name.push_str(w);
+                }
+                j += 1;
+            }
+            if head == "package" {
+                idx.package = name;
+            } else if !is_static && !name.ends_with(".*") {
+                idx.imports.insert(simple_of(&name).to_string(), name);
+            }
+            i = j + 1;
+        }
+        idx
+    }
+}
+
+struct Walk<'a, 'k> {
+    text: &'a str,
+    toks: &'a [Tok],
+    known: &'k Known,
+    idx: &'a Index<'k>,
+    class_named: &'a dyn Fn(&str) -> Option<String>,
+    out: Meta,
+    /// The tokens of names that may name something (see [`Meta::names`]).
+    named: Vec<usize>,
+    /// The type variables the file declares (`T` of `class A<T>`, `<T> void m()`): no
+    /// class's names. Each with its erasure's simple name (its first bound's, or
+    /// `Object`), None when two of one name differ in it.
+    tvars: HashMap<&'a str, Option<String>>,
+    /// The classes whose bodies are being read, the innermost last.
+    scope: Vec<&'k Declared>,
+    /// In the code read now: its calls by name and number of arguments, how many it has
+    /// and how many were read (to pair them in order with its bytecode's).
+    calls: HashMap<(&'a str, usize), (usize, usize)>,
+}
+
+/// The class a class body is of (None: one not matched), and whether it is an enum's
+/// (its constants first).
+#[derive(Clone, Copy)]
+struct Body<'k> {
+    class: Option<&'k Declared>,
+    is_enum: bool,
+}
+
+impl<'a, 'k> Walk<'a, 'k> {
+    fn word(&self, i: usize) -> &'a str {
+        self.toks.get(i).map_or("", |t| &self.text[t.start..t.end])
+    }
+
+    fn is_ident(&self, i: usize) -> bool {
+        self.toks.get(i).is_some_and(|t| t.kind == Kind::Ident)
+    }
+
+    /// A name that may name a class, field or method (a word, not a keyword).
+    fn is_name(&self, i: usize) -> bool {
+        self.is_ident(i) && !keyword(self.word(i))
+    }
+
+    fn prev(&self, i: usize) -> &'a str {
+        i.checked_sub(1).map_or("", |p| self.word(p))
+    }
+
+    fn named(&mut self, i: usize) {
+        self.named.push(i);
+    }
+
+    fn mark(&mut self, i: usize, node: Node, declared: bool) {
+        if let Some(t) = self.toks.get(i) {
+            self.out.marks.push(Mark {
+                start: t.start,
+                end: t.end,
+                node,
+                declared,
+            });
+        }
+    }
+
+    /// The token after the one closing the bracket at `open` (`(`, `{`, `[`), counting
+    /// that kind only; `end` when none does.
+    fn close(&self, open: usize, end: usize) -> usize {
+        let (o, c) = match self.word(open) {
+            "(" => ("(", ")"),
+            "{" => ("{", "}"),
+            _ => ("[", "]"),
+        };
+        let mut depth = 0usize;
+        for i in open..end {
+            let w = self.word(i);
+            if w == o {
+                depth += 1;
+            } else if w == c {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        end
+    }
+
+    /// Past an annotation's name at `i` (after its `@`) and its arguments.
+    fn past_annotation(&self, mut i: usize, end: usize) -> usize {
+        while self.is_ident(i) {
+            i += 1;
+            if self.word(i) == "." && self.is_ident(i + 1) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.word(i) == "(" {
+            i = self.close(i, end);
+        }
+        i
+    }
+
+    /// The raw name of the class named simply `w`, as Java looks it up from the file:
+    /// the one imported by that name; else the one class of the file or that it refers to
+    /// by that simple name; else the one of the file's package; else the one of
+    /// `java.lang`.
+    fn simple_class(&self, w: &str) -> Option<String> {
+        // A class whose body this is in, or a member class of one, the innermost first.
+        for c in self.scope.iter().rev() {
+            if simple_of(&c.shown) == w {
+                return Some(c.raw.clone());
+            }
+            let member =
+                self.known.classes.iter().find(|k| {
+                    k.outer.as_deref() == Some(c.raw.as_str()) && simple_of(&k.shown) == w
+                });
+            if let Some(k) = member {
+                return Some(k.raw.clone());
+            }
+        }
+        if let Some(whole) = self.idx.imports.get(w) {
+            return self.whole_class(whole);
+        }
+        match self.idx.by_simple.get(w).map(Vec::as_slice) {
+            Some([one]) => return Some((*one).to_string()),
+            Some([_, _, ..]) => return None,
+            _ => {}
+        }
+        let own = if self.idx.package.is_empty() {
+            self.whole_class(w)
+        } else {
+            self.whole_class(&format!("{}.{w}", self.idx.package))
+        };
+        own.or_else(|| self.whole_class(&format!("java.lang.{w}")))
+    }
+
+    fn whole_class(&self, whole: &str) -> Option<String> {
+        match self.idx.by_whole.get(whole) {
+            Some(raw) => Some((*raw).to_string()),
+            None => (self.class_named)(whole),
+        }
+    }
+
+    /// The class a name at `i` (not after a dot) begins, if it names one: the place of
+    /// its name's last part and its raw name. A whole name (`a.b.C`, the longest run of
+    /// parts that is one), or one from a simple one (`Outer.Inner`, `Outer` looked up
+    /// simply, then its nested classes): a name beginning with a capital, or (a
+    /// lower-case name may be a variable's) one known as a class's simple name and no
+    /// field's.
+    fn class_at(&self, i: usize) -> Option<(usize, String)> {
+        // The parts after the first, while they are names after dots.
+        let mut parts = Vec::new();
+        let mut last = i;
+        while self.word(last + 1) == "." && self.is_ident(last + 2) {
+            last += 2;
+            parts.push(last);
+        }
+        let longest = |mut whole: String| {
+            let mut found = None;
+            for &p in &parts {
+                whole.push('.');
+                whole.push_str(self.word(p));
+                if let Some(raw) = self.whole_class(&whole) {
+                    found = Some((p, raw));
+                }
+            }
+            found
+        };
+        if let Some(found) = longest(self.word(i).to_string()) {
+            return Some(found);
+        }
+        let w = self.word(i);
+        let capital = w.starts_with(|c: char| c.is_uppercase());
+        if self.tvars.contains_key(w)
+            || (!capital
+                && !(self.idx.by_simple.contains_key(w) && !self.idx.fields.contains_key(w)))
+        {
+            return None;
+        }
+        let raw = self.simple_class(w)?;
+        let shown = self.idx.shown_of.get(raw.as_str()).map(|s| s.to_string());
+        Some(shown.and_then(longest).unwrap_or((i, raw)))
+    }
+
+    /// The type variables declared in the text: the names first in each part of the
+    /// `<…>` after a class's name, or before a method's type (after a modifier or where a
+    /// member begins).
+    fn type_vars(&self) -> HashMap<&'a str, Option<String>> {
+        let mut out: HashMap<&'a str, Option<String>> = HashMap::new();
+        for (i, t) in self.toks.iter().enumerate() {
+            if &self.text[t.start..t.end] != "<" {
+                continue;
+            }
+            let prev = self.prev(i);
+            let of_class = self.is_ident(i.wrapping_sub(1))
+                && matches!(
+                    self.prev(i.wrapping_sub(1)),
+                    "class" | "interface" | "record" | "enum"
+                );
+            let of_method = matches!(
+                prev,
+                "public"
+                    | "private"
+                    | "protected"
+                    | "static"
+                    | "final"
+                    | "abstract"
+                    | "synchronized"
+                    | "native"
+                    | "default"
+                    | "strictfp"
+                    | ";"
+                    | "{"
+                    | "}"
+            );
+            if !of_class && !of_method {
+                continue;
+            }
+            for (v, erased) in self.bounds_at(i) {
+                match out.get(v) {
+                    Some(e) if *e != Some(erased.clone()) => {
+                        out.insert(v, None);
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.insert(v, Some(erased));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The type variables of the `<…>` at `lt`, each with its erasure's simple name: its
+    /// first bound's (a bound that is one of them, that one's), else `Object`.
+    fn bounds_at(&self, lt: usize) -> Vec<(&'a str, String)> {
+        let mut vars: Vec<(&'a str, String)> = Vec::new();
+        let mut depth = 0usize;
+        let mut j = lt;
+        while j < self.toks.len() {
+            match self.word(j) {
+                "<" => depth += 1,
+                ">" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                w if depth == 1 && self.is_ident(j) && matches!(self.prev(j), "<" | ",") => {
+                    // `T extends a.b.C<…> & D`: the last name of `a.b.C`.
+                    let mut bound = "Object";
+                    if self.word(j + 1) == "extends" {
+                        let mut k = j + 2;
+                        while self.is_ident(k) {
+                            bound = self.word(k);
+                            if self.word(k + 1) == "." {
+                                k += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    vars.push((w, bound.to_string()));
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        // A bound that is a variable of the list: its own erasure (a few steps at most).
+        for _ in 0..vars.len() {
+            let snapshot = vars.clone();
+            for (_, b) in &mut vars {
+                if let Some((_, e)) = snapshot.iter().find(|(v, _)| *v == b.as_str()) {
+                    b.clone_from(e);
+                }
+            }
+        }
+        vars
+    }
+
+    /// Whether a parameter's type as the bytecode has it (`declared`: a simple name with
+    /// `[]`s) is the one written (`written`): the same, or a type variable (of the
+    /// method's `own`, else of the file's) erased to it, of as many dimensions; one whose
+    /// erasure is not known, of as many dimensions.
+    fn same_type(&self, declared: &str, written: &str, own: &[(&str, String)]) -> bool {
+        let base = written.trim_end_matches("[]");
+        let dims = &written[base.len()..];
+        if declared == written {
+            return true;
+        }
+        let erased = match own.iter().find(|(v, _)| *v == base) {
+            // One bounded by a variable of the class (`<T extends E>`): that one's.
+            Some((_, e)) => match self.tvars.get(e.as_str()) {
+                Some(outer) if !own.iter().any(|(v, _)| v == e) => Some(outer.clone()),
+                _ => Some(Some(e.clone())),
+            },
+            None => self.tvars.get(base).cloned(),
+        };
+        match erased {
+            Some(Some(e)) => declared.strip_suffix(dims) == Some(e.as_str()),
+            Some(None) => declared.len() - declared.trim_end_matches("[]").len() == dims.len(),
+            None => false,
+        }
+    }
+
+    /// The token after a run of names after dots from `i` (`a.b.C`).
+    fn past_dotted(&self, i: usize) -> usize {
+        let mut last = i;
+        while self.word(last + 1) == "." && self.is_ident(last + 2) {
+            last += 2;
+        }
+        last + 1
+    }
+
+    /// Marks the class named from `i` (see [`Walk::class_at`]); gives the token after
+    /// its name (after `i` when none). A name that names none counts as one to mark when
+    /// it may be a class's: one beginning with a capital (not a type variable), or the
+    /// last part of a whole name (`java.util.Missing`, its package's parts not).
+    fn class_use(&mut self, i: usize) -> usize {
+        match self.class_at(i) {
+            Some((at, raw)) => {
+                self.named(at);
+                self.mark(at, Node::Class(raw), false);
+                at + 1
+            }
+            None => {
+                let past = self.past_dotted(i);
+                let w = self.word(i);
+                if past > i + 1 && !w.starts_with(|c: char| c.is_uppercase()) {
+                    self.named(past - 1);
+                    return past;
+                }
+                if w.starts_with(|c: char| c.is_uppercase()) && !self.tvars.contains_key(w) {
+                    self.named(i);
+                }
+                i + 1
+            }
+        }
+    }
+
+    /// Names of types in `from..end` (a header's, an annotation's): each class named.
+    fn types(&mut self, from: usize, end: usize) {
+        let mut i = from;
+        while i < end {
+            // Not an annotation's element (`name = …`).
+            if self.is_name(i)
+                && self.prev(i) != "."
+                && self.word(i + 1) != "="
+                && !PRIMITIVES.contains(&self.word(i))
+            {
+                i = self.class_use(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The members and nested classes of the tokens `from..end`: the body of a class
+    /// (None: the file, where its top-level class is).
+    fn class_level(&mut self, from: usize, end: usize, body: Option<Body<'k>>) {
+        let class = body.and_then(|b| b.class);
+        let mut i = from;
+        if body.is_some_and(|b| b.is_enum) {
+            i = self.enum_constants(i, end, class);
+        }
+        while i < end {
+            i = self.member(i, end, class).max(i + 1);
+        }
+    }
+
+    /// Whether an enum's body from `i` begins with constants (or the `;` of none): a name
+    /// (after annotations) followed by `,`, `;`, `(`, `{` or the body's end; not a
+    /// member (`private Name(…)`, as of a constant's class written as an enum).
+    fn constants_at(&self, mut i: usize, end: usize, own: &str) -> bool {
+        while self.word(i) == "@" && self.word(i + 1) != "interface" {
+            i = self.past_annotation(i + 1, end);
+        }
+        // `Own(…) {`: its constructor, not a constant.
+        if self.word(i) == own && self.word(i + 1) == "(" {
+            return false;
+        }
+        self.word(i) == ";"
+            || (self.is_name(i)
+                && (i + 1 >= end || matches!(self.word(i + 1), "," | ";" | "(" | "{" | "}")))
+    }
+
+    /// An enum's constants from `i` to the `;` after them (or the end of its body).
+    fn enum_constants(&mut self, mut i: usize, end: usize, class: Option<&'k Declared>) -> usize {
+        let mut at_start = true;
+        while i < end {
+            match self.word(i) {
+                ";" => return i + 1,
+                "," => {
+                    at_start = true;
+                    i += 1;
+                }
+                "@" => {
+                    let past = self.past_annotation(i + 1, end);
+                    self.types(i + 1, past);
+                    i = past;
+                }
+                "(" => {
+                    let close = self.close(i, end);
+                    self.code(i + 1, close.saturating_sub(1), None, &HashSet::new());
+                    i = close;
+                }
+                "{" => {
+                    // A constant's own body: a class's, matched to none.
+                    let close = self.close(i, end);
+                    self.class_level(
+                        i + 1,
+                        close.saturating_sub(1),
+                        Some(Body {
+                            class: None,
+                            is_enum: false,
+                        }),
+                    );
+                    i = close;
+                }
+                w => {
+                    if at_start && self.is_name(i) {
+                        self.named(i);
+                        let m = class.and_then(|c| {
+                            unique(
+                                c.members
+                                    .iter()
+                                    .filter(|m| is_field(&m.node) && m.shown == w),
+                            )
+                        });
+                        if let Some(m) = m {
+                            self.mark(i, m.node.clone(), true);
+                        }
+                        at_start = false;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    /// One member (or nested class, or initializer) of class `class` from `from`; gives
+    /// the token after it.
+    fn member(&mut self, from: usize, end: usize, class: Option<&'k Declared>) -> usize {
+        let mut i = from;
+        // Annotations and modifiers first.
+        loop {
+            let w = self.word(i);
+            if w == "@" && self.word(i + 1) != "interface" {
+                let past = self.past_annotation(i + 1, end);
+                self.types(i + 1, past);
+                i = past;
+            } else if matches!(
+                w,
+                "public"
+                    | "private"
+                    | "protected"
+                    | "static"
+                    | "final"
+                    | "abstract"
+                    | "native"
+                    | "synchronized"
+                    | "transient"
+                    | "volatile"
+                    | "strictfp"
+                    | "default"
+                    | "sealed"
+                    | "non"
+                    | "-"
+            ) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.word(i) {
+            "" | ";" | "}" => return i + 1,
+            // The file's package (no class), and its imports (each a class's, or a static
+            // member's of a class).
+            "package" | "import" => {
+                let mut j = i + 1;
+                while j < end && self.word(j) != ";" {
+                    j += 1;
+                }
+                if self.word(i) == "import" {
+                    let from = if self.word(i + 1) == "static" {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    self.class_use(from);
+                }
+                return j + 1;
+            }
+            "{" => {
+                // An initializer: code of no method matched.
+                let close = self.close(i, end);
+                self.code(i + 1, close.saturating_sub(1), None, &HashSet::new());
+                return close;
+            }
+            _ => {}
+        }
+        let mut k = i;
+        while k < end && !matches!(self.word(k), "{" | ";" | "(" | "=") {
+            k += 1;
+        }
+        // A class's header: `class|interface|enum|record|@interface Name … {`.
+        let head = (i..k).find(|&j| {
+            matches!(self.word(j), "class" | "interface" | "enum" | "record")
+                && self.is_ident(j + 1)
+        });
+        if let Some(h) = head {
+            return self.class_decl(h, end, class);
+        }
+        if self.word(k) == "(" {
+            return self.method(i, k, end, class);
+        }
+        self.field(i, end, class)
+    }
+
+    /// A class declared by the header whose keyword is at `h`, in class `outer`.
+    fn class_decl(&mut self, h: usize, end: usize, outer: Option<&'k Declared>) -> usize {
+        let name = self.word(h + 1);
+        let is_enum = self.word(h) == "enum";
+        let outer_raw = outer.map(|c| c.raw.as_str());
+        let known = self.known;
+        let declared = unique(
+            known
+                .classes
+                .iter()
+                .filter(|c| c.outer.as_deref() == outer_raw && simple_of(&c.shown) == name),
+        );
+        self.named(h + 1);
+        if let Some(c) = declared {
+            self.mark(h + 1, Node::Class(c.raw.clone()), true);
+        }
+        let mut j = h + 2;
+        while j < end && self.word(j) != "{" {
+            j += 1;
+        }
+        // Its type parameters, supertypes, a record's components.
+        self.types(h + 2, j);
+        if j >= end {
+            return end;
+        }
+        let close = self.close(j, end);
+        // An enum's body begins with its constants (one written for a constant's class
+        // may begin with its constructor).
+        let is_enum = is_enum && self.constants_at(j + 1, close.saturating_sub(1), name);
+        if let Some(c) = declared {
+            self.scope.push(c);
+        }
+        self.class_level(
+            j + 1,
+            close.saturating_sub(1),
+            Some(Body {
+                class: declared,
+                is_enum,
+            }),
+        );
+        if declared.is_some() {
+            self.scope.pop();
+        }
+        close
+    }
+
+    /// A method or constructor of class `class` whose header is `from..`, its
+    /// parameters' `(` at `open`.
+    fn method(
+        &mut self,
+        from: usize,
+        open: usize,
+        end: usize,
+        class: Option<&'k Declared>,
+    ) -> usize {
+        let name_at = open.saturating_sub(1);
+        let name = self.word(name_at).to_string();
+        let close = self.close(open, end);
+        let inside = close.saturating_sub(1);
+        // The parameters, between top-level commas: each one's name its last word; its
+        // type's simple name the last word before `<`, `[`, `...` or the name.
+        let mut params: Vec<(usize, usize)> = Vec::new();
+        let mut start = open + 1;
+        let mut depth = 0usize;
+        for j in open + 1..inside {
+            match self.word(j) {
+                "(" | "<" | "[" => depth += 1,
+                ")" | ">" | "]" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => {
+                    params.push((start, j));
+                    start = j + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < inside {
+            params.push((start, inside));
+        }
+        let mut locals = HashSet::new();
+        let mut types = Vec::new();
+        for &(a, b) in &params {
+            let mut j = a;
+            while j < b && self.word(j) == "@" {
+                j = self.past_annotation(j + 1, b);
+            }
+            let words: Vec<usize> = (j..b)
+                .filter(|&x| self.is_ident(x) && self.word(x) != "final")
+                .collect();
+            let last = words.last().copied();
+            if let Some(l) = last {
+                locals.insert(self.word(l).to_string());
+            }
+            let mut ty = String::new();
+            let mut base_done = false;
+            let mut depth = 0usize;
+            for x in j..b {
+                let w = self.word(x);
+                if Some(x) == last {
+                    break;
+                }
+                match w {
+                    "<" => {
+                        depth += 1;
+                        base_done = true;
+                    }
+                    ">" => depth = depth.saturating_sub(1),
+                    // Its dimensions (of the type, not of a type argument).
+                    "[" if depth == 0 => {
+                        base_done = true;
+                        ty.push_str("[]");
+                    }
+                    "..." if depth == 0 => {
+                        base_done = true;
+                        ty.push_str("[]");
+                    }
+                    _ if !base_done && depth == 0 && self.is_ident(x) && w != "final" => {
+                        ty = w.to_string();
+                    }
+                    _ => {}
+                }
+            }
+            types.push(ty);
+        }
+        // A method of a name no member has is one the writing made (a helper), not one
+        // to mark.
+        if class.is_none_or(|c| c.members.iter().any(|m| m.shown == name)) {
+            self.named(name_at);
+        }
+        // Its own type variables (`<T extends A> int m(T t)`), before its type.
+        let own_vars = (from..name_at)
+            .find(|&j| self.word(j) == "<")
+            .map(|lt| self.bounds_at(lt))
+            .unwrap_or_default();
+        let node = class.and_then(|c| {
+            let cands: Vec<&Member> = c
+                .members
+                .iter()
+                .filter(|m| !is_field(&m.node) && m.shown == name && m.params == params.len())
+                .collect();
+            match cands.as_slice() {
+                [one] => Some(one.node.clone()),
+                [] if name == simple_of(&c.shown) => {
+                    // A constructor of an inner class (its outer instance a parameter of
+                    // the bytecode's only) or of an enum (its name and place).
+                    unique(c.members.iter().filter(|m| {
+                        !is_field(&m.node)
+                            && m.shown == name
+                            && (m.params == params.len() + 1 || m.params == params.len() + 2)
+                    }))
+                    .map(|m| m.node.clone())
+                }
+                many => unique(many.iter().filter(|m| {
+                    m.param_types.len() == types.len()
+                        && m.param_types
+                            .iter()
+                            .zip(&types)
+                            .all(|(a, b)| self.same_type(a, b, &own_vars))
+                }))
+                .map(|m| m.node.clone()),
+            }
+        });
+        if let Some(n) = &node {
+            self.mark(name_at, n.clone(), true);
+        }
+        // Its header's types: type parameters, return type, parameters, `throws`.
+        self.types(from, name_at);
+        for &(a, b) in &params {
+            let mut j = a;
+            while j < b && self.word(j) == "@" {
+                let past = self.past_annotation(j + 1, b);
+                self.types(j + 1, past);
+                j = past;
+            }
+            // Not the parameter's name.
+            let last = (j..b).rev().find(|&x| self.is_ident(x)).unwrap_or(b);
+            self.types(j, last);
+        }
+        let mut j = close;
+        while j < end && !matches!(self.word(j), "{" | ";") {
+            j += 1;
+        }
+        self.types(close, j);
+        if j >= end || self.word(j) == ";" {
+            return (j + 1).min(end);
+        }
+        let body_end = self.close(j, end);
+        self.code(j + 1, body_end.saturating_sub(1), node.as_ref(), &locals);
+        body_end
+    }
+
+    /// A field declaration (`Type a = …, b;`) of class `class` from `from`.
+    fn field(&mut self, from: usize, end: usize, class: Option<&'k Declared>) -> usize {
+        let mut i = from;
+        // How deep in a type's arguments (`Map<? extends K, V>`: no names declared there).
+        let mut angle = 0usize;
+        while i < end {
+            match self.word(i) {
+                ";" => return i + 1,
+                "<" => {
+                    angle += 1;
+                    i += 1;
+                }
+                ">" => {
+                    angle = angle.saturating_sub(1);
+                    i += 1;
+                }
+                "}" => return i,
+                "=" => {
+                    // Its value, to the `,` or `;` after it (not one in brackets).
+                    let mut j = i + 1;
+                    let mut depth = 0usize;
+                    while j < end {
+                        match self.word(j) {
+                            "(" | "[" | "{" => depth += 1,
+                            ")" | "]" | "}" if depth > 0 => depth -= 1,
+                            "}" => break,
+                            "," | ";" if depth == 0 => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    self.code(i + 1, j, None, &HashSet::new());
+                    i = j;
+                }
+                w => {
+                    let prev = self.prev(i);
+                    let declares = angle == 0
+                        && self.is_name(i)
+                        && matches!(self.word(i + 1), "=" | ";" | ",")
+                        && i > from
+                        && ((self.is_ident(i - 1)
+                            && (!keyword(prev) || PRIMITIVES.contains(&prev)))
+                            || matches!(prev, ">" | "]"));
+                    if declares {
+                        self.named(i);
+                        let m = class.and_then(|c| {
+                            unique(
+                                c.members
+                                    .iter()
+                                    .filter(|m| is_field(&m.node) && m.shown == w),
+                            )
+                        });
+                        if let Some(m) = m {
+                            self.mark(i, m.node.clone(), true);
+                        }
+                        i += 1;
+                    } else if self.is_name(i) && self.prev(i) != "." && !PRIMITIVES.contains(&w) {
+                        i = self.class_use(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        end
+    }
+
+    /// The locals of the code `from..end`, each with the tokens it is in scope over: a
+    /// name after a type (a word or `>` or `]`) and before `=`, `;`, `,`, `:` or `)`, and
+    /// a lambda's parameters (`x ->`, `(a, b) ->`). One declared in a block is of the rest
+    /// of it; one declared in parentheses (a loop's, a catch's, a lambda's) of the block
+    /// after them, else of the rest of the block they are in. Where one is in scope, its
+    /// name is not a class's nor a field's (left unmarked, not marked wrongly).
+    fn locals(&self, from: usize, end: usize) -> Vec<(&'a str, usize, usize)> {
+        // Each bracket's match, and the declarations with the brackets they are in.
+        let mut open: Vec<usize> = Vec::new();
+        let mut pair: HashMap<usize, usize> = HashMap::new();
+        let mut found: Vec<(&'a str, usize, Option<usize>, Option<usize>)> = Vec::new();
+        for j in from..end {
+            match self.word(j) {
+                "{" | "(" => open.push(j),
+                "}" | ")" => {
+                    if let Some(o) = open.pop() {
+                        pair.insert(o, j);
+                    }
+                }
+                _ => {}
+            }
+            if !self.is_name(j) {
+                continue;
+            }
+            let prev = self.prev(j);
+            let next = self.word(j + 1);
+            let after_type = j > from
+                && ((self.is_ident(j - 1) && (!keyword(prev) || PRIMITIVES.contains(&prev)))
+                    || matches!(prev, ">" | "]"));
+            let declares = after_type && matches!(next, "=" | ";" | "," | ":" | ")");
+            let lambda =
+                next == "->" || (matches!(prev, "(" | ",") && self.lambda_params_at(j, end));
+            if declares || lambda {
+                let block = open.iter().rev().find(|&&o| self.word(o) == "{").copied();
+                let paren = open
+                    .last()
+                    .copied()
+                    .filter(|&o| self.word(o) == "(" && block.is_none_or(|b| o > b));
+                found.push((self.word(j), j, block, paren));
+            }
+        }
+        let block_end = |b: Option<usize>| b.and_then(|b| pair.get(&b).copied()).unwrap_or(end);
+        found
+            .into_iter()
+            .map(|(name, at, block, paren)| {
+                let to = paren
+                    .and_then(|p| pair.get(&p).copied())
+                    .filter(|&c| self.word(c + 1) == "{")
+                    .and_then(|c| pair.get(&(c + 1)).copied())
+                    .unwrap_or_else(|| block_end(block));
+                (name, at, to)
+            })
+            .collect()
+    }
+
+    /// Whether the name at `j` (after `(` or `,`) is among a lambda's parameters
+    /// `(a, b) ->`.
+    fn lambda_params_at(&self, j: usize, end: usize) -> bool {
+        let mut k = j;
+        while k < end && (self.is_ident(k) || self.word(k) == ",") {
+            k += 1;
+        }
+        self.word(k) == ")" && self.word(k + 1) == "->"
+    }
+
+    /// The code `from..end` of method `method` (None: of an initializer or a field's
+    /// value), `params` its parameters.
+    fn code(&mut self, from: usize, end: usize, method: Option<&Node>, params: &HashSet<String>) {
+        let locals = self.locals(from, end);
+        let local = |w: &str, at: usize| {
+            params.contains(w) || locals.iter().any(|&(n, a, b)| n == w && a <= at && at < b)
+        };
+        // Its calls counted first, to pair them in order with the bytecode's.
+        let mut calls: HashMap<(&str, usize), (usize, usize)> = HashMap::new();
+        for j in from..end {
+            if self.is_name(j) && self.word(j + 1) == "(" && self.prev(j) != "new" {
+                calls
+                    .entry((self.word(j), self.args(j + 1, end)))
+                    .or_default()
+                    .0 += 1;
+            }
+        }
+        let outer_calls = std::mem::replace(&mut self.calls, calls);
+        let mut i = from;
+        while i < end {
+            let w = self.word(i);
+            if !self.is_name(i) || PRIMITIVES.contains(&w) {
+                i += 1;
+                continue;
+            }
+            let prev = self.prev(i);
+            // A label (`L0005: {`, `break L0005;`).
+            if matches!(prev, "break" | "continue")
+                || (self.word(i + 1) == ":" && matches!(prev, "" | ";" | "{" | "}"))
+            {
+                i += 1;
+                continue;
+            }
+            if prev == "." || prev == "::" {
+                // A member of what is before: of that class, when it is a class's name
+                // (a static member's use).
+                let receiver = self.out.marks.last().and_then(|m| {
+                    let before = self.toks.get(i.checked_sub(2)?)?;
+                    match &m.node {
+                        Node::Class(raw) if m.start == before.start && !m.declared => {
+                            Some(raw.clone())
+                        }
+                        _ => None,
+                    }
+                });
+                self.member_use(i, end, method, receiver.as_deref());
+                i += 1;
+                continue;
+            }
+            let next = self.word(i + 1);
+            if prev == "new" {
+                i = self.class_use(i);
+                continue;
+            }
+            if next == "(" {
+                self.member_use(i, end, method, None);
+            } else if !local(w, i) {
+                // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field.
+                match self.class_at(i) {
+                    Some((at, raw)) => {
+                        self.named(at);
+                        self.mark(at, Node::Class(raw), false);
+                        i = at + 1;
+                        continue;
+                    }
+                    None => self.member_use(i, end, method, None),
+                }
+            }
+            i += 1;
+        }
+        self.calls = outer_calls;
+    }
+
+    /// The use of a member by the name at `i`: a method's when `(` follows (with its
+    /// number of arguments) or `::` is before, else a field's. Matched to what method
+    /// `method` refers to by that name first, then to what the file refers to; to a
+    /// member of class `receiver` only, when that is known.
+    fn member_use(&mut self, i: usize, end: usize, method: Option<&Node>, receiver: Option<&str>) {
+        let name = self.word(i);
+        let call = self.word(i + 1) == "(";
+        let args = call.then(|| self.args(i + 1, end));
+        let pool = if call || self.prev(i) == "::" {
+            self.idx.methods.get(name)
+        } else {
+            self.idx.fields.get(name)
+        };
+        let qualified = matches!(self.prev(i), "." | "::");
+        // The how-many-th call of its name and count read in this code.
+        let nth = args.and_then(|n| {
+            let e = self.calls.get_mut(&(name, n))?;
+            e.1 += 1;
+            Some((e.1 - 1, e.0))
+        });
+        let Some(pool) = pool else {
+            // Nothing referred to by that name: a name after a dot counts (but an array's
+            // `length`); an unqualified one is a local's or a helper the writing made.
+            if qualified && !(name == "length" && !call) {
+                self.named(i);
+            }
+            return;
+        };
+        self.named(i);
+        let fits = |r: &&&Referred| {
+            args.is_none_or(|n| r.params == n)
+                && receiver.is_none_or(|c| member_class(&r.node) == Some(c))
+        };
+        let own = |r: &&&Referred| method.is_some() && r.from.as_ref() == method;
+        let mut node = if pool.iter().filter(fits).any(|r| own(&r)) {
+            one_node(pool.iter().filter(fits).filter(own).copied())
+        } else {
+            one_node(pool.iter().filter(fits).copied())
+        };
+        // Of none of the class before the dot: one referred to through a subclass of it
+        // (a static member called as `Sub.m()` in the bytecode, `Base.m()` written).
+        if node.is_none() && receiver.is_some() && !pool.iter().any(|r| fits(&r)) {
+            let any = |r: &&&Referred| args.is_none_or(|n| r.params == n);
+            node = if pool.iter().filter(any).any(|r| own(&r)) {
+                one_node(pool.iter().filter(any).filter(own).copied())
+            } else {
+                one_node(pool.iter().filter(any).copied())
+            };
+        }
+        // Overloads of one count (`append(String)`, `append(int)`) called from one
+        // method: paired in order with its bytecode's calls of that name and count, when
+        // the code has as many as the bytecode.
+        if node.is_none()
+            && let (Some(m), Some(n), Some((k, total))) = (method, args, nth)
+            && let Some(order) = self.idx.calls.get(&(m, name, n))
+            && order.len() == total
+            && let Some(&found) = order.get(k)
+            && receiver.is_none_or(|c| matches!(found, Node::Method { class, .. } if class == c))
+        {
+            node = Some(found);
+        }
+        if let Some(n) = node.cloned() {
+            self.mark(i, n, false);
+        }
+    }
+
+    /// The number of arguments of the call whose `(` is at `open`.
+    fn args(&self, open: usize, end: usize) -> usize {
+        let close = self.close(open, end);
+        if close <= open + 2 {
+            return 0;
+        }
+        let mut n = 1;
+        let mut depth = 0usize;
+        for j in open + 1..close - 1 {
+            match self.word(j) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => n += 1,
+                _ => {}
+            }
+        }
+        n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn method(class: &str, name: &str, desc: &str) -> Node {
+        Node::Method {
+            class: class.into(),
+            name: name.into(),
+            desc: desc.into(),
+        }
+    }
+
+    fn field(class: &str, name: &str, ty: &str) -> Node {
+        Node::Field {
+            class: class.into(),
+            name: name.into(),
+            ty: ty.into(),
+        }
+    }
+
+    fn member(shown: &str, node: Node, types: &[&str]) -> Member {
+        Member {
+            shown: shown.into(),
+            node,
+            params: types.len(),
+            param_types: types.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    fn refer(shown: &str, node: Node, params: usize, from: Option<&Node>) -> Referred {
+        Referred {
+            shown: shown.into(),
+            node,
+            params,
+            from: from.cloned(),
+        }
+    }
+
+    /// Each mark as `text@line:node` (`=` for a declaration).
+    fn shown(text: &str, meta: &Meta) -> Vec<String> {
+        meta.marks
+            .iter()
+            .map(|m| {
+                let line = text[..m.start].matches('\n').count() + 1;
+                let node = match &m.node {
+                    Node::Class(c) => c.clone(),
+                    Node::Field { class, name, .. } => format!("{class}.{name}"),
+                    Node::Method { class, name, desc } => format!("{class}.{name}{desc}"),
+                };
+                format!(
+                    "{}@{line}{}{node}",
+                    &text[m.start..m.end],
+                    if m.declared { "=" } else { ":" }
+                )
+            })
+            .collect()
+    }
+
+    const TEXT: &str = "package a;
+
+import b.Other;
+import java.util.List;
+
+/* loaded from: classes.dex */
+public class Outer {
+    private static final int COUNT = 3;
+    List<Other> items;
+
+    @Deprecated
+    public Outer(int n /* v1 */) {
+        super();
+        this.items = Other.make(n, \"q(\");
+    }
+
+    public int q(String s) {
+        return s.length();
+    }
+
+    public int q(Object o) {
+        int items = 2;
+        return q(\"x\") + items + COUNT;
+    }
+
+    public static class Inner implements Runnable {
+        public final void run() {
+            Outer.Inner x = null;
+            new Inner();
+        }
+    }
+
+    enum Kind {
+        ONE,
+        TWO(2) {
+        };
+    }
+}
+";
+
+    fn known() -> Known {
+        let q_s = method("a.Outer", "q", "(Ljava/lang/String;)I");
+        let q_o = method("a.Outer", "q", "(Ljava/lang/Object;)I");
+        let init = method("a.Outer", "<init>", "(I)V");
+        let run = method("a.Outer$Inner", "run", "()V");
+        Known {
+            classes: vec![
+                Declared {
+                    raw: "a.Outer".into(),
+                    shown: "a.Outer".into(),
+                    outer: None,
+                    members: vec![
+                        member("COUNT", field("a.Outer", "COUNT", "I"), &[]),
+                        member("items", field("a.Outer", "items", "Ljava/util/List;"), &[]),
+                        member("Outer", init.clone(), &["int"]),
+                        member("q", q_s.clone(), &["String"]),
+                        member("q", q_o.clone(), &["Object"]),
+                    ],
+                },
+                Declared {
+                    raw: "a.Outer$Inner".into(),
+                    shown: "a.Outer.Inner".into(),
+                    outer: Some("a.Outer".into()),
+                    members: vec![member("run", run.clone(), &[])],
+                },
+                Declared {
+                    raw: "a.Outer$Kind".into(),
+                    shown: "a.Outer.Kind".into(),
+                    outer: Some("a.Outer".into()),
+                    members: vec![
+                        member("ONE", field("a.Outer$Kind", "ONE", "La/Outer$Kind;"), &[]),
+                        member("TWO", field("a.Outer$Kind", "TWO", "La/Outer$Kind;"), &[]),
+                    ],
+                },
+            ],
+            refs: vec![
+                refer("b.Other", Node::Class("b.Other".into()), 0, None),
+                refer(
+                    "java.lang.String",
+                    Node::Class("java.lang.String".into()),
+                    0,
+                    None,
+                ),
+                refer(
+                    "make",
+                    method("b.Other", "make", "(ILjava/lang/String;)Ljava/util/List;"),
+                    2,
+                    Some(&init),
+                ),
+                refer(
+                    "items",
+                    field("a.Outer", "items", "Ljava/util/List;"),
+                    0,
+                    Some(&init),
+                ),
+                refer(
+                    "length",
+                    method("java.lang.String", "length", "()I"),
+                    0,
+                    Some(&q_s),
+                ),
+                refer("q", q_s.clone(), 1, Some(&q_o)),
+                refer("COUNT", field("a.Outer", "COUNT", "I"), 0, Some(&q_o)),
+                // Another `make` of two arguments, from another method: not this one's.
+                refer("make", method("c.Third", "make", "(II)V"), 2, Some(&run)),
+            ],
+        }
+    }
+
+    #[test]
+    fn declarations_and_uses() {
+        let named = |w: &str| (w == "java.util.List").then(|| "java.util.List".to_string());
+        let meta = marks(TEXT, &known(), &named);
+        assert_eq!(
+            shown(TEXT, &meta),
+            [
+                "Other@3:b.Other",
+                "List@4:java.util.List",
+                "Outer@7=a.Outer",
+                "COUNT@8=a.Outer.COUNT",
+                "List@9:java.util.List",
+                "Other@9:b.Other",
+                "items@9=a.Outer.items",
+                "Outer@12=a.Outer.<init>(I)V",
+                "items@14:a.Outer.items",
+                "Other@14:b.Other",
+                "make@14:b.Other.make(ILjava/lang/String;)Ljava/util/List;",
+                "q@17=a.Outer.q(Ljava/lang/String;)I",
+                "String@17:java.lang.String",
+                "length@18:java.lang.String.length()I",
+                "q@21=a.Outer.q(Ljava/lang/Object;)I",
+                // `items` here is the local's; `q("x")` the String one, the one this
+                // method calls.
+                "q@23:a.Outer.q(Ljava/lang/String;)I",
+                "COUNT@23:a.Outer.COUNT",
+                "Inner@26=a.Outer$Inner",
+                "run@27=a.Outer$Inner.run()V",
+                // `Outer.Inner`: the nested class, at its own name.
+                "Inner@28:a.Outer$Inner",
+                "Inner@29:a.Outer$Inner",
+                "Kind@33=a.Outer$Kind",
+                "ONE@34=a.Outer$Kind.ONE",
+                "TWO@35=a.Outer$Kind.TWO",
+            ]
+        );
+    }
+
+    #[test]
+    fn type_variables() {
+        // A wildcard's bound is no field declared; a method's variable bounded by the
+        // class's is erased to that one's bound. A local is one in its block only.
+        let text = "package a;
+
+public class G<K extends Comparable<K>, V> {
+                        public Map<? extends K, ? super V> w;
+                        public <T extends K> int bound(T t) {
+        return 0;
+    }
+                        public void run() {
+        try {
+            a.G.s();
+                            } catch (RuntimeException a) {
+            a.getMessage();
+                            }
+    }
+}
+";
+        let run = method("a.G", "run", "()V");
+        let s = method("a.G", "s", "()V");
+        let known = Known {
+            classes: vec![Declared {
+                raw: "a.G".into(),
+                shown: "a.G".into(),
+                outer: None,
+                members: vec![
+                    member("w", field("a.G", "w", "Ljava/util/Map;"), &[]),
+                    member("bound", method("a.G", "bound", "(I)I"), &["int"]),
+                    member(
+                        "bound",
+                        method("a.G", "bound", "(Ljava/lang/Comparable;)I"),
+                        &["Comparable"],
+                    ),
+                    member("run", run.clone(), &[]),
+                    member("s", s.clone(), &[]),
+                ],
+            }],
+            refs: vec![refer("s", s, 0, Some(&run))],
+        };
+        let meta = marks(text, &known, &|_| None);
+        let missed: Vec<&str> = meta.missed.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "G@3=a.G",
+                "w@4=a.G.w",
+                "bound@5=a.G.bound(Ljava/lang/Comparable;)I",
+                "run@8=a.G.run()V",
+                "G@10:a.G",
+                "s@10:a.G.s()V",
+            ]
+        );
+        // Classes of neither the input nor the platform, a call the bytecode has not.
+        assert_eq!(missed, ["Comparable", "Map", "getMessage"]);
+    }
+
+    #[test]
+    fn lexed_whole() {
+        let t = "x = 0x1e+2 + 1e+2 + 'a' + \"b\\\"c\" /* d */ + // e\n f::g -> h... e\u{301}x";
+        let words: Vec<&str> = lex(t).iter().map(|k| &t[k.start..k.end]).collect();
+        assert_eq!(
+            words,
+            [
+                "x",
+                "=",
+                "0x1e",
+                "+",
+                "2",
+                "+",
+                "1e+2",
+                "+",
+                "'a'",
+                "+",
+                "\"b\\\"c\"",
+                "+",
+                "f",
+                "::",
+                "g",
+                "->",
+                "h",
+                "...",
+                "e\u{301}x"
+            ]
+        );
+    }
+}

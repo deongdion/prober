@@ -18,6 +18,11 @@ use crate::{Error, Result};
 enum Request {
     /// The file written for a class (raw name).
     Text(String, mpsc::Sender<Option<Result<ClassText>>>),
+    /// That file and where it names what.
+    Meta(
+        String,
+        mpsc::Sender<Option<Result<(ClassText, crate::meta::Meta)>>>,
+    ),
     /// The smali of a class's file (raw name).
     Smali(String, mpsc::Sender<Option<Result<crate::driver::Smali>>>),
     /// A search of all classes' code, run beside other requests.
@@ -155,6 +160,18 @@ impl Session {
                                     // A caller gone takes no answer.
                                     let _ = answer.send(classes.text_caught(&raw));
                                 }
+                                Request::Meta(raw, answer) => {
+                                    let answered = classes.text_caught(&raw).map(|r| {
+                                        r.and_then(|t| {
+                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                                || classes.meta(&raw, &t.text),
+                                            ))
+                                            .map(|m| (t, m))
+                                            .map_err(|_| Error::Panicked)
+                                        })
+                                    });
+                                    let _ = answer.send(answered);
+                                }
                                 Request::Smali(raw, answer) => {
                                     let _ = answer.send(classes.smali_caught(&raw));
                                 }
@@ -248,6 +265,19 @@ impl Session {
 }
 
 impl Session {
+    /// The file written for class `raw` (as [`Session::class_text`]) and where it names
+    /// what (see [`crate::meta`]). None when the input has no such class.
+    pub fn class_meta(&self, raw: &str) -> Result<Option<(ClassText, crate::meta::Meta)>> {
+        let (answer, answered) = mpsc::channel();
+        self.requests
+            .send(Request::Meta(raw.to_string(), answer))
+            .map_err(|_| Error::SessionClosed)?;
+        answered
+            .recv()
+            .map_err(|_| Error::SessionClosed)?
+            .transpose()
+    }
+
     /// The smali of the file of class `raw` (see [`crate::driver::Classes::smali`]).
     /// None when the input has no such class or it was read from a class file.
     pub fn class_smali(&self, raw: &str) -> Result<Option<crate::driver::Smali>> {

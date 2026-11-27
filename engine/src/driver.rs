@@ -9,6 +9,8 @@ use std::{
 
 use rayon::prelude::*;
 
+mod known;
+
 use crate::{
     Error, Result,
     codegen::fallback::{self, Ctx, Stats},
@@ -493,6 +495,36 @@ impl Classes<'_> {
             }
         }
         Some(Smali { text: out, heads })
+    }
+
+    /// The places of `text`, the file written for class `raw` (as [`Classes::text`]
+    /// gives it), that name a class, field or method (see [`crate::meta`]).
+    pub fn meta(&self, raw: &str, text: &str) -> crate::meta::Meta {
+        let mut top = raw;
+        while let Some(o) = self.prog.names.outer.get(top) {
+            top = o;
+        }
+        let known = self.prog.known(top);
+        let names = self.prog.names;
+        let platform = self.prog.hierarchy.platform();
+        // A class of the input, or of the platform (its nested ones' `$` written as `.`).
+        let named = |whole: &str| {
+            if let Some(raw) = names.app_raw(whole) {
+                return Some(raw.to_string());
+            }
+            if names.is_app(whole) {
+                return Some(whole.to_string());
+            }
+            let mut raw = whole.to_string();
+            loop {
+                if platform.get(&raw).is_some() {
+                    return Some(raw);
+                }
+                let dot = raw.rfind('.')?;
+                raw.replace_range(dot..=dot, "$");
+            }
+        };
+        crate::meta::marks(text, &known, &named)
     }
 
     /// [`Classes::smali`], a panic caught and given as [`Error::Panicked`].
