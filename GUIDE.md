@@ -537,6 +537,7 @@ redex/
 - 실행 파일의 배포 이름은 `brand.toml` 값으로 패키징 단계에서 정한다. Cargo 패키지 이름은 `cli`, `gui`, `mcp`로 둔다.
 - 앱 층(`gui`, `mcp`)은 CLI를 부르지 않고 `engine::session::Session`을 직접 쓴다. 세션은 작업 스레드 하나가 계획 데이터를 쥐고 타입 있는 요청에 답하므로, 나중에 작업을 다른 프로세스로 옮기거나(믿을 수 없는 입력) 요청 종류(검색, smali, 위치 메타데이터, 동적 분석)를 늘려도 부르는 쪽 모양은 그대로다. 세션의 출력은 같은 옵션의 일괄 실행과 바이트 단위로 같다(`engine/examples/session_diff.rs`로 확인).
 - GUI 확장 지점: 패널은 슬롯에 등록하고, 명령은 이름·단축키로 등록하며, 패널끼리는 이벤트로만 이야기한다(`gui/ui/core/registry.js`). 디버깅, 브레이크포인트, 플러그인은 아직 만들지 않는다. 다만 이 등록 방식과 세션 요청 위에 붙도록 둔다.
+- Smali 보기(`engine::smali`, `Classes::smali`, `Session::class_smali`): 참조 디컴파일러의 Smali 탭처럼 기본 옵션 baksmali 출력과 바이트 단위로 같다(CRLF 정규화 뒤; 매개변수 레지스터 `pN`, 디버그 정보, 주소 라벨, 접근자 주석·리소스 ID 없음). 파일 하나에 최상위 클래스와 그 안의 중첩 클래스를 깊이 우선으로, 클래스마다 `###### Class <출력 이름> (<입력 이름>)` 줄 뒤에, 둘 사이에 빈 줄. 디스어셈블러가 포기하는 클래스는 참조처럼 그때까지 쓴 글 뒤에 `Error generating smali code: …`. 확인: `engine/tests/smali.rs`(고정 dex 셋: 공유·이름 없는 페이로드, 모르는 opcode, 중복 메서드; `tools/smali/`로 다시 만듦), testapp·github·rapym 전 클래스를 로컬 baksmali 오라클과 비교해 같음. GUI는 탭마다 Java/Smali 전환(아래 단추, Ctrl+Shift+S; 입력에 있는 클래스 타입은 눌러 열림), MCP는 `class_smali`. 클래스 파일에서 읽은 클래스는 smali가 없다.
 
 주요 crate: `memmap2`, `zip`/`rawzip`, `rayon`, `clap`, `insta`, `serde`/`serde_json`, `unicode-ident`, `phf`, `thiserror`, `smallvec`, `bitvec` 또는 `fixedbitset`, (후순위) `prost`.
 

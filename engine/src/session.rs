@@ -18,6 +18,8 @@ use crate::{Error, Result};
 enum Request {
     /// The file written for a class (raw name).
     Text(String, mpsc::Sender<Option<Result<ClassText>>>),
+    /// The smali of a class's file (raw name).
+    Smali(String, mpsc::Sender<Option<Result<crate::driver::Smali>>>),
     /// A search of all classes' code, run beside other requests.
     Search(Query, Arc<Progress>, mpsc::Sender<SearchEvent>),
 }
@@ -130,6 +132,9 @@ impl Session {
                                     // A caller gone takes no answer.
                                     let _ = answer.send(classes.text_caught(&raw));
                                 }
+                                Request::Smali(raw, answer) => {
+                                    let _ = answer.send(classes.smali_caught(&raw));
+                                }
                                 Request::Search(q, progress, events) => {
                                     running.retain(|p| p.strong_count() > 0);
                                     running.push(Arc::downgrade(&progress));
@@ -180,6 +185,19 @@ impl Session {
 }
 
 impl Session {
+    /// The smali of the file of class `raw` (see [`crate::driver::Classes::smali`]).
+    /// None when the input has no such class or it was read from a class file.
+    pub fn class_smali(&self, raw: &str) -> Result<Option<crate::driver::Smali>> {
+        let (answer, answered) = mpsc::channel();
+        self.requests
+            .send(Request::Smali(raw.to_string(), answer))
+            .map_err(|_| Error::SessionClosed)?;
+        answered
+            .recv()
+            .map_err(|_| Error::SessionClosed)?
+            .transpose()
+    }
+
     /// Starts searching the code of all top-level classes (see
     /// [`crate::driver::Classes::search`]); other requests are answered meanwhile.
     pub fn search(&self, q: Query) -> Result<Search> {

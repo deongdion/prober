@@ -13,6 +13,7 @@ fn main() -> anyhow::Result<()> {
             api::pick_input,
             api::open,
             api::class_text,
+            api::class_smali,
             api::search,
             api::cancel_search
         ])

@@ -346,6 +346,15 @@ pub struct ClassText {
     pub lookups_out: bool,
 }
 
+/// The smali of a class's file, by [`Classes::smali`].
+#[derive(Debug, Clone, Default)]
+pub struct Smali {
+    pub text: String,
+    /// Each class's raw name and the line (from 0) of `text` that heads it, in order (a
+    /// member's name may hold a line break, so a head is known by its place, not its text).
+    pub heads: Vec<(String, usize)>,
+}
+
 impl Classes<'_> {
     /// Every class (nested ones too), in load order, as [`Report::index`] lists them.
     pub fn index(&self) -> &[ClassIndex] {
@@ -383,6 +392,62 @@ impl Classes<'_> {
             failures,
             lookups_out,
         }))
+    }
+
+    /// The smali of the file of class `raw` (as in the input, with `$`), as the
+    /// reference's smali view shows it: its top-level class, then each class written in
+    /// it (in each class, those nested in it in load order, each followed by its own),
+    /// each after a `###### Class <name> (<raw name>)` line, a blank line between two.
+    /// None when the input has no such class or it was read from a class file.
+    pub fn smali(&self, raw: &str) -> Option<Smali> {
+        let mut top = raw;
+        while let Some(o) = self.prog.names.outer.get(top) {
+            top = o;
+        }
+        let &first = self.prog.first.get(top)?;
+        let mut out = String::new();
+        let mut heads = Vec::new();
+        // Lines ended in `out` before byte `counted`.
+        let (mut lines, mut counted) = (0, 0);
+        let mut todo = vec![first];
+        let mut seen = HashSet::new();
+        while let Some((di, def)) = todo.pop() {
+            if !seen.insert((di, def)) {
+                continue;
+            }
+            let Some(dex) = self.prog.dexes.get(di) else {
+                continue;
+            };
+            let name = dex
+                .class_def(def)
+                .ok()
+                .and_then(|d| self.prog.orig_types.get(di)?.get(d.class as usize))
+                .map_or("", |s| &**s);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            lines += out
+                .get(counted..)
+                .map_or(0, |s| s.bytes().filter(|&b| b == b'\n').count());
+            counted = out.len();
+            heads.push((name.to_string(), lines));
+            out.push_str("###### Class ");
+            out.push_str(&self.prog.names.display(name));
+            out.push_str(" (");
+            out.push_str(name);
+            out.push_str(")\n");
+            out.push_str(&crate::smali::class(dex, def));
+            if let Some(nested) = self.prog.inner.get(name) {
+                todo.extend(nested.iter().rev());
+            }
+        }
+        Some(Smali { text: out, heads })
+    }
+
+    /// [`Classes::smali`], a panic caught and given as [`Error::Panicked`].
+    pub fn smali_caught(&self, raw: &str) -> Option<Result<Smali>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.smali(raw)))
+            .map_or(Some(Err(Error::Panicked)), |r| r.map(Ok))
     }
 
     /// [`Classes::text`], a panic in writing caught and given as [`Error::Panicked`] (a

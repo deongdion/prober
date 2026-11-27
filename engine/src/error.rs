@@ -27,6 +27,10 @@ pub enum Error {
     /// expression).
     #[error("bad search pattern: {0}")]
     Pattern(String),
+    /// A class's smali could not be written (where the usual disassembler gives up:
+    /// a malformed type, a try past the code).
+    #[error("smali not written: {0}")]
+    Disassembly(String),
     /// Writing a class stopped on a bug of the engine (a panic, caught).
     #[error("writing the class stopped on an internal error")]
     Panicked,

@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 /// How to use the tools, given to the agent when it connects.
 pub const INSTRUCTIONS: &str = "Decompiles Android apps (apk, apks, xapk, aab, dex, jar, class) to Java for \
 static analysis. Call open_input with a file's path first; then list_packages and list_classes to find \
-classes, and class_source to read one (a nested class gives its top-level class's file); search_code finds \
-text or a regular expression in all the code (it decompiles every class, so it takes a while on a big app). \
+classes, and class_source to read one (a nested class gives its top-level class's file), class_smali to read \
+its smali (the bytecode as disassembled from the dex); search_code finds text or a regular expression in all \
+the code (it decompiles every class, so it takes a while on a big app). \
 Classes are named as in the output (a.b.C.D for a nested class D) or as in the input (a.b.C$D).";
 
 /// Most lines of a class's file given when no range is asked for.
@@ -96,6 +97,22 @@ pub fn list() -> Value {
             }
         },
         {
+            "name": "class_smali",
+            "description": "The smali of a class's file (of a class read from dex; for a nested class, its \
+    top-level class's file): of the top-level class, then of each class nested in it, each after a line \
+    `###### Class <output name> (<input name>)`. At most 1500 lines unless a range is given; the first \
+    line tells which lines of how many.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Output name (a.b.C.D) or input name (a.b.C$D)" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "search_code",
             "description": "Finds text (or a regular expression) in the Java decompiled for the input open, \
     every class's file in order of file name. Gives each hit's class, line (from 1), column on that line \
@@ -138,6 +155,7 @@ impl Server {
             "list_packages" => self.input().map(|i| i.packages(string(args, "prefix"))),
             "list_classes" => self.input().map(|i| i.classes(args)),
             "class_source" => self.input().and_then(|i| i.source(args)),
+            "class_smali" => self.input().and_then(|i| i.smali(args)),
             "search_code" => self.input().and_then(|i| i.search(args, meanwhile)),
             _ => return None,
         })
@@ -242,48 +260,79 @@ impl Input {
         json!({ "total": total, "offset": offset, "classes": shown }).to_string()
     }
 
-    fn source(&self, args: &Value) -> Result<String, String> {
+    /// The class named by argument `name`.
+    fn class(&self, args: &Value) -> Result<&ClassIndex, String> {
         let name = string(args, "name").ok_or("name is needed")?;
-        let class = self
-            .by_name
+        self.by_name
             .get(name)
             .and_then(|i| self.classes.get(*i))
-            .ok_or_else(|| format!("no class {name} in the input (list_classes finds names)"))?;
+            .ok_or_else(|| format!("no class {name} in the input (list_classes finds names)"))
+    }
+
+    fn source(&self, args: &Value) -> Result<String, String> {
+        let class = self.class(args)?;
         let text = self
             .session
             .class_text(&class.raw)
             .map_err(|e| engine::error_chain(&e))?
-            .ok_or_else(|| format!("no class {name} in the input"))?;
-        let lines: Vec<&str> = text.text.lines().collect();
-        let first = number(args, "start_line").unwrap_or(1).max(1);
-        let last = number(args, "end_line")
-            .unwrap_or(first.saturating_add(LINES - 1))
-            .min(lines.len());
+            .ok_or_else(|| format!("no class {} in the input", class.display))?;
         let file = class.file.to_string_lossy().replace('\\', "/");
-        if first > last && first <= lines.len() {
-            return Err(format!("end_line {last} is before start_line {first}"));
-        }
-        let mut out = if first > last {
-            format!("[no line {first} in {file}: it has {}]\n", lines.len())
-        } else {
-            format!("[lines {first}-{last} of {} in {file}]\n", lines.len())
-        };
+        let mut notes = Vec::new();
         if text.lookups_out {
-            out.push_str("[some calls are written without their targets' types: the input's budget for looking them up ran out]\n");
+            notes.push("[some calls are written without their targets' types: the input's budget for looking them up ran out]".to_string());
         }
         for f in &text.failures {
-            out.push_str(&format!(
-                "[class {} failed: {}]\n",
+            notes.push(format!(
+                "[class {} failed: {}]",
                 f.class,
                 engine::error_chain(&f.error)
             ));
         }
-        for line in lines.iter().take(last).skip(first - 1) {
-            out.push_str(line);
-            out.push('\n');
-        }
-        Ok(out)
+        lines_of(&text.text, &file, &notes, args)
     }
+
+    fn smali(&self, args: &Value) -> Result<String, String> {
+        let class = self.class(args)?;
+        let text = self
+            .session
+            .class_smali(&class.raw)
+            .map_err(|e| engine::error_chain(&e))?
+            .ok_or_else(|| {
+                format!(
+                    "no smali of {}: it was read from a class file, not from dex",
+                    class.display
+                )
+            })?;
+        let top = class.top.as_deref().unwrap_or(&class.raw);
+        lines_of(&text.text, &format!("the smali of {top}"), &[], args)
+    }
+}
+
+/// Lines `start_line` to `end_line` of `text` (by default, the first [`LINES`] from
+/// `start_line`), after a line telling which of how many in `file`, then `notes`.
+fn lines_of(text: &str, file: &str, notes: &[String], args: &Value) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let first = number(args, "start_line").unwrap_or(1).max(1);
+    let last = number(args, "end_line")
+        .unwrap_or(first.saturating_add(LINES - 1))
+        .min(lines.len());
+    if first > last && first <= lines.len() {
+        return Err(format!("end_line {last} is before start_line {first}"));
+    }
+    let mut out = if first > last {
+        format!("[no line {first} in {file}: it has {}]\n", lines.len())
+    } else {
+        format!("[lines {first}-{last} of {} in {file}]\n", lines.len())
+    };
+    for n in notes {
+        out.push_str(n);
+        out.push('\n');
+    }
+    for line in lines.iter().take(last).skip(first - 1) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 impl Input {
@@ -410,6 +459,9 @@ mod tests {
         let mut quiet = |_: usize, _: usize| false;
         assert!(
             matches!(s.call("class_source", &args, &mut quiet), Some(Err(e)) if e.contains("open_input"))
+        );
+        assert!(
+            matches!(s.call("class_smali", &args, &mut quiet), Some(Err(e)) if e.contains("open_input"))
         );
         assert!(s.call("nope", &args, &mut quiet).is_none());
         assert!(matches!(

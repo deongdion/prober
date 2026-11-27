@@ -1,9 +1,11 @@
-// Tabs of files, each a top-level class's as written, highlighted, with line numbers and
-// a find bar. A click on a class name opens that class (in its file's tab).
+// Tabs of files, each a top-level class's as written (or its smali, with the smali of the
+// classes nested in it), highlighted, with line numbers and a find bar. A click on a class
+// name opens that class (in its file's tab).
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
 import { highlight, scan } from "../core/highlight.js";
+import { highlightSmali } from "../core/smali.js";
 
 // Past this much text, shown plain (highlighting it would stall the window).
 const HIGHLIGHT_MAX = 2 << 20;
@@ -20,6 +22,10 @@ export function mountCode(host) {
       </div>
       <div class="code" id="code"><div class="welcome"><h1 id="welcome-name"></h1><p>Open an APK, dex, jar or class file to begin (Ctrl+O).</p></div></div>
       <div class="loading" id="loading" hidden>Decompiling…</div>
+    </div>
+    <div class="views" id="views" hidden>
+      <button data-view="java" title="The class as Java">Java</button>
+      <button data-view="smali" title="The class's smali, as disassembled from the dex (Ctrl+Shift+S)">Smali</button>
     </div>`;
   const tabsEl = host.querySelector("#tabs");
   const code = host.querySelector("#code");
@@ -28,9 +34,14 @@ export function mountCode(host) {
   const findbar = host.querySelector("#findbar");
   const find = host.querySelector("#find");
   const findCount = host.querySelector("#find-count");
+  const views = host.querySelector("#views");
   api.about().then(([name]) => (host.querySelector("#welcome-name").textContent = name));
 
-  /** Open tabs, one a file: { raw (its top-level class), title, text, notes, scroll, loading }. */
+  /**
+   * Open tabs, one a file: { raw (its top-level class), title, view ("java" or "smali"),
+   * and by view (`viewOf`): { text, notes, scroll, loading (the request for its text);
+   * of the smali, heads (each class's raw name and the line, from 0, heading it) } }.
+   */
   let tabs = [];
   let current = null;
   /**
@@ -58,6 +69,7 @@ export function mountCode(host) {
     renderTabs();
     notice.textContent = "";
     loading.hidden = true;
+    views.hidden = true;
     const top = input.classes.filter((c) => !c.top_class).length;
     code.innerHTML = `<div class="welcome"><p>${top} classes (${input.classes.length} with nested ones). Pick one on the left (or Ctrl+P to filter).</p></div>`;
   });
@@ -66,46 +78,63 @@ export function mountCode(host) {
   // A place in a class's file: { raw (its top-level class), line (from 1), start, end }.
   on("open-at", ({ raw, line }) => show(raw, line));
 
+  /** A tab's view of kind `kind` (its own by default), made empty when first asked for. */
+  const viewOf = (tab, kind = tab.view) =>
+    (tab[kind] ??= { text: null, notes: [], scroll: 0, loading: null });
+
   /**
-   * Shows class `raw`: its file's tab (opened if need be), at line `line` (from 1) when
-   * given, else at its declaration if nested.
+   * Shows class `raw`: its file's tab (opened if need be, in the view of the tab shown), in
+   * view `kind` when given, at line `line` (from 1) of its Java when given, else at its
+   * declaration if nested.
    */
-  async function show(raw, line = null) {
+  async function show(raw, line = null, kind = null) {
     const name = display.get(raw);
     const top = (name !== undefined && classes.get(name)?.top) || raw;
-    if (current) current.scroll = code.scrollTop;
+    if (current) viewOf(current).scroll = code.scrollTop;
     let tab = tabs.find((t) => t.raw === top);
     if (!tab) {
       const shown = display.get(top) ?? top;
-      tab = { raw: top, title: shown.slice(shown.lastIndexOf(".") + 1), text: null, scroll: 0, loading: null };
+      tab = { raw: top, title: shown.slice(shown.lastIndexOf(".") + 1), view: current?.view ?? "java" };
       tabs.push(tab);
     }
+    if (line !== null) tab.view = "java";
+    else if (kind !== null) tab.view = kind;
     current = tab;
     renderTabs();
     emit("class-shown", top);
-    if (tab.text === null) {
+    const v = viewOf(tab);
+    if (v.text === null) {
       loading.hidden = false;
       code.textContent = "";
       notice.textContent = "";
-      // One request a tab: showing it again meanwhile waits for the same answer.
-      tab.loading ??= api.classText(top).then(
-        (r) => {
-          tab.text = r ? r.text : `// No class ${top} in this input.`;
-          tab.notes = r ? notes(r) : [];
-        },
-        (e) => {
-          tab.text = `// Could not decompile ${top}:\n// ${e}`;
-          tab.notes = [];
-        },
-      );
-      await tab.loading;
-      // The answer is kept with its tab; shown if that tab still is.
-      if (current !== tab) return;
+      // One request a view: showing it again meanwhile waits for the same answer.
+      v.loading ??= load(tab.view, top).then((r) => Object.assign(v, r));
+      await v.loading;
+      // The answer is kept with its tab; shown if that tab, in that view, still is.
+      if (current !== tab || viewOf(tab) !== v) return;
     }
     loading.hidden = true;
     renderCode(tab);
     if (line !== null) toLine(line - 1);
     else if (raw !== top) toDeclaration(raw);
+  }
+
+  /** The text of view `kind` of the file of top-level class `top`, and its notes. */
+  function load(kind, top) {
+    if (kind === "smali") {
+      return api.classSmali(top).then(
+        (t) => ({
+          text: t ? t.text : `# No smali of ${top} in this input (a class file has none).`,
+          heads: t ? t.heads : [],
+          notes: [],
+        }),
+        (e) => ({ text: `# Could not disassemble ${top}:\n# ${e}`, notes: [] }),
+      );
+    }
+    return api.classText(top).then(
+      (r) => ({ text: r ? r.text : `// No class ${top} in this input.`, notes: r ? notes(r) : [] }),
+      (e) => ({ text: `// Could not decompile ${top}:\n// ${e}`, notes: [] }),
+    );
   }
 
   /** Scrolls to line `at` (from 0) of the file shown and flashes it. */
@@ -118,20 +147,27 @@ export function mountCode(host) {
   }
 
   /**
-   * Scrolls to where nested class `raw` is declared in the file shown (as the scan of its
-   * text found the classes' bodies, so two nested classes of one simple name are told
-   * apart).
+   * Scrolls to where nested class `raw` is declared in the file shown: in its Java as the
+   * scan of its text found the classes' bodies (so two nested classes of one simple name
+   * are told apart), in its smali at the line that heads the class (as the engine told
+   * it: a member's name may hold a line break, so no line is taken for a head by its text).
    */
   function toDeclaration(raw) {
+    const v = viewOf(current);
+    if (current.view === "smali") {
+      const head = v.heads?.find((h) => h.raw === raw);
+      if (head && code.querySelector(".source")) toLine(head.line);
+      return;
+    }
     const name = display.get(raw) ?? raw;
     const topName = display.get(current.raw) ?? current.raw;
     const path = name.slice(topName.lastIndexOf(".") + 1);
-    current.decls ??= scan(current.text).decls;
-    const offset = current.decls.get(path);
+    v.decls ??= scan(v.text).decls;
+    const offset = v.decls.get(path);
     const src = code.querySelector(".source");
     if (offset === undefined || !src) return;
     let at = 0;
-    for (let i = current.text.indexOf("\n"); i >= 0 && i < offset; i = current.text.indexOf("\n", i + 1)) at++;
+    for (let i = v.text.indexOf("\n"); i >= 0 && i < offset; i = v.text.indexOf("\n", i + 1)) at++;
     toLine(at);
   }
 
@@ -263,33 +299,44 @@ export function mountCode(host) {
         code.textContent = "";
         notice.textContent = "";
         loading.hidden = true;
+        views.hidden = true;
       }
     }
     renderTabs();
   }
 
+  views.addEventListener("click", (e) => {
+    const kind = e.target.closest("button")?.dataset.view;
+    if (kind && current && kind !== current.view) show(current.raw, null, kind);
+  });
+
   function renderCode(tab) {
-    const lines = tab.text.split("\n").length;
+    const v = viewOf(tab);
+    const lines = v.text.split("\n").length;
     const nums = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
-    tab.resolve ??= resolver(tab.text, tab.raw);
     let body;
-    if (tab.text.length > HIGHLIGHT_MAX) {
-      body = tab.text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+    if (v.text.length > HIGHLIGHT_MAX) {
+      body = v.text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+    } else if (tab.view === "smali") {
+      body = highlightSmali(v.text, (raw) => display.has(raw));
     } else {
-      const h = highlight(tab.text, tab.resolve);
+      v.resolve ??= resolver(v.text, tab.raw);
+      const h = highlight(v.text, v.resolve);
       body = h.html;
-      tab.decls = h.decls;
+      v.decls = h.decls;
     }
     code.innerHTML = `<pre class="gutter">${nums}</pre><pre class="source">${body}</pre>`;
+    views.hidden = false;
+    for (const b of views.querySelectorAll("button")) b.classList.toggle("active", b.dataset.view === tab.view);
     notice.innerHTML = "";
-    for (const n of tab.notes ?? []) {
+    for (const n of v.notes) {
       const d = document.createElement("div");
       d.className = "notice";
       d.textContent = n;
       notice.append(d);
     }
-    code.scrollTop = tab.scroll;
-    emit("status", `${tab.raw} — ${lines} lines`);
+    code.scrollTop = v.scroll;
+    emit("status", `${tab.raw}${tab.view === "smali" ? " (smali)" : ""} — ${lines} lines`);
     if (!findbar.hidden) doFind();
   }
 
@@ -303,11 +350,12 @@ export function mountCode(host) {
   let at = -1;
   function doFind(step = 0) {
     const src = code.querySelector(".source");
-    if (!current?.text || !src) return;
+    const text = current && viewOf(current).text;
+    if (!text || !src) return;
     const q = find.value;
     hits = [];
     if (q) {
-      const lower = current.text.toLowerCase();
+      const lower = text.toLowerCase();
       const ql = q.toLowerCase();
       for (let i = lower.indexOf(ql); i >= 0; i = lower.indexOf(ql, i + ql.length)) hits.push(i);
     }
@@ -317,7 +365,7 @@ export function mountCode(host) {
     }
     at = step === 0 ? Math.max(0, at) % hits.length : (at + step + hits.length) % hits.length;
     findCount.textContent = `${at + 1} / ${hits.length}`;
-    const line = current.text.slice(0, hits[at]).split("\n").length - 1;
+    const line = text.slice(0, hits[at]).split("\n").length - 1;
     const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
     code.scrollTop = Math.max(0, line * lineHeight - code.clientHeight / 3);
     flash(line, lineHeight);
@@ -349,4 +397,5 @@ export function mountCode(host) {
     find.focus();
   }]);
   emit("command", ["close-tab", () => current && close(current)]);
+  emit("command", ["toggle-smali", () => current && show(current.raw, null, current.view === "smali" ? "java" : "smali")]);
 }

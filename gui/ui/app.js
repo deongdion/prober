@@ -8,7 +8,7 @@ import { mountCode } from "./panels/code.js";
 import { mountSearch } from "./panels/search.js";
 
 // Commands a panel offers (registered when it mounts), with their keys.
-const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W", "search-code": "Ctrl+Shift+F" };
+const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W", "toggle-smali": "Ctrl+Shift+S", "search-code": "Ctrl+Shift+F" };
 on("command", ([name, fn]) => registerCommand(name, fn, KEYS[name]));
 
 registerPanel({ id: "tree", slot: "side", title: "Classes", mount: mountTree });

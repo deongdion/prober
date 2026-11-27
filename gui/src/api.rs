@@ -97,6 +97,19 @@ pub struct ClassText {
     lookups_out: bool,
 }
 
+/// The smali of a class's file, and the line (from 0) heading each class in it.
+#[derive(Serialize)]
+pub struct Smali {
+    text: String,
+    heads: Vec<SmaliHead>,
+}
+
+#[derive(Serialize)]
+pub struct SmaliHead {
+    raw: String,
+    line: usize,
+}
+
 fn failures(fs: &[engine::driver::ClassFailure]) -> Vec<Failure> {
     fs.iter()
         .map(|f| Failure {
@@ -186,6 +199,30 @@ pub async fn class_text(state: State<'_, Open>, raw: String) -> Result<Option<Cl
         failures: failures(&t.failures),
         text: t.text,
         lookups_out: t.lookups_out,
+    }))
+}
+
+/// The smali of the file of class `raw` of the input open (its top-level class's, then
+/// those nested in it); None when it has no such class or it was read from a class file.
+#[tauri::command]
+pub async fn class_smali(state: State<'_, Open>, raw: String) -> Result<Option<Smali>, String> {
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("no input open")?;
+    let smali = tauri::async_runtime::spawn_blocking(move || session.class_smali(&raw))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| engine::error_chain(&e))?;
+    Ok(smali.map(|s| Smali {
+        text: s.text,
+        heads: s
+            .heads
+            .into_iter()
+            .map(|(raw, line)| SmaliHead { raw, line })
+            .collect(),
     }))
 }
 

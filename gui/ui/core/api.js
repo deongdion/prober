@@ -15,6 +15,7 @@ export const api = {
   open: (path) => invoke("open", { path }),
   /** A class's file: { text, failures, lookups_out }, or null when there is no such class. */
   classText: (raw) => invoke("class_text", { raw }),
+  classSmali: (raw) => invoke("class_smali", { raw }),
   /**
    * Searches the input's code (the search before is cancelled); `onMessage` gets
    * { kind: "hits", hits: [{ class, line, start, end, text, text_start }], done, total } as it runs,

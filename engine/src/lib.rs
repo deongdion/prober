@@ -20,6 +20,7 @@ pub mod res;
 pub mod search;
 pub mod session;
 pub mod signature;
+pub mod smali;
 pub mod types;
 pub mod zipout;
 
