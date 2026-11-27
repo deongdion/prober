@@ -55,8 +55,10 @@ def own_code(code, cls):
         end = next((j for j in range(i + 1, hi) if lines[j].startswith(ind + "}")), None)
         if end is None:
             return code
-        # Its annotations, on the lines right above its head.
-        while i > lo and lines[i - 1].startswith(ind + "@"):
+        # Its annotations and the one-line comments over it (as `/* flags: synthetic */`),
+        # on the lines right above its head.
+        while i > lo and (lines[i - 1].startswith(ind + "@") or (
+                lines[i - 1].startswith(ind + "/*") and lines[i - 1].rstrip().endswith("*/"))):
             i -= 1
         lo, hi, pad = i, end + 1, len(ind)
     if pad == 0 and lo == 0:
