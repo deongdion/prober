@@ -236,6 +236,7 @@ fn store_text(store: &engine::session::Store) -> String {
         Store::Off => String::new(),
         Store::Busy => "no code stored: another window has this input open".into(),
         Store::Failed(e) => format!("no code stored: {}", engine::error_chain(e)),
+        Store::Changed => "no code stored: the input changed while it was opened".into(),
         Store::Open { classes: 0, .. } => "code stored as it is written".into(),
         Store::Open { classes, .. } => format!("{classes} files stored"),
     }

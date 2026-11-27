@@ -79,6 +79,9 @@ pub enum Store {
     /// It could not be opened (a file that cannot be read, a directory that cannot be
     /// made): none used.
     Failed(Error),
+    /// The input changed while it was opened (what was loaded may not be what was
+    /// keyed): none used.
+    Changed,
     /// The store in `dir`, which held the files of `classes` top-level classes when
     /// opened.
     Open { dir: PathBuf, classes: usize },
@@ -223,10 +226,7 @@ impl Session {
         if let Some(c) = cache.filter(|_| changed) {
             // What was loaded may not be what was keyed: the store is not used.
             c.disable();
-            store = Store::Failed(Error::Io {
-                path: inputs.into_iter().next().unwrap_or_default(),
-                source: std::io::Error::other("the input changed while it was opened"),
-            });
+            store = Store::Changed;
         }
         opened.store = store;
         Ok((session, opened))

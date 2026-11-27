@@ -212,6 +212,7 @@ impl Server {
                 engine::session::Store::Open { classes, .. } => json!(classes),
                 engine::session::Store::Failed(e) => json!(format!("none: {}", engine::error_chain(e))),
                 engine::session::Store::Busy => json!("none: another session has this input open"),
+                engine::session::Store::Changed => json!("none: the input changed while it was opened"),
                 engine::session::Store::Off => json!("none"),
             },
         })

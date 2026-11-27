@@ -67,10 +67,23 @@ fn main() {
         eat(&fs::read(f).unwrap_or_default());
         eat(&[0]);
     }
-    // The profile (its options change what floating-point code gives, say) and the
-    // compiler's version.
-    eat(env::var("PROFILE").unwrap_or_default().as_bytes());
-    eat(&[0]);
+    // How it is compiled (checks of overflow and assertions change what a bug gives:
+    // a panic or a value), and the compiler's version.
+    for v in [
+        "PROFILE",
+        "OPT_LEVEL",
+        "DEBUG",
+        "TARGET",
+        "CARGO_CFG_DEBUG_ASSERTIONS",
+        "CARGO_CFG_PANIC",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+        eat(v.as_bytes());
+        eat(&[0]);
+        eat(env::var(v).unwrap_or_default().as_bytes());
+        eat(&[0]);
+    }
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = std::process::Command::new(rustc)
         .arg("-vV")

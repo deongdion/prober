@@ -71,7 +71,9 @@ export function mountCode(host) {
     loading.hidden = true;
     views.hidden = true;
     const top = input.classes.filter((c) => !c.top_class).length;
-    code.innerHTML = `<div class="welcome"><p>${top} classes (${input.classes.length} with nested ones). Pick one on the left (or Ctrl+P to filter).</p></div>`;
+    code.innerHTML = input.closed
+      ? `<div class="welcome"><p>No input open (Ctrl+O to open one).</p></div>`
+      : `<div class="welcome"><p>${top} classes (${input.classes.length} with nested ones). Pick one on the left (or Ctrl+P to filter).</p></div>`;
   });
 
   on("open-class", (raw) => show(raw));
