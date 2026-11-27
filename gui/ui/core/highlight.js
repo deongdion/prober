@@ -38,9 +38,13 @@ const MODIFIERS = new Set(["public", "private", "protected", "static", "final", 
   "synchronized", "native", "default", "strictfp"]);
 const PRIMITIVES = new Set(["boolean", "byte", "char", "short", "int", "long", "float", "double"]);
 
-// A name: ASCII letters, digits, `_`, `$`, and any character not ASCII nor a space (as the
-// engine reads names: letters and marks of other scripts).
-const NAME = "(?:[A-Za-z_$]|[^\\x00-\\x7F\\s])(?:[\\w$]|[^\\x00-\\x7F\\s])*";
+// A character of a name not ASCII: any but those the engine takes for spaces (Unicode's
+// White_Space; not U+FEFF, which a dex name may hold), and U+240D (the sign shown for a
+// `\r`, a space to the engine).
+const OTHER = "[^\\x00-\\x7F\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\u240D]";
+// A name: ASCII letters, digits, `_`, `$`, and those characters (as the engine reads names:
+// letters and marks of other scripts).
+export const NAME = `(?:[A-Za-z_$]|${OTHER})(?:[\\w$]|${OTHER})*`;
 
 const TOKEN = new RegExp([
   "(/\\*[\\s\\S]*?(?:\\*/|$))", // 1 block comment

@@ -4,8 +4,14 @@
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
-import { highlight, scan } from "../core/highlight.js";
+import { highlight, scan, NAME } from "../core/highlight.js";
 import { highlightSmali } from "../core/smali.js";
+import { declaringClass } from "../core/members.js";
+
+// A file's package, and its imports (not static) of a class or of a package whole: names of
+// any letters, as the highlighter's.
+const PACKAGE = new RegExp(`^package (${NAME}(?:\\.${NAME})*);`, "m");
+const IMPORT = new RegExp(`^import (?!static )(${NAME}(?:\\.${NAME})*?)(\\.\\*)?;`, "gm");
 
 // Past this much text, shown plain (highlighting it would stall the window).
 const HIGHLIGHT_MAX = 2 << 20;
@@ -53,9 +59,10 @@ export function mountCode(host) {
   let display = new Map();
 
   on("input-opened", (input) => {
+    moves++;
     tabs = [];
     current = null;
-    marksAsked.clear();
+    asked.clear();
     classes = new Map();
     display = new Map();
     for (const c of input.classes) {
@@ -81,38 +88,56 @@ export function mountCode(host) {
   // A member's declaration: { class (raw name of its class), key (see api.classCode) }.
   on("open-member", openMember);
 
+  /** How many times what is shown was asked to change (a class shown, an input opened). */
+  let moves = 0;
+
   /**
    * Opens the declaration of what `key` names, of class `raw`: in that class's file, else
-   * in that of the nearest of its supertypes of the input declaring it (a member referred
-   * to through a class that inherits it); else that class.
+   * in that of the first of its supertypes of the input declaring it, as Java looks (a
+   * member referred to through a class that inherits it); else that class. Left undone
+   * when something else is shown meanwhile.
    */
   async function openMember({ class: raw, key }) {
-    const rest = key.slice(2 + raw.length);
-    const seen = new Set();
-    const todo = [raw];
-    while (todo.length && seen.size < 256) {
-      const c = todo.shift();
-      if (seen.has(c) || !display.has(c)) continue;
-      seen.add(c);
-      const own = `${key.slice(0, 2)}${c}${rest}`;
-      const name = display.get(c);
-      const top = classes.get(name)?.top ?? c;
-      const marks = await marksOf(top);
-      if (marks.some((m) => m.declared && m.key === own)) return show(c, null, null, own);
-      todo.push(...(classes.get(name)?.supers ?? []));
-    }
-    return show(raw, null, null, key);
+    // (One asked for later, or a class shown meanwhile, makes this one stale.)
+    const at = ++moves;
+    const tab = current;
+    const stale = () => moves !== at || current !== tab;
+    const supersOf = (c) => (display.has(c) ? classes.get(display.get(c))?.supers ?? [] : undefined);
+    loading.hidden = false;
+    const found = await declaringClass(raw, key, supersOf, (c) => marksOf(topOf(c)), stale);
+    if (found === undefined) return;
+    loading.hidden = true;
+    if (found) show(found.raw, null, null, found.key);
+    else show(raw, null, null, key);
   }
 
-  /** The marks of the file of top-level class `top` (its tab's, else asked for once). */
-  const marksAsked = new Map();
-  function marksOf(top) {
-    const v = tabs.find((t) => t.raw === top)?.java;
-    if (v?.text != null) return Promise.resolve(v.marks ?? []);
-    if (!marksAsked.has(top)) {
-      marksAsked.set(top, api.classCode(top).then((r) => r?.marks ?? [], () => []));
+  /** The raw name of the top-level class of class `raw`'s file. */
+  const topOf = (raw) => (display.has(raw) && classes.get(display.get(raw))?.top) || raw;
+
+  /**
+   * The Java of files not shown, asked for to find a declaration: top-level class raw name
+   * -> the request (its answer taken by the file's tab when opened). The latest few only.
+   */
+  const asked = new Map();
+  /** The answer of `api.classCode(top)`, asked for once while kept. */
+  function codeOf(top) {
+    let p = asked.get(top);
+    if (!p) {
+      p = api.classCode(top);
+      // (A failure is not kept: asked again next time.)
+      p.catch(() => asked.get(top) === p && asked.delete(top));
+      asked.set(top, p);
+      while (asked.size > 16) asked.delete(asked.keys().next().value);
     }
-    return marksAsked.get(top);
+    return p;
+  }
+
+  /** The marks of the file of top-level class `top` (its tab's, else asked for). */
+  async function marksOf(top) {
+    const v = tabs.find((t) => t.raw === top)?.java;
+    if (v?.loading) await v.loading.catch(() => {});
+    if (v?.text != null) return v.marks ?? [];
+    return codeOf(top).then((r) => r?.marks ?? [], () => []);
   }
   // A place in a class's file: { raw (its top-level class), line (from 1), start, end }.
   on("open-at", ({ raw, line }) => show(raw, line));
@@ -128,6 +153,7 @@ export function mountCode(host) {
    * nested.
    */
   async function show(raw, line = null, kind = null, key = null) {
+    moves++;
     const name = display.get(raw);
     const top = (name !== undefined && classes.get(name)?.top) || raw;
     if (current) viewOf(current).scroll = code.scrollTop;
@@ -179,7 +205,10 @@ export function mountCode(host) {
         (e) => ({ text: `# Could not disassemble ${top}:\n# ${e}`, notes: [] }),
       );
     }
-    return api.classCode(top).then(
+    // (One asked for already to find a declaration: its answer.)
+    const code = asked.get(top) ?? api.classCode(top);
+    asked.delete(top);
+    return code.then(
       (r) => ({
         text: r ? unbroken(r.text) : `// No class ${top} in this input.`,
         notes: r ? notes(r) : [],
@@ -254,10 +283,10 @@ export function mountCode(host) {
   function resolver(text, top) {
     const topName = display.get(top) ?? top;
     const prefix = topName.slice(0, topName.lastIndexOf(".") + 1);
-    const pkg = text.match(/^package ([\w.$]+);/m)?.[1] ?? "";
+    const pkg = text.match(PACKAGE)?.[1] ?? "";
     const single = new Map();
     const whole = [];
-    for (const m of text.matchAll(/^import (?!static )([\w.$]+?)(\.\*)?;/gm)) {
+    for (const m of text.matchAll(IMPORT)) {
       if (m[2]) whole.push(m[1]);
       else single.set(m[1].slice(m[1].lastIndexOf(".") + 1), m[1]);
     }
@@ -333,6 +362,7 @@ export function mountCode(host) {
     const n = [];
     if (r.lookups_out) n.push("The lookup work ran out while this class was written: some names are as in the dex (noted).");
     for (const f of r.failures) n.push(`Left out: ${f.class} (${f.error})`);
+    if (r.unmarked) n.push("Marking the names of this file failed: only classes are linked, as found.");
     return n;
   }
 

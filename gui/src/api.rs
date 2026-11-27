@@ -109,6 +109,8 @@ pub struct ClassCode {
     lookups_out: bool,
     /// In order of place, none overlapping.
     marks: Vec<CodeMark>,
+    /// Marking the text failed (it has no marks).
+    unmarked: bool,
 }
 
 /// A name in a file and what it names.
@@ -129,7 +131,8 @@ pub struct CodeMark {
 }
 
 /// The marks of `text` (places in bytes) with places in UTF-16 units, in order; one
-/// before the end of the one before it, or not on the text's characters, left out.
+/// before the end of the one before it, of no characters, or not on the text's characters,
+/// left out.
 fn code_marks(text: &str, mut marks: Vec<engine::meta::Mark>) -> Vec<CodeMark> {
     use engine::meta::Node;
     marks.sort_by_key(|m| m.start);
@@ -140,6 +143,10 @@ fn code_marks(text: &str, mut marks: Vec<engine::meta::Mark>) -> Vec<CodeMark> {
         let (Some(before), Some(name)) = (text.get(byte..m.start), text.get(m.start..m.end)) else {
             continue;
         };
+        // (One of no characters names nothing; the window tells marks apart by their ends.)
+        if name.is_empty() {
+            continue;
+        }
         let start = unit + before.encode_utf16().count();
         let end = start + name.encode_utf16().count();
         (byte, unit) = (m.end, end);
@@ -343,7 +350,8 @@ pub async fn class_code(state: State<'_, Open>, raw: String) -> Result<Option<Cl
         .map_err(|e| engine::error_chain(&e))?;
     Ok(code.map(|(t, meta)| ClassCode {
         failures: failures(&t.failures),
-        marks: code_marks(&t.text, meta.marks),
+        unmarked: meta.is_none(),
+        marks: meta.map_or_else(Vec::new, |m| code_marks(&t.text, m.marks)),
         text: t.text,
         lookups_out: t.lookups_out,
     }))
@@ -546,6 +554,7 @@ mod tests {
                 mark(a, a + 2, Node::Class("p.Ab".into())),
                 mark(a + 1, a + 2, Node::Class("p.B".into())),
                 mark(e + 1, e + 2, Node::Class("p.E".into())),
+                mark(c + 2, c + 2, Node::Class("p.Z".into())),
             ],
         );
         let keys: Vec<&str> = marks.iter().map(|m| m.key.as_str()).collect();

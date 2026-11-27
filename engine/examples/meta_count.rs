@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (mut names, mut marks, mut declared, mut classes, mut files) = (0, 0, 0, 0, 0);
     for c in opened.classes.iter().filter(|c| c.top.is_none()) {
-        let Ok(Some((written, meta))) = session.class_meta(&c.raw) else {
+        let Ok(Some((written, Some(meta)))) = session.class_meta(&c.raw) else {
             continue;
         };
         let text = &written.text;

@@ -14,15 +14,15 @@ use crate::driver::{ClassIndex, ClassText, Options, Report};
 use crate::search::{Hit, Progress, Query, Searched};
 use crate::{Error, Result};
 
+/// A class's file and where it names what (None: marking it failed).
+pub type Marked = (ClassText, Option<crate::meta::Meta>);
+
 /// A request to a session's worker, with where its answer goes.
 enum Request {
     /// The file written for a class (raw name).
     Text(String, mpsc::Sender<Option<Result<ClassText>>>),
     /// That file and where it names what.
-    Meta(
-        String,
-        mpsc::Sender<Option<Result<(ClassText, crate::meta::Meta)>>>,
-    ),
+    Meta(String, mpsc::Sender<Option<Result<Marked>>>),
     /// The smali of a class's file (raw name).
     Smali(String, mpsc::Sender<Option<Result<crate::driver::Smali>>>),
     /// A search of all classes' code, run beside other requests.
@@ -161,7 +161,7 @@ impl Session {
                                     let _ = answer.send(classes.text_caught(&raw));
                                 }
                                 Request::Meta(raw, answer) => {
-                                    // (Marking it panicked: the text, unmarked.)
+                                    // (Marking it panicked: the text, no marks.)
                                     let answered = classes.text_caught(&raw).map(|r| {
                                         r.map(|t| {
                                             let m = std::panic::catch_unwind(
@@ -169,7 +169,7 @@ impl Session {
                                                     classes.meta(&raw, &t.text)
                                                 }),
                                             )
-                                            .unwrap_or_default();
+                                            .ok();
                                             (t, m)
                                         })
                                     });
@@ -269,9 +269,9 @@ impl Session {
 
 impl Session {
     /// The file written for class `raw` (as [`Session::class_text`]) and where it names
-    /// what (see [`crate::meta`]; none when marking it failed). None when the input has no
+    /// what (see [`crate::meta`]; None when marking it failed). None when the input has no
     /// such class.
-    pub fn class_meta(&self, raw: &str) -> Result<Option<(ClassText, crate::meta::Meta)>> {
+    pub fn class_meta(&self, raw: &str) -> Result<Option<Marked>> {
         let (answer, answered) = mpsc::channel();
         self.requests
             .send(Request::Meta(raw.to_string(), answer))

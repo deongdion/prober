@@ -32,6 +32,7 @@ fn marks_where_names_are() {
             let Some((written, meta)) = session.class_meta(&c.raw).unwrap() else {
                 continue;
             };
+            let meta = meta.expect("marked");
             let text = &written.text;
             let mut last = 0;
             for m in &meta.marks {
