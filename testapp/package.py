@@ -688,7 +688,6 @@ cases.append({"name": "-m simple smali --mappings-path", "input": "smali-code.ap
                                                "public static int mdo_2(java.lang.Float v1) {",
                                                "public static int mfor(java.lang.Character v1) {",
                                                "public static int mfor_1(java.lang.String v1) {"]}})
-# Tidying out of work: the body as before it, every pass's change dropped.
 # Out of lookup work from the first call: calls written as of methods not known, the
 # parameters of a wildcard type left uncast (what tells overloads apart is not all known).
 cases.append({"name": "-m simple --max-lookups", "input": "smali-code.apk", "ref": None, **J26,
@@ -794,6 +793,25 @@ cases.append({"name": "--max-lookups 0", "input": "smali-code.apk", "ref": None,
               "args": ["-m", "simple", "--max-lookups", "0", "--class", "t.smali.RenOut"],
               "only": ["t.smali.RenOut"], "skip_bodies": True,
               "files": {"sources/t/smali/RenOut.java": ["t.smali.RenOut.m_1();", "0*out of lookup work"]}})
+# A boolean converted from int (Java converts none): the 1 or 0 of the type, as the
+# boolean is; of a narrow type, int's (its variable is of int); of a constant, the 1 or 0
+# alone. An int's, cast.
+cases.append({"name": "-m restructure boolean conversions", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--class", "t.smali.BoolConv"],
+              "only": ["t.smali.BoolConv"], "skip_bodies": True,
+              "files": {"sources/t/smali/BoolConv.java": [
+                  "int i = z ? 1 : 0;", "takeB((byte) i);", "takeF(z ? 1.0f : 0.0f);", "takeJ(z ? 1L : 0L);",
+                  "takeD(z ? 1.0d : 0.0d);", "int i2 = z ? 1 : 0;", "takeC((char) i2);", "int i3 = z ? 1 : 0;",
+                  "takeS((short) i3);", "takeF((this.on & z) ? 1.0f : 0.0f);", "takeF((float) i);",
+                  "takeF(1.0f);", "0*true ?", "0*1 ?", "takeF((float) 1);", "takeJ((long) 0);",
+                  "0*(byte) z", "0*(float) z", "0*(long) z", "0*(double) z", "0*(char) z", "0*(short) z"]}})
+# The same in simple mode: a constant of a boolean's variable, its 1 or 0 alone.
+cases.append({"name": "-m simple boolean conversions", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--class", "t.smali.BoolConv"],
+              "only": ["t.smali.BoolConv"], "skip_bodies": True,
+              "files": {"sources/t/smali/BoolConv.java": ["r1 = 1.0f;", "r1 = 0.0f;", "r1_1 = r0 ? 1.0f : 0.0f;",
+                                                          "0*true ?", "0*false ?"]}})
+# Tidying out of work: the body as before it, every pass's change dropped.
 cases.append({"name": "-m restructure --max-tidy-work", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "restructure", "--max-tidy-work", "1", "--class", "t.smali.Untidy"],
               "only": ["t.smali.Untidy"], "skip_bodies": True,

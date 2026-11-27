@@ -8418,6 +8418,19 @@ fn binop(op: u8) -> &'static str {
     }
 }
 
+/// The 1 and 0 of the type conversion `op` (from int) gives: of `long`, `float` and
+/// `double`; of `byte`, `char` and `short`, int's (their variables are of int, and
+/// what reads them as the narrow type casts them).
+fn bool_conversion(op: u8) -> Option<(&'static str, &'static str)> {
+    match op {
+        0x81 => Some(("1L", "0L")),
+        0x82 => Some(("1.0f", "0.0f")),
+        0x83 => Some(("1.0d", "0.0d")),
+        0x8d..=0x8f => Some(("1", "0")),
+        _ => None,
+    }
+}
+
 const UNOPS: [&str; 21] = [
     "-",
     "~",
@@ -9486,7 +9499,27 @@ pub fn write_body(
             }
             0x7b..=0x8f => {
                 let op = UNOPS[(insn.opcode - 0x7b) as usize];
-                let _ = write!(s, "{} = {op}{};", d(0), u(1));
+                // A boolean converted (from int): Java converts none, so 1 or 0 of the
+                // type converted to, as the boolean is (as jadx writes it).
+                let one_zero = bool_conversion(insn.opcode).filter(|_| {
+                    ty_of(insn.offset, reg(1), &u(1), false).as_deref() == Some("boolean")
+                });
+                match one_zero {
+                    Some((one, zero)) => {
+                        let c = u(1);
+                        // A constant: its 1 or 0 alone.
+                        let v = match c.as_str() {
+                            "true" | "1" => one.to_string(),
+                            "false" | "0" => zero.to_string(),
+                            _ if primary(&c) => format!("{c} ? {one} : {zero}"),
+                            _ => format!("({c}) ? {one} : {zero}"),
+                        };
+                        let _ = write!(s, "{} = {v};", d(0));
+                    }
+                    None => {
+                        let _ = write!(s, "{} = {op}{};", d(0), u(1));
+                    }
+                }
             }
             0x90..=0xcf => {
                 let op = binop(insn.opcode);
