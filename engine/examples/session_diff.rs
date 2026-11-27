@@ -1,4 +1,5 @@
 //! Checks a session against a run: `session_diff <input> <sources dir> [restructure]`
+//! (simple mode without `restructure`; sessions write no other mode)
 //! opens the input as a session, writes every top-level class through it and compares
 //! each with the file a run wrote under `<sources dir>` (restructure or simple mode, as
 //! asked; resources read). Prints the classes that differ and a count; exits 1 when any

@@ -1,4 +1,5 @@
-//! The protocol's messages: JSON-RPC requests answered, notifications taken silently.
+//! The protocol's messages: JSON-RPC requests answered; notifications, and answers to
+//! requests (this sends none), taken silently.
 
 use serde_json::{Value, json};
 
@@ -12,14 +13,17 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// What to write back for one line read (None for notifications only).
-pub fn answer(server: &mut Server, line: &str) -> Option<String> {
-    let message: Value = match serde_json::from_str(line) {
+/// What to write back for one line read (bytes, maybe not UTF-8); None when nothing is.
+pub fn answer(server: &mut Server, line: &[u8]) -> Option<String> {
+    let message: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => return Some(error(Value::Null, PARSE_ERROR, &e.to_string()).to_string()),
     };
     match message {
-        // A batch (older versions): each answered, in one array.
+        // A batch (older versions): each answered, in one array; an empty one is no request.
+        Value::Array(batch) if batch.is_empty() => {
+            Some(error(Value::Null, INVALID_REQUEST, "empty batch").to_string())
+        }
         Value::Array(batch) => {
             let answers: Vec<Value> = batch.into_iter().filter_map(|m| one(server, m)).collect();
             (!answers.is_empty()).then(|| Value::Array(answers).to_string())
@@ -29,10 +33,49 @@ pub fn answer(server: &mut Server, line: &str) -> Option<String> {
 }
 
 fn one(server: &mut Server, message: Value) -> Option<Value> {
+    let Value::Object(message) = message else {
+        return Some(error(
+            Value::Null,
+            INVALID_REQUEST,
+            "not a JSON-RPC message",
+        ));
+    };
     let id = message.get("id").cloned();
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        // An answer to a request of ours (this sends none), or not a message.
-        return id.map(|id| error(id, INVALID_REQUEST, "not a request"));
+    // An id is a string, a number or null; a message with another is answered as of none.
+    if id
+        .as_ref()
+        .is_some_and(|i| !(i.is_string() || i.is_number() || i.is_null()))
+    {
+        return Some(error(
+            Value::Null,
+            INVALID_REQUEST,
+            "id is not a string or a number",
+        ));
+    }
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(error(
+            id.unwrap_or(Value::Null),
+            INVALID_REQUEST,
+            "not JSON-RPC 2.0",
+        ));
+    }
+    let Some(method) = message.get("method") else {
+        // An answer to a request of ours (this sends none): taken silently.
+        if message.contains_key("result") || message.contains_key("error") {
+            return None;
+        }
+        return Some(error(
+            id.unwrap_or(Value::Null),
+            INVALID_REQUEST,
+            "no method",
+        ));
+    };
+    let Some(method) = method.as_str() else {
+        return Some(error(
+            id.unwrap_or(Value::Null),
+            INVALID_REQUEST,
+            "method is not a string",
+        ));
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     // A notification (no id) takes no answer.
@@ -91,7 +134,39 @@ mod tests {
     use super::*;
 
     fn ask(server: &mut Server, line: &str) -> Value {
-        serde_json::from_str(&answer(server, line).unwrap()).unwrap()
+        serde_json::from_str(&answer(server, line.as_bytes()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn messages_not_requests() {
+        let mut s = Server::default();
+        // Answers to requests are taken silently.
+        assert!(answer(&mut s, br#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
+        assert!(
+            answer(
+                &mut s,
+                br#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}"#
+            )
+            .is_none()
+        );
+        let empty = ask(&mut s, "[]");
+        assert_eq!(empty["error"]["code"], INVALID_REQUEST);
+        let ones = ask(&mut s, "[1]");
+        assert_eq!(ones[0]["error"]["code"], INVALID_REQUEST);
+        let old = ask(&mut s, r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#);
+        assert_eq!(old["error"]["code"], INVALID_REQUEST);
+        assert_eq!(old["id"], 7);
+        let bad_id = ask(&mut s, r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#);
+        assert_eq!(bad_id["error"]["code"], INVALID_REQUEST);
+        assert_eq!(bad_id["id"], Value::Null);
+        let no_method = ask(&mut s, r#"{"jsonrpc":"2.0","id":8}"#);
+        assert_eq!(no_method["error"]["code"], INVALID_REQUEST);
+        let not_utf8 = answer(
+            &mut s,
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}",
+        )
+        .unwrap();
+        assert!(not_utf8.contains(&PARSE_ERROR.to_string()));
     }
 
     #[test]
@@ -110,7 +185,7 @@ mod tests {
         assert!(
             answer(
                 &mut s,
-                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
             )
             .is_none()
         );

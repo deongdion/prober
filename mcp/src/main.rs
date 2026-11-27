@@ -16,11 +16,16 @@ fn main() -> anyhow::Result<()> {
     {
         eprintln!("could not open the input named: {e}");
     }
-    let stdin = std::io::stdin().lock();
+    let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
-    for line in stdin.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    // Lines as bytes: one not UTF-8 is answered as unreadable, the server going on.
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if stdin.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.trim_ascii().is_empty() {
             continue;
         }
         if let Some(answer) = protocol::answer(&mut server, &line) {

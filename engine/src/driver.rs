@@ -414,6 +414,30 @@ fn dex_budgets(
     texts
 }
 
+/// The classes of a class file's file (`top` and those `nested` in it, parents before
+/// their members) with their output names: the top-level class's as in the input (a `$`
+/// in it kept, as in `a.X$$serializer`), a member's its parent's, a dot, and the rest of
+/// its binary name after the parent's and `$`.
+fn class_file_names<'a>(top: &'a String, nested: &'a [String]) -> Vec<(&'a String, String)> {
+    let mut out: Vec<(&String, String)> = vec![(top, top.clone())];
+    for n in nested {
+        // The parent: the longest class named so far whose name and `$` begin this one's.
+        let parent = out
+            .iter()
+            .filter_map(|(p, d)| {
+                let rest = n.strip_prefix(p.as_str())?.strip_prefix('$')?;
+                Some((p.len(), d, rest))
+            })
+            .max_by_key(|(len, _, _)| *len);
+        let display = match parent {
+            Some((_, d, rest)) => format!("{d}.{rest}"),
+            None => n.replace('$', "."),
+        };
+        out.push((n, display));
+    }
+    out
+}
+
 /// First definition of a class: dex index and class_def index.
 type ClassRef = (usize, u32);
 
@@ -1236,10 +1260,10 @@ fn run(
                 }
                 if opts.index {
                     // A line for each class in the file, as for dex classes.
-                    for n in std::iter::once(&name).chain(nested) {
+                    for (n, display) in class_file_names(&name, nested) {
                         report.index.push(ClassIndex {
                             raw: n.clone(),
-                            display: n.replace('$', "."),
+                            display,
                             file: rel.clone(),
                             dex: String::new(),
                             top: (*n != name).then(|| name.clone()),
@@ -1973,5 +1997,31 @@ impl Program<'_> {
             lookups: self.dex_texts[di].lookups(),
             hidden: &[],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn class_file_names_keep_dollars() {
+        let top = "a.X$$serializer".to_string();
+        let nested = [
+            "a.X$$serializer$In".to_string(),
+            "a.X$$serializer$In$Deep".to_string(),
+        ];
+        let names: Vec<(String, String)> = super::class_file_names(&top, &nested)
+            .into_iter()
+            .map(|(r, d)| (r.clone(), d))
+            .collect();
+        let want = [
+            ("a.X$$serializer", "a.X$$serializer"),
+            ("a.X$$serializer$In", "a.X$$serializer.In"),
+            ("a.X$$serializer$In$Deep", "a.X$$serializer.In.Deep"),
+        ];
+        let want: Vec<(String, String)> = want
+            .iter()
+            .map(|(r, d)| (r.to_string(), d.to_string()))
+            .collect();
+        assert_eq!(names, want);
     }
 }

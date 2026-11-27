@@ -109,9 +109,18 @@ impl Server {
     /// Opens `path` (closing the input open before), and tells what was found.
     pub fn open(&mut self, path: PathBuf) -> Result<String, String> {
         // The one before freed first: two inputs in memory at once may not fit.
-        self.open = None;
-        let (session, opened) = Session::open(vec![path.clone()], Session::options(true))
-            .map_err(|e| engine::error_chain(&e))?;
+        let before = self.open.take().map(|i| i.path);
+        let (session, opened) =
+            Session::open(vec![path.clone()], Session::options(true)).map_err(|e| {
+                let mut text = engine::error_chain(&e);
+                if let Some(b) = before {
+                    text.push_str(&format!(
+                        " (the input open before, {}, was closed: open it again to go on with it)",
+                        b.display()
+                    ));
+                }
+                text
+            })?;
         let classes = opened.classes;
         let mut by_name = HashMap::new();
         for (i, c) in classes.iter().enumerate() {
