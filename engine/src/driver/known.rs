@@ -269,62 +269,89 @@ fn code(c: &mut Collect, dex: &DexFile, types: &[Box<str>], code_off: u32, from:
         };
         match i.info().index {
             IndexKind::Type => c.refer_type(ty(i.index), from),
-            IndexKind::Field => {
-                let Ok(f) = dex.field(i.index) else {
-                    continue;
-                };
-                let (Ok(name), Ok(desc)) = (dex.string(f.name), dex.type_descriptor(f.type_))
-                else {
-                    continue;
-                };
-                let class = ty(f.class);
-                c.refer_type(class, from);
-                let shown = c.field_shown(class, &name, ty(f.type_));
-                c.refer(
-                    shown,
-                    Node::Field {
-                        class: class.to_string(),
-                        name: name.into_owned(),
-                        ty: desc.into_owned(),
-                    },
-                    0,
-                    from,
-                );
-            }
-            IndexKind::Method | IndexKind::MethodProto => {
-                let Ok(m) = dex.method(i.index) else {
-                    continue;
-                };
-                let (Ok(name), Some((desc, params, ret))) =
-                    (dex.string(m.name), proto(dex, types, m.proto))
-                else {
-                    continue;
-                };
-                let class = ty(m.class);
-                c.refer_type(class, from);
-                for p in &params {
-                    c.refer_type(p, from);
+            IndexKind::Field => field(c, dex, types, i.index, from),
+            IndexKind::Method | IndexKind::MethodProto => method(c, dex, types, i.index, from),
+            // A method handle's target, and those a call site's arguments name (a lambda's
+            // method, a reference `A::m`).
+            IndexKind::MethodHandle => handle(c, dex, types, i.index, from),
+            IndexKind::CallSite => {
+                for v in dex.call_site(i.index).unwrap_or_default() {
+                    if let crate::dex::value::EncodedValue::MethodHandle(h) = v {
+                        handle(c, dex, types, h, from);
+                    }
                 }
-                c.refer_type(&ret, from);
-                let sig =
-                    crate::members::method_descriptor(dex, types, i.index).unwrap_or_default();
-                let shown = if name == "<init>" {
-                    c.simple(class)
-                } else {
-                    c.method_shown(class, &name, &sig)
-                };
-                c.refer(
-                    shown,
-                    Node::Method {
-                        class: class.to_string(),
-                        name: name.into_owned(),
-                        desc,
-                    },
-                    params.len(),
-                    from,
-                );
             }
             _ => {}
         }
+    }
+}
+
+/// Refers to field `index` from `from`.
+fn field(c: &mut Collect, dex: &DexFile, types: &[Box<str>], index: u32, from: Option<&Node>) {
+    let ty = |i: u32| types.get(i as usize).map_or("", |s| &**s);
+    let Ok(f) = dex.field(index) else {
+        return;
+    };
+    let (Ok(name), Ok(desc)) = (dex.string(f.name), dex.type_descriptor(f.type_)) else {
+        return;
+    };
+    let class = ty(f.class);
+    c.refer_type(class, from);
+    let shown = c.field_shown(class, &name, ty(f.type_));
+    c.refer(
+        shown,
+        Node::Field {
+            class: class.to_string(),
+            name: name.into_owned(),
+            ty: desc.into_owned(),
+        },
+        0,
+        from,
+    );
+}
+
+/// Refers to method `index` from `from`.
+fn method(c: &mut Collect, dex: &DexFile, types: &[Box<str>], index: u32, from: Option<&Node>) {
+    let ty = |i: u32| types.get(i as usize).map_or("", |s| &**s);
+    let Ok(m) = dex.method(index) else {
+        return;
+    };
+    let (Ok(name), Some((desc, params, ret))) = (dex.string(m.name), proto(dex, types, m.proto))
+    else {
+        return;
+    };
+    let class = ty(m.class);
+    c.refer_type(class, from);
+    for p in &params {
+        c.refer_type(p, from);
+    }
+    c.refer_type(&ret, from);
+    let sig = crate::members::method_descriptor(dex, types, index).unwrap_or_default();
+    let shown = if name == "<init>" {
+        c.simple(class)
+    } else {
+        c.method_shown(class, &name, &sig)
+    };
+    c.refer(
+        shown,
+        Node::Method {
+            class: class.to_string(),
+            name: name.into_owned(),
+            desc,
+        },
+        params.len(),
+        from,
+    );
+}
+
+/// Refers to what method handle `index` names from `from`.
+fn handle(c: &mut Collect, dex: &DexFile, types: &[Box<str>], index: u32, from: Option<&Node>) {
+    let Ok(h) = dex.method_handle(index) else {
+        return;
+    };
+    if h.is_field() {
+        field(c, dex, types, h.target, from);
+    } else {
+        method(c, dex, types, h.target, from);
     }
 }

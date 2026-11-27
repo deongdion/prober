@@ -524,7 +524,15 @@ impl Classes<'_> {
                 raw.replace_range(dot..=dot, "$");
             }
         };
-        crate::meta::marks(text, &known, &named)
+        // A class, or one of its supertypes (as far as the hierarchy is walked).
+        let hierarchy = &self.prog.hierarchy;
+        let under = |sub: &str, sup: &str| {
+            sub == sup
+                || !hierarchy
+                    .ups_among(sub, &[Box::<str>::from(sup)])
+                    .is_empty()
+        };
+        crate::meta::marks(text, &known, &named, &under)
     }
 
     /// [`Classes::smali`], a panic caught and given as [`Error::Panicked`].
