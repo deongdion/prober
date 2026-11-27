@@ -1185,6 +1185,8 @@ pub struct RenderedFile {
     pub name: String,
     /// The classes nested in it, at any depth, each after the one it is a member of.
     pub nested: Vec<NestedClass>,
+    /// Dotted names of its direct supertypes (superclass first).
+    pub supers: Vec<String>,
     pub text: String,
 }
 
@@ -1195,6 +1197,17 @@ pub struct NestedClass {
     /// Name as written in the output: its outer class's, a dot, and its simple name as
     /// its head writes it (an outer class found by `InnerClasses`, not by the name).
     pub display: String,
+    /// Dotted names of its direct supertypes (superclass first).
+    pub supers: Vec<String>,
+}
+
+/// Dotted names of a class's direct supertypes (superclass first).
+fn supers(cf: &ClassFile<'_>) -> Vec<String> {
+    cf.super_name
+        .iter()
+        .chain(&cf.interfaces)
+        .map(|n| n.replace('/', "."))
+        .collect()
 }
 
 /// The simple name a class's head writes: from `InnerClasses` for a member class, else
@@ -1301,6 +1314,7 @@ pub(crate) fn render_all(
                     nested.push(NestedClass {
                         name: c.name.replace('/', "."),
                         display: d.clone(),
+                        supers: supers(c),
                     });
                     stack.push((&c.name, d));
                 }
@@ -1308,6 +1322,7 @@ pub(crate) fn render_all(
             Ok(RenderedFile {
                 name: cf.name.replace('/', "."),
                 nested,
+                supers: supers(cf),
                 text: out,
             })
         })

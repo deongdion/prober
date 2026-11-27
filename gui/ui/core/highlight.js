@@ -10,7 +10,10 @@
 //              after `new`, `instanceof`, `throws`, `extends`, `implements` and the commas
 //              of their lists; inside type arguments (`List<a>`); in an annotation; alone
 //              in brackets before a value (a cast);
-//   scope      the simple names of the classes whose bodies it is in, outermost first.
+//   scope      the classes whose bodies it is in, outermost first, each by its path of
+//              simple names from the top-level class (`Main`, `Main.In`); local classes
+//              left out (they are no members).
+// A name the file declares as a variable is, before a dot, the variable (as Java has it).
 // Comments are skipped for all this.
 
 const KEYWORDS = new Set((
@@ -29,6 +32,10 @@ const CONDITION = new Set(["if", "while", "for", "switch", "catch", "synchronize
 // Keywords that are values, which may follow a cast.
 const VALUE_WORDS = new Set(["this", "super", "new", "null", "true", "false"]);
 const CLASS_HEADS = new Set(["class", "interface", "enum", "record", "@interface"]);
+// Modifiers type parameters may follow (`public <T> T m()`).
+const MODIFIERS = new Set(["public", "private", "protected", "static", "final", "abstract",
+  "synchronized", "native", "default", "strictfp"]);
+const PRIMITIVES = new Set(["boolean", "byte", "char", "short", "int", "long", "float", "double"]);
 
 const TOKEN = new RegExp([
   "(/\\*[\\s\\S]*?(?:\\*/|$))", // 1 block comment
@@ -41,8 +48,10 @@ const TOKEN = new RegExp([
   "([^\\s\\w$])", // 8 punctuation
 ].join("|"), "g");
 
-// Most words of a qualified class name.
+// Most words of a qualified class name, and most classes nested in one another followed
+// (a class nested deeper is taken for a local one: no member found in it).
 const MAX_PARTS = 32;
+const MAX_NESTING = 32;
 
 const KIND = [null, "com", "com", "str", "str", "ann", "num", "word", "punct"];
 
@@ -51,8 +60,8 @@ const escape = (s) =>
 
 /**
  * The tokens of `text` ({ kind, s, i }; a word or an annotation not a keyword with
- * `word` and `where`, see above), and where its classes are declared: their paths of
- * simple names (`Main.In`) to the offsets of their names.
+ * `word` and `where`, see above), and where its member classes are declared: their
+ * paths of simple names (`Main.In`) to the offsets of their names.
  */
 export function scan(text) {
   const tokens = [];
@@ -62,14 +71,39 @@ export function scan(text) {
     tokens.push({ kind: KIND[k], s: m[0], i: m.index });
   }
   const sig = tokens.filter((t) => t.kind !== "com");
+  const isName = (t) => t?.kind === "word" && !KEYWORDS.has(t.s);
+  const adjacent = (a, b) => a && b && a.i + a.s.length === b.i;
+
+  // First pass: the names the file declares as variables (fields, parameters, locals):
+  // a name after a type and before `=`, `;`, `,`, `)` or `:`. Before a dot such a name
+  // is the variable, not a class of that name (Java looks for variables first there).
+  const vars = new Set();
+  for (let j = 1; j < sig.length; j++) {
+    const t = sig[j];
+    const prev = sig[j - 1];
+    const next = sig[j + 1];
+    if (!isName(t) || !next) continue;
+    const typeBefore = isName(prev) || PRIMITIVES.has(prev.s) || prev.s === ">" || prev.s === "]";
+    const ends = next.s === ";" || next.s === "," || next.s === ")" || next.s === ":" ||
+      (next.s === "=" && sig[j + 2]?.s !== "=");
+    if (typeBefore && ends && sig[j - 2]?.s !== ".") vars.add(t.s);
+  }
+
   const decls = new Map();
-  const scopes = []; // { name, depth }
+  // Class bodies open: each { path (simple names from the top-level class, dotted; null
+  // for a local class, which is no member), depth }.
+  const scopes = [];
+  // Of each brace open, whether it is a class's body.
+  const braces = [];
+  // For each word, the paths of the classes whose bodies it is in, outermost first.
   let scope = [];
-  let depth = 0;
+  // Local classes declared, each with the depth of braces it is declared at (seen while
+  // the braces around it are open).
+  const locals = [];
   let pending = null; // a class declared, its body not yet open
   let typeList = false;
+  let typeListArgs = 0; // the type argument depth its list was started at
   let typeArgs = 0;
-  const isName = (t) => t?.kind === "word" && !KEYWORDS.has(t.s);
   for (let j = 0; j < sig.length; j++) {
     const t = sig[j];
     const prev = sig[j - 1];
@@ -77,29 +111,44 @@ export function scan(text) {
     if (t.kind === "punct") {
       if (t.s === "{") {
         if (pending !== null) {
-          scopes.push({ name: pending, depth });
-          scope = scopes.map((s) => s.name);
+          const outer = scopes.length ? scopes[scopes.length - 1].path : null;
+          const member = braces.length === 0 || braces[braces.length - 1];
+          const path = member && (outer !== null || scopes.length === 0) && scopes.length < MAX_NESTING
+            ? (outer === null ? pending.name : `${outer}.${pending.name}`)
+            : null;
+          // (A local class's name was noted at its head.)
+          if (path !== null) decls.set(path, pending.at);
+          scopes.push({ path, depth: braces.length });
+          scope = scopes.map((s) => s.path).filter((p) => p !== null);
+          braces.push(true);
+        } else {
+          braces.push(false);
         }
         pending = null;
-        depth++;
         typeList = false;
         typeArgs = 0;
       } else if (t.s === "}") {
-        depth--;
-        if (scopes.length && scopes[scopes.length - 1].depth === depth) {
+        braces.pop();
+        while (locals.length && locals[locals.length - 1].depth > braces.length) locals.pop();
+        if (scopes.length && scopes[scopes.length - 1].depth === braces.length) {
           scopes.pop();
-          scope = scopes.map((s) => s.name);
+          scope = scopes.map((s) => s.path).filter((p) => p !== null);
         }
         typeArgs = 0;
       } else if (t.s === ";") {
         pending = null;
         typeList = false;
         typeArgs = 0;
-      } else if (t.s === "<" && (prev?.kind === "word" || prev?.s === ".") && prev.i + prev.s.length === t.i) {
-        // Type arguments: written right after their type (a comparison has spaces).
+      } else if (t.s === "<" && (
+        // Type arguments, written right after their type (a comparison has spaces, or
+        // follows a variable), or type parameters after modifiers or a statement's start.
+        (adjacent(prev, t) && (prev.s === "." || (isName(prev) && !vars.has(prev.s)))) ||
+        (prev?.kind === "word" && MODIFIERS.has(prev.s)) ||
+        prev?.s === "{" || prev?.s === ";" || prev?.s === "}")) {
         typeArgs++;
       } else if (t.s === ">" && typeArgs > 0) {
         typeArgs--;
+        if (typeArgs < typeListArgs) typeList = false;
       } else if (t.s === "(" || t.s === "=") {
         typeList = false;
       }
@@ -107,7 +156,7 @@ export function scan(text) {
     }
     if (t.kind === "ann") {
       if (t.s === "@interface") {
-        if (next?.kind === "word") pending = next.s;
+        if (next?.kind === "word") pending = { name: next.s, at: next.i };
         continue;
       }
       const name = t.s.slice(1);
@@ -118,10 +167,20 @@ export function scan(text) {
     }
     if (t.kind !== "word") continue;
     if (KEYWORDS.has(t.s)) {
-      if (CLASS_HEADS.has(t.s) && next?.kind === "word" && prev?.s !== ".") pending = next.s;
-      if (TYPE_LIST.has(t.s)) typeList = true;
+      if (CLASS_HEADS.has(t.s) && next?.kind === "word" && prev?.s !== ".") {
+        // Local when declared in braces that are not a class's body.
+        const local = braces.length > 0 && !braces[braces.length - 1];
+        pending = { name: next.s, at: next.i, local };
+        if (local) locals.push({ name: next.s, depth: braces.length });
+      }
+      if (TYPE_LIST.has(t.s)) {
+        typeList = true;
+        typeListArgs = typeArgs;
+      }
       continue;
     }
+    // A variable before a dot: what follows is its member.
+    const variable = vars.has(t.s) && next?.s === ".";
     // Its qualifier: the chain of the word before the dot before it, if a name's (and
     // short enough to name a class: longer chains are taken for members, keeping the
     // pass linear).
@@ -133,7 +192,8 @@ export function scan(text) {
       qualifier = named ? before.chain : null;
       t.parts = named ? before.parts + 1 : MAX_PARTS;
     }
-    t.chain = qualifier === null ? undefined : qualifier + t.s + ".";
+    t.chain = qualifier === null || variable ? undefined : qualifier + t.s + ".";
+    if (variable) qualifier = null;
     const after = sig[j + 2];
     const cast =
       prev?.s === "(" &&
@@ -143,15 +203,19 @@ export function scan(text) {
         after?.s === "(" || after?.s === "!" || after?.s === "~");
     const typePos =
       (prev?.kind === "word" && TYPE_AFTER.has(prev.s)) ||
-      (typeList && prev?.s === ",") ||
+      (typeList && (prev?.s === "," || prev?.s === "&")) ||
       typeArgs > 0 ||
       isName(next) ||
       next?.s === "." ||
+      (next?.s === "<" && adjacent(t, next)) ||
       (next?.s === "[" && after?.s === "]") ||
       cast;
     t.word = t.s;
-    t.where = { qualifier, typePos, scope };
-    if (pending === t.s && CLASS_HEADS.has(prev?.s)) decls.set([...scope, t.s].join("."), t.i);
+    // A local class's name (before the class's body too, as in its head) names no class
+    // of the input by a path (its own name there is another).
+    const local = qualifier === "" && (locals.some((l) => l.name === t.s) ||
+      (pending?.name === t.s && pending.local));
+    t.where = { qualifier: local ? null : qualifier, typePos, scope };
   }
   return { tokens, decls };
 }

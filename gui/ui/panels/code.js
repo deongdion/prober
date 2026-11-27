@@ -33,7 +33,10 @@ export function mountCode(host) {
   /** Open tabs, one a file: { raw (its top-level class), title, text, notes, scroll, loading }. */
   let tabs = [];
   let current = null;
-  /** The input's classes: output name -> { raw, top (raw name of its file's class) }. */
+  /**
+   * The input's classes: output name -> { raw, top (raw name of its file's class), supers
+   * (raw names of its direct supertypes) }.
+   */
   let classes = new Map();
   /** Raw name -> output name. */
   let display = new Map();
@@ -44,7 +47,7 @@ export function mountCode(host) {
     classes = new Map();
     display = new Map();
     for (const c of input.classes) {
-      classes.set(c.display, { raw: c.raw, top: c.top_class ?? c.raw });
+      classes.set(c.display, { raw: c.raw, top: c.top_class ?? c.raw, supers: c.supers });
       display.set(c.raw, c.display);
     }
     renderTabs();
@@ -120,10 +123,11 @@ export function mountCode(host) {
    *
    * After dots it names the class of the whole qualified name (`a.b.C`; or, its first
    * word a class's simple name, a member of that class, as `Outer.Inner`); after a value
-   * (`this.f`, `m().f`) none. A simple name is looked up as Java does: a member class of
-   * each class whose body it is in, the innermost first, or one of those classes; then
-   * the class imported by that name (and no other, even when that one is not of the
-   * input); then one of the file's package; then one of a package imported whole or of
+   * (`this.f`, `m().f`, a variable) none. A simple name is looked up as Java does: a
+   * member class of each class whose body it is in, the innermost first (its own or one
+   * it inherits from its supertypes of the input), or the top-level class; then the
+   * class imported by that name (and no other, even when that one is not of the input);
+   * then one of the file's package; then one of a package imported whole or of
    * `java.lang`. A lower-case word (an obfuscated class's name may be one, as may a
    * field's or a method's) is taken for a class only where a type goes.
    */
@@ -137,11 +141,30 @@ export function mountCode(host) {
       if (m[2]) whole.push(m[1]);
       else single.set(m[1].slice(m[1].lastIndexOf(".") + 1), m[1]);
     }
+    // A member class `w` of the class named `owner` (output name): declared in it, or
+    // inherited from its supertypes of the input.
+    const member = (owner, w) => {
+      const own = classes.get(`${owner}.${w}`)?.raw;
+      if (own !== undefined || !classes.get(owner)?.supers?.length) return own;
+      const seen = new Set();
+      const todo = [owner];
+      while (todo.length && seen.size < 256) {
+        const o = todo.shift();
+        if (seen.has(o)) continue;
+        seen.add(o);
+        const raw = classes.get(`${o}.${w}`)?.raw;
+        if (raw !== undefined) return raw;
+        for (const s of classes.get(o)?.supers ?? []) {
+          const d = display.get(s);
+          if (d !== undefined) todo.push(d);
+        }
+      }
+      return undefined;
+    };
     const simple = (w, scope) => {
       let raw;
-      for (let k = scope.length; k > 0 && raw === undefined; k--) {
-        const outer = scope.slice(0, k).join(".");
-        raw = classes.get(`${prefix}${outer}.${w}`)?.raw;
+      for (let k = scope.length - 1; k >= 0 && raw === undefined; k--) {
+        raw = member(prefix + scope[k], w);
       }
       if (raw === undefined && (scope[0] ?? topName.slice(prefix.length)) === w) {
         raw = classes.get(prefix + w)?.raw;
@@ -175,9 +198,12 @@ export function mountCode(host) {
         const named = classes.get(qualified)?.raw;
         if (named !== undefined) return named;
         const [first, ...rest] = qualified.split(".");
-        const outer = simple(first, where.scope);
-        if (outer === undefined) return undefined;
-        return classes.get([display.get(outer) ?? outer, ...rest].join("."))?.raw;
+        let at = simple(first, where.scope);
+        for (const part of rest) {
+          if (at === undefined) return undefined;
+          at = member(display.get(at) ?? at, part);
+        }
+        return at;
       }
       return simple(w, where.scope);
     }

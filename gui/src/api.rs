@@ -30,6 +30,8 @@ pub struct ClassEntry {
     /// Raw name of the top-level class whose file it is written in; None for a
     /// top-level class (one with a file of its own).
     top_class: Option<String>,
+    /// Raw names of its direct supertypes (superclass first).
+    supers: Vec<String>,
 }
 
 /// What opening an input found.
@@ -113,6 +115,7 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
                 file: c.file.to_string_lossy().replace('\\', "/"),
                 dex: c.dex,
                 top_class: c.top,
+                supers: c.supers,
             })
             .collect(),
         warnings: opened

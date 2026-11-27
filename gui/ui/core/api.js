@@ -11,7 +11,7 @@ export const api = {
   startupInput: () => invoke("startup_input"),
   /** Asks for an input file: its path, or null. */
   pickInput: () => invoke("pick_input"),
-  /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class }], warnings, failures, ms }. */
+  /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers }], warnings, failures, ms }. */
   open: (path) => invoke("open", { path }),
   /** A class's file: { text, failures, lookups_out }, or null when there is no such class. */
   classText: (raw) => invoke("class_text", { raw }),

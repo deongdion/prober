@@ -355,6 +355,12 @@ def check_case(case, failures):
             if (dst / "o" / rel).exists():
                 failures.append(f"{name}: unexpected output file {rel}")
         if case.get("jvm"):
+            # Each class is written with its head under the output name the index gives it.
+            index = [json.loads(l) for l in (dst / "index.jsonl").read_text(encoding="utf-8").splitlines()]
+            got = parse_redex(dst / "o" / "sources", {c["display"]: c["raw"] for c in index})
+            for c in index:
+                if c["raw"] not in got:
+                    failures.append(f"{name}: {c['raw']} not written as {c['display']}")
             return
 
         # Ground truth: first definition of each class in load order.

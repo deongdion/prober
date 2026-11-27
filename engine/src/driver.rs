@@ -177,6 +177,9 @@ pub struct ClassIndex {
     pub dex: String,
     /// Raw name of the top-level class it is written in; None for a top-level class.
     pub top: Option<String>,
+    /// Raw names of its direct supertypes (superclass first; of the input or of the
+    /// platform), for the member classes it inherits.
+    pub supers: Vec<String>,
 }
 
 struct Planned {
@@ -1112,6 +1115,10 @@ fn run(
                         .unwrap_or_default(),
                     dex: dexes[di].name().to_string(),
                     top: (top != raw).then(|| top.to_string()),
+                    supers: hierarchy
+                        .parents(raw)
+                        .map(|p| p.iter().map(|s| s.to_string()).collect())
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -1198,7 +1205,12 @@ fn run(
                     })
             };
             for f in files {
-                let crate::jvm::RenderedFile { name, nested, text } = &f;
+                let crate::jvm::RenderedFile {
+                    name,
+                    nested,
+                    supers,
+                    text,
+                } = &f;
                 let (name, text) = (name.clone(), text.clone());
                 if first.contains_key(name.as_str()) {
                     report.duplicate_classes += 1;
@@ -1240,15 +1252,16 @@ fn run(
                     // A line for each class in the file, as for dex classes.
                     // The top-level class named as in the input (a `$` in it kept, as in
                     // `a.X$$serializer`), its members as their heads write them.
-                    let named = std::iter::once((&name, &name))
-                        .chain(nested.iter().map(|n| (&n.name, &n.display)));
-                    for (n, display) in named {
+                    let named = std::iter::once((&name, &name, supers))
+                        .chain(nested.iter().map(|n| (&n.name, &n.display, &n.supers)));
+                    for (n, display, sups) in named {
                         report.index.push(ClassIndex {
                             raw: n.clone(),
                             display: display.clone(),
                             file: rel.clone(),
                             dex: String::new(),
                             top: (*n != name).then(|| name.clone()),
+                            supers: sups.clone(),
                         });
                     }
                 }
