@@ -38,8 +38,8 @@ def class_file(root, cls):
 
 def own_code(code, cls):
     """The code of class `cls` in `code` (its top-level class's file): for a nested one,
-    its block alone, written as a top-level class after the file's `package` and
-    `import` lines, as the reference's tests check one (they make it top-level and write
+    its block alone, written as a top-level class after the file's `package` line and
+    the `import` lines it uses, as the reference's tests check one (they make it top-level and write
     it by itself). The whole file for a top-level class, or a nested one not found by
     name (an anonymous one)."""
     lines = code.split("\n")
@@ -58,8 +58,17 @@ def own_code(code, cls):
         lo, hi, pad = i, end + 1, len(ind)
     if pad == 0 and lo == 0:
         return code
-    head = [l for l in lines if l.startswith(("package ", "import "))]
     body = [l[pad:] if l.startswith(" " * pad) else l.lstrip(" ") for l in lines[lo:hi]]
+    text = "\n".join(body)
+
+    def used(imp):
+        # The name an import brings in (a wildcard's any), used in the block.
+        name = imp.rstrip(";").split(".")[-1]
+        return name == "*" or re.search(r"\b" + re.escape(name) + r"\b", text) is not None
+
+    package = [l for l in lines if l.startswith("package ")][:1]
+    imports = [l for l in lines if l.startswith("import ") and used(l)]
+    head = package + ([""] if package and imports else []) + imports
     return "\n".join(head + ([""] if head else []) + body) + "\n"
 
 
