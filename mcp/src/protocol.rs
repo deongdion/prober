@@ -75,15 +75,20 @@ pub fn seen(line: &[u8], id: &Value) -> Seen {
     }
 }
 
-/// The id of the request line `line` is (a single message's, with a method), if any.
-pub fn request_id(line: &[u8]) -> Option<Value> {
-    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
-        return None;
-    };
-    m.get("method")?;
-    m.get("id")
-        .filter(|i| i.is_string() || i.is_number())
-        .cloned()
+/// Line `line` without request `id` (cancelled before it ran): None when it has no such
+/// request; else what is left of it, None when nothing is (the request alone, or a batch
+/// of it only).
+pub fn without(line: &[u8], id: &Value) -> Option<Option<Vec<u8>>> {
+    let is = |m: &Value| m.get("method").is_some() && m.get("id") == Some(id);
+    match serde_json::from_slice::<Value>(line).ok()? {
+        m @ Value::Object(_) => is(&m).then_some(None),
+        Value::Array(mut batch) => {
+            let at = batch.iter().position(is)?;
+            batch.remove(at);
+            Some((!batch.is_empty()).then(|| Value::Array(batch).to_string().into_bytes()))
+        }
+        _ => None,
+    }
 }
 
 /// A notification of the progress of the request whose progress token is `token`.
@@ -252,12 +257,19 @@ mod tests {
         assert!(matches!(seen(cancel, &id), Seen::Cancel));
         // Of another request: noted, for it not to run.
         assert!(matches!(seen(cancel, &json!(5)), Seen::CancelOther(r) if r == json!(4)));
+        // A request taken out of a line: alone, of a batch, the last of one, none such.
+        let one = br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        assert_eq!(without(one, &json!(2)), Some(None));
+        assert_eq!(without(one, &json!(3)), None);
+        let two = br#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"ping"}]"#;
+        let left = without(two, &json!(2)).unwrap().unwrap();
+        assert_eq!(without(&left, &json!(3)), Some(None));
+        assert_eq!(without(&left, &json!(2)), None);
+        // (An answer with that id is no request.)
         assert_eq!(
-            request_id(br#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#),
-            Some(json!("a"))
+            without(br#"{"jsonrpc":"2.0","id":2,"result":{}}"#, &json!(2)),
+            None
         );
-        assert_eq!(request_id(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#), None);
-        assert_eq!(request_id(b"["), None);
         let Seen::Answer(a) = seen(br#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, &id) else {
             panic!("ping not answered");
         };

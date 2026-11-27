@@ -5,10 +5,11 @@
 //! writes goes to stderr. `mcp [input]` opens `input` first. Lines are read on a thread
 //! of their own, so while a tool runs (a search) the server still takes its cancelling,
 //! answers pings and tells its progress; other requests wait for it, in order (a
-//! request of a batch may be cancelled before its turn too). The input closing is the
-//! client shutting down (the protocol's way for stdio): a tool running then stops
-//! unanswered, none is called after it (even of lines read before), and the server
-//! ends; a client keeps its input open until it has its answers.
+//! request of a batch may be cancelled before its turn too, put off or not). The input
+//! closing is the client shutting down (the protocol's way for stdio): a tool running
+//! then stops unanswered and none is called after it (a call read before takes no
+//! answer); the other requests read are answered, and the server ends. A client keeps
+//! its input open until it has its answers.
 
 mod protocol;
 mod tools;
@@ -24,7 +25,7 @@ use serde_json::Value;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// The lines read (as bytes: one not UTF-8 is answered as unreadable), those put off
-/// while a tool ran, whether the input closed while one ran, and where answers go.
+/// while a tool ran, whether the input closed, and where answers go.
 struct Io {
     lines: mpsc::Receiver<Vec<u8>>,
     held: VecDeque<Vec<u8>>,
@@ -38,13 +39,9 @@ struct Io {
 }
 
 impl Io {
-    /// The next line to answer: put off ones first; none once the input closed while a
-    /// tool ran (the client shutting down, as the protocol has it for stdio: what was
-    /// put off is dropped).
+    /// The next line to answer: put off ones first (after the input closed too: its tool
+    /// calls are then dropped, see `dropped`).
     fn next(&mut self) -> Option<Vec<u8>> {
-        if self.closed {
-            return None;
-        }
         self.cancels.clear();
         self.held.pop_front().or_else(|| self.lines.recv().ok())
     }
@@ -70,12 +67,17 @@ impl Io {
                 // off may be of the batch being answered; else it was answered already
                 // (or never sent): nothing to do.
                 protocol::Seen::CancelOther(other) => {
-                    match self
-                        .held
-                        .iter()
-                        .position(|l| protocol::request_id(l).as_ref() == Some(&other))
-                    {
-                        Some(at) => {
+                    let found =
+                        self.held.iter().enumerate().find_map(|(at, l)| {
+                            protocol::without(l, &other).map(|left| (at, left))
+                        });
+                    match found {
+                        Some((at, Some(left))) => {
+                            if let Some(l) = self.held.get_mut(at) {
+                                *l = left;
+                            }
+                        }
+                        Some((at, None)) => {
                             self.held.remove(at);
                         }
                         None => self.cancels.push(other),
@@ -167,4 +169,69 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::Meanwhile;
+    use serde_json::json;
+
+    fn io() -> (mpsc::Sender<Vec<u8>>, Io) {
+        let (send, lines) = mpsc::channel();
+        let io = Io {
+            lines,
+            held: VecDeque::new(),
+            cancels: Vec::new(),
+            closed: false,
+            out: std::io::stdout(),
+            progressed: None,
+        };
+        (send, io)
+    }
+
+    fn cancel(id: Value) -> Vec<u8> {
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn call(id: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "x"}})
+    }
+
+    #[test]
+    fn cancels_before_their_turn() {
+        let (send, mut io) = io();
+        // Of the batch being answered: its request 2 is not called, 3 is.
+        send.send(cancel(json!(2))).unwrap();
+        assert!(!io.dropped(&json!(1)));
+        assert!(io.dropped(&json!(2)));
+        assert!(!io.dropped(&json!(3)));
+        // Of a batch put off: taken out of it; of a request put off alone: dropped.
+        send.send(
+            json!([call(json!(4)), call(json!(5))])
+                .to_string()
+                .into_bytes(),
+        )
+        .unwrap();
+        send.send(call(json!(6)).to_string().into_bytes()).unwrap();
+        send.send(cancel(json!(4))).unwrap();
+        send.send(cancel(json!(6))).unwrap();
+        assert!(!io.dropped(&json!(3)));
+        let left: Value = serde_json::from_slice(&io.next().unwrap()).unwrap();
+        assert_eq!(left, json!([call(json!(5))]));
+        // Cancels of the line answered before are forgotten with it.
+        send.send(cancel(json!(7))).unwrap();
+        assert!(!io.dropped(&json!(5)));
+        send.send(b"{}".to_vec()).unwrap();
+        assert_eq!(io.next().unwrap(), b"{}");
+        assert!(!io.dropped(&json!(7)));
+        // The input closed: no tool is called, what was read is still taken.
+        send.send(b"[]".to_vec()).unwrap();
+        drop(send);
+        assert!(io.dropped(&json!(8)));
+        assert_eq!(io.next().unwrap(), b"[]");
+        assert!(io.next().is_none());
+    }
 }

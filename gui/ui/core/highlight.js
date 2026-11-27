@@ -93,14 +93,51 @@ export function scan(text) {
     let list = -1; // the bracket depth of the declarations a comma goes on with
     let head = false; // a class declared, its body not yet open
     let inCase = false; // in a `case` label (`case A ->` is no lambda)
-    // After `instanceof`, while its type goes on (`p.Foo<? extends a, b>[]`): the kind of
-    // the variable it declares, or null when not after one. In a record pattern's
-    // brackets (`Foo(var x, Bar(int y))`), the kind of the variables there and the depth
-    // of brackets it opened at.
+    // After `instanceof`, while its type goes on (`p.Foo<? extends a, b>[]`): the bracket
+    // its operand is in (`owner`, null outside any), or null when not after one. In a
+    // record pattern's brackets (`Foo(var x, Bar(int y))`), that owner too, and the
+    // depth of brackets the record opened at.
     let pattern = null;
     let record = null;
-    // Of each bracket open: the token before it, and where it is.
+    // Of each bracket open: where it is, and what its content is as a condition. The
+    // reference language has a condition bring in pattern variables when it is true and
+    // when it is false: `x instanceof Foo f` brings `f` when true; `!a` swaps; `a && b`
+    // brings what both bring when true, `a || b` what both bring when false; brackets
+    // keep it; anything else brings none. A condition is read as terms joined by `||`,
+    // each of operands joined by `&&` (`cur` the operand being read: its `!`s, whether
+    // only they came so far, whether it is no condition of these, and its variables).
+    // A statement `if (c)`, `while (c)` or `for (…; c; …)` in a block makes those `c`
+    // brings when false known after it, to the end of the block.
     const brackets = [];
+    const operand = () => ({ neg: 0, plain: true, other: false, T: [], F: [] });
+    const endOperand = (b) => {
+      const o = b.cur;
+      const [T, F] = o.other ? [[], []] : o.neg % 2 ? [o.F, o.T] : [o.T, o.F];
+      b.terms[b.terms.length - 1].push({ T, F });
+      b.cur = operand();
+    };
+    // What the condition in bracket `b` (read so far) brings when true and when false.
+    const finish = (b) => {
+      endOperand(b);
+      if (b.bad) return { T: [], F: [] };
+      const terms = b.terms.map((ops) => ops.length === 1 ? ops[0] : { T: ops.flatMap((o) => o.T), F: [] });
+      if (terms.length === 1) return terms[0];
+      return { T: [], F: terms.flatMap((o) => o.F) };
+    };
+    const restart = (b) => {
+      b.terms = [[]];
+      b.cur = operand();
+      b.bad = false;
+    };
+    // Whether the statement whose keyword is at `k` is one of a block (not the body of
+    // another statement, nor an else's).
+    const inBlock = (k) => {
+      const before = sig[k - 1];
+      return !before || before.s === "{" || before.s === "}" || before.s === ";" || before.s === ":";
+    };
+    const knownAfter = (vars) => {
+      for (const v of vars) v.decl = "local";
+    };
     const typeGoesOn = (t) =>
       isName(t) || t.s === "final" || t.s === "." || t.s === "<" || t.s === ">" ||
       t.s === "?" || t.s === "[" || t.s === "]" || t.s === "&" ||
@@ -129,29 +166,33 @@ export function scan(text) {
       const next = sig[j + 1];
       const top = blocks[blocks.length - 1];
       const base = top?.base ?? 0;
+      // The bracket open in this block (the condition this token is of), if any.
+      const cb = brackets.length > base ? brackets[brackets.length - 1] : null;
       if (pattern !== null && !typeGoesOn(t)) {
         // A record pattern's brackets.
         if (t.s === "(" && (isName(prev) || (prev.s === ">" && prev.closes))) {
-          record = { kind: pattern, at: paren + 1 };
+          record = { owner: pattern.owner, at: paren + 1 };
         }
         pattern = null;
       }
       if (t.kind === "punct") {
         if (t.s === "(") {
           paren++;
-          brackets.push({
-            after: prev?.s,
-            at: j,
-            // Pattern variables to be known after the statement if this bracket proves
-            // to be the whole condition (see `instanceof`).
-            pats: null,
-          });
+          const b = { after: prev?.s, at: j, group: cb?.cur.plain === true, slot: 0 };
+          restart(b);
+          brackets.push(b);
         } else if (t.s === ")") {
           paren = Math.max(0, paren - 1);
           const b = brackets.pop();
-          // Not the whole condition (`!(x instanceof Foo f) && c`): known in it only.
-          if (b?.pats && sig[j + 1]?.s !== b.pats.end) {
-            for (const v of b.pats.vars) v.decl = "param";
+          const pb = brackets.length > base ? brackets[brackets.length - 1] : null;
+          if (b?.group && pb) {
+            const r = finish(b);
+            pb.cur.T.push(...r.T);
+            pb.cur.F.push(...r.F);
+          }
+          if (pb) pb.cur.plain = false;
+          if ((b?.after === "if" || b?.after === "while") && inBlock(b.at - 1)) {
+            knownAfter(finish(b).F);
           }
           if (paren < list) list = -1;
           if (record !== null && paren < record.at) record = null;
@@ -193,38 +234,55 @@ export function scan(text) {
         } else if (t.s === ":") {
           inCase = false;
         }
+        if (cb && t.s !== "(" && t.s !== ")") {
+          const twin = (a, b) => a?.s === b?.s && adjacent(a, b);
+          if ((t.s === "&" || t.s === "|") && twin(t, next)) {
+            endOperand(cb);
+            if (t.s === "|") cb.terms.push([]);
+          } else if ((t.s === "&" || t.s === "|") && twin(prev, t)) {
+            // (The second of `&&`, `||`.)
+          } else if (t.s === ";") {
+            // A for's: its condition (between the semicolons) read.
+            if (cb.after === "for" && cb.slot++ === 1 && inBlock(cb.at - 1)) {
+              knownAfter(finish(cb).F);
+            }
+            restart(cb);
+          } else if (t.s === "!" && cb.cur.plain && !(next?.s === "=" && adjacent(t, next))) {
+            cb.cur.neg++;
+          } else if (t.s === "." || t.s === "[" || t.s === "]" || t.opens || t.closes ||
+            (angle > 0 && (t.s === "?" || t.s === "," || t.s === "&"))) {
+            cb.cur.plain = false;
+          } else if (t.s === "?" || t.s === ":" || t.s === "-" && next?.s === ">" ||
+            (t.s === "=" && !(next?.s === "=" && adjacent(t, next)) &&
+              !(prev && "=!<>".includes(prev.s) && adjacent(prev, t)))) {
+            // Below `&&` and `||`: the whole is no condition of these.
+            cb.bad = true;
+          } else {
+            cb.cur.other = true;
+            cb.cur.plain = false;
+          }
+        }
         continue;
       }
+      if (cb && t.s !== "instanceof") cb.cur.plain = false;
       if (t.kind === "ann") {
         if (t.s === "@interface") head = true;
         continue;
       }
       if (t.kind !== "word") continue;
-      // A case's guard word (after a pattern's name or its record's bracket), no name.
-      if (inCase && t.s === "when" && (isName(prev) || prev?.s === ")")) {
+      // A case's guard word (after a pattern's variable or its record's bracket), no name.
+      if (inCase && t.s === "when" && (prev?.decl !== undefined || prev?.s === ")")) {
         t.guard = true;
         continue;
       }
       if (KEYWORDS.has(t.s)) {
         if (CLASS_HEADS.has(t.s) && prev?.s !== ".") head = true;
         if (t.s === "case") inCase = true;
-        // Right in a `!(...)` that is the whole condition of an `if`, a `while` or a `for`
-        // (`if (!(x instanceof Foo f)) return; f.go();`), the variable is known after
-        // the statement: to the end of the block (taken back when the bracket closes
-        // with more of the condition after it). Else in the body or the statement after.
+        // Its variable is known in the body or the statement after (as a parameter),
+        // or after a statement as its condition brings it (see `brackets`).
         if (t.s === "instanceof") {
-          const head = brackets[base];
-          const inner = brackets[brackets.length - 1];
-          const before = inner && sig[inner.at - 2];
-          const whole = brackets.length - base === 2 && sig[inner.at - 1]?.s === "!" &&
-            ((head.after === "if" || head.after === "while") ? before?.s === "(" && inner.at - 2 === head.at
-              : head.after === "for" && before?.s === ";") &&
-            // (Of an `else if`, an else's statement: nothing comes after it in its block.)
-            sig[head.at - 2]?.s !== "else";
-          if (whole) {
-            inner.pats ??= { end: head.after === "for" ? ";" : ")", vars: [] };
-            pattern = "local";
-          } else pattern = "param";
+          pattern = { owner: cb };
+          if (cb) cb.cur.plain = false;
         }
         continue;
       }
@@ -241,8 +299,6 @@ export function scan(text) {
         (inCase && ((next.s === "-" && sig[j + 2]?.s === ">" && adjacent(next, sig[j + 2])) ||
           next.s === "when"));
       if (!ends) continue;
-      // A case's guard word, no name.
-      if (inCase && next.s === "when") next.guard = true;
       const typeBefore = prev && (isName(prev) || PRIMITIVES.has(prev.s) || prev.s === "var" ||
         (prev.s === ">" && prev.closes) || prev.s === "]" ||
         (prev.s === "." && sig[j - 2]?.s === "." && sig[j - 3]?.s === "."));
@@ -252,12 +308,12 @@ export function scan(text) {
       // A pattern's variable (of `instanceof`, see there; in a record pattern, as its
       // pattern's), and a case's: known to the end of the block it is in.
       if (pattern !== null) {
-        t.decl = pattern;
-        if (pattern === "local") brackets[brackets.length - 1]?.pats?.vars.push(t);
+        t.decl = "param";
+        pattern.owner?.cur.T.push(t);
         pattern = null;
       } else if (record !== null && paren >= record.at) {
-        t.decl = record.kind;
-        if (record.kind === "local") brackets[record.at - 2]?.pats?.vars.push(t);
+        t.decl = "param";
+        record.owner?.cur.T.push(t);
       }
       else if (inCase) t.decl = "local";
       else if (paren > base) t.decl = "param";
