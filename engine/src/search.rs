@@ -109,11 +109,17 @@ pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<H
                 }
                 b
             };
-            // The whole line, or a part of a long one from a little before the match.
+            // The whole line, or a part of a long one from a little before the match (from
+            // the match when that would leave its end out; as long as it may be near the
+            // line's end).
             let from = if line.len() <= LINE_TEXT {
                 0
             } else {
-                floor(m.start().saturating_sub(BEFORE))
+                let mut from = m.start().saturating_sub(BEFORE);
+                if m.end() > from + LINE_TEXT {
+                    from = m.start();
+                }
+                floor(from.min(line.len() - LINE_TEXT))
             };
             let to = floor(line.len().min(from + LINE_TEXT));
             let text_start = chars(from);
@@ -197,6 +203,19 @@ mod tests {
         let cols: Vec<(usize, usize, usize)> =
             h.iter().map(|h| (h.start, h.end, h.text_start)).collect();
         assert_eq!(cols, [(500, 506, 420), (509, 515, 430)]);
+        // Near the line's end: a part as long as may be, the match in it.
+        let line = format!("{}needle!", "a".repeat(1000));
+        let h = find_in(&line, &re, "a.B", 10);
+        assert_eq!(
+            (h[0].text.len(), h[0].text_start),
+            (LINE_TEXT, 1007 - LINE_TEXT)
+        );
+        assert!(h[0].text.contains("needle!"));
+        // A match longer than the part after BEFORE: the part starts at it.
+        let long = matcher(&query("x{350}", true, false, 10)).unwrap();
+        let line = format!("{}{}", "a".repeat(600), "x".repeat(350));
+        let h = find_in(&format!("{line}{}", "b".repeat(600)), &long, "a.B", 10);
+        assert_eq!((h[0].start, h[0].end, h[0].text_start), (600, 950, 600));
         // A short line whole.
         let h = find_in("int needle;", &re, "a.B", 10);
         assert_eq!((h[0].text.as_str(), h[0].text_start), ("int needle;", 0));

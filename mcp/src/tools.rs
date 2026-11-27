@@ -99,7 +99,8 @@ pub fn list() -> Value {
             "name": "search_code",
             "description": "Finds text (or a regular expression) in the Java decompiled for the input open, \
     every class's file in order of file name. Gives each hit's class, line (from 1), column on that line \
-    (from 1) and the line's text (trimmed; of a long line, a part around the hit). Each class is decompiled \
+    (from 1) and the line's text (trimmed; of a long line, a part around the hit), with the column it \
+    starts at. Each class is decompiled \
     to search it, so a big app takes a while (tens of seconds to minutes): it stops at limit hits (100 \
     unless asked, up to 1000) or after seconds (50 unless asked, up to 600), giving what it found; stopped \
     tells why (limit: more may be found after the hits given; time: classes_searched of classes_in_all \
@@ -349,16 +350,20 @@ impl Input {
                         "file": class.map(|c| c.file.to_string_lossy().replace('\\', "/")),
                         "line": h.line,
                         "column": h.start + 1,
-                        "text": if h.text_start > 0 {
-                            format!("…{}", h.text.trim())
-                        } else {
-                            h.text.trim().to_string()
-                        },
+                        "text": h.text.trim(),
+                        "text_column": h.text_start
+                            + h.text.chars().take_while(|c| c.is_whitespace()).count()
+                            + 1,
                     }));
                 }
                 SearchEvent::Done(r) => {
                     let done = r.map_err(|e| engine::error_chain(&e))?;
-                    let stopped = why.or((done.stopped && done.hits >= limit).then_some("limit"));
+                    // (All searched, it did not stop, whatever was asked meanwhile.)
+                    let stopped = if done.stopped {
+                        why.or((done.hits >= limit).then_some("limit"))
+                    } else {
+                        None
+                    };
                     return Ok(json!({
                         "hits": hits,
                         "classes_searched": done.classes,

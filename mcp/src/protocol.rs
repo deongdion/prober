@@ -35,6 +35,8 @@ impl Meanwhile for Quiet {
 pub enum Seen {
     /// Its cancelling.
     Cancel,
+    /// The cancelling of another request (id), not yet run.
+    CancelOther(Value),
     /// A ping, answered now (this).
     Answer(String),
     /// Anything else, answered after it.
@@ -50,16 +52,29 @@ pub fn seen(line: &[u8], id: &Value) -> Seen {
         return Seen::Later;
     }
     match (m.get("method").and_then(Value::as_str), m.get("id")) {
-        (Some("notifications/cancelled"), None)
-            if m.get("params").and_then(|p| p.get("requestId")) == Some(id) =>
-        {
-            Seen::Cancel
+        (Some("notifications/cancelled"), None) => {
+            match m.get("params").and_then(|p| p.get("requestId")) {
+                Some(r) if r == id => Seen::Cancel,
+                Some(r) if r.is_string() || r.is_number() => Seen::CancelOther(r.clone()),
+                _ => Seen::Later,
+            }
         }
         (Some("ping"), Some(pid)) if pid.is_string() || pid.is_number() => {
             Seen::Answer(result(pid.clone(), json!({})).to_string())
         }
         _ => Seen::Later,
     }
+}
+
+/// The id of the request line `line` is (a single message's, with a method), if any.
+pub fn request_id(line: &[u8]) -> Option<Value> {
+    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
+        return None;
+    };
+    m.get("method")?;
+    m.get("id")
+        .filter(|i| i.is_string() || i.is_number())
+        .cloned()
 }
 
 /// A notification of the progress of the request whose progress token is `token`.
@@ -223,8 +238,14 @@ mod tests {
         let cancel =
             br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#;
         assert!(matches!(seen(cancel, &id), Seen::Cancel));
-        // Of another request: later (taken silently then).
-        assert!(matches!(seen(cancel, &json!(5)), Seen::Later));
+        // Of another request: noted, for it not to run.
+        assert!(matches!(seen(cancel, &json!(5)), Seen::CancelOther(r) if r == json!(4)));
+        assert_eq!(
+            request_id(br#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#),
+            Some(json!("a"))
+        );
+        assert_eq!(request_id(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#), None);
+        assert_eq!(request_id(b"["), None);
         let Seen::Answer(a) = seen(br#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, &id) else {
             panic!("ping not answered");
         };

@@ -93,15 +93,15 @@ export function scan(text) {
     let list = -1; // the bracket depth of the declarations a comma goes on with
     let head = false; // a class declared, its body not yet open
     let inCase = false; // in a `case` label (`case A ->` is no lambda)
-    // Whether the type before the name at `k` follows `instanceof` (`p.Foo<?>[]` too).
-    const afterInstanceof = (k) => {
-      for (let m = k - 1; m >= 0 && m >= k - 24; m--) {
-        const x = sig[m];
-        if (x.s === "instanceof") return true;
-        if (!(isName(x) || x.s === "final" || ".<>?,[]".includes(x.s))) return false;
-      }
-      return false;
-    };
+    // After `instanceof`, while its type goes on (`p.Foo<? extends a, b>[]`): whether
+    // that `instanceof` is under a `!(`, or null when not after one.
+    let pattern = null;
+    // Of each bracket open, whether a `!` is before it.
+    const brackets = [];
+    const typeGoesOn = (t) =>
+      isName(t) || t.s === "final" || t.s === "." || t.s === "<" || t.s === ">" ||
+      t.s === "?" || t.s === "[" || t.s === "]" || t.s === "&" ||
+      (angle > 0 && (t.s === "," || t.s === "extends" || t.s === "super"));
     const lambda = (k) => {
       const b = sig[k];
       if (isName(b)) {
@@ -126,10 +126,14 @@ export function scan(text) {
       const next = sig[j + 1];
       const top = blocks[blocks.length - 1];
       const base = top?.base ?? 0;
+      if (pattern !== null && !typeGoesOn(t)) pattern = null;
       if (t.kind === "punct") {
-        if (t.s === "(") paren++;
-        else if (t.s === ")") {
+        if (t.s === "(") {
+          paren++;
+          brackets.push(prev?.s === "!");
+        } else if (t.s === ")") {
           paren = Math.max(0, paren - 1);
+          brackets.pop();
           if (paren < list) list = -1;
         } else if (t.s === "{" || t.s === "}") {
           if (t.s === "{") blocks.push({ cls: head, base: paren, at: j });
@@ -179,6 +183,8 @@ export function scan(text) {
       if (KEYWORDS.has(t.s)) {
         if (CLASS_HEADS.has(t.s) && prev?.s !== ".") head = true;
         if (t.s === "case") inCase = true;
+        // Under a `!(` of this statement's brackets (those open in the block it is in).
+        if (t.s === "instanceof") pattern = brackets.slice(base).some((n) => n);
         continue;
       }
       if (typeParams > 0 && angle === typeParams && (prev.s === "," || prev.opens)) {
@@ -188,8 +194,9 @@ export function scan(text) {
       if (!next || !top) continue;
       const ends = next.s === ";" || next.s === "," || next.s === ")" || next.s === ":" ||
         next.s === "&" || next.s === "|" || (next.s === "=" && sig[j + 2]?.s !== "=") ||
-        // A pattern of a case (`case Foo f ->`).
-        (inCase && next.s === "-" && sig[j + 2]?.s === ">" && adjacent(next, sig[j + 2]));
+        // A pattern of a case (`case Foo f ->`, `case Foo f when f.ok() ->`).
+        (inCase && ((next.s === "-" && sig[j + 2]?.s === ">" && adjacent(next, sig[j + 2])) ||
+          next.s === "when"));
       if (!ends) continue;
       const typeBefore = prev && (isName(prev) || PRIMITIVES.has(prev.s) || prev.s === "var" ||
         (prev.s === ">" && prev.closes) || prev.s === "]" ||
@@ -197,9 +204,13 @@ export function scan(text) {
       // (A comma in type arguments goes on with no list.)
       if (!typeBefore && !(prev?.s === "," && paren === list && angle === 0)) continue;
       list = paren;
-      // A pattern's variable (`x instanceof Foo f`, also as `!(x instanceof Foo f)` before
-      // a `return`) and a case's: known to the end of the block it is in.
-      if (afterInstanceof(j) || inCase) t.decl = "local";
+      // A pattern's variable: of `x instanceof Foo f`, known in the body or the statement
+      // that follows (as a parameter); under a `!(` (`if (!(x instanceof Foo f)) return;`),
+      // and of a case, to the end of the block it is in.
+      if (pattern !== null) {
+        t.decl = pattern ? "local" : "param";
+        pattern = null;
+      } else if (inCase) t.decl = "local";
       else if (paren > base) t.decl = "param";
       else if (top.cls) {
         t.decl = "field";
@@ -370,7 +381,8 @@ export function scan(text) {
     t.word = t.s;
     // A local class's name (before the class's body too, as in its head) names no class
     // of the input by a path (its own name there is another).
-    const hidden = qualifier === "" && (localNames.get(t.s) ?? 0) > 0;
+    // A name declared (a variable's, a type parameter's) is no class either.
+    const hidden = t.decl !== undefined || (qualifier === "" && (localNames.get(t.s) ?? 0) > 0);
     t.where = { qualifier: hidden ? null : qualifier, typePos, scope };
     // A name declared comes into scope.
     if (t.decl === "param") bring(vars, t.s, params);

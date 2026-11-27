@@ -9,7 +9,7 @@
 mod protocol;
 mod tools;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,17 +20,28 @@ use serde_json::Value;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// The lines read (as bytes: one not UTF-8 is answered as unreadable), those put off
-/// while a tool ran, and where answers go.
+/// while a tool ran, the requests cancelled before they ran (ids as JSON text), and
+/// where answers go.
 struct Io {
     lines: mpsc::Receiver<Vec<u8>>,
     held: VecDeque<Vec<u8>>,
+    cancelled: HashSet<String>,
     out: std::io::Stdout,
-    progressed: Option<Instant>,
+    /// The progress last told of the request running, and when.
+    progressed: Option<(Instant, usize)>,
 }
 
 impl Io {
+    /// The next line to answer: put off ones first; a request cancelled before it ran
+    /// is passed over (it takes no answer).
     fn next(&mut self) -> Option<Vec<u8>> {
-        self.held.pop_front().or_else(|| self.lines.recv().ok())
+        loop {
+            let line = self.held.pop_front().or_else(|| self.lines.recv().ok())?;
+            match protocol::request_id(&line) {
+                Some(id) if self.cancelled.remove(&id.to_string()) => {}
+                _ => return Some(line),
+            }
+        }
     }
 
     fn write(&mut self, text: &str) -> std::io::Result<()> {
@@ -43,20 +54,33 @@ impl Io {
 impl protocol::Meanwhile for Io {
     fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool {
         let mut cancelled = false;
-        while let Ok(line) = self.lines.try_recv() {
+        loop {
+            let line = match self.lines.try_recv() {
+                Ok(l) => l,
+                Err(mpsc::TryRecvError::Empty) => break,
+                // Input closed: the client is gone, nothing to run for.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    cancelled = true;
+                    break;
+                }
+            };
             match protocol::seen(&line, id) {
                 protocol::Seen::Cancel => cancelled = true,
+                protocol::Seen::CancelOther(other) => {
+                    self.cancelled.insert(other.to_string());
+                }
                 // Its writing failing, the client is gone: nothing to run for.
                 protocol::Seen::Answer(a) => cancelled |= self.write(&a).is_err(),
                 protocol::Seen::Later => self.held.push_back(line),
             }
         }
+        // Progress told each second, when it went on (it only ever grows).
         if let Some(token) = token
             && self
                 .progressed
-                .is_none_or(|t| t.elapsed() >= PROGRESS_EVERY)
+                .is_none_or(|(t, told)| t.elapsed() >= PROGRESS_EVERY && done > told)
         {
-            self.progressed = Some(Instant::now());
+            self.progressed = Some((Instant::now(), done));
             cancelled |= self.write(&protocol::progress(token, done, total)).is_err();
         }
         cancelled
@@ -95,6 +119,7 @@ fn main() -> anyhow::Result<()> {
     let mut io = Io {
         lines,
         held: VecDeque::new(),
+        cancelled: HashSet::new(),
         out: std::io::stdout(),
         progressed: None,
     };

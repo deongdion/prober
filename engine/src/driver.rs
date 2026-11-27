@@ -388,8 +388,14 @@ impl Classes<'_> {
     /// [`Classes::text`], a panic in writing caught and given as [`Error::Panicked`] (a
     /// session answering many requests goes on after one class's bug).
     pub fn text_caught(&self, raw: &str) -> Option<Result<ClassText>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.text(raw)))
-            .unwrap_or(Some(Err(Error::Panicked)))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.text(raw))).unwrap_or_else(
+            |_| {
+                // What a class's writing keeps on its thread (its work left), put back;
+                // the rest is made anew for each class.
+                crate::codegen::fallback::reset_after_panic();
+                Some(Err(Error::Panicked))
+            },
+        )
     }
 
     /// Searches the files of all top-level classes, written one by one as by

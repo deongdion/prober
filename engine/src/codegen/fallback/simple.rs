@@ -8367,6 +8367,12 @@ pub(super) fn tidy_begin(work: u64) -> u64 {
     TIDY_LEFT.with(|c| c.replace(work))
 }
 
+/// Puts the work left back to none started (after a class's writing stopped on a panic
+/// between [`tidy_begin`] and [`tidy_end`]), so the next class is written as ever.
+pub(crate) fn tidy_reset() {
+    TIDY_LEFT.with(|c| c.set(u64::MAX));
+}
+
 /// Ends the passes [`tidy_begin`] started (`before`: what it gave); whether they ran
 /// out of work (and so what they made is not to be used).
 pub(super) fn tidy_end(before: u64) -> bool {
