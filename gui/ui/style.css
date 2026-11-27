@@ -87,6 +87,25 @@ input:focus { border-color: var(--accent); }
   text-overflow: ellipsis;
 }
 
+/* Slots with tabs */
+.slot-tabs { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--line); }
+.slot-tab { border: 0; border-radius: 4px 4px 0 0; background: none; color: var(--muted); padding: 4px 10px; }
+.slot-tab.active { background: var(--panel-2); color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+.slot-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.slot-pane[hidden] { display: none; }
+
+/* Search */
+.search-head { padding: 8px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--line); }
+.search-head .row { display: flex; gap: 10px; align-items: center; }
+.search-head label { display: flex; gap: 4px; align-items: center; color: var(--muted); font-size: 12px; }
+.search-state { padding: 4px 8px; color: var(--muted); font-size: 12px; }
+.results { flex: 1; overflow: auto; font-size: 12px; }
+.results .file { padding: 4px 8px 2px; color: var(--type); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.results .hit { padding: 1px 8px 1px 20px; cursor: pointer; white-space: pre; overflow: hidden; text-overflow: ellipsis; font: 12px/1.5 var(--mono); }
+.results .hit:hover { background: var(--panel-2); }
+.results .hit .n { color: var(--com); margin-right: 8px; }
+.results .hit mark { background: var(--hit); color: inherit; }
+
 /* Tree */
 .tree-head { padding: 8px; border-bottom: 1px solid var(--line); }
 .tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }

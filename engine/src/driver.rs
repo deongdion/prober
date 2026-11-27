@@ -180,6 +180,9 @@ pub struct ClassIndex {
     /// Raw names of its direct supertypes (superclass first; of the input or of the
     /// platform), for the member classes it inherits.
     pub supers: Vec<String>,
+    /// A member class declared `private` (which its outer class's subclasses do not
+    /// inherit).
+    pub private_member: bool,
 }
 
 struct Planned {
@@ -382,6 +385,69 @@ impl Classes<'_> {
             failures,
             lookups_out,
         }))
+    }
+
+    /// Searches the files of all top-level classes, written one by one as by
+    /// [`Classes::text`] (on the run's threads; none kept), in the order of their paths:
+    /// gives `hit` each place found, in that order, up to `q.limit`. Stops early when
+    /// `progress.cancel` is set. The hits are the same whatever the threads do.
+    pub fn search(
+        &self,
+        q: &crate::search::Query,
+        progress: &crate::search::Progress,
+        hit: &mut dyn FnMut(crate::search::Hit),
+    ) -> Result<crate::search::Searched> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Classes written at once: enough for the threads, few enough to stop soon.
+        const BATCH: usize = 256;
+        let re = crate::search::matcher(q)?;
+        let mut tops: Vec<&ClassIndex> = self.index.iter().filter(|c| c.top.is_none()).collect();
+        tops.sort_by(|a, b| a.file.cmp(&b.file));
+        progress.total.store(tops.len(), Relaxed);
+        let mut out = crate::search::Searched::default();
+        for batch in tops.chunks(BATCH) {
+            if progress.cancel.load(Relaxed) || out.hits >= q.limit {
+                out.stopped = true;
+                break;
+            }
+            let most = q.limit - out.hits;
+            // Per class: None when skipped (cancelled), Some(None) when it could not be
+            // written.
+            let found: Vec<Option<Option<Vec<crate::search::Hit>>>> = batch
+                .par_iter()
+                .map(|c| {
+                    if progress.cancel.load(Relaxed) {
+                        return None;
+                    }
+                    let r = match self.text(&c.raw) {
+                        Some(Ok(t)) => Some(crate::search::find_in(&t.text, &re, &c.raw, most)),
+                        _ => None,
+                    };
+                    progress.done.fetch_add(1, Relaxed);
+                    Some(r)
+                })
+                .collect();
+            for f in found.into_iter().flatten() {
+                out.classes += 1;
+                let Some(hits) = f else {
+                    out.failed += 1;
+                    continue;
+                };
+                for h in hits {
+                    if out.hits >= q.limit {
+                        out.stopped = true;
+                        break;
+                    }
+                    out.hits += 1;
+                    progress.hits.store(out.hits, Relaxed);
+                    hit(h);
+                }
+            }
+        }
+        if progress.cancel.load(Relaxed) {
+            out.stopped = true;
+        }
+        Ok(out)
     }
 }
 
@@ -1119,6 +1185,9 @@ fn run(
                         .parents(raw)
                         .map(|p| p.iter().map(|s| s.to_string()).collect())
                         .unwrap_or_default(),
+                    private_member: hierarchy.access(raw).is_some_and(|(flags, member)| {
+                        member && flags & crate::codegen::flags::PRIVATE != 0
+                    }),
                 });
             }
         }
@@ -1252,9 +1321,12 @@ fn run(
                     // A line for each class in the file, as for dex classes.
                     // The top-level class named as in the input (a `$` in it kept, as in
                     // `a.X$$serializer`), its members as their heads write them.
-                    let named = std::iter::once((&name, &name, supers))
-                        .chain(nested.iter().map(|n| (&n.name, &n.display, &n.supers)));
-                    for (n, display, sups) in named {
+                    let named = std::iter::once((&name, &name, supers, false)).chain(
+                        nested
+                            .iter()
+                            .map(|n| (&n.name, &n.display, &n.supers, n.private_member)),
+                    );
+                    for (n, display, sups, private_member) in named {
                         report.index.push(ClassIndex {
                             raw: n.clone(),
                             display: display.clone(),
@@ -1262,6 +1334,7 @@ fn run(
                             dex: String::new(),
                             top: (*n != name).then(|| name.clone()),
                             supers: sups.clone(),
+                            private_member,
                         });
                     }
                 }

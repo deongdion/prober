@@ -1199,6 +1199,8 @@ pub struct NestedClass {
     pub display: String,
     /// Dotted names of its direct supertypes (superclass first).
     pub supers: Vec<String>,
+    /// Declared `private` (by its `InnerClasses` entry).
+    pub private_member: bool,
 }
 
 /// Dotted names of a class's direct supertypes (superclass first).
@@ -1315,6 +1317,7 @@ pub(crate) fn render_all(
                         name: c.name.replace('/', "."),
                         display: d.clone(),
                         supers: supers(c),
+                        private_member: c.inner_flags().is_some_and(|f| f & 0x0002 != 0),
                     });
                     stack.push((&c.name, d));
                 }

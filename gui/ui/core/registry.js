@@ -6,9 +6,13 @@ const panels = [];
 const commands = new Map();
 const listeners = new Map();
 
-/** Places a panel: `mount(element, ctx)` is called with its slot's element. */
-export function registerPanel({ id, slot, mount }) {
-  panels.push({ id, slot, mount });
+/**
+ * Places a panel in a slot: `mount(element, ctx)` is called with an element of its own
+ * there. A slot with more than one panel shows tabs to pick one (`title` names it);
+ * event "show-panel" (with its id) brings one forward.
+ */
+export function registerPanel({ id, slot, title, mount }) {
+  panels.push({ id, slot, title: title ?? id, mount });
 }
 
 /** A command by name, run by `run(name)`; `key` (as "Ctrl+O") runs it too. */
@@ -40,9 +44,42 @@ export function emit(name, payload) {
 
 /** Mounts every panel into its slot (`[data-slot=...]`). */
 export function mountAll(ctx) {
+  const slots = new Map();
   for (const p of panels) {
-    const host = document.querySelector(`[data-slot="${p.slot}"]`);
-    if (host) p.mount(host, ctx);
+    if (!slots.has(p.slot)) slots.set(p.slot, []);
+    slots.get(p.slot).push(p);
+  }
+  for (const [slot, list] of slots) {
+    const host = document.querySelector(`[data-slot="${slot}"]`);
+    if (!host) continue;
+    if (list.length === 1) {
+      list[0].mount(host, ctx);
+      continue;
+    }
+    const tabs = document.createElement("div");
+    tabs.className = "slot-tabs";
+    host.append(tabs);
+    const panes = new Map();
+    const show = (id) => {
+      for (const [pid, { tab, pane }] of panes) {
+        tab.classList.toggle("active", pid === id);
+        pane.hidden = pid !== id;
+      }
+    };
+    for (const p of list) {
+      const tab = document.createElement("button");
+      tab.className = "slot-tab";
+      tab.textContent = p.title;
+      tab.addEventListener("click", () => show(p.id));
+      tabs.append(tab);
+      const pane = document.createElement("div");
+      pane.className = "slot-pane";
+      host.append(pane);
+      panes.set(p.id, { tab, pane });
+      p.mount(pane, ctx);
+    }
+    show(list[0].id);
+    on("show-panel", (id) => panes.has(id) && show(id));
   }
 }
 

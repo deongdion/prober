@@ -14,13 +14,17 @@ use serde_json::{Value, json};
 /// How to use the tools, given to the agent when it connects.
 pub const INSTRUCTIONS: &str = "Decompiles Android apps (apk, apks, xapk, aab, dex, jar, class) to Java for \
 static analysis. Call open_input with a file's path first; then list_packages and list_classes to find \
-classes, and class_source to read one (a nested class gives its top-level class's file). Classes are named \
-as in the output (a.b.C.D for a nested class D) or as in the input (a.b.C$D).";
+classes, and class_source to read one (a nested class gives its top-level class's file); search_code finds \
+text or a regular expression in all the code (it decompiles every class, so it takes a while on a big app). \
+Classes are named as in the output (a.b.C.D for a nested class D) or as in the input (a.b.C$D).";
 
 /// Most lines of a class's file given when no range is asked for.
 const LINES: usize = 1500;
 /// Most classes one listing gives.
 const LISTED: usize = 1000;
+/// Hits one search gives unless asked for another number, and the most it gives.
+const HITS: usize = 100;
+const MOST_HITS: usize = 1000;
 
 /// The input open (if any) and how to find its classes.
 #[derive(Default)]
@@ -87,6 +91,23 @@ pub fn list() -> Value {
                 },
                 "required": ["name"]
             }
+        },
+        {
+            "name": "search_code",
+            "description": "Finds text (or a regular expression) in the Java decompiled for the input open, \
+    every class's file in order of file name. Gives each hit's class, line (from 1), column (from 1) and \
+    line text; at most limit hits (100 unless asked, up to 1000), and whether it stopped at them. Each \
+    class is decompiled to search it, so a big app takes a while (tens of seconds).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text to find, or a regular expression if regex is true" },
+                    "regex": { "type": "boolean", "description": "query is a regular expression (Rust regex syntax)" },
+                    "ignore_case": { "type": "boolean", "description": "Any case matches" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                },
+                "required": ["query"]
+            }
         }
     ])
 }
@@ -102,6 +123,7 @@ impl Server {
             "list_packages" => self.input().map(|i| i.packages(string(args, "prefix"))),
             "list_classes" => self.input().map(|i| i.classes(args)),
             "class_source" => self.input().and_then(|i| i.source(args)),
+            "search_code" => self.input().and_then(|i| i.search(args)),
             _ => return None,
         })
     }
@@ -246,6 +268,53 @@ impl Input {
             out.push('\n');
         }
         Ok(out)
+    }
+}
+
+impl Input {
+    fn search(&self, args: &Value) -> Result<String, String> {
+        use engine::session::SearchEvent;
+        let text = string(args, "query").ok_or("query is needed")?;
+        let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let limit = number(args, "limit").unwrap_or(HITS).clamp(1, MOST_HITS);
+        let search = self
+            .session
+            .search(engine::search::Query {
+                text: text.to_string(),
+                regex: flag("regex"),
+                ignore_case: flag("ignore_case"),
+                limit,
+            })
+            .map_err(|e| engine::error_chain(&e))?;
+        let mut hits = Vec::new();
+        for event in search.events() {
+            match event {
+                SearchEvent::Hit(h) => {
+                    let class = self
+                        .by_name
+                        .get(&h.class)
+                        .and_then(|i| self.classes.get(*i));
+                    hits.push(json!({
+                        "class": class.map_or(h.class.as_str(), |c| c.display.as_str()),
+                        "file": class.map(|c| c.file.to_string_lossy().replace('\\', "/")),
+                        "line": h.line,
+                        "column": h.start + 1,
+                        "text": h.text.trim(),
+                    }));
+                }
+                SearchEvent::Done(r) => {
+                    let done = r.map_err(|e| engine::error_chain(&e))?;
+                    return Ok(json!({
+                        "hits": hits,
+                        "classes_searched": done.classes,
+                        "classes_failed": done.failed,
+                        "stopped_at_limit": done.stopped && done.hits >= limit,
+                    })
+                    .to_string());
+                }
+            }
+        }
+        Err("the search ended without an answer (the input was closed)".into())
     }
 }
 

@@ -12,7 +12,9 @@ fn main() -> anyhow::Result<()> {
             api::startup_input,
             api::pick_input,
             api::open,
-            api::class_text
+            api::class_text,
+            api::search,
+            api::cancel_search
         ])
         .run(tauri::generate_context!())?;
     Ok(())

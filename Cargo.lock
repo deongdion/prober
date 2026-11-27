@@ -855,6 +855,7 @@ dependencies = [
  "libdeflater",
  "memmap2",
  "rayon",
+ "regex",
  "serde",
  "thiserror 2.0.21",
  "toml 0.8.2",

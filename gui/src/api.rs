@@ -14,6 +14,41 @@ use tauri::State;
 #[derive(Default)]
 pub struct Open {
     session: Mutex<Option<Arc<Session>>>,
+    /// The progress (and cancel flag) of the search running, if any.
+    search: Mutex<Option<Arc<engine::search::Progress>>>,
+}
+
+/// A place a search found.
+#[derive(Serialize)]
+pub struct SearchHit {
+    /// Raw name of the top-level class whose file it is in.
+    class: String,
+    /// Line from 1; the match's start and end on it, in characters.
+    line: usize,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// What a search sends the window while it runs.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SearchMessage {
+    /// Hits found since the last message (in order), and classes searched so far.
+    Hits {
+        hits: Vec<SearchHit>,
+        done: usize,
+        total: usize,
+    },
+    /// The end: how it went, or why it could not run.
+    Done {
+        classes: usize,
+        failed: usize,
+        hits: usize,
+        stopped: bool,
+        error: Option<String>,
+        ms: f64,
+    },
 }
 
 /// A class of the input open.
@@ -32,6 +67,8 @@ pub struct ClassEntry {
     top_class: Option<String>,
     /// Raw names of its direct supertypes (superclass first).
     supers: Vec<String>,
+    /// A member class declared `private` (not inherited).
+    private_member: bool,
 }
 
 /// What opening an input found.
@@ -116,6 +153,7 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
                 dex: c.dex,
                 top_class: c.top,
                 supers: c.supers,
+                private_member: c.private_member,
             })
             .collect(),
         warnings: opened
@@ -147,6 +185,116 @@ pub async fn class_text(state: State<'_, Open>, raw: String) -> Result<Option<Cl
         text: t.text,
         lookups_out: t.lookups_out,
     }))
+}
+
+/// Searches the code of the input open (the search before is cancelled), sending its
+/// hits and progress to `on_event` about every 100 ms, then how it went.
+#[tauri::command]
+pub async fn search(
+    state: State<'_, Open>,
+    text: String,
+    regex: bool,
+    ignore_case: bool,
+    limit: usize,
+    on_event: tauri::ipc::Channel<SearchMessage>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::RecvTimeoutError;
+    let session = state
+        .session
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("no input open")?;
+    let search = session
+        .search(engine::search::Query {
+            text,
+            regex,
+            ignore_case,
+            limit,
+        })
+        .map_err(|e| engine::error_chain(&e))?;
+    let progress = Arc::clone(&search.progress);
+    if let Some(before) = state
+        .search
+        .lock()
+        .map_err(|e| e.to_string())?
+        .replace(Arc::clone(&progress))
+    {
+        before.cancel.store(true, Relaxed);
+    }
+    let t = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hits = Vec::new();
+        let mut sent = std::time::Instant::now();
+        loop {
+            let event = search
+                .events()
+                .recv_timeout(std::time::Duration::from_millis(50));
+            let end = match event {
+                Ok(engine::session::SearchEvent::Hit(h)) => {
+                    hits.push(SearchHit {
+                        class: h.class,
+                        line: h.line,
+                        start: h.start,
+                        end: h.end,
+                        text: h.text,
+                    });
+                    None
+                }
+                Ok(engine::session::SearchEvent::Done(r)) => {
+                    Some(r.map_err(|e| engine::error_chain(&e)))
+                }
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Err("input closed".to_string())),
+            };
+            if end.is_some() || sent.elapsed().as_millis() >= 100 {
+                let batch = SearchMessage::Hits {
+                    hits: std::mem::take(&mut hits),
+                    done: progress.done.load(Relaxed),
+                    total: progress.total.load(Relaxed),
+                };
+                if on_event.send(batch).is_err() {
+                    // The window is gone.
+                    search.cancel();
+                }
+                sent = std::time::Instant::now();
+            }
+            if let Some(r) = end {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let done = match r {
+                    Ok(s) => SearchMessage::Done {
+                        classes: s.classes,
+                        failed: s.failed,
+                        hits: s.hits,
+                        stopped: s.stopped,
+                        error: None,
+                        ms,
+                    },
+                    Err(e) => SearchMessage::Done {
+                        classes: 0,
+                        failed: 0,
+                        hits: 0,
+                        stopped: true,
+                        error: Some(e),
+                        ms,
+                    },
+                };
+                let _ = on_event.send(done);
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Stops the search running, if any (its end is still sent).
+#[tauri::command]
+pub fn cancel_search(state: State<'_, Open>) -> Result<(), String> {
+    if let Some(p) = state.search.lock().map_err(|e| e.to_string())?.as_ref() {
+        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Name and version of the app, for its title.

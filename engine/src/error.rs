@@ -23,6 +23,10 @@ pub enum Error {
     /// The worker thread pool could not be started.
     #[error("thread pool could not be started")]
     ThreadPool(#[source] rayon::ThreadPoolBuildError),
+    /// What a search was asked to find is no pattern (empty, or a bad regular
+    /// expression).
+    #[error("bad search pattern: {0}")]
+    Pattern(String),
     /// A session's worker thread could not be started.
     #[error("session thread could not be started")]
     Thread(#[source] std::io::Error),

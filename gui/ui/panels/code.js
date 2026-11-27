@@ -35,7 +35,7 @@ export function mountCode(host) {
   let current = null;
   /**
    * The input's classes: output name -> { raw, top (raw name of its file's class), supers
-   * (raw names of its direct supertypes) }.
+   * (raw names of its direct supertypes), private (a member class declared so) }.
    */
   let classes = new Map();
   /** Raw name -> output name. */
@@ -47,7 +47,12 @@ export function mountCode(host) {
     classes = new Map();
     display = new Map();
     for (const c of input.classes) {
-      classes.set(c.display, { raw: c.raw, top: c.top_class ?? c.raw, supers: c.supers });
+      classes.set(c.display, {
+        raw: c.raw,
+        top: c.top_class ?? c.raw,
+        supers: c.supers,
+        private: c.private_member,
+      });
       display.set(c.raw, c.display);
     }
     renderTabs();
@@ -58,9 +63,14 @@ export function mountCode(host) {
   });
 
   on("open-class", (raw) => show(raw));
+  // A place in a class's file: { raw (its top-level class), line (from 1), start, end }.
+  on("open-at", ({ raw, line }) => show(raw, line));
 
-  /** Shows class `raw`: its file's tab (opened if need be), at its declaration if nested. */
-  async function show(raw) {
+  /**
+   * Shows class `raw`: its file's tab (opened if need be), at line `line` (from 1) when
+   * given, else at its declaration if nested.
+   */
+  async function show(raw, line = null) {
     const name = display.get(raw);
     const top = (name !== undefined && classes.get(name)?.top) || raw;
     if (current) current.scroll = code.scrollTop;
@@ -94,7 +104,17 @@ export function mountCode(host) {
     }
     loading.hidden = true;
     renderCode(tab);
-    if (raw !== top) toDeclaration(raw);
+    if (line !== null) toLine(line - 1);
+    else if (raw !== top) toDeclaration(raw);
+  }
+
+  /** Scrolls to line `at` (from 0) of the file shown and flashes it. */
+  function toLine(at) {
+    const src = code.querySelector(".source");
+    if (!src) return;
+    const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
+    code.scrollTop = Math.max(0, at * lineHeight - code.clientHeight / 3);
+    flash(at, lineHeight);
   }
 
   /**
@@ -112,9 +132,7 @@ export function mountCode(host) {
     if (offset === undefined || !src) return;
     let at = 0;
     for (let i = current.text.indexOf("\n"); i >= 0 && i < offset; i = current.text.indexOf("\n", i + 1)) at++;
-    const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
-    code.scrollTop = Math.max(0, at * lineHeight - code.clientHeight / 3);
-    flash(at, lineHeight);
+    toLine(at);
   }
 
   /**
@@ -142,7 +160,7 @@ export function mountCode(host) {
       else single.set(m[1].slice(m[1].lastIndexOf(".") + 1), m[1]);
     }
     // A member class `w` of the class named `owner` (output name): declared in it, or
-    // inherited from its supertypes of the input.
+    // inherited from its supertypes of the input (not a private one: those are not).
     const member = (owner, w) => {
       const own = classes.get(`${owner}.${w}`)?.raw;
       if (own !== undefined || !classes.get(owner)?.supers?.length) return own;
@@ -152,8 +170,8 @@ export function mountCode(host) {
         const o = todo.shift();
         if (seen.has(o)) continue;
         seen.add(o);
-        const raw = classes.get(`${o}.${w}`)?.raw;
-        if (raw !== undefined) return raw;
+        const found = classes.get(`${o}.${w}`);
+        if (found !== undefined && !found.private) return found.raw;
         for (const s of classes.get(o)?.supers ?? []) {
           const d = display.get(s);
           if (d !== undefined) todo.push(d);

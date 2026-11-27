@@ -7,15 +7,52 @@
 //! for inputs not trusted) or take more kinds of them, without its callers changing.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 
 use crate::driver::{ClassIndex, ClassText, Options, Report};
+use crate::search::{Hit, Progress, Query, Searched};
 use crate::{Error, Result};
 
 /// A request to a session's worker, with where its answer goes.
 enum Request {
     /// The file written for a class (raw name).
     Text(String, mpsc::Sender<Option<Result<ClassText>>>),
+    /// A search of all classes' code, run beside other requests.
+    Search(Query, Arc<Progress>, mpsc::Sender<SearchEvent>),
+}
+
+/// What a search sends while it runs: its hits in order, then how it went.
+#[derive(Debug)]
+pub enum SearchEvent {
+    Hit(Hit),
+    Done(Result<Searched>),
+}
+
+/// A search running in a session (see [`Session::search`]); dropping it cancels it.
+pub struct Search {
+    /// Its progress (classes searched, in all, hits), and its cancel flag.
+    pub progress: Arc<Progress>,
+    events: mpsc::Receiver<SearchEvent>,
+}
+
+impl Search {
+    /// Its events: hits in order, then [`SearchEvent::Done`] (none after). The channel
+    /// closes after it, or when the session closes.
+    pub fn events(&self) -> &mpsc::Receiver<SearchEvent> {
+        &self.events
+    }
+
+    /// Stops it after the classes being written ([`SearchEvent::Done`] still comes).
+    pub fn cancel(&self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// What opening an input found: its classes and the report of loading and planning.
@@ -59,8 +96,13 @@ impl Session {
     }
 
     /// Loads and plans `input` with `opts` (as a run, see [`crate::driver::open_with`]) on
-    /// a worker thread of its own; returns once it is planned (or failed to be).
-    pub fn open(input: Vec<PathBuf>, opts: Options) -> Result<(Session, Opened)> {
+    /// a worker thread of its own; returns once it is planned (or failed to be). Its
+    /// run has at least two threads: one answers requests while the others search.
+    pub fn open(input: Vec<PathBuf>, mut opts: Options) -> Result<(Session, Opened)> {
+        let threads = opts.threads.filter(|&n| n > 0).unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
+        });
+        opts.threads = Some(threads.max(2));
         let (requests, inbox) = mpsc::channel::<Request>();
         let (ready, opened) = mpsc::channel::<Result<Opened>>();
         let worker = std::thread::Builder::new()
@@ -74,15 +116,40 @@ impl Session {
                     if ready.send(Ok(opened)).is_err() {
                         return;
                     }
-                    // Until every sender (the session) is dropped.
-                    for request in inbox {
-                        match request {
-                            Request::Text(raw, answer) => {
-                                // A caller gone takes no answer.
-                                let _ = answer.send(classes.text(&raw));
+                    // Searches run on the run's threads while this one answers other
+                    // requests, until every sender (the session) is dropped; then those
+                    // still running are cancelled and waited for.
+                    rayon::scope(move |scope| {
+                        let mut running: Vec<std::sync::Weak<Progress>> = Vec::new();
+                        // This thread only answers: it takes no job of a search (one
+                        // would hold every request until it ended), so the run's other
+                        // threads search (see `open`: there is always one).
+                        while let Ok(request) = inbox.recv() {
+                            match request {
+                                Request::Text(raw, answer) => {
+                                    // A caller gone takes no answer.
+                                    let _ = answer.send(classes.text(&raw));
+                                }
+                                Request::Search(q, progress, events) => {
+                                    running.retain(|p| p.strong_count() > 0);
+                                    running.push(Arc::downgrade(&progress));
+                                    scope.spawn(move |_| {
+                                        let mut send = |h| {
+                                            if events.send(SearchEvent::Hit(h)).is_err() {
+                                                // Its caller is gone: no one to search for.
+                                                progress.cancel.store(true, Ordering::Relaxed);
+                                            }
+                                        };
+                                        let r = classes.search(&q, &progress, &mut send);
+                                        let _ = events.send(SearchEvent::Done(r));
+                                    });
+                                }
                             }
                         }
-                    }
+                        for p in running.iter().filter_map(std::sync::Weak::upgrade) {
+                            p.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
                 });
                 if let Err(e) = r {
                     let _ = ready.send(Err(e));
@@ -109,6 +176,22 @@ impl Session {
             .recv()
             .map_err(|_| Error::SessionClosed)?
             .transpose()
+    }
+}
+
+impl Session {
+    /// Starts searching the code of all top-level classes (see
+    /// [`crate::driver::Classes::search`]); other requests are answered meanwhile.
+    pub fn search(&self, q: Query) -> Result<Search> {
+        let progress = Arc::new(Progress::default());
+        let (events, received) = mpsc::channel();
+        self.requests
+            .send(Request::Search(q, Arc::clone(&progress), events))
+            .map_err(|_| Error::SessionClosed)?;
+        Ok(Search {
+            progress,
+            events: received,
+        })
     }
 }
 

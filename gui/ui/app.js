@@ -5,12 +5,14 @@ import { api } from "./core/api.js";
 import { registerPanel, registerCommand, run, mountAll, on, emit } from "./core/registry.js";
 import { mountTree } from "./panels/tree.js";
 import { mountCode } from "./panels/code.js";
+import { mountSearch } from "./panels/search.js";
 
 // Commands a panel offers (registered when it mounts), with their keys.
-const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W" };
+const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W", "search-code": "Ctrl+Shift+F" };
 on("command", ([name, fn]) => registerCommand(name, fn, KEYS[name]));
 
-registerPanel({ id: "tree", slot: "side", mount: mountTree });
+registerPanel({ id: "tree", slot: "side", title: "Classes", mount: mountTree });
+registerPanel({ id: "search", slot: "side", title: "Search", mount: mountSearch });
 registerPanel({ id: "code", slot: "center", mount: mountCode });
 
 const status = document.querySelector("#status");

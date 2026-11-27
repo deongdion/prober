@@ -13,7 +13,8 @@
 //   scope      the classes whose bodies it is in, outermost first, each by its path of
 //              simple names from the top-level class (`Main`, `Main.In`); local classes
 //              left out (they are no members).
-// A name the file declares as a variable is, before a dot, the variable (as Java has it).
+// A variable's name in scope is, before a dot, the variable (as Java has it); a type
+// parameter's names no class.
 // Comments are skipped for all this.
 
 const KEYWORDS = new Set((
@@ -74,20 +75,139 @@ export function scan(text) {
   const isName = (t) => t?.kind === "word" && !KEYWORDS.has(t.s);
   const adjacent = (a, b) => a && b && a.i + a.s.length === b.i;
 
-  // First pass: the names the file declares as variables (fields, parameters, locals):
-  // a name after a type and before `=`, `;`, `,`, `)` or `:`. Before a dot such a name
-  // is the variable, not a class of that name (Java looks for variables first there).
-  const vars = new Set();
-  for (let j = 1; j < sig.length; j++) {
-    const t = sig[j];
-    const prev = sig[j - 1];
-    const next = sig[j + 1];
-    if (!isName(t) || !next) continue;
-    const typeBefore = isName(prev) || PRIMITIVES.has(prev.s) || prev.s === ">" || prev.s === "]";
-    const ends = next.s === ";" || next.s === "," || next.s === ")" || next.s === ":" ||
-      (next.s === "=" && sig[j + 2]?.s !== "=");
-    if (typeBefore && ends && sig[j - 2]?.s !== ".") vars.add(t.s);
+  // First pass: what each name declared is. A name after a type (`Foo`, `int`, `p.Foo`,
+  // `List<Foo>`, `Foo[]`, `Foo...`, `var`) and before `=`, `;`, `,`, `)`, `:`, `&` or `|`,
+  // or after a comma of such a list, declares a variable: a field (a class body's
+  // names, known in all of it), a parameter (in brackets: of the body that follows, or
+  // of a lambda: until its statement ends) or a local (from there to its block's end).
+  // Lambdas' names before `->` are parameters; names in `<...>` after modifiers or a
+  // class's name are type parameters (of the body that follows). The second pass keeps
+  // the names in scope at each word: before a dot a variable's name is the variable,
+  // not a class of that name, and a type parameter's name is no class (as Java has it).
+  const fieldsOf = new Map(); // index of a class body's `{` -> names of its fields
+  {
+    const blocks = []; // { cls (a class's body), base (brackets open around it), at }
+    let paren = 0;
+    let angle = 0; // type arguments open
+    let typeParams = -1; // the depth of the type parameters open, if any
+    let list = -1; // the bracket depth of the declarations a comma goes on with
+    let head = false; // a class declared, its body not yet open
+    let inCase = false; // in a `case` label (`case A ->` is no lambda)
+    const lambda = (k) => {
+      const b = sig[k];
+      if (isName(b)) {
+        b.decl = "param";
+        return;
+      }
+      if (b?.s !== ")") return;
+      let d = 0;
+      for (let m = k; m >= 0; m--) {
+        const x = sig[m];
+        if (x.s === ")") d++;
+        else if (x.s === "(") {
+          if (--d === 0) return;
+        } else if (d === 1 && isName(x) && (sig[m + 1].s === "," || sig[m + 1].s === ")")) {
+          x.decl = "param";
+        }
+      }
+    };
+    for (let j = 0; j < sig.length; j++) {
+      const t = sig[j];
+      const prev = sig[j - 1];
+      const next = sig[j + 1];
+      const top = blocks[blocks.length - 1];
+      const base = top?.base ?? 0;
+      if (t.kind === "punct") {
+        if (t.s === "(") paren++;
+        else if (t.s === ")") {
+          paren = Math.max(0, paren - 1);
+          if (paren < list) list = -1;
+        } else if (t.s === "{" || t.s === "}") {
+          if (t.s === "{") blocks.push({ cls: head, base: paren, at: j });
+          else blocks.pop();
+          head = false;
+          angle = 0;
+          typeParams = -1;
+          list = -1;
+          inCase = false;
+        } else if (t.s === ";") {
+          head = false;
+          angle = 0;
+          typeParams = -1;
+          inCase = false;
+          if (paren <= base) {
+            list = -1;
+            t.ends = true;
+          }
+        } else if (t.s === "<") {
+          const params = (prev?.kind === "word" && MODIFIERS.has(prev.s)) ||
+            prev?.s === "{" || prev?.s === ";" || prev?.s === "}" ||
+            (adjacent(prev, t) && isName(prev) && CLASS_HEADS.has(sig[j - 2]?.s));
+          if (params || (adjacent(prev, t) && (isName(prev) || prev.s === "."))) {
+            angle++;
+            t.opens = true;
+            if (params && typeParams < 0) typeParams = angle;
+          }
+        } else if (t.s === ">") {
+          if (prev?.s === "-" && adjacent(prev, t)) {
+            if (inCase) inCase = false;
+            else lambda(j - 2);
+          } else if (angle > 0) {
+            if (angle === typeParams) typeParams = -1;
+            angle--;
+            t.closes = true;
+          }
+        } else if (t.s === ":") {
+          inCase = false;
+        }
+        continue;
+      }
+      if (t.kind === "ann") {
+        if (t.s === "@interface") head = true;
+        continue;
+      }
+      if (t.kind !== "word") continue;
+      if (KEYWORDS.has(t.s)) {
+        if (CLASS_HEADS.has(t.s) && prev?.s !== ".") head = true;
+        if (t.s === "case") inCase = true;
+        continue;
+      }
+      if (typeParams > 0 && angle === typeParams && (prev.s === "," || prev.opens)) {
+        t.decl = "type";
+        continue;
+      }
+      if (!next || !top) continue;
+      const ends = next.s === ";" || next.s === "," || next.s === ")" || next.s === ":" ||
+        next.s === "&" || next.s === "|" || (next.s === "=" && sig[j + 2]?.s !== "=");
+      if (!ends) continue;
+      const typeBefore = prev && (isName(prev) || PRIMITIVES.has(prev.s) || prev.s === "var" ||
+        (prev.s === ">" && prev.closes) || prev.s === "]" ||
+        (prev.s === "." && sig[j - 2]?.s === "." && sig[j - 3]?.s === "."));
+      // (A comma in type arguments goes on with no list.)
+      if (!typeBefore && !(prev?.s === "," && paren === list && angle === 0)) continue;
+      list = paren;
+      if (paren > base) t.decl = "param";
+      else if (top.cls) {
+        t.decl = "field";
+        if (!fieldsOf.has(top.at)) fieldsOf.set(top.at, []);
+        fieldsOf.get(top.at).push(t.s);
+      } else t.decl = "local";
+    }
   }
+  // Names in scope (how many times each is), the ones each block open brought, and those
+  // brought for the body or statement to come (parameters).
+  const vars = new Map();
+  const typeNames = new Map();
+  const frames = [];
+  let params = [];
+  const bring = (map, name, into) => {
+    map.set(name, (map.get(name) ?? 0) + 1);
+    into.push({ map, name });
+  };
+  const drop = (list) => {
+    for (const { map, name } of list) map.set(name, map.get(name) - 1);
+  };
+  const isVar = (name) => (vars.get(name) ?? 0) > 0;
 
   const decls = new Map();
   // Class bodies open: each { path (simple names from the top-level class, dotted; null
@@ -97,9 +217,15 @@ export function scan(text) {
   const braces = [];
   // For each word, the paths of the classes whose bodies it is in, outermost first.
   let scope = [];
-  // Local classes declared, each with the depth of braces it is declared at (seen while
-  // the braces around it are open).
+  // Local classes declared (a class in a block, or a member of one: no path names it),
+  // each with the depth of braces it is declared at (seen while the braces around it are
+  // open), and how many of each name are.
   const locals = [];
+  const localNames = new Map();
+  const local = (name, depth) => {
+    locals.push({ name, depth });
+    localNames.set(name, (localNames.get(name) ?? 0) + 1);
+  };
   let pending = null; // a class declared, its body not yet open
   let typeList = false;
   let typeListArgs = 0; // the type argument depth its list was started at
@@ -116,20 +242,29 @@ export function scan(text) {
           const path = member && (outer !== null || scopes.length === 0) && scopes.length < MAX_NESTING
             ? (outer === null ? pending.name : `${outer}.${pending.name}`)
             : null;
-          // (A local class's name was noted at its head.)
           if (path !== null) decls.set(path, pending.at);
+          // (A local class's name was noted at its head; one nested too deep is noted here.)
+          else if (!pending.local) local(pending.name, braces.length);
           scopes.push({ path, depth: braces.length });
           scope = scopes.map((s) => s.path).filter((p) => p !== null);
           braces.push(true);
         } else {
           braces.push(false);
         }
+        const frame = params;
+        params = [];
+        for (const name of fieldsOf.get(j) ?? []) bring(vars, name, frame);
+        frames.push(frame);
         pending = null;
         typeList = false;
         typeArgs = 0;
       } else if (t.s === "}") {
         braces.pop();
-        while (locals.length && locals[locals.length - 1].depth > braces.length) locals.pop();
+        drop(frames.pop() ?? []);
+        while (locals.length && locals[locals.length - 1].depth > braces.length) {
+          const l = locals.pop();
+          localNames.set(l.name, localNames.get(l.name) - 1);
+        }
         if (scopes.length && scopes[scopes.length - 1].depth === braces.length) {
           scopes.pop();
           scope = scopes.map((s) => s.path).filter((p) => p !== null);
@@ -139,10 +274,14 @@ export function scan(text) {
         pending = null;
         typeList = false;
         typeArgs = 0;
+        if (t.ends) {
+          drop(params);
+          params = [];
+        }
       } else if (t.s === "<" && (
         // Type arguments, written right after their type (a comparison has spaces, or
         // follows a variable), or type parameters after modifiers or a statement's start.
-        (adjacent(prev, t) && (prev.s === "." || (isName(prev) && !vars.has(prev.s)))) ||
+        (adjacent(prev, t) && (prev.s === "." || (isName(prev) && !isVar(prev.s)))) ||
         (prev?.kind === "word" && MODIFIERS.has(prev.s)) ||
         prev?.s === "{" || prev?.s === ";" || prev?.s === "}")) {
         typeArgs++;
@@ -168,10 +307,13 @@ export function scan(text) {
     if (t.kind !== "word") continue;
     if (KEYWORDS.has(t.s)) {
       if (CLASS_HEADS.has(t.s) && next?.kind === "word" && prev?.s !== ".") {
-        // Local when declared in braces that are not a class's body.
-        const local = braces.length > 0 && !braces[braces.length - 1];
-        pending = { name: next.s, at: next.i, local };
-        if (local) locals.push({ name: next.s, depth: braces.length });
+        // Local when declared in braces that are not a class's body, or in a local
+        // class's body.
+        const inClass = braces.length > 0 && braces[braces.length - 1];
+        const isLocal = braces.length > 0 &&
+          (!inClass || (scopes.length > 0 && scopes[scopes.length - 1].path === null));
+        pending = { name: next.s, at: next.i, local: isLocal };
+        if (isLocal) local(next.s, braces.length);
       }
       if (TYPE_LIST.has(t.s)) {
         typeList = true;
@@ -179,8 +321,9 @@ export function scan(text) {
       }
       continue;
     }
-    // A variable before a dot: what follows is its member.
-    const variable = vars.has(t.s) && next?.s === ".";
+    // A variable before a dot: what follows is its member. A type parameter: no class.
+    const variable = (isVar(t.s) && next?.s === ".") || t.decl === "type" ||
+      (typeNames.get(t.s) ?? 0) > 0;
     // Its qualifier: the chain of the word before the dot before it, if a name's (and
     // short enough to name a class: longer chains are taken for members, keeping the
     // pass linear).
@@ -213,9 +356,12 @@ export function scan(text) {
     t.word = t.s;
     // A local class's name (before the class's body too, as in its head) names no class
     // of the input by a path (its own name there is another).
-    const local = qualifier === "" && (locals.some((l) => l.name === t.s) ||
-      (pending?.name === t.s && pending.local));
-    t.where = { qualifier: local ? null : qualifier, typePos, scope };
+    const hidden = qualifier === "" && (localNames.get(t.s) ?? 0) > 0;
+    t.where = { qualifier: hidden ? null : qualifier, typePos, scope };
+    // A name declared comes into scope.
+    if (t.decl === "param") bring(vars, t.s, params);
+    else if (t.decl === "type") bring(typeNames, t.s, params);
+    else if (t.decl === "local") bring(vars, t.s, frames[frames.length - 1] ?? params);
   }
   return { tokens, decls };
 }

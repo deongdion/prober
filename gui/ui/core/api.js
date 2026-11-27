@@ -11,8 +11,20 @@ export const api = {
   startupInput: () => invoke("startup_input"),
   /** Asks for an input file: its path, or null. */
   pickInput: () => invoke("pick_input"),
-  /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers }], warnings, failures, ms }. */
+  /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers, private_member }], warnings, failures, ms }. */
   open: (path) => invoke("open", { path }),
   /** A class's file: { text, failures, lookups_out }, or null when there is no such class. */
   classText: (raw) => invoke("class_text", { raw }),
+  /**
+   * Searches the input's code (the search before is cancelled); `onMessage` gets
+   * { kind: "hits", hits: [{ class, line, start, end, text }], done, total } as it runs,
+   * then { kind: "done", classes, failed, hits, stopped, error, ms }.
+   */
+  search: (text, { regex = false, ignoreCase = false, limit = 1000 } = {}, onMessage) => {
+    const channel = new window.__TAURI__.core.Channel();
+    channel.onmessage = onMessage;
+    return invoke("search", { text, regex, ignoreCase, limit, onEvent: channel });
+  },
+  /** Stops the search running. */
+  cancelSearch: () => invoke("cancel_search"),
 };

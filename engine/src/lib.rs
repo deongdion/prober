@@ -17,6 +17,7 @@ pub mod progress;
 pub mod reftypes;
 pub mod rename;
 pub mod res;
+pub mod search;
 pub mod session;
 pub mod signature;
 pub mod types;

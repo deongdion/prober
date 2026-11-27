@@ -30,7 +30,10 @@ export function mountTree(host) {
     tree.querySelector(`[data-raw="${CSS.escape(raw)}"]`)?.classList.add("active");
   });
   filter.addEventListener("input", render);
-  emit("command", ["focus-filter", () => filter.focus()]);
+  emit("command", ["focus-filter", () => {
+    emit("show-panel", "tree");
+    filter.focus();
+  }]);
 
   function render() {
     if (!root) return;
