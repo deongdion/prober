@@ -83,13 +83,20 @@ export function mountAgent(host) {
         el.append(a);
       }
     }
+    const keep = kind === "user" || atEnd();
     log.append(el);
-    log.scrollTop = log.scrollHeight;
+    if (keep) log.scrollTop = log.scrollHeight;
     return el;
+  }
+
+  // Whether the log shows its end (followed as it grows; not when scrolled up to read).
+  function atEnd() {
+    return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
   }
 
   function onEvent(e, mine) {
     if (mine !== asked) return;
+    const keep = atEnd();
     switch (e.kind) {
       case "started":
         session = e.session;
@@ -125,13 +132,17 @@ export function mountAgent(host) {
         if (e.error) message("error", e.error);
         state.textContent = `Done · ${(e.ms / 1000).toFixed(1)} s${e.cost ? ` · $${e.cost.toFixed(3)}` : ""}`;
         break;
+      case "stopped":
+        setRunning(false);
+        state.textContent = "Stopped.";
+        break;
       case "failed":
         setRunning(false);
         message("error", e.message);
-        state.textContent = "Stopped.";
+        state.textContent = "Failed.";
         break;
     }
-    log.scrollTop = log.scrollHeight;
+    if (keep) log.scrollTop = log.scrollHeight;
   }
 
   async function ask() {
@@ -151,6 +162,8 @@ export function mountAgent(host) {
 
   send.addEventListener("click", ask);
   prompt.addEventListener("keydown", (e) => {
+    // Not while an input method composes (its Enter ends the composing).
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       ask();

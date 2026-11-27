@@ -23,6 +23,13 @@ fn main() -> anyhow::Result<()> {
             agent::agent_ask,
             agent::agent_cancel
         ])
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(|app, event| {
+            // The agent running, and what it started, ended with the app.
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                app.state::<agent::Agent>().stop();
+            }
+        });
     Ok(())
 }

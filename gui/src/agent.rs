@@ -1,13 +1,15 @@
 //! The agent panel's model: the local Claude Code CLI (`claude`), run once a question in
 //! print mode, given this app's tool server (the `mcp` binary, the input open opened in
-//! it) as its only tools. Its output (JSON lines) is told to the window as [`AgentEvent`]s,
-//! of this app's shape, so another model could be put behind the panel unchanged.
+//! it) as its only tools, apart from the user's and any project's settings. Its output
+//! (JSON lines) is told to the window as [`AgentEvent`]s, of this app's shape, so another
+//! model could be put behind the panel unchanged.
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -17,6 +19,9 @@ use crate::api::Open;
 
 /// The longest text of a tool's result told to the window (the rest cut).
 const RESULT_MAX: usize = 4000;
+
+/// How often an agent's process is looked at, once its output ended, until it exits.
+const WAIT_EVERY: Duration = Duration::from_millis(20);
 
 /// What the agent did, in order.
 #[derive(Serialize, Debug, PartialEq)]
@@ -46,6 +51,8 @@ pub enum AgentEvent {
         cost: f64,
         ms: f64,
     },
+    /// It was stopped (asked to, or by a question asked after it) before it ended.
+    Stopped,
     /// It could not be run or ended without telling how (why).
     Failed { message: String },
 }
@@ -56,12 +63,45 @@ pub struct Agent {
     child: Running,
 }
 
+impl Agent {
+    /// Stops the agent running, if any, and what it started (the app closing).
+    pub fn stop(&self) {
+        if let Ok(kept) = self.child.lock()
+            && let Some(run) = kept.as_ref()
+        {
+            run.stop();
+        }
+    }
+}
+
 /// Where the agent running is kept, to stop it.
-type Running = Arc<Mutex<Option<Arc<Mutex<Child>>>>>;
+type Running = Arc<Mutex<Option<Arc<Run>>>>;
+
+/// An agent's process, and whether it was stopped.
+struct Run {
+    child: Mutex<Child>,
+    stopped: AtomicBool,
+    /// Its process and those it starts (the tool server), ended together.
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+impl Run {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(j) = &self.job {
+            j.terminate();
+        }
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
+    }
+}
 
 /// Asks the agent `prompt` about the input open, going on with conversation `session`
-/// when given; its events go to `on_event` as it runs, ending with `Done` or `Failed`.
-/// The agent asked before is stopped.
+/// when given; its events go to `on_event` as it runs, ending with `Done`, `Stopped` or
+/// `Failed`. The agent asked before is stopped.
 #[tauri::command]
 pub async fn agent_ask(
     open: State<'_, Open>,
@@ -95,8 +135,19 @@ fn run(
         Ok(c) => c,
         Err(message) => return failed(message),
     };
-    let mut cmd = Command::new(cli());
+    // A directory of its own to run in (no project's settings, files or instructions).
+    let home = std::env::temp_dir().join(format!("{}-agent", engine::brand::ID));
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        return failed(format!("Could not make {}: {e}", home.display()));
+    }
+    let Some(mut cmd) = cli_command() else {
+        return failed(format!(
+            "Claude Code (`claude`) was not found. Install it and sign in, or set {} to it.",
+            cli_var()
+        ));
+    };
     cmd.args(args(&config.path, input, session))
+        .current_dir(&home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -111,7 +162,7 @@ fn run(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return failed(format!(
                 "Claude Code (`{}`) was not found. Install it and sign in, or set {} to it.",
-                cli().display(),
+                cmd.get_program().to_string_lossy(),
                 cli_var()
             ));
         }
@@ -123,20 +174,29 @@ fn run(
         let _ = child.kill();
         return failed("Claude Code started without its pipes".into());
     };
-    let child = Arc::new(Mutex::new(child));
+    #[cfg(windows)]
+    let job = job::Job::of(&child);
+    let run = Arc::new(Run {
+        child: Mutex::new(child),
+        stopped: AtomicBool::new(false),
+        #[cfg(windows)]
+        job,
+    });
     if let Ok(mut kept) = running.lock()
-        && let Some(before) = kept.replace(Arc::clone(&child))
-        && let Ok(mut b) = before.lock()
+        && let Some(before) = kept.replace(Arc::clone(&run))
     {
-        let _ = b.kill();
+        before.stop();
     }
-    // The question on its input, then that closed.
-    let _ = stdin.write_all(prompt.as_bytes());
-    drop(stdin);
+    // Its error output read, and the question written then closed, beside its output
+    // (none of the three blocking the others).
     let errors = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = stderr.read_to_string(&mut s);
         s
+    });
+    let question = prompt.to_string();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(question.as_bytes());
     });
     let mut done = false;
     for line in std::io::BufReader::new(stdout).lines() {
@@ -149,34 +209,41 @@ fn run(
             send(e);
         }
     }
-    let status = child.lock().ok().and_then(|mut c| c.wait().ok());
+    // Waited for without holding it (a stop may come meanwhile).
+    let status = loop {
+        match run.child.lock().map(|mut c| c.try_wait()) {
+            Ok(Ok(Some(s))) => break Some(s),
+            Ok(Ok(None)) => std::thread::sleep(WAIT_EVERY),
+            _ => break None,
+        }
+    };
     let errors = errors.join().unwrap_or_default();
     // No longer kept (unless another took its place).
     if let Ok(mut kept) = running.lock()
-        && kept.as_ref().is_some_and(|k| Arc::ptr_eq(k, &child))
+        && kept.as_ref().is_some_and(|k| Arc::ptr_eq(k, &run))
     {
         *kept = None;
     }
     drop(config);
-    if !done {
-        let why = errors.trim();
-        failed(match status {
-            Some(s) if s.success() => "Claude Code ended without an answer".to_string(),
-            Some(s) if why.is_empty() => format!("Claude Code stopped ({s})"),
-            Some(_) => format!("Claude Code stopped: {why}"),
-            None => "Claude Code stopped".to_string(),
-        });
+    if done {
+        return;
     }
+    if run.stopped.load(Ordering::Relaxed) {
+        return send(AgentEvent::Stopped);
+    }
+    let why = errors.trim();
+    failed(match status {
+        Some(s) if s.success() => "Claude Code ended without an answer".to_string(),
+        Some(s) if why.is_empty() => format!("Claude Code stopped ({s})"),
+        Some(_) => format!("Claude Code stopped: {why}"),
+        None => "Claude Code stopped".to_string(),
+    });
 }
 
 /// Stops the agent running, if any (its end is still told).
 #[tauri::command]
-pub fn agent_cancel(agent: State<'_, Agent>) -> Result<(), String> {
-    if let Some(c) = agent.child.lock().map_err(|e| e.to_string())?.as_ref()
-        && let Ok(mut c) = c.lock()
-    {
-        let _ = c.kill();
-    }
+pub async fn agent_cancel(agent: State<'_, Agent>) -> Result<(), String> {
+    agent.stop();
     Ok(())
 }
 
@@ -185,8 +252,48 @@ fn cli_var() -> String {
     format!("{}_AGENT_CLI", engine::brand::ID.to_uppercase())
 }
 
-fn cli() -> PathBuf {
-    std::env::var_os(cli_var()).map_or_else(|| PathBuf::from("claude"), PathBuf::from)
+/// The command running the CLI: the one `<ID>_AGENT_CLI` names; else `claude` on the
+/// path (on Windows its `.exe`, or the script an npm install made run by `node`).
+fn cli_command() -> Option<Command> {
+    if let Some(p) = std::env::var_os(cli_var()) {
+        return Some(Command::new(p));
+    }
+    if !cfg!(windows) {
+        return Some(Command::new("claude"));
+    }
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    match find_cli(&dirs)? {
+        Cli::Exe(p) => Some(Command::new(p)),
+        Cli::Script(js) => {
+            let mut c = Command::new("node");
+            c.arg(js);
+            Some(c)
+        }
+    }
+}
+
+/// Where the CLI is found on Windows.
+#[derive(Debug, PartialEq)]
+enum Cli {
+    /// `claude.exe`.
+    Exe(PathBuf),
+    /// The script an npm install's `claude.cmd` runs (run by `node`: a batch file's
+    /// arguments are not passed safely).
+    Script(PathBuf),
+}
+
+/// The CLI in the first of `dirs` that has it.
+fn find_cli(dirs: &[PathBuf]) -> Option<Cli> {
+    dirs.iter().find_map(|d| {
+        let exe = d.join("claude.exe");
+        if exe.is_file() {
+            return Some(Cli::Exe(exe));
+        }
+        let js = d.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        (d.join("claude.cmd").is_file() && js.is_file()).then_some(Cli::Script(js))
+    })
 }
 
 /// The name the tool server is given (its tools are `mcp__<name>__<tool>`).
@@ -195,14 +302,16 @@ fn server() -> &'static str {
 }
 
 /// The CLI's arguments: print mode, JSON lines out, this app's server its only tools (no
-/// built-in ones: it reads the input through them only), told what the input is.
+/// built-in ones: it reads the input through them only), no settings of the user's or a
+/// project's (their hooks, instructions, commands), told what the input is.
 fn args(config: &Path, input: &Path, session: Option<&str>) -> Vec<std::ffi::OsString> {
     let system = format!(
         "You are the assistant of {name}, a desktop app for the static analysis of Android \
          apps (APK, dex, jar). The input open is {input}; it is open in the tools of server \
          `{server}` already (do not open another). Read its classes with them (list \
          packages and classes, read a class's Java or smali, search the code) and answer \
-         from what they show. Name classes by their whole names (as `a.b.C`).",
+         from what they show, in the language of the question. Name classes by their \
+         whole names (as `a.b.C`).",
         name = engine::brand::NAME,
         input = input.display(),
         server = server(),
@@ -212,6 +321,9 @@ fn args(config: &Path, input: &Path, session: Option<&str>) -> Vec<std::ffi::OsS
         "--output-format",
         "stream-json",
         "--verbose",
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
         "--strict-mcp-config",
         "--mcp-config",
     ]
@@ -244,7 +356,7 @@ impl Drop for TempFile {
 }
 
 /// The CLI's server list: this app's tool server (the `mcp` binary beside this one, or
-/// named by `<ID>_MCP`) opening `input`, in a file of its own.
+/// named by `<ID>_MCP`) opening `input`, in a new file of its own.
 fn mcp_config(input: &Path) -> Result<TempFile, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     let var = format!("{}_MCP", engine::brand::ID.to_uppercase());
@@ -268,14 +380,95 @@ fn mcp_config(input: &Path) -> Result<TempFile, String> {
             }
         }
     });
-    let path = std::env::temp_dir().join(format!(
-        "{}-agent-{}-{}.json",
-        engine::brand::ID,
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
-    Ok(TempFile { path })
+    // Made new (never one there already, of another's making), by a name not taken.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    for _ in 0..16 {
+        let path = std::env::temp_dir().join(format!(
+            "{}-agent-{}-{}-{nanos:09}.json",
+            engine::brand::ID,
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let file = TempFile { path };
+                f.write_all(config.to_string().as_bytes())
+                    .map_err(|e| e.to_string())?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Could not make the tool server's list (names taken)".into())
+}
+
+/// A Windows job: the processes put in it end when it is ended or closed.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job's handle may be used from any thread.
+    unsafe impl Send for Job {}
+    // SAFETY: as above; the calls made through it are the system's, safe at once.
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// A job holding `child` (and what it starts after), ended when closed; None
+        /// when one cannot be made (the process then ended alone).
+        pub fn of(child: &std::process::Child) -> Option<Job> {
+            // SAFETY: no attributes nor name; the handle is checked and owned by `Job`.
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() {
+                return None;
+            }
+            let job = Job(h);
+            // SAFETY: zeroed is a valid value of this plain C struct.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
+            // SAFETY: `info` lives through the call and `size` is its size.
+            let set = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size,
+                )
+            };
+            // SAFETY: the child's handle is open while `child` lives.
+            let put =
+                set != 0 && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            put.then_some(job)
+        }
+
+        /// Ends every process in it.
+        pub fn terminate(&self) {
+            // SAFETY: the handle is open while `self` lives.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: owned, closed once (which ends what is left in it).
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 }
 
 /// The events one line of the CLI's output tells (none for those of no interest).
@@ -477,6 +670,52 @@ mod tests {
     }
 
     #[test]
+    fn cli_found_on_the_path() {
+        // The first directory having it: its `.exe`, else an npm install's script.
+        let root = std::env::temp_dir().join(format!("{}-find-cli", engine::brand::ID));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        let js = b.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        std::fs::create_dir_all(js.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(b.join("claude.cmd"), "").unwrap();
+        std::fs::write(&js, "").unwrap();
+        std::fs::write(c.join("claude.exe"), "").unwrap();
+        assert_eq!(find_cli(std::slice::from_ref(&a)), None);
+        assert_eq!(
+            find_cli(&[a.clone(), b.clone(), c.clone()]),
+            Some(Cli::Script(js))
+        );
+        assert_eq!(
+            find_cli(&[c.clone(), b]),
+            Some(Cli::Exe(c.join("claude.exe")))
+        );
+        // A `.cmd` without its script: not that.
+        std::fs::write(a.join("claude.cmd"), "").unwrap();
+        assert_eq!(find_cli(&[a]), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_files_new_and_removed() {
+        // Two lists made at once: two files; each removed when dropped.
+        let exe = std::env::current_exe().unwrap();
+        // SAFETY: set before any thread of this test reads the environment.
+        unsafe { std::env::set_var(format!("{}_MCP", engine::brand::ID.to_uppercase()), &exe) };
+        let (x, y) = (
+            mcp_config(Path::new("in.apk")).unwrap(),
+            mcp_config(Path::new("in.apk")).unwrap(),
+        );
+        assert_ne!(x.path, y.path);
+        let text = std::fs::read_to_string(&x.path).unwrap();
+        assert!(text.contains("in.apk"), "{text}");
+        let path = x.path.clone();
+        drop(x);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn resumed_and_only_its_tools() {
         let a = args(Path::new("c.json"), Path::new("in.apk"), Some("s1"));
         let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
@@ -491,6 +730,8 @@ mod tests {
         assert_eq!(at("--mcp-config").as_deref(), Some("c.json"));
         assert_eq!(at("--resume").as_deref(), Some("s1"));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
+        assert!(a.contains(&"--disable-slash-commands".to_string()));
+        assert_eq!(at("--setting-sources").as_deref(), Some(""));
         assert!(at("--append-system-prompt").is_some_and(|s| s.contains("in.apk")));
     }
 }
