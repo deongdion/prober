@@ -31,6 +31,17 @@ fn main() {
     let src = manifest_dir.join("src");
     let data = manifest_dir.join("data");
     let lock = manifest_dir.join("..").join("Cargo.lock");
+    // The workspace's manifest (its profiles) and Cargo's configuration, where present.
+    let mut settings = vec![manifest_dir.join("..").join("Cargo.toml")];
+    for dir in [manifest_dir.join(".."), manifest_dir.clone()] {
+        for name in ["config.toml", "config"] {
+            settings.push(dir.join(".cargo").join(name));
+        }
+    }
+    settings.retain(|p| p.is_file());
+    for p in &settings {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
     let manifest = manifest_dir.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed={}", data.display());
@@ -51,6 +62,7 @@ fn main() {
     }
     files.sort();
     files.push(lock);
+    files.extend(settings);
     files.push(manifest);
     // FNV-1a, 64 bits: a build is told from the builds before it, not from an attacker.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -82,6 +94,18 @@ fn main() {
         eat(v.as_bytes());
         eat(&[0]);
         eat(env::var(v).unwrap_or_default().as_bytes());
+        eat(&[0]);
+    }
+    // A profile's settings given in the environment (`CARGO_PROFILE_RELEASE_…`).
+    let mut profile: Vec<(String, String)> = env::vars()
+        .filter(|(k, _)| k.starts_with("CARGO_PROFILE_"))
+        .collect();
+    profile.sort();
+    for (k, v) in &profile {
+        println!("cargo:rerun-if-env-changed={k}");
+        eat(k.as_bytes());
+        eat(&[0]);
+        eat(v.as_bytes());
         eat(&[0]);
     }
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());

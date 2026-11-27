@@ -76,7 +76,11 @@ struct Writer {
 
 /// Growth of a store, or time with a text not stored for want of room, after which what
 /// the other stores leave is looked at again (they may have been emptied or grown).
-const LOOK_AGAIN_BYTES: u64 = 32 << 20;
+/// Also the room a store is given past its own bytes when the others are emptied for it.
+const LOOK_AGAIN_BYTES: u64 = if cfg!(test) { 64 } else { 32 << 20 };
+/// How long a directory emptied of its store is left (its `lock` only) before it is
+/// removed.
+const EMPTIED_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 const LOOK_AGAIN_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One input's store, held by one session (see the module).
@@ -185,9 +189,10 @@ pub fn default_root() -> Option<PathBuf> {
 }
 
 impl CodeCache {
-    /// Opens (or makes) the store of key `key` under `root`, first removing the stores
-    /// used least lately while the root is over `size` bytes; the store grows no further
-    /// than the others leave of `size`. None when another session holds it.
+    /// Opens (or makes) the store of key `key` under `root`, first emptying the stores
+    /// used least lately while they and this one (with room to grow) are over `size`
+    /// bytes; the store grows no further than the others leave of `size`. None when
+    /// another session holds it.
     pub fn open(root: &Path, key: &str, size: u64) -> Result<Option<CodeCache>> {
         let dir = root.join(key);
         let io = |path: &Path| {
@@ -207,7 +212,11 @@ impl CodeCache {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(e)) => return Err(io(&lock_path)(e)),
         }
-        let budget = size.saturating_sub(evict(root, key, size));
+        // The lock removed meanwhile (a directory left empty long, removed): another
+        // session may lock a new one there, so this one is not held.
+        if !lock_path.is_file() {
+            return Ok(None);
+        }
         let code_path = dir.join("code.bin");
         let index_path = dir.join("index.bin");
         let open = |p: &Path| {
@@ -234,6 +243,13 @@ impl CodeCache {
         }
         // Used now (the least lately used go first).
         let _ = index.set_modified(std::time::SystemTime::now());
+        let index_end = index_end.max(MAGIC.len() as u64);
+        let own = code_end + index_end;
+        let budget = size.saturating_sub(evict(
+            root,
+            key,
+            size.saturating_sub(own.saturating_add(LOOK_AGAIN_BYTES)),
+        ));
         let reader = File::open(&code_path).map_err(io(&code_path))?;
         let found = entries.len();
         Ok(Some(CodeCache {
@@ -245,10 +261,10 @@ impl CodeCache {
                 code,
                 index,
                 code_end,
-                index_end: index_end.max(MAGIC.len() as u64),
+                index_end,
                 broken: false,
                 budget,
-                looked: (code_end + index_end, std::time::Instant::now()),
+                looked: (own, std::time::Instant::now()),
             }),
             root: root.to_path_buf(),
             key: key.to_string(),
@@ -331,9 +347,13 @@ impl CodeCache {
         if now.saturating_sub(at) >= LOOK_AGAIN_BYTES
             || (grown > w.budget && when.elapsed() >= LOOK_AGAIN_TIME)
         {
+            // The others emptied down to what leaves this one room past this text.
+            let others = self
+                .size
+                .saturating_sub(grown.saturating_add(LOOK_AGAIN_BYTES));
             w.budget = self
                 .size
-                .saturating_sub(evict(&self.root, &self.key, self.size));
+                .saturating_sub(evict(&self.root, &self.key, others));
             w.looked = (now, std::time::Instant::now());
         }
         if grown > w.budget {
@@ -469,9 +489,26 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// Removes stores of `root` other than `keep`, those used least lately first, while the
-/// stores are over `size` bytes (or more than `MOST_STORES`); gives the bytes of the
-/// others left. A store is a directory (not a link) named as a key, with a `lock` and an
+/// Whether directory `path` holds a `lock` only, changed longer ago than
+/// [`EMPTIED_KEPT`].
+fn emptied_long_ago(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let names: Vec<std::ffi::OsString> = entries.flatten().take(2).map(|e| e.file_name()).collect();
+    names == ["lock"]
+        && fs::symlink_metadata(path.join("lock"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= EMPTIED_KEPT)
+}
+
+/// Empties stores of `root` other than `keep`, those used least lately first, while
+/// they are over `size` bytes (or more than `MOST_STORES`); gives the bytes of those
+/// left. Directories left of stores emptied a while ago ([`EMPTIED_KEPT`]: a `lock`
+/// only) are removed, their lock held (a session opening one meanwhile finds its lock
+/// gone and goes without). A store is a directory (not a link) named as a key, with a `lock` and an
 /// `index.bin` of this format; nothing else is touched. One whose lock another session
 /// holds (or that cannot be opened) is left; one held by no one is emptied while this
 /// holds its lock (its directory and `lock` left: removing a lock another session may
@@ -495,6 +532,16 @@ fn evict(root: &Path, keep: &str, size: u64) -> u64 {
             continue;
         }
         let path = d.path();
+        if emptied_long_ago(&path) {
+            if let Ok(lock) = OpenOptions::new().write(true).open(path.join("lock"))
+                && lock.try_lock().is_ok()
+                && fs::remove_file(path.join("lock")).is_ok()
+            {
+                drop(lock);
+                let _ = fs::remove_dir(&path);
+            }
+            continue;
+        }
         let mut magic = [0u8; 8];
         let ours = File::open(path.join("index.bin"))
             .and_then(|mut f| f.read_exact(&mut magic))
@@ -697,6 +744,62 @@ mod tests {
         assert!(r.join("mine").join("lock").exists());
         assert!(r.join("0123456789abcdef0123456789abcdef").exists());
         assert!(r.join("file").exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn full_store_emptied_for_another() {
+        // One full and closed: the next opened empties it to have room (not none).
+        let r = root("full");
+        {
+            let a = CodeCache::open(&r, OLD, 200).unwrap().unwrap();
+            a.put("a.B", &"x".repeat(40), false, &[]);
+            a.put("a.C", &"x".repeat(40), false, &[]);
+            assert!(a.get("a.C").is_some());
+        }
+        let b = CodeCache::open(&r, NEW, 200).unwrap().unwrap();
+        b.put("a.B", &"y".repeat(40), false, &[]);
+        assert!(b.get("a.B").is_some());
+        assert!(!r.join(OLD).join("index.bin").exists());
+        drop(b);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn others_looked_at_again_as_it_grows() {
+        // One small enough to be left when the next opens, emptied once that one grows.
+        let r = root("grows");
+        {
+            let a = CodeCache::open(&r, OLD, 200).unwrap().unwrap();
+            a.put("a.B", &"x".repeat(40), false, &[]);
+        }
+        let b = CodeCache::open(&r, NEW, 200).unwrap().unwrap();
+        assert!(r.join(OLD).join("index.bin").exists());
+        b.put("a.B", &"y".repeat(40), false, &[]);
+        b.put("a.C", &"y".repeat(40), false, &[]);
+        assert!(b.get("a.C").is_some());
+        assert!(!r.join(OLD).join("index.bin").exists());
+        drop(b);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn emptied_long_ago_removed() {
+        let r = root("gone");
+        let old = r.join(OLD);
+        fs::create_dir_all(&old).unwrap();
+        let lock = File::create(old.join("lock")).unwrap();
+        lock.set_modified(std::time::SystemTime::now() - EMPTIED_KEPT * 2)
+            .unwrap();
+        drop(lock);
+        // Emptied lately: left.
+        let held = r.join(HELD);
+        fs::create_dir_all(&held).unwrap();
+        fs::write(held.join("lock"), b"").unwrap();
+        let _new = CodeCache::open(&r, NEW, DEFAULT_SIZE).unwrap().unwrap();
+        assert!(!old.exists());
+        assert!(held.join("lock").exists());
+        drop(_new);
         let _ = fs::remove_dir_all(&r);
     }
 
