@@ -120,12 +120,11 @@ export function mountCode(host) {
   }
 
   /**
-   * `text` with each character but `\n` that a browser takes for a line break (`\r`, as
-   * a name in a dex may hold; U+0085, U+2028, U+2029) shown as a sign of one character, so
-   * that lines counted (numbers, heads, finds) are the lines shown.
+   * `text` with each `\r` (as a name in a dex may hold) shown as a sign of one character:
+   * set as HTML, a `\r` is made a line break, so the lines shown would be more than those
+   * counted (numbers, heads, finds), which `\n` alone ends.
    */
-  const unbroken = (text) =>
-    text.replace(/[\r\u0085\u2028\u2029]/g, (c) => (c === "\r" ? "\u240d" : "\u2424"));
+  const unbroken = (text) => text.replaceAll("\r", "\u240d");
 
   /** The text of view `kind` of the file of top-level class `top`, and its notes. */
   function load(kind, top) {

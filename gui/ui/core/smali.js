@@ -20,13 +20,13 @@ const TOKEN = new RegExp([
 const escape = (s) =>
   s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-// A class type in a list of parameters (`(IL…;[L…;)`, read whole so that no word is
-// taken from inside it).
-const PARAM_TYPE = /\[*L[^;]*;/g;
+// A type in a list of parameters (`(IL…;[L…;)`, read whole so that no word is taken
+// from inside it), its `[`s read with it (so none is read again); a class type ends in `;`.
+const PARAM_TYPE = /\[*(?:L[^;]*;|[ZBSCIJFDV])/g;
 // Characters a type descriptor may follow (where smali writes one: after a space, a
 // field's `:`, the `)` of a method's parameters, a list's `{` or `,`, an `=`, a method
-// handle's `@`).
-const TYPE_AFTER = /[\s:(){},=@]/;
+// handle's `@`, the `;` of a type before it in a list of parameters not read whole).
+const TYPE_AFTER = /[\s:(){},=@;]/;
 
 /**
  * HTML of smali `text`. `classOf(raw)` gives whether `raw` (a type's name as Java has it,
@@ -56,11 +56,12 @@ export function highlightSmali(text, classOf) {
     // ended by its `;`; else what was read is plain (read whole all the same, so no part
     // is read again: a run of `[` or of a name's characters).
     else if (m[6] !== undefined) {
-      const typed = s.endsWith(";") && s.includes("L") && (m.index === 0 || TYPE_AFTER.test(text[m.index - 1]));
+      const typed = s.endsWith(";") && (m.index === 0 || TYPE_AFTER.test(text[m.index - 1]));
       out += typed ? type(s) : e;
     } else if (m[10] !== undefined) {
       let at = 0;
       for (const t of s.matchAll(PARAM_TYPE)) {
+        if (!t[0].endsWith(";")) continue;
         out += escape(s.slice(at, t.index)) + type(t[0]);
         at = t.index + t[0].length;
       }
