@@ -23,4 +23,45 @@ fn main() {
     );
     let out_path = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("brand.rs");
     fs::write(out_path, out).expect("write brand.rs");
+
+    // The engine's build, for stores of written code (`engine::cache`): a hash of its
+    // sources and of the versions of what it is built with, so that a store is used only
+    // by the build that wrote it.
+    let src = manifest_dir.join("src");
+    let lock = manifest_dir.join("..").join("Cargo.lock");
+    let manifest = manifest_dir.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", lock.display());
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let mut files = Vec::new();
+    let mut todo = vec![src];
+    while let Some(dir) = todo.pop() {
+        for e in fs::read_dir(&dir).expect("read engine sources").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    files.push(lock);
+    files.push(manifest);
+    // FNV-1a, 64 bits: a build is told from the builds before it, not from an attacker.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for f in &files {
+        let rel = f.strip_prefix(&manifest_dir).unwrap_or(f);
+        eat(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        eat(&[0]);
+        eat(&fs::read(f).unwrap_or_default());
+        eat(&[0]);
+    }
+    println!("cargo:rustc-env=ENGINE_BUILD={h:016x}");
 }

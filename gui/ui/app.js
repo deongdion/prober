@@ -49,7 +49,7 @@ async function openInput(path) {
     inputName.title = path;
     inputName.classList.remove("muted");
     const top = input.classes.filter((c) => !c.top_class).length;
-    status.textContent = `${top} classes · ${(input.ms / 1000).toFixed(1)} s`;
+    status.textContent = `${top} classes · ${(input.ms / 1000).toFixed(1)} s${input.store ? ` · ${input.store}` : ""}`;
     info.textContent = input.warnings.length || input.failures.length
       ? `${input.warnings.length} warnings, ${input.failures.length} classes failed to load`
       : "Ready";

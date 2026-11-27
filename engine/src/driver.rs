@@ -54,6 +54,35 @@ pub struct Options {
     pub progress: Option<std::sync::Arc<crate::progress::Progress>>,
     /// Most source text of a class and of a method body.
     pub text_limits: TextLimits,
+    /// A store of the files written for the input's classes, of the key of these
+    /// options (see [`written_by`]): an input served (see [`open_with`]) gives a class's
+    /// file from it when it holds one, and puts there each it writes.
+    pub cache: Option<std::sync::Arc<crate::cache::CodeCache>>,
+}
+
+/// The text of the options that change what is written for a class (for
+/// [`crate::cache::key`]): the same for the same such options.
+pub fn written_by(opts: &Options) -> String {
+    let mut mapping = Vec::new();
+    if let Some(m) = &opts.mapping {
+        mapping.extend(m.classes.iter().map(|e| format!("c{e:?}")));
+        mapping.extend(m.fields.iter().map(|e| format!("f{e:?}")));
+        mapping.extend(m.methods.iter().map(|e| format!("m{e:?}")));
+        mapping.extend(m.lines.iter().map(|e| format!("l{e:?}")));
+        mapping.extend(m.source_files.iter().map(|e| format!("s{e:?}")));
+        mapping.sort_unstable();
+    }
+    format!(
+        "debug_info={:?} deobf={:?} kotlin_names={:?} simple={:?} inline={:?} limits={:?} mapping={}:{}",
+        opts.debug_info,
+        opts.deobf,
+        opts.kotlin_names,
+        opts.simple,
+        opts.inline,
+        opts.text_limits,
+        opts.mapping.is_some(),
+        mapping.join("\n"),
+    )
 }
 
 /// Most source text one class (with its nested classes) and one method body may write;
@@ -332,6 +361,7 @@ pub struct Classes<'p> {
     /// Of each class read from a class file (raw name), its file's place in `jvm_files`.
     jvm_of: HashMap<&'p str, usize>,
     lookups: Option<u64>,
+    cache: Option<std::sync::Arc<crate::cache::CodeCache>>,
 }
 
 /// A class written by [`Classes::text`].
@@ -377,6 +407,20 @@ impl Classes<'_> {
                 lookups_out: false,
             }));
         };
+        if let Some(s) = self.cache.as_deref().and_then(|c| c.get(top)) {
+            return Some(Ok(ClassText {
+                text: s.text,
+                failures: s
+                    .failures
+                    .into_iter()
+                    .map(|(class, why)| ClassFailure {
+                        class,
+                        error: Error::Stored(why),
+                    })
+                    .collect(),
+                lookups_out: s.lookups_out,
+            }));
+        }
         let texts = dex_budgets(self.prog.dexes, self.lookups);
         let prog = Program {
             dex_texts: &texts,
@@ -387,6 +431,13 @@ impl Classes<'_> {
         let mut failures = Vec::new();
         let r = prog.render(di, def, false, &mut text, &mut stats, &mut failures);
         let lookups_out = texts.get(di).is_some_and(|t| t.lookups().refused());
+        if let (Some(c), Ok(())) = (self.cache.as_deref(), &r) {
+            let why: Vec<(String, String)> = failures
+                .iter()
+                .map(|f| (f.class.clone(), crate::error_chain(&f.error)))
+                .collect();
+            c.put(top, &text, lookups_out, &why);
+        }
         Some(r.map(|()| ClassText {
             text,
             failures,
@@ -1519,6 +1570,7 @@ fn run(
                 jvm_files: &jvm_files,
                 jvm_of,
                 lookups: opts.text_limits.lookups,
+                cache: opts.cache.clone(),
             };
             serve(&classes, std::mem::take(&mut report));
             return Ok(report);

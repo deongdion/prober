@@ -381,6 +381,7 @@ fn run() -> anyhow::Result<i32> {
             lookups: args.max_lookups.map(|n| n as u64),
         },
         progress: progress.clone(),
+        cache: None,
         output_dir: args.output_dir.clone().unwrap_or_default(),
         zip: args.zip.clone(),
         zip_level: args.zip_level,

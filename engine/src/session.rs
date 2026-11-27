@@ -64,6 +64,24 @@ pub struct Opened {
     pub classes: Vec<ClassIndex>,
     /// Loading and planning (warnings, failures, timings); nothing written.
     pub report: Report,
+    /// The store of written code it uses (see [`Session::open_cached`]).
+    pub store: Store,
+}
+
+/// The store of the files written for an opened input's classes (see
+/// [`crate::cache`]).
+#[derive(Debug)]
+pub enum Store {
+    /// None asked for.
+    Off,
+    /// Another session of the same input holds it: none used.
+    Busy,
+    /// It could not be opened (a file that cannot be read, a directory that cannot be
+    /// made): none used.
+    Failed(Error),
+    /// The store in `dir`, which held the files of `classes` top-level classes when
+    /// opened.
+    Open { dir: PathBuf, classes: usize },
 }
 
 /// An input kept open by a worker thread (see the module).
@@ -94,6 +112,7 @@ impl Session {
             inline: restructure,
             progress: None,
             text_limits: crate::driver::TextLimits::default(),
+            cache: None,
         }
     }
 
@@ -114,6 +133,7 @@ impl Session {
                     let opened = Opened {
                         classes: classes.index().to_vec(),
                         report,
+                        store: Store::Off,
                     };
                     if ready.send(Ok(opened)).is_err() {
                         return;
@@ -166,6 +186,34 @@ impl Session {
             worker: Some(worker),
         };
         let opened = opened.recv().map_err(|_| Error::SessionClosed)??;
+        Ok((session, opened))
+    }
+
+    /// [`Session::open`] with a store of the files written under `root` (see
+    /// [`crate::cache`]; the root kept under `size` bytes): files it holds are given from
+    /// it, and those written are put there. An input whose store cannot be had is opened
+    /// without one (as [`Opened::store`] tells).
+    pub fn open_cached(
+        input: Vec<PathBuf>,
+        mut opts: Options,
+        root: &std::path::Path,
+        size: u64,
+    ) -> Result<(Session, Opened)> {
+        let key = crate::cache::key(&input, &crate::driver::written_by(&opts));
+        let store = match key.and_then(|k| crate::cache::CodeCache::open(root, &k, size)) {
+            Ok(Some(c)) => {
+                let store = Store::Open {
+                    dir: c.dir().to_path_buf(),
+                    classes: c.found(),
+                };
+                opts.cache = Some(Arc::new(c));
+                store
+            }
+            Ok(None) => Store::Busy,
+            Err(e) => Store::Failed(e),
+        };
+        let (session, mut opened) = Session::open(input, opts)?;
+        opened.store = store;
         Ok((session, opened))
     }
 

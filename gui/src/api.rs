@@ -14,6 +14,8 @@ use tauri::State;
 #[derive(Default)]
 pub struct Open {
     session: Mutex<Option<Arc<Session>>>,
+    /// The path of the input open.
+    path: Mutex<Option<std::path::PathBuf>>,
     /// The progress (and cancel flag) of the search running, if any.
     search: Mutex<Option<Arc<engine::search::Progress>>>,
 }
@@ -81,6 +83,8 @@ pub struct Opened {
     warnings: Vec<String>,
     failures: Vec<Failure>,
     ms: f64,
+    /// How the store of written code went: its files found, or why there is none.
+    store: String,
 }
 
 #[derive(Serialize)]
@@ -142,16 +146,34 @@ pub async fn pick_input(app: tauri::AppHandle) -> Option<String> {
 pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String> {
     let input = std::path::PathBuf::from(&path);
     let t = std::time::Instant::now();
-    let (session, opened) = tauri::async_runtime::spawn_blocking(move || {
-        Session::open(vec![input], Session::options(true))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| engine::error_chain(&e))?;
+    // The same input opened again: the one open closed first, so that its store (held
+    // while it is open) is found. Another input: the one open kept until this one is.
+    let same = state.path.lock().map_err(|e| e.to_string())?.as_ref() == Some(&input);
+    if same {
+        let old = state.session.lock().map_err(|e| e.to_string())?.take();
+        if let Some(old) = old {
+            let _ = tauri::async_runtime::spawn_blocking(move || drop(old)).await;
+        }
+    }
+    let opened_path = input.clone();
+    let (session, opened) =
+        tauri::async_runtime::spawn_blocking(move || match engine::cache::default_root() {
+            Some(root) => Session::open_cached(
+                vec![input],
+                Session::options(true),
+                &root,
+                engine::cache::DEFAULT_SIZE,
+            ),
+            None => Session::open(vec![input], Session::options(true)),
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| engine::error_chain(&e))?;
     let before = {
         let mut slot = state.session.lock().map_err(|e| e.to_string())?;
         slot.replace(Arc::new(session))
     };
+    *state.path.lock().map_err(|e| e.to_string())? = Some(opened_path);
     // The one before freed off this thread (its worker joined).
     if let Some(old) = before {
         tauri::async_runtime::spawn_blocking(move || drop(old));
@@ -179,7 +201,20 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
             .collect(),
         failures: failures(&opened.report.failures),
         ms: t.elapsed().as_secs_f64() * 1000.0,
+        store: store_text(&opened.store),
     })
+}
+
+/// What a user is told of an input's store of written code.
+fn store_text(store: &engine::session::Store) -> String {
+    use engine::session::Store;
+    match store {
+        Store::Off => String::new(),
+        Store::Busy => "no code stored: another window has this input open".into(),
+        Store::Failed(e) => format!("no code stored: {}", engine::error_chain(e)),
+        Store::Open { classes: 0, .. } => "code stored as it is written".into(),
+        Store::Open { classes, .. } => format!("{classes} files stored"),
+    }
 }
 
 /// The file written for class `raw` of the input open; None when it has no such class.

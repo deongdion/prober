@@ -165,17 +165,23 @@ impl Server {
     pub fn open(&mut self, path: PathBuf) -> Result<String, String> {
         // The one before freed first: two inputs in memory at once may not fit.
         let before = self.open.take().map(|i| i.path);
-        let (session, opened) =
-            Session::open(vec![path.clone()], Session::options(true)).map_err(|e| {
-                let mut text = engine::error_chain(&e);
-                if let Some(b) = before {
-                    text.push_str(&format!(
-                        " (the input open before, {}, was closed: open it again to go on with it)",
-                        b.display()
-                    ));
-                }
-                text
-            })?;
+        let opts = Session::options(true);
+        let opening = match engine::cache::default_root() {
+            Some(root) => {
+                Session::open_cached(vec![path.clone()], opts, &root, engine::cache::DEFAULT_SIZE)
+            }
+            None => Session::open(vec![path.clone()], opts),
+        };
+        let (session, opened) = opening.map_err(|e| {
+            let mut text = engine::error_chain(&e);
+            if let Some(b) = before {
+                text.push_str(&format!(
+                    " (the input open before, {}, was closed: open it again to go on with it)",
+                    b.display()
+                ));
+            }
+            text
+        })?;
         let classes = opened.classes;
         let mut by_name = HashMap::new();
         for (i, c) in classes.iter().enumerate() {
@@ -202,6 +208,12 @@ impl Server {
             "warnings_in_all": warnings.len(),
             "failures": failures.iter().take(20).collect::<Vec<_>>(),
             "failures_in_all": failures.len(),
+            "stored_files": match &opened.store {
+                engine::session::Store::Open { classes, .. } => json!(classes),
+                engine::session::Store::Failed(e) => json!(format!("none: {}", engine::error_chain(e))),
+                engine::session::Store::Busy => json!("none: another session has this input open"),
+                engine::session::Store::Off => json!("none"),
+            },
         })
         .to_string();
         self.open = Some(Input {

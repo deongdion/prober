@@ -11,6 +11,7 @@ libdeflater = { version = "1", optional = true }
 memmap2 = "0.9"
 rayon = "1.12"
 regex = "1"
+sha2 = "0.10"
 thiserror.workspace = true
 unicode-ident = "1"
 unicode-normalization = "0.1"

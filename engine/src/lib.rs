@@ -1,6 +1,7 @@
 //! Decompiler engine. Returns typed errors only; human-readable text is built by app layers.
 
 pub mod brand;
+pub mod cache;
 pub mod clsp;
 pub mod codegen;
 pub mod dex;

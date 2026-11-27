@@ -31,6 +31,10 @@ pub enum Error {
     /// a malformed type, a try past the code).
     #[error("smali not written: {0}")]
     Disassembly(String),
+    /// A failure found when the text was first written, as it was told then (a class's
+    /// file given from a store of written code, see [`crate::cache`]).
+    #[error("{0}")]
+    Stored(String),
     /// Writing a class stopped on a bug of the engine (a panic, caught).
     #[error("writing the class stopped on an internal error")]
     Panicked,

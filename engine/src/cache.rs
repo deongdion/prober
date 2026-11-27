@@ -1,0 +1,587 @@
+//! A store on disk of the files written for an input's classes, so that opening the same
+//! input again (with the same options, by the same build of the engine) shows and
+//! searches them without writing them anew.
+//!
+//! Each input has a directory under a root, named by its key: a hash of the store's
+//! format, the engine's build, the options that change what is written, and the bytes of
+//! every input file. In it, `code.bin` holds texts one after another and `index.bin`
+//! records, in the order written, each top-level class's place in `code.bin` with
+//! checksums. A record is written after its text, and each is checked when read, so a
+//! store cut short (a crash, a full disk) loses only what was being written, and a text
+//! that does not match its record is written anew. One session at a time holds a
+//! directory (a lock on its `lock` file); another opening the same input goes without.
+//! Directories not used lately are removed to keep the root under its size.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result};
+
+/// The engine's build: a hash of its sources, made when it is compiled.
+pub const BUILD: &str = env!("ENGINE_BUILD");
+/// The store's format; another one is another key.
+const FORMAT: &str = "1";
+/// The first bytes of `index.bin`.
+const MAGIC: &[u8; 8] = b"CODEIDX\x01";
+/// Most bytes of `index.bin` read (some 2 KiB a class would be far past any app).
+const MOST_INDEX: u64 = 256 << 20;
+/// Size of the root a session opens unless asked for another: past it, the directories
+/// used least lately are removed, and a store stops growing.
+pub const DEFAULT_SIZE: u64 = 1 << 30;
+
+/// A text found in the store: as [`crate::driver::ClassText`] had it, its failures as
+/// their messages.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub text: String,
+    pub lookups_out: bool,
+    /// Nested classes left out, and why.
+    pub failures: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    offset: u64,
+    len: u32,
+    crc: u32,
+    lookups_out: bool,
+    failures: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct Writer {
+    code: File,
+    index: File,
+    /// Where the next text and the next record go.
+    code_end: u64,
+    index_end: u64,
+    /// A write failed (a full disk): nothing more is written.
+    broken: bool,
+}
+
+/// One input's store, held by one session (see the module).
+#[derive(Debug)]
+pub struct CodeCache {
+    dir: PathBuf,
+    /// Held locked while the store is open.
+    _lock: File,
+    reader: File,
+    entries: RwLock<HashMap<String, Entry>>,
+    writer: Mutex<Writer>,
+    /// Most bytes of `code.bin`.
+    size: u64,
+    /// Classes found in the store when it was opened.
+    found: usize,
+}
+
+/// The key of `inputs` written with options `options` (see [`crate::driver::Options`]
+/// for the text of those that change what is written): a hash of the format, the build
+/// and the bytes of every input file, in order.
+pub fn key(inputs: &[PathBuf], options: &str) -> Result<String> {
+    let mut h = Sha256::new();
+    for part in [FORMAT, BUILD, options] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update((inputs.len() as u64).to_le_bytes());
+    let mut buf = vec![0u8; 1 << 20];
+    for p in inputs {
+        let io = |source| Error::Io {
+            path: p.clone(),
+            source,
+        };
+        let mut f = File::open(p).map_err(io)?;
+        let len = f.metadata().map_err(io)?.len();
+        h.update(len.to_le_bytes());
+        let mut read = 0u64;
+        loop {
+            let n = f.read(&mut buf).map_err(io)?;
+            let Some(part) = buf.get(..n) else { break };
+            if n == 0 {
+                break;
+            }
+            h.update(part);
+            read += n as u64;
+        }
+        // A file that changed while read is no input to key.
+        if read != len {
+            return Err(io(std::io::Error::other("input changed while read")));
+        }
+    }
+    let digest = h.finalize();
+    Ok(digest.iter().take(16).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where an app keeps its stores unless told otherwise: the user's cache directory.
+pub fn default_root() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library").join("Caches"))
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))
+    }?;
+    Some(base.join(crate::brand::ID).join("code"))
+}
+
+impl CodeCache {
+    /// Opens (or makes) the store of key `key` under `root`, first removing the
+    /// directories used least lately while the root is over `size` bytes. None when
+    /// another session holds it.
+    pub fn open(root: &Path, key: &str, size: u64) -> Result<Option<CodeCache>> {
+        let dir = root.join(key);
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| Error::Io { path, source }
+        };
+        fs::create_dir_all(&dir).map_err(io(&dir))?;
+        let lock_path = dir.join("lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(io(&lock_path))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(io(&lock_path)(e)),
+        }
+        evict(root, key, size);
+        let code_path = dir.join("code.bin");
+        let index_path = dir.join("index.bin");
+        let open = |p: &Path| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(p)
+                .map_err(io(p))
+        };
+        let code = open(&code_path)?;
+        let mut index = open(&index_path)?;
+        let code_len = code.metadata().map_err(io(&code_path))?.len();
+        let (entries, index_end, code_end) = read_index(&mut index, code_len);
+        // What follows the last good record (or its text) was cut short: dropped.
+        index.set_len(index_end).map_err(io(&index_path))?;
+        code.set_len(code_end).map_err(io(&code_path))?;
+        if index_end == 0 {
+            index
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| index.write_all(MAGIC))
+                .map_err(io(&index_path))?;
+        }
+        // Used now (the least lately used go first).
+        let _ = index.set_modified(std::time::SystemTime::now());
+        let reader = File::open(&code_path).map_err(io(&code_path))?;
+        let found = entries.len();
+        Ok(Some(CodeCache {
+            dir,
+            _lock: lock,
+            reader,
+            entries: RwLock::new(entries),
+            writer: Mutex::new(Writer {
+                code,
+                index,
+                code_end,
+                index_end: index_end.max(MAGIC.len() as u64),
+                broken: false,
+            }),
+            size,
+            found,
+        }))
+    }
+
+    /// The directory of the store.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Classes found in the store when it was opened.
+    pub fn found(&self) -> usize {
+        self.found
+    }
+
+    /// The text stored for top-level class `raw`; None when there is none, or it does
+    /// not match its record (it is then written anew).
+    pub fn get(&self, raw: &str) -> Option<Stored> {
+        let e = self.entries.read().ok()?.get(raw)?.clone();
+        let mut buf = vec![0u8; e.len as usize];
+        read_at(&self.reader, &mut buf, e.offset).ok()?;
+        if crc32fast::hash(&buf) != e.crc {
+            return None;
+        }
+        Some(Stored {
+            text: String::from_utf8(buf).ok()?,
+            lookups_out: e.lookups_out,
+            failures: e.failures,
+        })
+    }
+
+    /// Stores `text` for top-level class `raw` (written with its dex's lookups out when
+    /// `lookups_out`, its nested classes `failures` left out). Nothing is stored past the
+    /// store's size, or once a write failed.
+    pub fn put(&self, raw: &str, text: &str, lookups_out: bool, failures: &[(String, String)]) {
+        let Ok(len) = u32::try_from(text.len()) else {
+            return;
+        };
+        let Ok(mut w) = self.writer.lock() else {
+            return;
+        };
+        if w.broken || w.code_end.saturating_add(u64::from(len)) > self.size {
+            return;
+        }
+        let e = Entry {
+            offset: w.code_end,
+            len,
+            crc: crc32fast::hash(text.as_bytes()),
+            lookups_out,
+            failures: failures.to_vec(),
+        };
+        let Some(record) = record(raw, &e) else {
+            return;
+        };
+        let (code_end, index_end) = (w.code_end, w.index_end);
+        let written = (|| -> std::io::Result<()> {
+            w.code.seek(SeekFrom::Start(code_end))?;
+            w.code.write_all(text.as_bytes())?;
+            w.index.seek(SeekFrom::Start(index_end))?;
+            w.index.write_all(&record)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            w.broken = true;
+            return;
+        }
+        w.code_end = code_end + u64::from(len);
+        w.index_end = index_end + record.len() as u64;
+        drop(w);
+        if let Ok(mut entries) = self.entries.write() {
+            entries.insert(raw.to_string(), e);
+        }
+    }
+}
+
+/// The record of `raw`'s text `e`: its length, its fields, a checksum of them. None
+/// when a field is too long for its length.
+fn record(raw: &str, e: &Entry) -> Option<Vec<u8>> {
+    let mut p = Vec::with_capacity(raw.len() + 32);
+    p.extend(u16::try_from(raw.len()).ok()?.to_le_bytes());
+    p.extend(raw.as_bytes());
+    p.extend(e.offset.to_le_bytes());
+    p.extend(e.len.to_le_bytes());
+    p.extend(e.crc.to_le_bytes());
+    p.push(u8::from(e.lookups_out));
+    p.extend(u16::try_from(e.failures.len()).ok()?.to_le_bytes());
+    for (class, why) in &e.failures {
+        p.extend(u16::try_from(class.len()).ok()?.to_le_bytes());
+        p.extend(class.as_bytes());
+        p.extend(u32::try_from(why.len()).ok()?.to_le_bytes());
+        p.extend(why.as_bytes());
+    }
+    let mut out = Vec::with_capacity(p.len() + 8);
+    out.extend(u32::try_from(p.len()).ok()?.to_le_bytes());
+    out.extend(crc32fast::hash(&p).to_le_bytes());
+    out.extend(p);
+    Some(out)
+}
+
+/// The entries of an index (a later record of a class over an earlier one), where its
+/// good records end, and where the texts they name end in a `code.bin` of `code_len`
+/// bytes. A record cut short, not matching its checksum, or naming text past `code_len`
+/// ends it; an index of another format is empty.
+fn read_index(index: &mut File, code_len: u64) -> (HashMap<String, Entry>, u64, u64) {
+    let mut entries = HashMap::new();
+    let mut data = Vec::new();
+    let read = index
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| Read::by_ref(index).take(MOST_INDEX).read_to_end(&mut data));
+    if read.is_err() || data.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+        return (entries, 0, 0);
+    }
+    let mut at = MAGIC.len();
+    let mut code_end = 0u64;
+    while let Some((e, raw, next)) = parse(&data, at, code_len) {
+        code_end = code_end.max(e.offset + u64::from(e.len));
+        entries.insert(raw, e);
+        at = next;
+    }
+    (entries, at as u64, code_end)
+}
+
+/// The record at `at` of `data`, its class and where the next starts.
+fn parse(data: &[u8], at: usize, code_len: u64) -> Option<(Entry, String, usize)> {
+    let mut r = Bytes { data, at };
+    let len = r.u32()? as usize;
+    let crc = r.u32()?;
+    let payload = r.take(len)?;
+    if crc32fast::hash(payload) != crc {
+        return None;
+    }
+    let next = r.at;
+    let mut p = Bytes {
+        data: payload,
+        at: 0,
+    };
+    let n = p.u16()? as usize;
+    let raw = String::from_utf8(p.take(n)?.to_vec()).ok()?;
+    let offset = p.u64()?;
+    let text_len = p.u32()?;
+    let text_crc = p.u32()?;
+    let lookups_out = p.take(1)? != [0];
+    let mut failures = Vec::new();
+    for _ in 0..p.u16()? {
+        let n = p.u16()? as usize;
+        let class = String::from_utf8(p.take(n)?.to_vec()).ok()?;
+        let n = p.u32()? as usize;
+        let why = String::from_utf8(p.take(n)?.to_vec()).ok()?;
+        failures.push((class, why));
+    }
+    if offset.checked_add(u64::from(text_len))? > code_len || p.at != payload.len() {
+        return None;
+    }
+    let e = Entry {
+        offset,
+        len: text_len,
+        crc: text_crc,
+        lookups_out,
+        failures,
+    };
+    Some((e, raw, next))
+}
+
+struct Bytes<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bytes<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.data.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(s)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+/// Removes directories of `root` other than `keep`, those used least lately first, while
+/// the root is over `size` bytes (or holds more than [`MOST_STORES`]). One another
+/// session holds is left.
+fn evict(root: &Path, keep: &str, size: u64) {
+    const MOST_STORES: usize = 16;
+    let Ok(dirs) = fs::read_dir(root) else {
+        return;
+    };
+    let mut stores: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for d in dirs.flatten() {
+        let path = d.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let len = |f: &str| fs::metadata(path.join(f)).map_or(0, |m| m.len());
+        let bytes = len("code.bin") + len("index.bin");
+        total += bytes;
+        if d.file_name() == keep {
+            continue;
+        }
+        let used = fs::metadata(path.join("index.bin"))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        stores.push((used, bytes, path));
+    }
+    stores.sort();
+    let mut count = stores.len() + 1;
+    for (_, bytes, path) in stores {
+        if total <= size && count <= MOST_STORES {
+            break;
+        }
+        // Held by no one: removed (its lock let go first, or the file could not be).
+        let held = OpenOptions::new()
+            .write(true)
+            .open(path.join("lock"))
+            .map(|f| f.try_lock().is_err())
+            .unwrap_or(false);
+        if held || fs::remove_dir_all(&path).is_err() {
+            continue;
+        }
+        total = total.saturating_sub(bytes);
+        count -= 1;
+    }
+}
+
+/// Reads `buf.len()` bytes of `f` at `at`, whoever else reads it meanwhile.
+#[cfg(unix)]
+fn read_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, at)
+}
+
+/// Reads `buf.len()` bytes of `f` at `at`, whoever else reads it meanwhile.
+#[cfg(windows)]
+fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = buf.get_mut(n..).ok_or(std::io::ErrorKind::InvalidData)?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Reads `buf.len()` bytes of `f` at `at` (through a handle of its own).
+#[cfg(not(any(unix, windows)))]
+fn read_at(f: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    let mut f = f.try_clone()?;
+    f.seek(SeekFrom::Start(at))?;
+    f.read_exact(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(name: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("code-cache-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        r
+    }
+
+    #[test]
+    fn stored_and_found_again() {
+        let r = root("again");
+        {
+            let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+            assert!(c.get("a.B").is_none());
+            c.put("a.B", "class B {}\n", false, &[]);
+            c.put(
+                "a.C",
+                "class C {}\n",
+                true,
+                &[("a.C$D".into(), "too big".into())],
+            );
+            c.put("a.B", "class B { int x; }\n", false, &[]);
+            assert_eq!(c.get("a.B").unwrap().text, "class B { int x; }\n");
+            // Held: another session goes without.
+            assert!(CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().is_none());
+        }
+        let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+        assert_eq!(c.found(), 2);
+        assert_eq!(c.get("a.B").unwrap().text, "class B { int x; }\n");
+        let s = c.get("a.C").unwrap();
+        assert!(s.lookups_out);
+        assert_eq!(
+            s.failures,
+            vec![("a.C$D".to_string(), "too big".to_string())]
+        );
+        drop(c);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn cut_short_and_damaged() {
+        let r = root("cut");
+        {
+            let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+            c.put("a.B", "class B {}\n", false, &[]);
+            c.put("a.C", "class C {}\n", false, &[]);
+        }
+        // The last record cut short: it is dropped, the one before kept.
+        let index = r.join("k").join("index.bin");
+        let len = fs::metadata(&index).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&index)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
+        {
+            let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+            assert_eq!(c.found(), 1);
+            assert!(c.get("a.C").is_none());
+            // Written again after the text kept, not after the one cut off.
+            c.put("a.C", "class C2 {}\n", false, &[]);
+            assert_eq!(c.get("a.C").unwrap().text, "class C2 {}\n");
+            assert_eq!(c.get("a.B").unwrap().text, "class B {}\n");
+        }
+        // A text changed under its record: not given.
+        let code = r.join("k").join("code.bin");
+        let mut bytes = fs::read(&code).unwrap();
+        if let Some(b) = bytes.first_mut() {
+            *b = b'X';
+        }
+        fs::write(&code, bytes).unwrap();
+        {
+            let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+            assert!(c.get("a.B").is_none());
+            assert_eq!(c.get("a.C").unwrap().text, "class C2 {}\n");
+        }
+        // An index of another format: the store starts empty.
+        fs::write(&index, b"something else").unwrap();
+        let c = CodeCache::open(&r, "k", DEFAULT_SIZE).unwrap().unwrap();
+        assert_eq!(c.found(), 0);
+        assert_eq!(fs::metadata(&code).unwrap().len(), 0);
+        drop(c);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn size_kept() {
+        let r = root("size");
+        {
+            let c = CodeCache::open(&r, "old", 64).unwrap().unwrap();
+            c.put("a.B", &"x".repeat(40), false, &[]);
+            // Past the size: not stored.
+            c.put("a.C", &"y".repeat(40), false, &[]);
+            assert!(c.get("a.C").is_none());
+        }
+        {
+            // Another store held: left, though the root is over its size.
+            let held = CodeCache::open(&r, "held", 64).unwrap().unwrap();
+            held.put("a.B", &"z".repeat(40), false, &[]);
+            let _new = CodeCache::open(&r, "new", 64).unwrap().unwrap();
+            assert!(!r.join("old").exists());
+            assert!(r.join("held").exists());
+        }
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn keys() {
+        let r = root("keys");
+        fs::create_dir_all(&r).unwrap();
+        let (a, b) = (r.join("a"), r.join("b"));
+        fs::write(&a, b"one").unwrap();
+        fs::write(&b, b"two").unwrap();
+        let k = key(&[a.clone(), b.clone()], "o").unwrap();
+        assert_eq!(k.len(), 32);
+        assert_eq!(k, key(&[a.clone(), b.clone()], "o").unwrap());
+        assert_ne!(k, key(&[b.clone(), a.clone()], "o").unwrap());
+        assert_ne!(k, key(&[a.clone(), b.clone()], "p").unwrap());
+        fs::write(&b, b"twO").unwrap();
+        assert_ne!(k, key(&[a.clone(), b.clone()], "o").unwrap());
+        assert!(key(&[r.join("none")], "o").is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+}

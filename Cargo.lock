@@ -857,6 +857,7 @@ dependencies = [
  "rayon",
  "regex",
  "serde",
+ "sha2",
  "thiserror 2.0.21",
  "toml 0.8.2",
  "unicode-ident",
