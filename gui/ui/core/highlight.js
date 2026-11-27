@@ -152,9 +152,6 @@ export function scan(text) {
     const opens = (x) => x === "(" || x === "[" || x === "{";
     const closes = (x) => x === ")" || x === "]" || x === "}";
     const word = (k, w) => sig[k]?.kind === "word" && sig[k].s === w && sig[k - 1]?.s !== ".";
-    // Whether a name at `k` before a `:` labels a statement (one at a statement's start:
-    // after a block's brace, a `;`, an `else` or a `do`, the head of an `if`, a `while` or
-    // a `for`, or another label or a case's `:`, not a ternary's).
     // Whether the `?` at `m` is a wildcard's (kept: each `?` looked at once).
     const wild = [];
     const wildcardAt = (m) => {
@@ -171,6 +168,9 @@ export function scan(text) {
       }
       return wild[m];
     };
+    // Whether a name at `k` before a `:` labels a statement (one at a statement's start:
+    // after a block's brace, a `;`, an `else` or a `do`, the head of an `if`, a `while` or
+    // a `for`, or another label or a case's `:`, not a ternary's).
     const labeled = [];
     // (A chain of labels, `a: b: while`, is read from its start, each knowing the one
     // before it, whichever is asked first.)
