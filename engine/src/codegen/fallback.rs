@@ -2014,33 +2014,7 @@ fn static_puts(
 /// Whether class `sub` is `sup` or has it among its supertypes (a static field of an
 /// interface may be named through an implementing class), or has supertypes not known.
 fn may_extend(ctx: &Ctx, sub: &str, sup: &str) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut todo = vec![sub];
-    let mut queued = 0usize;
-    while let Some(cur) = todo.pop() {
-        if cur == sup {
-            return true;
-        }
-        if !seen.insert(cur) {
-            continue;
-        }
-        if seen.len() > 4096 {
-            return true;
-        }
-        match ctx.hierarchy.parents(cur) {
-            None if cur != "java.lang.Object" => return true,
-            None => {}
-            Some(p) => {
-                // Past the bound, as at the bound on classes.
-                queued = queued.saturating_add(p.len());
-                if queued > crate::hierarchy::WALK_QUEUED {
-                    return true;
-                }
-                todo.extend(p.iter().map(|x| &**x))
-            }
-        }
-    }
-    false
+    ctx.hierarchy.may_extend(sub, sup)
 }
 
 /// Whether `v` is the default value of its type (`-0.0` is not).
@@ -3450,59 +3424,17 @@ fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
     false
 }
 
-/// Whether class `g` is class `o` or one of its subtypes (as far as 4096 classes go).
+/// Whether class `g` is class `o` or one of its subtypes (as far as the supertypes a
+/// class lists go).
 fn subtype_or_same(ctx: &Ctx, g: &str, o: &str) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut todo = vec![g];
-    let mut queued = 0usize;
-    while let Some(c) = todo.pop() {
-        if c == o {
-            return true;
-        }
-        if !seen.insert(c) {
-            continue;
-        }
-        if seen.len() > 4096 {
-            break;
-        }
-        let ps = ctx.hierarchy.parents(c).unwrap_or_default();
-        queued = queued.saturating_add(ps.len());
-        if queued > crate::hierarchy::WALK_QUEUED {
-            break;
-        }
-        todo.extend(ps.iter().map(|p| &**p));
-    }
-    false
+    ctx.hierarchy.is_subtype_up(g, o)
 }
 
 /// Whether class `raw` or one of its supertypes (of the app: superclasses and interfaces)
-/// declares a method called `name`; true past 4096 classes or at a class neither knows.
+/// declares a method called `name`; true past the supertypes a class lists or at a class
+/// neither knows.
 fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
-    let mut queue: Vec<String> = vec![raw.to_string()];
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queued = 0usize;
-    while let Some(cur) = queue.pop() {
-        if !seen.insert(cur.clone()) {
-            continue;
-        }
-        if seen.len() > 4096 || ctx.hierarchy.has_method_named(&cur, name) {
-            return true;
-        }
-        // A supertype neither the app nor the platform knows may have one.
-        match ctx.hierarchy.parents(&cur) {
-            Some(ps) => {
-                // Past the bound, as at the bound on classes.
-                queued = queued.saturating_add(ps.len());
-                if queued > crate::hierarchy::WALK_QUEUED {
-                    return true;
-                }
-                queue.extend(ps.iter().map(|p| p.to_string()))
-            }
-            None if cur != "java.lang.Object" => return true,
-            None => {}
-        }
-    }
-    false
+    ctx.hierarchy.may_have_method_named_up(raw, name)
 }
 
 /// The methods of class `raw` (`data`) by written name and number of parameters, each

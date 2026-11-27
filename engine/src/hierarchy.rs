@@ -243,6 +243,20 @@ pub struct Hierarchy {
     /// App classes declaring `finalize()`.
     finalizers: Box<[Box<str>]>,
     clsp: std::sync::Arc<Classpath>,
+    /// [`Ups`] of each class asked for, each walked once.
+    ups: std::sync::Mutex<HashMap<Box<str>, std::sync::Arc<Ups>>>,
+}
+
+/// A class and its supertypes, as far as a walk over them goes.
+#[derive(Debug, Default)]
+struct Ups {
+    /// The class first, then its supertypes breadth first, each once.
+    names: Box<[Box<str>]>,
+    /// Every supertype is among `names`.
+    whole: bool,
+    /// One of `names` other than `java.lang.Object` is a class neither the app nor the
+    /// platform knows (its supertypes not known).
+    unknown: bool,
 }
 
 /// The access flags an `InnerClass` annotation among `anns` gives a member class.
@@ -272,12 +286,15 @@ fn key_shape(key: &str) -> (u128, usize) {
     (hash128(name), arity)
 }
 
+/// Most supertypes a class's [`Ups`] lists besides itself.
+const WALK_UP: usize = 256;
+
+/// Most bytes of names (each one's length and 1) the walk making a class's [`Ups`]
+/// queues: the supertypes past it are not queued.
+const WALK_BYTES: usize = 1 << 16;
+
 /// Class `name` (raw) and the classes enclosing it by name: each part before a `$`, the
 /// nearest first.
-/// Most supertypes a walk over them queues (one a declaration takes, its work bounded
-/// alike for each): past it, the walk ends as at its bound on classes.
-pub(crate) const WALK_QUEUED: usize = 16384;
-
 fn enclosing(name: &str) -> impl Iterator<Item = &str> {
     std::iter::once(name).chain(
         name.char_indices()
@@ -496,7 +513,87 @@ impl Hierarchy {
             app,
             finalizers: finalizers.into(),
             clsp,
+            ups: Default::default(),
         }
+    }
+
+    /// Class `class` and its supertypes (app and platform; superclasses and interfaces)
+    /// breadth first: up to [`WALK_UP`] of them, those queued within [`WALK_BYTES`].
+    /// Walked once for each class, so that what asks it often does that work once.
+    fn ups(&self, class: &str) -> std::sync::Arc<Ups> {
+        if let Ok(m) = self.ups.lock()
+            && let Some(u) = m.get(class)
+        {
+            return u.clone();
+        }
+        let u = std::sync::Arc::new(self.walk_up(class));
+        if let Ok(mut m) = self.ups.lock() {
+            m.entry(class.into()).or_insert_with(|| u.clone());
+        }
+        u
+    }
+
+    fn walk_up(&self, class: &str) -> Ups {
+        let mut names: Vec<Box<str>> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::from([class]);
+        let mut room = WALK_BYTES;
+        let mut whole = true;
+        let mut unknown = false;
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c) {
+                continue;
+            }
+            if names.len() > WALK_UP {
+                whole = false;
+                break;
+            }
+            names.push(c.into());
+            match self.parents(c) {
+                Some(ps) => {
+                    for p in ps {
+                        // Past the room, the rest not queued; those queued still walked.
+                        match room.checked_sub(p.len().saturating_add(1)) {
+                            Some(r) if whole => {
+                                room = r;
+                                queue.push_back(p);
+                            }
+                            _ => {
+                                whole = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                None => unknown |= c != "java.lang.Object",
+            }
+        }
+        Ups {
+            names: names.into(),
+            whole,
+            unknown,
+        }
+    }
+
+    /// Whether class `sub` is class `sup` or may have it among its supertypes: also when
+    /// one of them is not known, or they go past [`Self::ups`]'s bounds.
+    pub fn may_extend(&self, sub: &str, sup: &str) -> bool {
+        let u = self.ups(sub);
+        !u.whole || u.unknown || u.names.iter().any(|n| **n == *sup)
+    }
+
+    /// Whether class `sub` is class `sup` or has it among its supertypes as far as
+    /// [`Self::ups`] goes (past its bounds: no).
+    pub fn is_subtype_up(&self, sub: &str, sup: &str) -> bool {
+        self.ups(sub).names.iter().any(|n| **n == *sup)
+    }
+
+    /// Whether class `class` or an app class among its supertypes declares a method
+    /// called `name`, or one may: a supertype is not known, or they go past
+    /// [`Self::ups`]'s bounds.
+    pub fn may_have_method_named_up(&self, class: &str, name: &str) -> bool {
+        let u = self.ups(class);
+        u.unknown || self.has_method_named_up(class, name)
     }
 
     /// Whether constructor `key` (`<init>(params)`) of app class `class` calls one
@@ -713,34 +810,16 @@ impl Hierarchy {
 
     /// True if app class `class` or an app class among its supertypes declares a method
     /// called `name` (one a method of `class` so named may clash with or hide).
-    /// Up to 256 classes, [`WALK_QUEUED`] of them queued.
+    /// As far as [`Self::ups`] goes; past its bounds, true (one there may).
     pub fn has_method_named_up(&self, class: &str, name: &str) -> bool {
         let key = hash128(name);
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::from([class]);
-        let mut queued = 0usize;
-        while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) {
-                continue;
-            }
-            if seen.len() > 256 {
-                break;
-            }
-            if self
-                .app
-                .get(c)
-                .is_some_and(|a| a.method_names.binary_search(&key).is_ok())
-            {
-                return true;
-            }
-            let ps = self.parents_of(c);
-            queued = queued.saturating_add(ps.len());
-            if queued > WALK_QUEUED {
-                break;
-            }
-            queue.extend(ps.iter().map(|p| &**p));
-        }
-        false
+        let u = self.ups(class);
+        !u.whole
+            || u.names.iter().any(|c| {
+                self.app
+                    .get(&**c)
+                    .is_some_and(|a| a.method_names.binary_search(&key).is_ok())
+            })
     }
 
     /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
@@ -1154,15 +1233,9 @@ impl Hierarchy {
 
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
-    /// Up to 256 supertypes, [`WALK_QUEUED`] of them queued: a declaration's, its work
-    /// bounded alike for each.
-    pub fn overridden_in<'s>(
-        &'s self,
-        class: &'s str,
-        key: &str,
-        ret: &str,
-        flags: u32,
-    ) -> Overrides {
+    /// Its supertypes as far as [`Self::ups`] goes (walked once for the class, whatever
+    /// its declarations).
+    pub fn overridden_in(&self, class: &str, key: &str, ret: &str, flags: u32) -> Overrides {
         let mut found = Overrides::default();
         if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0
             || key.starts_with("<init>(")
@@ -1173,30 +1246,9 @@ impl Hierarchy {
         let package = package_of(class);
         let key_hash = hash128(key);
         let ret_kind = RetKind::of(ret);
-        let mut queue: VecDeque<&'s str> = VecDeque::new();
-        let mut seen: HashSet<&'s str> = HashSet::new();
-        let queued = std::cell::Cell::new(0usize);
-        // Whether the supertypes of `name` were queued (none past the bound).
-        let push_parents = |q: &mut VecDeque<&'s str>, name: &str| -> bool {
-            let ps = self.parents_of(name);
-            queued.set(queued.get().saturating_add(ps.len()));
-            if queued.get() > WALK_QUEUED {
-                return false;
-            }
-            q.extend(ps.iter().map(|p| &**p));
-            true
-        };
-        if !push_parents(&mut queue, class) {
-            return found;
-        }
-        while let Some(sup) = queue.pop_front() {
-            if !seen.insert(sup) {
-                continue;
-            }
-            // Past the bound every supertype left is passed over.
-            if seen.len() > 256 {
-                break;
-            }
+        let ups = self.ups(class);
+        for sup in ups.names.iter().skip(1) {
+            let sup = &**sup;
             if let Some(c) = self.app.get(sup) {
                 if let Some(m) = c.method(key_hash) {
                     let visible = m.flags & F::PRIVATE == 0
@@ -1211,9 +1263,6 @@ impl Hierarchy {
                 && let Some(&f) = c.methods.get(key)
             {
                 found.add(sup, f);
-            }
-            if !push_parents(&mut queue, sup) {
-                break;
             }
         }
         found
@@ -1313,6 +1362,7 @@ mod tests {
             app,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
         };
         // A constructor is the class's own: B declares none.
         let all = |_: usize| true;
@@ -1391,6 +1441,7 @@ mod tests {
             app,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
         };
         // B looked at (3), its supertypes queued (4 + 4), A (3), its queued (17), I (3).
         let (r, n) = counted(|w| h.assignable_within("a.B", "a.I", w).map(Some));
@@ -1417,12 +1468,17 @@ mod tests {
         let (r, n) = counted(|w| h.overload_keys("a.B", "n", 0, "a.Z", w));
         assert_eq!(r.map(|k| k.len()), Some(1));
         assert_eq!(n, 3 + 2 + 5 + 3 + 6 + 1 + 3 + 1 + 16);
-        // Past the supertypes a walk queues: none of them looked in, even the first.
+        // Past the bytes a walk queues: those queued looked in, the rest not, and
+        // a method so named may be there.
         let mut wide = HashMap::new();
-        let many: Vec<String> = (0..super::WALK_QUEUED).map(|k| format!("a.X{k}")).collect();
-        let mut ps: Vec<&str> = vec!["a.A"];
-        ps.extend(many.iter().map(String::as_str));
+        let many: Vec<String> = (0..super::WALK_BYTES / 4)
+            .map(|k| format!("a.X{k}"))
+            .collect();
+        let mut ps: Vec<&str> = many.iter().map(String::as_str).collect();
+        ps.push("a.A");
         wide.insert("a.C".into(), class(&ps, &[]));
+        ps.insert(0, "a.A");
+        wide.insert("a.E".into(), class(&ps, &[]));
         wide.insert("a.D".into(), class(&["a.A"], &[]));
         let mut a = class(&["java.lang.Object"], &[("m()", F::PUBLIC, &[])]);
         a.method_names = Box::new([hash128("m")]);
@@ -1431,11 +1487,75 @@ mod tests {
             app: wide,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
         };
         assert!(w.overridden_in("a.C", "m()", "void", 0).is_empty());
         assert_eq!(w.overridden_in("a.D", "m()", "void", 0).owners.len(), 1);
-        assert!(!w.has_method_named_up("a.C", "m"));
+        assert_eq!(w.overridden_in("a.E", "m()", "void", 0).owners.len(), 1);
+        assert!(w.has_method_named_up("a.C", "m"));
         assert!(w.has_method_named_up("a.D", "m"));
+        assert!(!w.has_method_named_up("a.D", "n"));
+        assert!(w.has_method_named_up("a.E", "n"));
+        assert!(w.may_extend("a.C", "a.Q"));
+        assert!(!w.may_extend("a.D", "a.Q"));
+        assert!(w.may_extend("a.D", "a.A"));
+        assert!(w.is_subtype_up("a.E", "a.A"));
+        assert!(!w.is_subtype_up("a.C", "a.A"));
+        assert!(!w.may_have_method_named_up("a.D", "n"));
+        assert!(w.may_have_method_named_up("a.C", "n"));
+        // Once the room is out, a shorter name later is not queued either: B's
+        // supertype M fits what is left (36 bytes) but is past it.
+        let long = format!("a.{}", "Y".repeat(97));
+        let mut ps: Vec<&str> = vec!["a.B"];
+        ps.extend(std::iter::repeat_n(
+            long.as_str(),
+            super::WALK_BYTES / 100 + 1,
+        ));
+        let mut gm = HashMap::new();
+        gm.insert("a.G".into(), class(&ps, &[]));
+        gm.insert("a.B".into(), class(&["a.M"], &[]));
+        let g = Hierarchy {
+            app: gm,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
+        };
+        assert!(g.is_subtype_up("a.G", "a.B"));
+        assert!(g.is_subtype_up("a.G", &long));
+        assert!(!g.is_subtype_up("a.G", "a.M"));
+        // Each class walked once, then taken as it was.
+        assert_eq!(w.ups.lock().map(|m| m.len()).ok(), Some(3));
+        // A supertype neither knows: it may extend anything, any method so named.
+        let mut odd = HashMap::new();
+        odd.insert("a.F".into(), class(&["a.Gone"], &[]));
+        let o = Hierarchy {
+            app: odd,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
+        };
+        assert!(o.may_extend("a.F", "a.Q"));
+        assert!(o.may_have_method_named_up("a.F", "n"));
+        assert!(!o.has_method_named_up("a.F", "n"));
+        assert!(!o.is_subtype_up("a.F", "a.Q"));
+        assert!(o.is_subtype_up("a.F", "a.Gone"));
+        // More than 256 supertypes: those past them not listed.
+        let mut deep = HashMap::new();
+        for k in 0..300 {
+            deep.insert(
+                format!("a.L{k}").into(),
+                class(&[&format!("a.L{}", k + 1)], &[]),
+            );
+        }
+        let d = Hierarchy {
+            app: deep,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
+        };
+        assert!(d.is_subtype_up("a.L0", "a.L256"));
+        assert!(!d.is_subtype_up("a.L0", "a.L257"));
+        assert!(d.may_extend("a.L0", "a.L257"));
         // B's m() overrides A's; a static one nothing.
         let ov = h.overridden_in("a.B", "m()", "void", 0);
         assert_eq!(ov.owners, vec![Box::<str>::from("a.A")]);
@@ -1533,6 +1653,7 @@ mod tests {
             app,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
         };
         assert_eq!(h.overloads("a.A", "m", 1), 2);
         assert_eq!(h.overloads("a.B", "m", 1), 5);
@@ -1649,6 +1770,7 @@ mod tests {
             app,
             finalizers: Box::default(),
             clsp: std::sync::Arc::new(Classpath::default()),
+            ups: Default::default(),
         };
         // Two steps up, all pure.
         assert!(h.pure_super_call("a.E", "<init>()"));

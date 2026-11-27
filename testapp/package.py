@@ -747,6 +747,14 @@ cases.append({"name": "--max-lookups, overrides", "input": "smali-decl.apk", "re
               "files": {"sources/t/d/Weak.java": [
                   ">@Override // t.d.AbsBase" + chr(10) + "/* access modified from: protected */" + chr(10) + "public void m() {",
                   ">@Override // t.d.AbsBase" + chr(10) + "/* access modified from: package-private */" + chr(10) + "protected void p() {"]}})
+# Bridges with the lookup work out: still found by what they override, so left out, the
+# covariant method written once under its own name.
+cases.append({"name": "--max-lookups, bridges", "input": "java-api26.apk", "ref": None, **J26,
+              "args": ["-m", "restructure", "--max-lookups", "1", "--class", "t.over.b.Derived"],
+              "only": ["t.over.b.Derived"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/over/b/Derived.java": [
+                  "0*bridge", "0*clone_1", "1*protected Derived clone() {",
+                  "1*public int compareTo(Derived o /* v2 */) {", "1*public String get() {"]}})
 # Annotation elements differing in return type only, one renamed: each by the name it is
 # declared with, the value's type telling them apart; with the lookup work out, the dex's,
 # noted.
