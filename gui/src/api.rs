@@ -128,22 +128,21 @@ pub struct CodeMark {
     key: String,
 }
 
-/// The marks of `text` (places in bytes, in order) with places in UTF-16 units.
-fn code_marks(text: &str, marks: Vec<engine::meta::Mark>) -> Vec<CodeMark> {
+/// The marks of `text` (places in bytes) with places in UTF-16 units, in order; one
+/// before the end of the one before it, or not on the text's characters, left out.
+fn code_marks(text: &str, mut marks: Vec<engine::meta::Mark>) -> Vec<CodeMark> {
     use engine::meta::Node;
+    marks.sort_by_key(|m| m.start);
     let mut out = Vec::with_capacity(marks.len());
     // Bytes and units counted so far, along the text once.
     let (mut byte, mut unit) = (0usize, 0usize);
-    let mut to_units = |at: usize| {
-        if let Some(part) = text.get(byte..at) {
-            unit += part.encode_utf16().count();
-            byte = at;
-        }
-        unit
-    };
     for m in marks {
-        let start = to_units(m.start);
-        let end = to_units(m.end);
+        let (Some(before), Some(name)) = (text.get(byte..m.start), text.get(m.start..m.end)) else {
+            continue;
+        };
+        let start = unit + before.encode_utf16().count();
+        let end = start + name.encode_utf16().count();
+        (byte, unit) = (m.end, end);
         let (kind, class, key) = match m.node {
             Node::Class(c) => ("class", c.clone(), format!("c:{c}")),
             Node::Field { class, name, ty } => {
@@ -538,5 +537,18 @@ mod tests {
             .map(|m| (m.start, m.end, m.key.as_str()))
             .collect();
         assert_eq!(units, [(5, 7, "c:p.Ab"), (8, 10, "m:p.Ab.cd()V")]);
+        // Out of order: sorted. Overlapping, or inside a character: left out.
+        let e = text.find('é').unwrap();
+        let marks = code_marks(
+            text,
+            vec![
+                mark(c, c + 2, Node::Class("p.Cd".into())),
+                mark(a, a + 2, Node::Class("p.Ab".into())),
+                mark(a + 1, a + 2, Node::Class("p.B".into())),
+                mark(e + 1, e + 2, Node::Class("p.E".into())),
+            ],
+        );
+        let keys: Vec<&str> = marks.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys, ["c:p.Ab", "c:p.Cd"]);
     }
 }

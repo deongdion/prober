@@ -161,13 +161,16 @@ impl Session {
                                     let _ = answer.send(classes.text_caught(&raw));
                                 }
                                 Request::Meta(raw, answer) => {
+                                    // (Marking it panicked: the text, unmarked.)
                                     let answered = classes.text_caught(&raw).map(|r| {
-                                        r.and_then(|t| {
-                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                                || classes.meta(&raw, &t.text),
-                                            ))
-                                            .map(|m| (t, m))
-                                            .map_err(|_| Error::Panicked)
+                                        r.map(|t| {
+                                            let m = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    classes.meta(&raw, &t.text)
+                                                }),
+                                            )
+                                            .unwrap_or_default();
+                                            (t, m)
                                         })
                                     });
                                     let _ = answer.send(answered);
@@ -266,7 +269,8 @@ impl Session {
 
 impl Session {
     /// The file written for class `raw` (as [`Session::class_text`]) and where it names
-    /// what (see [`crate::meta`]). None when the input has no such class.
+    /// what (see [`crate::meta`]; none when marking it failed). None when the input has no
+    /// such class.
     pub fn class_meta(&self, raw: &str) -> Result<Option<(ClassText, crate::meta::Meta)>> {
         let (answer, answered) = mpsc::channel();
         self.requests

@@ -55,6 +55,7 @@ export function mountCode(host) {
   on("input-opened", (input) => {
     tabs = [];
     current = null;
+    marksAsked.clear();
     classes = new Map();
     display = new Map();
     for (const c of input.classes) {
@@ -78,7 +79,41 @@ export function mountCode(host) {
 
   on("open-class", (raw) => show(raw));
   // A member's declaration: { class (raw name of its class), key (see api.classCode) }.
-  on("open-member", ({ class: raw, key }) => show(raw, null, null, key));
+  on("open-member", openMember);
+
+  /**
+   * Opens the declaration of what `key` names, of class `raw`: in that class's file, else
+   * in that of the nearest of its supertypes of the input declaring it (a member referred
+   * to through a class that inherits it); else that class.
+   */
+  async function openMember({ class: raw, key }) {
+    const rest = key.slice(2 + raw.length);
+    const seen = new Set();
+    const todo = [raw];
+    while (todo.length && seen.size < 256) {
+      const c = todo.shift();
+      if (seen.has(c) || !display.has(c)) continue;
+      seen.add(c);
+      const own = `${key.slice(0, 2)}${c}${rest}`;
+      const name = display.get(c);
+      const top = classes.get(name)?.top ?? c;
+      const marks = await marksOf(top);
+      if (marks.some((m) => m.declared && m.key === own)) return show(c, null, null, own);
+      todo.push(...(classes.get(name)?.supers ?? []));
+    }
+    return show(raw, null, null, key);
+  }
+
+  /** The marks of the file of top-level class `top` (its tab's, else asked for once). */
+  const marksAsked = new Map();
+  function marksOf(top) {
+    const v = tabs.find((t) => t.raw === top)?.java;
+    if (v?.text != null) return Promise.resolve(v.marks ?? []);
+    if (!marksAsked.has(top)) {
+      marksAsked.set(top, api.classCode(top).then((r) => r?.marks ?? [], () => []));
+    }
+    return marksAsked.get(top);
+  }
   // A place in a class's file: { raw (its top-level class), line (from 1), start, end }.
   on("open-at", ({ raw, line }) => show(raw, line));
 
@@ -121,7 +156,7 @@ export function mountCode(host) {
     loading.hidden = true;
     renderCode(tab);
     if (line !== null) toLine(line - 1);
-    else if (key !== null) toMark(key);
+    else if (key !== null && toMark(key)) return;
     else if (raw !== top) toDeclaration(raw);
   }
 
@@ -144,9 +179,7 @@ export function mountCode(host) {
         (e) => ({ text: `# Could not disassemble ${top}:\n# ${e}`, notes: [] }),
       );
     }
-    // (Its marks failing, its text without them.)
-    const code = api.classCode(top).catch(() => api.classText(top).then((r) => r && { ...r, marks: [] }));
-    return code.then(
+    return api.classCode(top).then(
       (r) => ({
         text: r ? unbroken(r.text) : `// No class ${top} in this input.`,
         notes: r ? notes(r) : [],

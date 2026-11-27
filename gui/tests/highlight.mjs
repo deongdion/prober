@@ -37,3 +37,21 @@ const plain = (h) =>
   h.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 assert.equal(plain(html), text);
 console.log("highlight: ok");
+
+// A name of letters not ASCII (`e` and a combining accent) is one word, linked as marked; a
+// constructor's declaration is linked to its class.
+{
+  const t = "class éx {\n    éx() {\n    }\n}\n";
+  const name = "éx";
+  const first = t.indexOf(name);
+  const second = t.indexOf(name, first + 1);
+  const ms = [
+    { start: first, end: first + name.length, kind: "class", class: "p.éx", key: "c:p.éx", declared: true },
+    { start: second, end: second + name.length, kind: "method", class: "p.éx", key: "m:p.éx.<init>()V", declared: true },
+  ];
+  const h = highlight(t, () => undefined, ms).html;
+  const raws = [...h.matchAll(/data-raw="([^"]*)">([^<]*)</g)].map((m) => `${m[2]}|${m[1]}`);
+  assert.deepEqual(raws, [`${name}|p.éx`, `${name}|p.éx`]);
+  assert.equal(plain(h), t);
+}
+console.log("highlight names: ok");

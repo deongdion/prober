@@ -38,14 +38,18 @@ const MODIFIERS = new Set(["public", "private", "protected", "static", "final", 
   "synchronized", "native", "default", "strictfp"]);
 const PRIMITIVES = new Set(["boolean", "byte", "char", "short", "int", "long", "float", "double"]);
 
+// A name: ASCII letters, digits, `_`, `$`, and any character not ASCII nor a space (as the
+// engine reads names: letters and marks of other scripts).
+const NAME = "(?:[A-Za-z_$]|[^\\x00-\\x7F\\s])(?:[\\w$]|[^\\x00-\\x7F\\s])*";
+
 const TOKEN = new RegExp([
   "(/\\*[\\s\\S]*?(?:\\*/|$))", // 1 block comment
   "(//[^\\n]*)", // 2 line comment
   "(\"(?:[^\"\\\\\\n]|\\\\.)*\"?)", // 3 string
   "('(?:[^'\\\\\\n]|\\\\.)*'?)", // 4 character
-  "(@[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*)", // 5 annotation
+  `(@${NAME}(?:\\.${NAME})*)`, // 5 annotation
   "\\b(0[xX][0-9a-fA-F_]+[lL]?|\\d[\\d_]*(?:\\.[\\d_]*)?(?:[eE][+-]?\\d+)?[fFdDlL]?)\\b", // 6 number
-  "([A-Za-z_$][\\w$]*)", // 7 word
+  `(${NAME})`, // 7 word
   "([^\\s\\w$])", // 8 punctuation
 ].join("|"), "g");
 
@@ -946,12 +950,14 @@ export function highlight(text, classOf, marks = []) {
     const e = escape(t.s);
     const mark = byEnd.get(last);
     const marked = mark !== undefined && mark.start >= t.i;
-    if (marked && mark.kind !== "class" && t.kind === "word") {
+    // A constructor's name, as its class's.
+    const ctor = marked && mark.kind === "method" && mark.key.includes(".<init>(");
+    if (marked && mark.kind !== "class" && !ctor && t.kind === "word") {
       const decl = mark.declared ? " decl" : "";
       out += `<span class="member name${decl}" data-class="${escape(mark.class)}" data-key="${escape(mark.key)}">${e}</span>`;
       continue;
     }
-    const raw = marked && mark.kind === "class"
+    const raw = marked && (mark.kind === "class" || ctor)
       ? mark.class
       : t.where ? classOf(t.word, t.where) : undefined;
     const link = (cls) => `<span class="${cls} name" data-raw="${escape(raw)}">${e}</span>`;
