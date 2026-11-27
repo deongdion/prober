@@ -62,7 +62,7 @@ fn main() {
     }
     files.sort();
     files.push(lock);
-    files.extend(settings);
+    files.extend(settings.iter().cloned());
     files.push(manifest);
     // FNV-1a, 64 bits: a build is told from the builds before it, not from an attacker.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -107,12 +107,7 @@ fn main() {
     ];
     // The profiles the workspace's manifest and Cargo's configuration define (read as
     // TOML: `[profile.x]`, `profile.x.opt-level = …`, comments and all).
-    let mut defined = vec![manifest_dir.join("..").join("Cargo.toml")];
-    for dir in [manifest_dir.join(".."), manifest_dir.clone()] {
-        defined.push(dir.join(".cargo").join("config.toml"));
-        defined.push(dir.join(".cargo").join("config"));
-    }
-    for path in defined {
+    for path in &settings {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
