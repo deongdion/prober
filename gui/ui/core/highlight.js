@@ -155,6 +155,22 @@ export function scan(text) {
     // Whether a name at `k` before a `:` labels a statement (one at a statement's start:
     // after a block's brace, a `;`, an `else` or a `do`, the head of an `if`, a `while` or
     // a `for`, or another label or a case's `:`, not a ternary's).
+    // Whether the `?` at `m` is a wildcard's (kept: each `?` looked at once).
+    const wild = [];
+    const wildcardAt = (m) => {
+      if (wild[m] === undefined) {
+        let p = m - 1;
+        // (Each step goes back: as many as the annotations before this `?`.)
+        while (p >= 0) {
+          const o = sig[p].s === ")" ? back[p] : undefined;
+          if (o !== undefined && sig[o - 1]?.kind === "ann") p = o - 2;
+          else if (sig[p].kind === "ann") p--;
+          else break;
+        }
+        wild[m] = sig[p]?.s === "<" || sig[p]?.s === ",";
+      }
+      return wild[m];
+    };
     const labeled = [];
     // (A chain of labels, `a: b: while`, is read from its start, each knowing the one
     // before it, whichever is asked first.)
@@ -189,16 +205,7 @@ export function scan(text) {
         else if (x === "?") {
           // (A wildcard's comes right after a `<` or a `,` of type arguments, its
           // annotations aside: `List<@N ?>`, `@N(1) ?`.)
-          let p = m - 1;
-          // (Each step goes back: as many as the annotations before this `?`.)
-          while (p >= 0) {
-            const o = sig[p].s === ")" ? back[p] : undefined;
-            if (o !== undefined && sig[o - 1]?.kind === "ann") p = o - 2;
-            else if (sig[p].kind === "ann") p--;
-            else break;
-          }
-          const wildcard = sig[p]?.s === "<" || sig[p]?.s === ",";
-          if (!wildcard) asks++;
+          if (!wildcardAt(m)) asks++;
         } else if (x === ":") colons++;
         else if (x === ";" || x === "{" || x === "}") return asks === 0;
       }
