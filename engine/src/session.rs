@@ -199,20 +199,35 @@ impl Session {
         root: &std::path::Path,
         size: u64,
     ) -> Result<(Session, Opened)> {
+        // The input as when keyed, to tell whether it changed before it was loaded.
+        let before = crate::cache::stamps(&input);
         let key = crate::cache::key(&input, &crate::driver::written_by(&opts));
-        let store = match key.and_then(|k| crate::cache::CodeCache::open(root, &k, size)) {
+        let mut cache = None;
+        let mut store = match key.and_then(|k| crate::cache::CodeCache::open(root, &k, size)) {
             Ok(Some(c)) => {
                 let store = Store::Open {
                     dir: c.dir().to_path_buf(),
                     classes: c.found(),
                 };
-                opts.cache = Some(Arc::new(c));
+                let c = Arc::new(c);
+                cache = Some(Arc::clone(&c));
+                opts.cache = Some(c);
                 store
             }
             Ok(None) => Store::Busy,
             Err(e) => Store::Failed(e),
         };
+        let inputs = input.clone();
         let (session, mut opened) = Session::open(input, opts)?;
+        let changed = crate::cache::stamps(&inputs) != before;
+        if let Some(c) = cache.filter(|_| changed) {
+            // What was loaded may not be what was keyed: the store is not used.
+            c.disable();
+            store = Store::Failed(Error::Io {
+                path: inputs.into_iter().next().unwrap_or_default(),
+                source: std::io::Error::other("the input changed while it was opened"),
+            });
+        }
         opened.store = store;
         Ok((session, opened))
     }

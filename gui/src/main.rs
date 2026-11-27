@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
             api::startup_input,
             api::pick_input,
             api::open,
+            api::is_open,
             api::class_text,
             api::class_smali,
             api::search,

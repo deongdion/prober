@@ -14,7 +14,7 @@ use tauri::State;
 #[derive(Default)]
 pub struct Open {
     session: Mutex<Option<Arc<Session>>>,
-    /// The path of the input open.
+    /// The path of the input open, made absolute (links followed) where it can be.
     path: Mutex<Option<std::path::PathBuf>>,
     /// The progress (and cancel flag) of the search running, if any.
     search: Mutex<Option<Arc<engine::search::Progress>>>,
@@ -148,14 +148,20 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
     let t = std::time::Instant::now();
     // The same input opened again: the one open closed first, so that its store (held
     // while it is open) is found. Another input: the one open kept until this one is.
-    let same = state.path.lock().map_err(|e| e.to_string())?.as_ref() == Some(&input);
+    let opened_path = std::fs::canonicalize(&input).unwrap_or_else(|_| input.clone());
+    let same = state.path.lock().map_err(|e| e.to_string())?.as_ref() == Some(&opened_path);
     if same {
+        // Its search stopped, and the requests running on it let finish (each holds the
+        // session), so that it is closed here and not by the last of them later.
+        if let Some(p) = state.search.lock().map_err(|e| e.to_string())?.take() {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *state.path.lock().map_err(|e| e.to_string())? = None;
         let old = state.session.lock().map_err(|e| e.to_string())?.take();
         if let Some(old) = old {
-            let _ = tauri::async_runtime::spawn_blocking(move || drop(old)).await;
+            let _ = tauri::async_runtime::spawn_blocking(move || close(old)).await;
         }
     }
-    let opened_path = input.clone();
     let (session, opened) =
         tauri::async_runtime::spawn_blocking(move || match engine::cache::default_root() {
             Some(root) => Session::open_cached(
@@ -203,6 +209,24 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
         ms: t.elapsed().as_secs_f64() * 1000.0,
         store: store_text(&opened.store),
     })
+}
+
+/// Closes `session` once no request holds it any more (waiting a few seconds at most;
+/// after that, it is closed by the last request holding it).
+fn close(mut session: Arc<Session>) {
+    for _ in 0..100 {
+        match Arc::try_unwrap(session) {
+            Ok(s) => return drop(s),
+            Err(held) => session = held,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Whether an input is open (one that failed to open again after it was closed is not).
+#[tauri::command]
+pub fn is_open(state: State<'_, Open>) -> Result<bool, String> {
+    Ok(state.session.lock().map_err(|e| e.to_string())?.is_some())
 }
 
 /// What a user is told of an input's store of written code.

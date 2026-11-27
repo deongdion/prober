@@ -10,12 +10,15 @@
 //! store cut short (a crash, a full disk) loses only what was being written, and a text
 //! that does not match its record is written anew. One session at a time holds a
 //! directory (a lock on its `lock` file); another opening the same input goes without.
-//! Directories not used lately are removed to keep the root under its size.
+//! Stores not used lately (directories named by a key, holding an index of this format
+//! and a lock no one holds; nothing else under the root) are removed to keep the root
+//! under its size, and a store grows no further than what the others leave of it.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
@@ -73,15 +76,18 @@ pub struct CodeCache {
     reader: File,
     entries: RwLock<HashMap<String, Entry>>,
     writer: Mutex<Writer>,
-    /// Most bytes of `code.bin`.
+    /// Most bytes of `code.bin` and `index.bin` together.
     size: u64,
+    /// Set when the store is not to be used any more (see [`CodeCache::disable`]).
+    off: AtomicBool,
     /// Classes found in the store when it was opened.
     found: usize,
 }
 
 /// The key of `inputs` written with options `options` (see [`crate::driver::Options`]
 /// for the text of those that change what is written): a hash of the format, the build
-/// and the bytes of every input file, in order.
+/// and, of every input file in order, its name (written into the code, as where a class
+/// was loaded from) and its bytes.
 pub fn key(inputs: &[PathBuf], options: &str) -> Result<String> {
     let mut h = Sha256::new();
     for part in [FORMAT, BUILD, options] {
@@ -95,6 +101,12 @@ pub fn key(inputs: &[PathBuf], options: &str) -> Result<String> {
             path: p.clone(),
             source,
         };
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
         let mut f = File::open(p).map_err(io)?;
         let len = f.metadata().map_err(io)?.len();
         h.update(len.to_le_bytes());
@@ -117,8 +129,32 @@ pub fn key(inputs: &[PathBuf], options: &str) -> Result<String> {
     Ok(digest.iter().take(16).map(|b| format!("{b:02x}")).collect())
 }
 
-/// Where an app keeps its stores unless told otherwise: the user's cache directory.
+/// What each input file is when looked at (its length and when it was last changed), to
+/// tell whether one changed between two looks (as between [`key`] and loading it).
+pub fn stamps(inputs: &[PathBuf]) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    inputs
+        .iter()
+        .map(|p| {
+            let m = fs::metadata(p).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        })
+        .collect()
+}
+
+/// The environment variable that, set to `off`, keeps apps from storing written code
+/// (see [`default_root`]): `<product id>_CODE_CACHE`, upper-case.
+pub fn switch() -> String {
+    format!("{}_CODE_CACHE", crate::brand::ID)
+        .to_uppercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+}
+
+/// Where an app keeps its stores unless told otherwise: the user's cache directory. None
+/// when there is none, or storing is switched off (see [`switch`]).
 pub fn default_root() -> Option<PathBuf> {
+    if std::env::var_os(switch()).is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        return None;
+    }
     let env = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
@@ -135,9 +171,9 @@ pub fn default_root() -> Option<PathBuf> {
 }
 
 impl CodeCache {
-    /// Opens (or makes) the store of key `key` under `root`, first removing the
-    /// directories used least lately while the root is over `size` bytes. None when
-    /// another session holds it.
+    /// Opens (or makes) the store of key `key` under `root`, first removing the stores
+    /// used least lately while the root is over `size` bytes; the store grows no further
+    /// than the others leave of `size`. None when another session holds it.
     pub fn open(root: &Path, key: &str, size: u64) -> Result<Option<CodeCache>> {
         let dir = root.join(key);
         let io = |path: &Path| {
@@ -157,7 +193,7 @@ impl CodeCache {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(e)) => return Err(io(&lock_path)(e)),
         }
-        evict(root, key, size);
+        let size = size.saturating_sub(evict(root, key, size));
         let code_path = dir.join("code.bin");
         let index_path = dir.join("index.bin");
         let open = |p: &Path| {
@@ -199,8 +235,15 @@ impl CodeCache {
                 broken: false,
             }),
             size,
+            off: AtomicBool::new(false),
             found,
         }))
+    }
+
+    /// Neither gives nor takes texts any more (the input changed while it was opened, so
+    /// what is written may not be of the key the store has).
+    pub fn disable(&self) {
+        self.off.store(true, Ordering::Relaxed);
     }
 
     /// The directory of the store.
@@ -216,6 +259,9 @@ impl CodeCache {
     /// The text stored for top-level class `raw`; None when there is none, or it does
     /// not match its record (it is then written anew).
     pub fn get(&self, raw: &str) -> Option<Stored> {
+        if self.off.load(Ordering::Relaxed) {
+            return None;
+        }
         let e = self.entries.read().ok()?.get(raw)?.clone();
         let mut buf = vec![0u8; e.len as usize];
         read_at(&self.reader, &mut buf, e.offset).ok()?;
@@ -236,10 +282,13 @@ impl CodeCache {
         let Ok(len) = u32::try_from(text.len()) else {
             return;
         };
+        if self.off.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut w) = self.writer.lock() else {
             return;
         };
-        if w.broken || w.code_end.saturating_add(u64::from(len)) > self.size {
+        if w.broken {
             return;
         }
         let e = Entry {
@@ -253,6 +302,13 @@ impl CodeCache {
             return;
         };
         let (code_end, index_end) = (w.code_end, w.index_end);
+        let grown = code_end
+            .saturating_add(index_end)
+            .saturating_add(u64::from(len))
+            .saturating_add(record.len() as u64);
+        if grown > self.size {
+            return;
+        }
         let written = (|| -> std::io::Result<()> {
             w.code.seek(SeekFrom::Start(code_end))?;
             w.code.write_all(text.as_bytes())?;
@@ -383,28 +439,42 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// Removes directories of `root` other than `keep`, those used least lately first, while
-/// the root is over `size` bytes (or holds more than [`MOST_STORES`]). One another
-/// session holds is left.
-fn evict(root: &Path, keep: &str, size: u64) {
+/// Removes stores of `root` other than `keep`, those used least lately first, while the
+/// stores are over `size` bytes (or more than `MOST_STORES`); gives the bytes of the
+/// others left. A store is a directory (not a link) named as a key, with a `lock` and an
+/// `index.bin` of this format; nothing else is touched. One whose lock another session
+/// holds (or that cannot be opened) is left; one held by no one is emptied while this
+/// holds its lock, then its lock and directory are removed if nothing came into it.
+fn evict(root: &Path, keep: &str, size: u64) -> u64 {
     const MOST_STORES: usize = 16;
     let Ok(dirs) = fs::read_dir(root) else {
-        return;
+        return 0;
     };
     let mut stores: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let mut total = 0u64;
     for d in dirs.flatten() {
-        let path = d.path();
-        if !path.is_dir() {
+        let name = d.file_name();
+        let is_key = name.len() == 32
+            && name.to_str().is_some_and(|n| {
+                n.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        // The entry's own type: a link (or junction) to a directory is no store.
+        if !is_key || name == keep || !d.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let len = |f: &str| fs::metadata(path.join(f)).map_or(0, |m| m.len());
+        let path = d.path();
+        let mut magic = [0u8; 8];
+        let ours = File::open(path.join("index.bin"))
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok_and(|()| &magic == MAGIC);
+        if !ours || !path.join("lock").is_file() {
+            continue;
+        }
+        let len = |f: &str| fs::symlink_metadata(path.join(f)).map_or(0, |m| m.len());
         let bytes = len("code.bin") + len("index.bin");
         total += bytes;
-        if d.file_name() == keep {
-            continue;
-        }
-        let used = fs::metadata(path.join("index.bin"))
+        let used = fs::symlink_metadata(path.join("index.bin"))
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
         stores.push((used, bytes, path));
@@ -415,18 +485,26 @@ fn evict(root: &Path, keep: &str, size: u64) {
         if total <= size && count <= MOST_STORES {
             break;
         }
-        // Held by no one: removed (its lock let go first, or the file could not be).
-        let held = OpenOptions::new()
-            .write(true)
-            .open(path.join("lock"))
-            .map(|f| f.try_lock().is_err())
-            .unwrap_or(false);
-        if held || fs::remove_dir_all(&path).is_err() {
+        let Ok(lock) = OpenOptions::new().write(true).open(path.join("lock")) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
             continue;
         }
-        total = total.saturating_sub(bytes);
-        count -= 1;
+        // Emptied while held, so a session opening it meanwhile waits and finds it empty.
+        let emptied = ["code.bin", "index.bin"]
+            .iter()
+            .all(|f| fs::remove_file(path.join(f)).is_ok());
+        drop(lock);
+        if emptied {
+            total = total.saturating_sub(bytes);
+            count -= 1;
+            // Only if no session took it meanwhile (its files would be there again).
+            let _ = fs::remove_file(path.join("lock"));
+            let _ = fs::remove_dir(&path);
+        }
     }
+    total
 }
 
 /// Reads `buf.len()` bytes of `f` at `at`, whoever else reads it meanwhile.
@@ -546,24 +624,59 @@ mod tests {
         let _ = fs::remove_dir_all(&r);
     }
 
+    const OLD: &str = "00000000000000000000000000000001";
+    const HELD: &str = "00000000000000000000000000000002";
+    const NEW: &str = "00000000000000000000000000000003";
+
     #[test]
     fn size_kept() {
         let r = root("size");
         {
-            let c = CodeCache::open(&r, "old", 64).unwrap().unwrap();
+            let c = CodeCache::open(&r, OLD, 120).unwrap().unwrap();
             c.put("a.B", &"x".repeat(40), false, &[]);
-            // Past the size: not stored.
+            // Past the size (texts and index together): not stored.
             c.put("a.C", &"y".repeat(40), false, &[]);
+            assert!(c.get("a.B").is_some());
             assert!(c.get("a.C").is_none());
         }
+        // Not stores: a directory not named as a key, one so named without a store's
+        // index, a file; none touched, nor counted.
+        fs::create_dir_all(r.join("mine")).unwrap();
+        fs::write(r.join("mine").join("lock"), b"").unwrap();
+        fs::create_dir_all(r.join("0123456789abcdef0123456789abcdef")).unwrap();
+        fs::write(r.join("0123456789abcdef0123456789abcdef").join("lock"), b"").unwrap();
+        fs::write(r.join("file"), b"x").unwrap();
         {
-            // Another store held: left, though the root is over its size.
-            let held = CodeCache::open(&r, "held", 64).unwrap().unwrap();
+            // Another store held (opened with room beside the old one): left, though
+            // the root is over the new one's size; the new one grows no further than it
+            // leaves (a text and its record: 80 bytes of the 120, with 80 held).
+            let held = CodeCache::open(&r, HELD, 200).unwrap().unwrap();
             held.put("a.B", &"z".repeat(40), false, &[]);
-            let _new = CodeCache::open(&r, "new", 64).unwrap().unwrap();
-            assert!(!r.join("old").exists());
-            assert!(r.join("held").exists());
+            assert!(held.get("a.B").is_some());
+            let new = CodeCache::open(&r, NEW, 120).unwrap().unwrap();
+            assert!(!r.join(OLD).exists());
+            assert!(r.join(HELD).exists());
+            new.put("a.B", &"w".repeat(40), false, &[]);
+            assert!(new.get("a.B").is_none());
         }
+        assert!(r.join("mine").join("lock").exists());
+        assert!(r.join("0123456789abcdef0123456789abcdef").exists());
+        assert!(r.join("file").exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn switched_off_store_gives_nothing() {
+        let r = root("off");
+        let c = CodeCache::open(&r, OLD, DEFAULT_SIZE).unwrap().unwrap();
+        c.put("a.B", "class B {}\n", false, &[]);
+        c.disable();
+        assert!(c.get("a.B").is_none());
+        c.put("a.C", "class C {}\n", false, &[]);
+        drop(c);
+        let c = CodeCache::open(&r, OLD, DEFAULT_SIZE).unwrap().unwrap();
+        assert_eq!(c.found(), 1);
+        drop(c);
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -576,6 +689,10 @@ mod tests {
         fs::write(&b, b"two").unwrap();
         let k = key(&[a.clone(), b.clone()], "o").unwrap();
         assert_eq!(k.len(), 32);
+        // The same bytes under another name: another key (the name is in the code).
+        let a2 = r.join("a2");
+        fs::write(&a2, b"one").unwrap();
+        assert_ne!(k, key(&[a2, b.clone()], "o").unwrap());
         assert_eq!(k, key(&[a.clone(), b.clone()], "o").unwrap());
         assert_ne!(k, key(&[b.clone(), a.clone()], "o").unwrap());
         assert_ne!(k, key(&[a.clone(), b.clone()], "p").unwrap());

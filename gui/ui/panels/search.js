@@ -38,7 +38,7 @@ export function mountSearch(host) {
 
   on("input-opened", (input) => {
     display = new Map(input.classes.map((c) => [c.raw, c.display]));
-    open = true;
+    open = !input.closed;
     current++;
     setRunning(false);
     results.textContent = "";

@@ -13,6 +13,8 @@ export const api = {
   pickInput: () => invoke("pick_input"),
   /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers, private_member }], warnings, failures, ms }. */
   open: (path) => invoke("open", { path }),
+  /** Whether an input is open (one opened again that failed to open is not). */
+  isOpen: () => invoke("is_open"),
   /** A class's file: { text, failures, lookups_out }, or null when there is no such class. */
   classText: (raw) => invoke("class_text", { raw }),
   classSmali: (raw) => invoke("class_smali", { raw }),

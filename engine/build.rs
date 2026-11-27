@@ -25,16 +25,20 @@ fn main() {
     fs::write(out_path, out).expect("write brand.rs");
 
     // The engine's build, for stores of written code (`engine::cache`): a hash of its
-    // sources and of the versions of what it is built with, so that a store is used only
-    // by the build that wrote it.
+    // sources, the data it holds (`include_bytes!`), the versions of what it is built
+    // with, its profile and the compiler, so that a store is used only by the build that
+    // wrote it.
     let src = manifest_dir.join("src");
+    let data = manifest_dir.join("data");
     let lock = manifest_dir.join("..").join("Cargo.lock");
     let manifest = manifest_dir.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", data.display());
+    println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-changed={}", lock.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
     let mut files = Vec::new();
-    let mut todo = vec![src];
+    let mut todo = vec![src, data];
     while let Some(dir) = todo.pop() {
         for e in fs::read_dir(&dir).expect("read engine sources").flatten() {
             let p = e.path();
@@ -63,5 +67,16 @@ fn main() {
         eat(&fs::read(f).unwrap_or_default());
         eat(&[0]);
     }
+    // The profile (its options change what floating-point code gives, say) and the
+    // compiler's version.
+    eat(env::var("PROFILE").unwrap_or_default().as_bytes());
+    eat(&[0]);
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    eat(&version);
     println!("cargo:rustc-env=ENGINE_BUILD={h:016x}");
 }

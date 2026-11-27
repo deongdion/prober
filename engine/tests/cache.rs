@@ -52,7 +52,11 @@ fn stored_texts_are_the_written_ones() {
     drop(plain);
 
     let (first, opened) = open(&root);
-    assert!(matches!(opened.store, Store::Open { classes: 0, .. }), "{:?}", opened.store);
+    assert!(
+        matches!(opened.store, Store::Open { classes: 0, .. }),
+        "{:?}",
+        opened.store
+    );
     assert_eq!(first.class_text("e.Edge").unwrap().unwrap().text, want);
     // The same input open meanwhile: no store.
     let (busy, opened) = open(&root);

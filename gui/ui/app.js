@@ -57,6 +57,13 @@ async function openInput(path) {
   } catch (e) {
     status.textContent = "";
     info.textContent = `Could not open ${path}: ${e}`;
+    // The input open before was closed to open it again: the panels shown empty.
+    if (!(await api.isOpen().catch(() => false))) {
+      inputName.textContent = "No input open";
+      inputName.title = "";
+      inputName.classList.add("muted");
+      emit("input-opened", { path: "", classes: [], warnings: [], failures: [], ms: 0, store: "", closed: true });
+    }
   } finally {
     opening = false;
     openButton.disabled = false;
