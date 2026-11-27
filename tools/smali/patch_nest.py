@@ -1,8 +1,7 @@
 """Makes nest.dex of nest0.dex (Nest.smali and NestIn.smali assembled): the method name
 `zqz` becomes `z\\nz`, a name with a line break (what no assembler writes), so that the
 smali of the class holds a line more than it writes, and the heads after it are told by
-where they are. The checksum and signature
-are made anew.
+where they are. The checksum and signature are made anew.
 
 Usage: patch_nest.py <nest0.dex> <nest.dex>
 """
