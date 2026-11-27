@@ -1090,9 +1090,9 @@ pub fn write_class(
                             signed_overrides
                                 .iter()
                                 .flat_map(|m| bridged_supers(ctx, orig, m, &all))
-                                .collect::<Vec<&str>>()
+                                .collect::<std::collections::HashSet<&str>>()
                         })
-                        .contains(&g)
+                        .contains(g)
             };
             // The bridges kept with `gens` written with type arguments.
             let kept = |gens: &[&str]| -> Vec<&EncodedMethod> {
@@ -3335,11 +3335,19 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
         .hierarchy
         .overridden_in(raw, &key, &ret, m.access_flags)
         .owners;
-    let below = |g: &str, o: &str| subtype_or_same(ctx, g, o);
     // A type between written raw would leave the method its own erased type, but the
     // hierarchy keeps no signatures to see that; requiring a method declared right in
     // such a supertype instead loses the common case of one a shrinker left out there.
-    !owners.is_empty() && owners.iter().all(|o| generic.iter().any(|g| below(g, o)))
+    // Each of `generic`'s supertypes taken once, the owners it is below marked.
+    let mut below = vec![false; owners.len()];
+    for g in generic {
+        for i in ctx.hierarchy.ups_among(g, &owners) {
+            if let Some(b) = below.get_mut(i) {
+                *b = true;
+            }
+        }
+    }
+    !owners.is_empty() && below.iter().all(|&b| b)
 }
 
 /// The supertypes among `generic` (of class `raw`) through which bridge `m` overrides a
@@ -3360,7 +3368,7 @@ fn bridged_supers<'a>(
     generic
         .iter()
         .copied()
-        .filter(|g| owners.iter().any(|o| subtype_or_same(ctx, g, o)))
+        .filter(|g| !ctx.hierarchy.ups_among(g, &owners).is_empty())
         .collect()
 }
 
@@ -3430,12 +3438,6 @@ fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
         }
     }
     false
-}
-
-/// Whether class `g` is class `o` or one of its subtypes (as far as the supertypes a
-/// class lists go).
-fn subtype_or_same(ctx: &Ctx, g: &str, o: &str) -> bool {
-    ctx.hierarchy.is_subtype_up(g, o)
 }
 
 /// Whether class `raw` or one of its supertypes (of the app: superclasses and interfaces)

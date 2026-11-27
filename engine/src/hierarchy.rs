@@ -271,14 +271,17 @@ impl Default for UpsCache {
 }
 
 impl Ups {
-    /// Bytes this holds cached for `class`.
+    /// Bytes this holds cached for `class`: its names and their boxes, itself behind its
+    /// `Arc` (with the counts), and the map's entry.
     fn bytes(&self, class: &str) -> usize {
-        let boxes = std::mem::size_of::<Box<str>>().saturating_mul(self.names.len() + 1);
-        self.names
-            .iter()
-            .fold(class.len().saturating_add(boxes), |n, c| {
-                n.saturating_add(c.len())
-            })
+        let boxes = std::mem::size_of::<Box<str>>().saturating_mul(self.names.len());
+        let entry = std::mem::size_of::<(Box<str>, std::sync::Arc<Ups>)>()
+            + std::mem::size_of::<Ups>()
+            + 2 * std::mem::size_of::<usize>();
+        self.names.iter().fold(
+            class.len().saturating_add(boxes).saturating_add(entry),
+            |n, c| n.saturating_add(c.len()),
+        )
     }
 }
 
@@ -628,6 +631,18 @@ impl Hierarchy {
     /// [`Self::ups`] goes (past its bounds: no).
     pub fn is_subtype_up(&self, sub: &str, sup: &str) -> bool {
         self.ups(sub).names.iter().any(|n| **n == *sup)
+    }
+
+    /// Which of `among` class `sub` is or has among its supertypes as far as
+    /// [`Self::ups`] goes, by index: its list taken once for all of them.
+    pub fn ups_among(&self, sub: &str, among: &[Box<str>]) -> Vec<usize> {
+        let u = self.ups(sub);
+        among
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| u.names.contains(o))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Whether class `class` or an app class among its supertypes declares a method
@@ -1581,6 +1596,9 @@ mod tests {
         assert!(w.has_method_named_up("a.D", "m"));
         assert!(!w.has_method_named_up("a.B", "m"));
         assert!(w.is_subtype_up("a.B", "a.B"));
+        let owners: Vec<Box<str>> = vec!["a.Q".into(), "a.A".into(), "a.D".into()];
+        assert_eq!(w.ups_among("a.D", &owners), vec![1, 2]);
+        assert_eq!(w.ups_among("a.C", &owners), Vec::<usize>::new());
         assert_eq!(
             w.ups.read().map(|c| (c.by_class.len(), c.bytes)).ok(),
             Some((3, held))
