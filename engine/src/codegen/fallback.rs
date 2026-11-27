@@ -1555,6 +1555,21 @@ pub fn write_class(
             .map(|m| simple::own_method_name(ctx, m.method))
             .collect()
     });
+    // Fields whose reads a test may skip, and those it may not (volatile).
+    let plain_fields = simple::PlainFields {
+        own: data
+            .instance_fields
+            .iter()
+            .map(|f| simple::own_field_name(ctx, f.field))
+            .collect(),
+        volatile: data
+            .static_fields
+            .iter()
+            .chain(&data.instance_fields)
+            .filter(|f| f.access_flags & F::VOLATILE != 0)
+            .map(|f| simple::own_field_name(ctx, f.field))
+            .collect(),
+    };
     let class = ClassInfo {
         raw: ctx.raw_ty(def.class),
         super_raw: (def.superclass != crate::dex::NO_INDEX).then(|| ctx.raw_ty(def.superclass)),
@@ -1571,6 +1586,7 @@ pub fn write_class(
         var_fields: &var_fields,
         static_names: &static_names,
         instance_names: instance_names.as_ref(),
+        plain_fields: &plain_fields,
     };
     for m in data.direct_methods.iter().chain(&data.virtual_methods) {
         if enum_plan
@@ -1986,6 +2002,8 @@ struct ClassInfo<'a> {
     static_names: &'a std::collections::HashSet<String>,
     /// Names of the class's instance methods; `None` when its superclass may add some.
     instance_names: Option<&'a std::collections::HashSet<String>>,
+    /// Fields whose reads a test may skip (see [`simple::PlainFields`]).
+    plain_fields: &'a simple::PlainFields,
 }
 
 /// The fields of class `raw` (name and type index) `<clinit>` among `methods` stores
@@ -2837,6 +2855,7 @@ fn write_method(
                             &simple::declare_at_assign(&simple::fold_booleans(&m)),
                             &kept,
                         ),
+                        class.plain_fields,
                     ))),
                     &own,
                     class.static_names,

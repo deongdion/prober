@@ -1002,8 +1002,8 @@ fn negated(c: &str) -> String {
 /// at the top, each but the first read with no effect and no throw (see
 /// [`plain_test`]), and that negated: joined by `||` (or `&&`) instead (`!(a & b)` as
 /// `!a || !b`). Skipping those cannot change what is done; None when `c` is no such
-/// test.
-fn logical_test(c: &str) -> Option<String> {
+/// test. Fields read as [`PlainFields`] tells.
+fn logical_test(c: &str, fields: &PlainFields) -> Option<String> {
     let (not, e) = match c
         .strip_prefix("!(")
         .and_then(|r| r.strip_suffix(')'))
@@ -1042,7 +1042,7 @@ fn logical_test(c: &str) -> Option<String> {
         }
     }
     parts.push(e.get(from..)?);
-    if parts.len() != joins + 1 || !parts.iter().skip(1).all(|p| plain_test(p)) {
+    if parts.len() != joins + 1 || !parts.iter().skip(1).all(|p| plain_test(p, fields)) {
         return None;
     }
     let and = (op == "&") != not;
@@ -1053,13 +1053,27 @@ fn logical_test(c: &str) -> Option<String> {
     Some(parts.join(if and { " && " } else { " || " }))
 }
 
-/// Whether boolean `e` reads with no effect and cannot throw: a name, a field of `this`,
-/// a literal, one of those negated or in brackets, or two compared by `==`, `!=`, `<`,
-/// `>`, `<=` or `>=`.
-fn plain_test(e: &str) -> bool {
+/// The fields of a class whose reads a test may skip: its own instance fields (`this.f`),
+/// and its volatile ones by name (a static one may be written by its name alone). A
+/// volatile field's read orders what other threads see, so it is not skipped; nor one
+/// of `this` the class does not declare (its superclass's may be volatile).
+#[derive(Debug, Default)]
+pub struct PlainFields {
+    pub own: std::collections::HashSet<String>,
+    pub volatile: std::collections::HashSet<String>,
+}
+
+/// Whether boolean `e` reads with no effect and cannot throw: a name (not a volatile
+/// field's), a field of `this` its class declares and not volatile, a literal, one of
+/// those negated or in brackets, or two compared by `==`, `!=`, `<`, `>`, `<=` or `>=`.
+fn plain_test(e: &str, fields: &PlainFields) -> bool {
     let atom = |a: &str| {
         let a = a.trim();
-        is_name(a) || literal(a) || a.strip_prefix("this.").is_some_and(is_name)
+        is_name(a) && !fields.volatile.contains(a)
+            || literal(a)
+            || a.strip_prefix("this.").is_some_and(|f| {
+                is_name(f) && fields.own.contains(f) && !fields.volatile.contains(f)
+            })
     };
     let e = e.trim();
     if let Some(inner) = e
@@ -1067,10 +1081,10 @@ fn plain_test(e: &str) -> bool {
         .and_then(|r| r.strip_suffix(')'))
         .filter(|r| balanced(r))
     {
-        return plain_test(inner);
+        return plain_test(inner, fields);
     }
     if let Some(x) = e.strip_prefix('!') {
-        return plain_test(x);
+        return plain_test(x, fields);
     }
     match top_operators(e).as_deref() {
         Some([]) => atom(e),
@@ -1083,10 +1097,14 @@ fn plain_test(e: &str) -> bool {
 
 /// Method text `text` (restructure mode) with the brackets around a whole argument of a
 /// call, a whole value assigned or a whole value returned left out (see [`bare_line`]).
+/// Lines within a block comment are left as they are.
 pub fn bare_values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut inside = false;
     for l in steps(text.split_inclusive('\n')) {
-        match bare_line(l) {
+        let was = inside;
+        inside = ends_in_comment(l, inside);
+        match bare_line(l).filter(|_| !was) {
             Some(n) => out.push_str(&n),
             None => out.push_str(l),
         }
@@ -1104,7 +1122,7 @@ const ASSIGNS: [&str; 12] = [
 /// `(` or `, ` and `,` or `)`), of the value an assignment gives or of the value
 /// `return` gives (then before the `;`) written without its brackets: Java has no comma
 /// operator, and an assignment and `return` take any expression, so nothing there binds
-/// looser than the expression's own operators (as jadx writes them, unwrapped). The
+/// looser than the expression's own operators (as the reference writes them). The
 /// brackets of a cast (`(T) x`) or of lambda parameters are followed by more of the
 /// value and stay. Literals are skipped, and nothing after a comment's start is looked
 /// at. None when nothing changes.
@@ -1168,10 +1186,14 @@ fn whole(l: &str, o: usize, c: usize) -> bool {
 /// booleans joined by `&` or `|` joined by `&&` or `||` (see [`logical_test`]). After
 /// values are inlined (none into a test now): one inlined later where it might be
 /// skipped would not be read where it was.
-pub fn logical_tests(text: &str) -> String {
+/// Lines within a block comment are left as they are.
+pub fn logical_tests(text: &str, fields: &PlainFields) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut inside = false;
     for l in steps(text.split_inclusive('\n')) {
-        match logical_line(l) {
+        let was = inside;
+        inside = ends_in_comment(l, inside);
+        match logical_line(l, fields).filter(|_| !was) {
             Some(n) => out.push_str(&n),
             None => out.push_str(l),
         }
@@ -1179,8 +1201,44 @@ pub fn logical_tests(text: &str) -> String {
     out
 }
 
+/// Whether line `l` (begun within a block comment when `inside`) ends within one:
+/// literals skipped, a line comment ending the line.
+fn ends_in_comment(l: &str, inside: bool) -> bool {
+    let b = l.as_bytes();
+    let mut inside = inside;
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if inside {
+            if c == b'*' && b.get(i + 1) == Some(&b'/') {
+                inside = false;
+                i += 1;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' => loop {
+                    i += 1;
+                    match b.get(i) {
+                        None => return false,
+                        Some(b'\\') => i += 1,
+                        Some(&x) if x == c => break,
+                        _ => {}
+                    }
+                },
+                b'/' if b.get(i + 1) == Some(&b'/') => return false,
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    inside = true;
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    inside
+}
+
 /// Line `l` with the test of its `if`, `else if` or loop written by [`logical_test`].
-fn logical_line(l: &str) -> Option<String> {
+fn logical_line(l: &str, fields: &PlainFields) -> Option<String> {
     let pad = indent(l);
     let t = l.trim_end_matches('\n').get(pad..)?;
     let (head, tail) = ["} else if (", "if (", "while (", "} while ("]
@@ -1201,7 +1259,7 @@ fn logical_line(l: &str) -> Option<String> {
     Some(format!(
         "{}{head}{}{tail}{eol}",
         " ".repeat(pad),
-        logical_test(c)?
+        logical_test(c, fields)?
     ))
 }
 
@@ -3802,7 +3860,7 @@ pub type VarSlots = HashMap<(String, usize), Option<Vec<Option<String>>>>;
 /// the name `this`; `methods`) or stored in a field of it
 /// (`this.f = x;`; `fields`, by name) whose type is a class type variable (for a
 /// parameter, one of type `Object`, so the method chosen stays) written `(T) x`: the
-/// unchecked cast a compiler leaves out, as jadx inserts at such a use (a branch of a
+/// unchecked cast a compiler leaves out, as the reference inserts at such a use (a branch of a
 /// choice with `null` too). Two methods (or constructors) of a name and number of
 /// parameters: none, even at a place only one takes a type variable, as the cast could
 /// make that one apply where another applied before (it may then be chosen, or the call
@@ -9498,19 +9556,26 @@ pub fn write_body(
                 }
             }
             0x7b..=0x8f => {
-                let op = UNOPS[(insn.opcode - 0x7b) as usize];
+                let op = UNOPS
+                    .get(usize::from(insn.opcode - 0x7b))
+                    .copied()
+                    .unwrap_or_default();
                 // A boolean converted (from int): Java converts none, so 1 or 0 of the
-                // type converted to, as the boolean is (as jadx writes it).
+                // type converted to, as the boolean is (as the reference writes it).
                 let one_zero = bool_conversion(insn.opcode).filter(|_| {
                     ty_of(insn.offset, reg(1), &u(1), false).as_deref() == Some("boolean")
                 });
                 match one_zero {
                     Some((one, zero)) => {
                         let c = u(1);
-                        // A constant: its 1 or 0 alone.
+                        // A constant: its 1 or 0 alone (any other number not 0 is
+                        // true).
+                        let n = c.parse::<i64>().ok();
                         let v = match c.as_str() {
-                            "true" | "1" => one.to_string(),
-                            "false" | "0" => zero.to_string(),
+                            "true" => one.to_string(),
+                            "false" => zero.to_string(),
+                            _ if n == Some(0) => zero.to_string(),
+                            _ if n.is_some() => one.to_string(),
                             _ if primary(&c) => format!("{c} ? {one} : {zero}"),
                             _ => format!("({c}) ? {one} : {zero}"),
                         };
@@ -10580,7 +10645,9 @@ mod tests {
         split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
         without_vars,
     };
-    use super::{Jump, JumpKind, Line, bare_line, inline_lines, place, primary};
+    use super::{
+        Jump, JumpKind, Line, PlainFields, bare_line, bare_values, inline_lines, place, primary,
+    };
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
@@ -14366,6 +14433,11 @@ mod tests {
         assert_eq!(negated("!(a) && (b)"), "!(!(a) && (b))");
         // Brackets around a whole argument, value assigned or returned left out; those
         // of casts, groups within a value and lambda parameters kept.
+        // Within a block comment over lines: as it is.
+        assert_eq!(
+            bare_values("    /* x\n    f((a ? 1 : 0));\n    */\n    f((a ? 1 : 0));\n"),
+            "    /* x\n    f((a ? 1 : 0));\n    */\n    f(a ? 1 : 0);\n"
+        );
         let b = |l: &str| bare_line(l);
         assert_eq!(b("f((a ? 1 : 0));").as_deref(), Some("f(a ? 1 : 0);"));
         assert_eq!(
@@ -14404,7 +14476,16 @@ mod tests {
         assert_eq!(b("f(\"open);"), None);
         // Booleans joined by `&` or `|`, all but the first read with no effect: by `&&`
         // or `||`, negated by De Morgan's laws.
-        let l = |c: &str| logical_test(c);
+        let fields = PlainFields {
+            own: ["a", "b", "v"].map(String::from).into(),
+            volatile: ["v", "s"].map(String::from).into(),
+        };
+        let l = |c: &str| logical_test(c, &fields);
+        // A volatile field's read, or one of a field `this` does not declare: not skipped.
+        assert_eq!(l("a & this.v"), None);
+        assert_eq!(l("a & s"), None);
+        assert_eq!(l("a & this.z"), None);
+        assert_eq!(l("this.v & a").as_deref(), Some("this.v && a"));
         assert_eq!(l("this.a & this.b").as_deref(), Some("this.a && this.b"));
         assert_eq!(
             l("!(this.a & this.b)").as_deref(),
@@ -14435,7 +14516,24 @@ mod tests {
         assert_eq!(l("(x & 1) != 0"), None);
         assert_eq!(l("a && b"), None);
         assert_eq!(l("a ^ b"), None);
-        let f = |t: &str| logical_tests(t);
+        let f = |t: &str| logical_tests(t, &fields);
+        // Within a block comment over lines: as it is.
+        assert_eq!(
+            f("        /* a\n        if (a & b) {\n        */ if (a & b) {\n"),
+            "        /* a\n        if (a & b) {\n        */ if (a & b) {\n"
+        );
+        assert_eq!(
+            f("        /* a */\n        if (a & b) {\n"),
+            "        /* a */\n        if (a && b) {\n"
+        );
+        assert_eq!(
+            f("        f(\"/*\");\n        if (a & b) {\n"),
+            "        f(\"/*\");\n        if (a && b) {\n"
+        );
+        assert_eq!(
+            f("        // /*\n        if (a & b) {\n"),
+            "        // /*\n        if (a && b) {\n"
+        );
         assert_eq!(
             f("        if (!(this.a & this.b)) {\n"),
             "        if (!this.a || !this.b) {\n"

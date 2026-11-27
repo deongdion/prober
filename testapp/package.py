@@ -878,9 +878,9 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # synchronized blocks.
                   "sources/t/smali/LockCopy.java": ["0*monitor_enter", "2*synchronized (obj) {"],
                   # Booleans joined by `&` or `|`: by `&&` or `||` where what is skipped is
-                  # a field of `this`, as written where it is a call.
+                  # a field of `this`, as written where it is a call or a volatile field.
                   "sources/t/smali/Bitwise.java": ["if (this.a && this.b) {", "if (!this.a && !this.b) {",
-                                                   "if (this.a & f()) {"],
+                                                   "if (this.a & f()) {", "if (this.a & this.v) {"],
                   # A block between the try taking the lock and its region: kept (it
                   # runs holding it).
                   "sources/t/smali/LockGap.java": ["2*this.n = held(obj) ? 1 : 0;", "2*monitor_enter(obj);"],
