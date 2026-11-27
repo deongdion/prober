@@ -18,7 +18,7 @@ export function mountTree(host) {
 
   on("input-opened", (input) => {
     // Top-level classes only (a nested one is in its outer class's file).
-    all = input.classes.filter((c) => !c.raw.includes("$"));
+    all = input.classes.filter((c) => !c.top_class);
     root = build(all);
     open.clear();
     filter.value = "";

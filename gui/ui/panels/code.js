@@ -1,5 +1,5 @@
-// Tabs of classes, each its file as written, highlighted, with line numbers and a find
-// bar. Ctrl+click (or click) on a class name opens that class.
+// Tabs of files, each a top-level class's as written, highlighted, with line numbers and
+// a find bar. A click on a class name opens that class (in its file's tab).
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
@@ -30,57 +30,116 @@ export function mountCode(host) {
   const findCount = host.querySelector("#find-count");
   api.about().then(([name]) => (host.querySelector("#welcome-name").textContent = name));
 
-  /** Open tabs: { raw, title, text, scroll }. */
+  /** Open tabs, one a file: { raw (its top-level class), title, text, notes, scroll, loading }. */
   let tabs = [];
   let current = null;
-  /** Names a class may be written by in code (full and short), to its raw name. */
-  let names = new Map();
-  let request = 0;
+  /** The input's classes: output name -> { raw, top (raw name of its file's class) }. */
+  let classes = new Map();
+  /** Raw name -> output name. */
+  let display = new Map();
 
   on("input-opened", (input) => {
     tabs = [];
     current = null;
-    names = new Map();
-    const short = new Map();
+    classes = new Map();
+    display = new Map();
     for (const c of input.classes) {
-      names.set(c.display, c.raw);
-      const s = c.display.slice(c.display.lastIndexOf(".") + 1);
-      // A short name two classes share names neither.
-      short.set(s, short.has(s) && short.get(s) !== c.raw ? null : c.raw);
+      classes.set(c.display, { raw: c.raw, top: c.top_class ?? c.raw });
+      display.set(c.raw, c.display);
     }
-    for (const [s, raw] of short) if (raw && !names.has(s)) names.set(s, raw);
     renderTabs();
+    notice.textContent = "";
+    loading.hidden = true;
     code.innerHTML = `<div class="welcome"><p>${input.classes.length} classes. Pick one on the left (or Ctrl+P to filter).</p></div>`;
   });
 
   on("open-class", (raw) => show(raw));
 
+  /** Shows class `raw`: its file's tab (opened if need be), at its declaration if nested. */
   async function show(raw) {
+    const name = display.get(raw);
+    const top = (name !== undefined && classes.get(name)?.top) || raw;
     if (current) current.scroll = code.scrollTop;
-    let tab = tabs.find((t) => t.raw === raw);
+    let tab = tabs.find((t) => t.raw === top);
     if (!tab) {
-      tab = { raw, title: raw.slice(raw.lastIndexOf(".") + 1), text: null, scroll: 0 };
+      const shown = display.get(top) ?? top;
+      tab = { raw: top, title: shown.slice(shown.lastIndexOf(".") + 1), text: null, scroll: 0, loading: null };
       tabs.push(tab);
     }
     current = tab;
     renderTabs();
-    emit("class-shown", raw);
+    emit("class-shown", top);
     if (tab.text === null) {
-      const mine = ++request;
       loading.hidden = false;
-      try {
-        const r = await api.classText(raw);
-        if (mine !== request && current !== tab) return;
-        tab.text = r ? r.text : `// No class ${raw} in this input.`;
-        tab.notes = r ? notes(r) : [];
-      } catch (e) {
-        tab.text = `// Could not decompile ${raw}:\n// ${e}`;
-        tab.notes = [];
-      } finally {
-        if (mine === request) loading.hidden = true;
-      }
+      code.textContent = "";
+      notice.textContent = "";
+      // One request a tab: showing it again meanwhile waits for the same answer.
+      tab.loading ??= api.classText(top).then(
+        (r) => {
+          tab.text = r ? r.text : `// No class ${top} in this input.`;
+          tab.notes = r ? notes(r) : [];
+        },
+        (e) => {
+          tab.text = `// Could not decompile ${top}:\n// ${e}`;
+          tab.notes = [];
+        },
+      );
+      await tab.loading;
+      // The answer is kept with its tab; shown if that tab still is.
+      if (current !== tab) return;
     }
-    if (current === tab) renderCode(tab);
+    loading.hidden = true;
+    renderCode(tab);
+    if (raw !== top) toDeclaration(raw);
+  }
+
+  /** Scrolls to where nested class `raw` is declared in the file shown. */
+  function toDeclaration(raw) {
+    const name = display.get(raw) ?? raw;
+    const short = name.slice(name.lastIndexOf(".") + 1).replace(/[$]/g, "\\$");
+    const head = new RegExp(`^\\s*(?:[\\w@.<>,\\[\\] ]+ )?(?:class|interface|enum|@interface|record) ${short}(?![\\w$])`);
+    const at = current.text.split("\n").findIndex((l) => head.test(l));
+    const src = code.querySelector(".source");
+    if (at < 0 || !src) return;
+    const lineHeight = parseFloat(getComputedStyle(src).lineHeight);
+    code.scrollTop = Math.max(0, at * lineHeight - code.clientHeight / 3);
+    flash(at, lineHeight);
+  }
+
+  /**
+   * What a simple name in the file of class `top` (its text `text`) stands for, as Java
+   * finds it: a class of the file, then one imported by name, then one of the file's
+   * package, then one of a package imported whole or of `java.lang`. Gives its raw name,
+   * or undefined when that is no class of the input.
+   */
+  function resolver(text, top) {
+    const topName = display.get(top) ?? top;
+    const pkg = text.match(/^package ([\w.$]+);/m)?.[1] ?? "";
+    const single = new Map();
+    const whole = [];
+    for (const m of text.matchAll(/^import (?!static )([\w.$]+?)(\.\*)?;/gm)) {
+      if (m[2]) whole.push(m[1]);
+      else single.set(m[1].slice(m[1].lastIndexOf(".") + 1), m[1]);
+    }
+    // The file's own classes by simple name (of two the same, the first).
+    const own = new Map([[topName.slice(topName.lastIndexOf(".") + 1), top]]);
+    for (const [n, c] of classes) {
+      const s = n.slice(n.lastIndexOf(".") + 1);
+      if (c.top === top && !own.has(s)) own.set(s, c.raw);
+    }
+    const cache = new Map();
+    return (w) => {
+      if (!cache.has(w)) {
+        let raw = own.get(w);
+        const tries = [single.get(w), pkg ? `${pkg}.${w}` : w, ...whole.map((p) => `${p}.${w}`), `java.lang.${w}`];
+        for (const t of tries) {
+          if (raw !== undefined) break;
+          if (t !== undefined) raw = classes.get(t)?.raw;
+        }
+        cache.set(w, raw);
+      }
+      return cache.get(w);
+    };
   }
 
   function notes(r) {
@@ -115,7 +174,11 @@ export function mountCode(host) {
       current = null;
       const next = tabs[Math.min(i, tabs.length - 1)];
       if (next) show(next.raw);
-      else code.innerHTML = "";
+      else {
+        code.textContent = "";
+        notice.textContent = "";
+        loading.hidden = true;
+      }
     }
     renderTabs();
   }
@@ -123,10 +186,11 @@ export function mountCode(host) {
   function renderCode(tab) {
     const lines = tab.text.split("\n").length;
     const nums = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
+    tab.resolve ??= resolver(tab.text, tab.raw);
     const body =
       tab.text.length > HIGHLIGHT_MAX
         ? tab.text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c])
-        : highlight(tab.text, (w) => names.has(w) && names.get(w) !== tab.raw);
+        : highlight(tab.text, (w) => tab.resolve(w) !== undefined);
     code.innerHTML = `<pre class="gutter">${nums}</pre><pre class="source">${body}</pre>`;
     notice.innerHTML = "";
     for (const n of tab.notes ?? []) {
@@ -142,7 +206,8 @@ export function mountCode(host) {
 
   code.addEventListener("click", (e) => {
     const n = e.target.closest(".name");
-    if (n && names.has(n.dataset.name)) emit("open-class", names.get(n.dataset.name));
+    const raw = n ? current?.resolve?.(n.dataset.name) : undefined;
+    if (raw !== undefined) emit("open-class", raw);
   });
 
   // Find: each match's line flashed in turn.

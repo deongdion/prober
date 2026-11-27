@@ -23,6 +23,9 @@ pub enum Error {
     /// The worker thread pool could not be started.
     #[error("thread pool could not be started")]
     ThreadPool(#[source] rayon::ThreadPoolBuildError),
+    /// A session's worker thread could not be started.
+    #[error("session thread could not be started")]
+    Thread(#[source] std::io::Error),
     #[error("io error at {path}")]
     Io {
         path: PathBuf,
@@ -104,4 +107,16 @@ pub enum Section {
     ClassDefs,
     CallSiteIds,
     MethodHandles,
+}
+
+/// An error and its causes, as one line (`error: cause: cause`), for an app to show.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        cause = c.source();
+    }
+    s
 }

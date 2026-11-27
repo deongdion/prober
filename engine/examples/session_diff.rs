@@ -1,9 +1,8 @@
 //! Checks a session against a run: `session_diff <input> <sources dir> [restructure]`
 //! opens the input as a session, writes every top-level class through it and compares
-//! each with the file a run wrote under `<sources dir>` (the same options). Prints the
-//! classes that differ and a count; exits 1 when any does.
-
-use std::path::PathBuf;
+//! each with the file a run wrote under `<sources dir>` (restructure or simple mode, as
+//! asked; resources read). Prints the classes that differ and a count; exits 1 when any
+//! does.
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,24 +11,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     };
     let restructure = args.get(2).is_some_and(|a| a == "restructure");
-    let opts = engine::driver::Options {
-        output_dir: PathBuf::new(),
-        zip: None,
-        zip_level: 6,
-        index: true,
-        threads: None,
-        classes: Vec::new(),
-        sources: true,
-        resources: false,
-        debug_info: true,
-        mapping: None,
-        deobf: None,
-        kotlin_names: true,
-        simple: restructure,
-        inline: restructure,
-        progress: None,
-        text_limits: engine::driver::TextLimits::default(),
-    };
+    let opts = engine::session::Session::options(restructure);
     let t = std::time::Instant::now();
     let (session, opened) = match engine::session::Session::open(vec![input.into()], opts) {
         Ok(s) => s,
@@ -47,7 +29,7 @@ fn main() -> std::process::ExitCode {
     let (mut same, mut differ, mut missing) = (0u32, 0u32, 0u32);
     let t = std::time::Instant::now();
     for c in &opened.classes {
-        if !seen.insert(c.file.clone()) {
+        if c.top.is_some() || !seen.insert(c.file.clone()) {
             continue;
         }
         let want = std::fs::read_to_string(std::path::Path::new(dir).join(&c.file)).ok();

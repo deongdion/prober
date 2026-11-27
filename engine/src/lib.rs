@@ -22,7 +22,7 @@ pub mod signature;
 pub mod types;
 pub mod zipout;
 
-pub use error::{DexErrorKind, Error, Result, Section};
+pub use error::{DexErrorKind, Error, Result, Section, error_chain};
 
 /// Engine version, used in cache keys and reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

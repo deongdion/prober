@@ -20,12 +20,25 @@ const openButton = document.querySelector("#open");
 
 on("status", (s) => (info.textContent = s));
 
+// One file dialog, and one input opening, at a time.
+let picking = false;
+let opening = false;
+
 registerCommand("open-input", async () => {
-  const path = await api.pickInput();
+  if (opening || picking) return;
+  picking = true;
+  let path = null;
+  try {
+    path = await api.pickInput();
+  } finally {
+    picking = false;
+  }
   if (path) await openInput(path);
 }, "Ctrl+O");
 
 async function openInput(path) {
+  if (opening) return;
+  opening = true;
   openButton.disabled = true;
   status.textContent = "Loading and planning…";
   try {
@@ -33,7 +46,7 @@ async function openInput(path) {
     inputName.textContent = path;
     inputName.title = path;
     inputName.classList.remove("muted");
-    const top = input.classes.filter((c) => !c.raw.includes("$")).length;
+    const top = input.classes.filter((c) => !c.top_class).length;
     status.textContent = `${top} classes · ${(input.ms / 1000).toFixed(1)} s`;
     info.textContent = input.warnings.length || input.failures.length
       ? `${input.warnings.length} warnings, ${input.failures.length} classes failed to load`
@@ -43,6 +56,7 @@ async function openInput(path) {
     status.textContent = "";
     info.textContent = `Could not open ${path}: ${e}`;
   } finally {
+    opening = false;
     openButton.disabled = false;
   }
 }

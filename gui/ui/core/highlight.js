@@ -23,8 +23,8 @@ const TOKEN = new RegExp([
 const escape = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 
 /**
- * HTML of `text`; `isClass(word)` tells the words to mark as names to follow (class
- * names written short or in full).
+ * HTML of `text`; `isClass(word)` tells the words to mark as names to follow (simple
+ * names of classes, each a word: a qualified name is words with dots between).
  */
 export function highlight(text, isClass) {
   let out = "";

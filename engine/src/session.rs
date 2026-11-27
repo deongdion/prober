@@ -34,6 +34,30 @@ pub struct Session {
 }
 
 impl Session {
+    /// Options an app opens a session with: classes written in restructure mode, or in
+    /// simple mode when `restructure` is false (statements with `goto`); nothing written
+    /// to disk; everything else as a run's defaults.
+    pub fn options(restructure: bool) -> Options {
+        Options {
+            output_dir: PathBuf::new(),
+            zip: None,
+            zip_level: 6,
+            index: true,
+            threads: None,
+            classes: Vec::new(),
+            sources: true,
+            resources: false,
+            debug_info: true,
+            mapping: None,
+            deobf: None,
+            kotlin_names: true,
+            simple: true,
+            inline: restructure,
+            progress: None,
+            text_limits: crate::driver::TextLimits::default(),
+        }
+    }
+
     /// Loads and plans `input` with `opts` (as a run, see [`crate::driver::open_with`]) on
     /// a worker thread of its own; returns once it is planned (or failed to be).
     pub fn open(input: Vec<PathBuf>, opts: Options) -> Result<(Session, Opened)> {
@@ -64,10 +88,7 @@ impl Session {
                     let _ = ready.send(Err(e));
                 }
             })
-            .map_err(|source| Error::Io {
-                path: PathBuf::new(),
-                source,
-            })?;
+            .map_err(Error::Thread)?;
         let session = Session {
             requests,
             worker: Some(worker),

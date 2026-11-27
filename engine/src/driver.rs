@@ -175,6 +175,8 @@ pub struct ClassIndex {
     pub file: PathBuf,
     /// Dex file the class was loaded from.
     pub dex: String,
+    /// Raw name of the top-level class it is written in; None for a top-level class.
+    pub top: Option<String>,
 }
 
 struct Planned {
@@ -281,8 +283,9 @@ pub fn decompile_fallback(input: &[PathBuf], opts: &Options) -> Result<Report> {
 /// Plans `input` as [`decompile_fallback`] does, then, instead of writing anything,
 /// calls `serve` with its classes, to be written one at a time while it runs (see
 /// [`Classes`]), and the report of loading and planning (its index moved to the
-/// classes, filled whatever `opts.index`); returns what `serve` does. Resources and
-/// `opts.output_dir`, `zip` and `classes` are not used. `serve` runs on a worker of the
+/// classes, filled whatever `opts.index`); returns what `serve` does. No resource is
+/// written (their names are read, for code naming them), and `opts.output_dir`, `zip`
+/// and `classes` are not used. `serve` runs on a worker of the
 /// run's own thread pool.
 pub fn open_with<R: Send>(
     input: &[PathBuf],
@@ -424,6 +427,9 @@ fn run(
     serve: Option<&mut Serve<'_>>,
 ) -> Result<Report> {
     let mut report = Report::default();
+    // Served classes name resources as written ones do (`R.type.name` comments), so
+    // their table is read, though no resource is written.
+    let read_resources = opts.resources || serve.is_some();
     let t0 = Instant::now();
     let (loaded, resources) = rayon::join(
         || {
@@ -434,7 +440,7 @@ fn run(
             }
         },
         || -> Result<Option<crate::res::Resources>> {
-            if !opts.resources {
+            if !read_resources {
                 return Ok(None);
             }
             for path in input {
@@ -469,7 +475,7 @@ fn run(
                 let mut part = Report::default();
                 let mut zip_out = zip_out;
                 let progress = opts.progress.as_deref();
-                if let Some(res) = &resources {
+                if let Some(res) = resources.as_ref().filter(|_| opts.resources) {
                     if let Some(p) = progress {
                         p.add_total(res.len() as u64);
                     }
@@ -1105,6 +1111,7 @@ fn run(
                         .map(|p| p.to_path_buf())
                         .unwrap_or_default(),
                     dex: dexes[di].name().to_string(),
+                    top: (top != raw).then(|| top.to_string()),
                 });
             }
         }
@@ -1235,6 +1242,7 @@ fn run(
                             display: n.replace('$', "."),
                             file: rel.clone(),
                             dex: String::new(),
+                            top: (*n != name).then(|| name.clone()),
                         });
                     }
                 }

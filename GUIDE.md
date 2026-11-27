@@ -524,14 +524,18 @@ redex/
       res/                AXML/ARSC (후순위)
       index/              검색: 무디컴파일 검색 + 코드 저장소 스캔/trigram, 디스크 캐시
       driver/             단계 스케줄링(rayon), 스트리밍 출력, 진단 리포트
+      session.rs          입력을 한 번 열어 두고 클래스를 요청마다 씀(앱 층의 공통 입구)
   cli/                    앱 UI 층: clap(jadx 호환 플래그), Error → 사람용 문장
-  mcp/                    MCP 서버 층: 도구 응답 문장은 여기서만
+  gui/                    데스크톱 앱(Tauri 2): src/api.rs 명령 → Session, ui/ 패널·명령 등록
+  mcp/                    MCP 서버 층(stdio JSON-RPC): 도구 응답 문장은 여기서만
   corpus/                 jadx에서 수확한 테스트
   tools/harvest/          수확용 JVM 스크립트 (redex-ref/jadx에 대해 실행)
 ```
 
 - `engine`은 처음엔 crate 하나에 모듈로 나눈다. 컴파일 시간이 문제가 되면 내부 crate로 쪼개되, 바깥 경로는 `engine::…` 재export로 유지한다.
-- 실행 파일의 배포 이름은 `brand.toml` 값으로 패키징 단계에서 정한다. Cargo 패키지 이름은 `cli`, `mcp`로 둔다.
+- 실행 파일의 배포 이름은 `brand.toml` 값으로 패키징 단계에서 정한다. Cargo 패키지 이름은 `cli`, `gui`, `mcp`로 둔다.
+- 앱 층(`gui`, `mcp`)은 CLI를 부르지 않고 `engine::session::Session`을 직접 쓴다. 세션은 작업 스레드 하나가 계획 데이터를 쥐고 타입 있는 요청에 답하므로, 나중에 작업을 다른 프로세스로 옮기거나(믿을 수 없는 입력) 요청 종류(검색, smali, 위치 메타데이터, 동적 분석)를 늘려도 부르는 쪽 모양은 그대로다. 세션의 출력은 같은 옵션의 일괄 실행과 바이트 단위로 같다(`engine/examples/session_diff.rs`로 확인).
+- GUI 확장 지점: 패널은 슬롯에 등록하고, 명령은 이름·단축키로 등록하며, 패널끼리는 이벤트로만 이야기한다(`gui/ui/core/registry.js`). 디버깅, 브레이크포인트, 플러그인은 아직 만들지 않는다. 다만 이 등록 방식과 세션 요청 위에 붙도록 둔다.
 
 주요 crate: `memmap2`, `zip`/`rawzip`, `rayon`, `clap`, `insta`, `serde`/`serde_json`, `unicode-ident`, `phf`, `thiserror`, `smallvec`, `bitvec` 또는 `fixedbitset`, (후순위) `prost`.
 
@@ -597,7 +601,7 @@ redex/
 
 ## 7. 보류 · 범위 밖
 
-- GUI: CLI와 검색 인덱스가 안정된 뒤에 결정한다(Tauri 또는 웹).
+- GUI의 디버깅·브레이크포인트·플러그인, 동적 분석: 지금은 APK 정적 분석만 한다. 붙일 자리는 5장의 확장 지점에 둔다.
 - smali 디버거, jadx 스크립트(.jadx.kts), jadx 플러그인 호환
 - `jsr`/`ret`(구형 Java 바이트코드, #2039)
 - Kotlin 코루틴 상태 머신 복원(#2219)

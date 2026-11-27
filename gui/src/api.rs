@@ -27,6 +27,9 @@ pub struct ClassEntry {
     file: String,
     /// Dex it was read from (empty for a class file).
     dex: String,
+    /// Raw name of the top-level class whose file it is written in; None for a
+    /// top-level class (one with a file of its own).
+    top_class: Option<String>,
 }
 
 /// What opening an input found.
@@ -53,47 +56,13 @@ pub struct ClassText {
     lookups_out: bool,
 }
 
-/// Options of the session: restructure mode, everything else as a run's defaults.
-fn options() -> engine::driver::Options {
-    engine::driver::Options {
-        output_dir: Default::default(),
-        zip: None,
-        zip_level: 6,
-        index: true,
-        threads: None,
-        classes: Vec::new(),
-        sources: true,
-        resources: false,
-        debug_info: true,
-        mapping: None,
-        deobf: None,
-        kotlin_names: true,
-        simple: true,
-        inline: true,
-        progress: None,
-        text_limits: engine::driver::TextLimits::default(),
-    }
-}
-
 fn failures(fs: &[engine::driver::ClassFailure]) -> Vec<Failure> {
     fs.iter()
         .map(|f| Failure {
             class: f.class.clone(),
-            error: error_text(&f.error),
+            error: engine::error_chain(&f.error),
         })
         .collect()
-}
-
-/// An engine error and its causes, as one line.
-fn error_text(e: &(dyn std::error::Error + 'static)) -> String {
-    let mut s = e.to_string();
-    let mut cause = e.source();
-    while let Some(c) = cause {
-        s.push_str(": ");
-        s.push_str(&c.to_string());
-        cause = c.source();
-    }
-    s
 }
 
 /// Asks for an input file; None when none is chosen.
@@ -119,11 +88,12 @@ pub async fn pick_input(app: tauri::AppHandle) -> Option<String> {
 pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String> {
     let input = std::path::PathBuf::from(&path);
     let t = std::time::Instant::now();
-    let (session, opened) =
-        tauri::async_runtime::spawn_blocking(move || Session::open(vec![input], options()))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| error_text(&e))?;
+    let (session, opened) = tauri::async_runtime::spawn_blocking(move || {
+        Session::open(vec![input], Session::options(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| engine::error_chain(&e))?;
     let before = {
         let mut slot = state.session.lock().map_err(|e| e.to_string())?;
         slot.replace(Arc::new(session))
@@ -142,6 +112,7 @@ pub async fn open(state: State<'_, Open>, path: String) -> Result<Opened, String
                 display: c.display,
                 file: c.file.to_string_lossy().replace('\\', "/"),
                 dex: c.dex,
+                top_class: c.top,
             })
             .collect(),
         warnings: opened
@@ -167,7 +138,7 @@ pub async fn class_text(state: State<'_, Open>, raw: String) -> Result<Option<Cl
     let text = tauri::async_runtime::spawn_blocking(move || session.class_text(&raw))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| error_text(&e))?;
+        .map_err(|e| engine::error_chain(&e))?;
     Ok(text.map(|t| ClassText {
         failures: failures(&t.failures),
         text: t.text,
