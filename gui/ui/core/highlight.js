@@ -187,8 +187,16 @@ export function scan(text) {
         if (closes(x)) m = back[m] ?? m;
         else if (word(m, "case") || word(m, "default")) return asks === colons;
         else if (x === "?") {
-          // (A wildcard's comes right after a `<` or a `,` of type arguments.)
-          const wildcard = sig[m - 1]?.s === "<" || sig[m - 1]?.s === ",";
+          // (A wildcard's comes right after a `<` or a `,` of type arguments, its
+          // annotations aside: `List<@N ?>`, `@N(1) ?`.)
+          let p = m - 1;
+          for (let n2 = 0; p >= 0 && n2 < 64; n2++) {
+            const o = sig[p].s === ")" ? back[p] : undefined;
+            if (o !== undefined && sig[o - 1]?.kind === "ann") p = o - 2;
+            else if (sig[p].kind === "ann") p--;
+            else break;
+          }
+          const wildcard = sig[p]?.s === "<" || sig[p]?.s === ",";
           if (!wildcard) asks++;
         } else if (x === ":") colons++;
         else if (x === ";" || x === "{" || x === "}") return asks === 0;
