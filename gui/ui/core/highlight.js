@@ -190,7 +190,8 @@ export function scan(text) {
           // (A wildcard's comes right after a `<` or a `,` of type arguments, its
           // annotations aside: `List<@N ?>`, `@N(1) ?`.)
           let p = m - 1;
-          for (let n2 = 0; p >= 0 && n2 < 64; n2++) {
+          // (Each step goes back: as many as the annotations before this `?`.)
+          while (p >= 0) {
             const o = sig[p].s === ")" ? back[p] : undefined;
             if (o !== undefined && sig[o - 1]?.kind === "ann") p = o - 2;
             else if (sig[p].kind === "ann") p--;
