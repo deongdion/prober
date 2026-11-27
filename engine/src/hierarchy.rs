@@ -247,7 +247,7 @@ pub struct Hierarchy {
     ups: std::sync::RwLock<UpsCache>,
 }
 
-/// Most bytes the cached [`Ups`] hold (names and their boxes): past it, a class's is
+/// Most bytes the cached [`Ups`] hold (see [`Ups::bytes`]): past it, a class's is
 /// walked each time it is asked for, its work still bounded.
 const UPS_CACHED: usize = 1 << 26;
 
@@ -637,10 +637,11 @@ impl Hierarchy {
     /// [`Self::ups`] goes, by index: its list taken once for all of them.
     pub fn ups_among(&self, sub: &str, among: &[Box<str>]) -> Vec<usize> {
         let u = self.ups(sub);
+        let names: HashSet<&str> = u.names.iter().map(|n| &**n).collect();
         among
             .iter()
             .enumerate()
-            .filter(|(_, o)| u.names.contains(o))
+            .filter(|(_, o)| names.contains(&***o))
             .map(|(i, _)| i)
             .collect()
     }
@@ -1598,7 +1599,12 @@ mod tests {
         assert!(w.is_subtype_up("a.B", "a.B"));
         let owners: Vec<Box<str>> = vec!["a.Q".into(), "a.A".into(), "a.D".into()];
         assert_eq!(w.ups_among("a.D", &owners), vec![1, 2]);
+        // C's walk stopped at the bytes it queues, so A not in it.
         assert_eq!(w.ups_among("a.C", &owners), Vec::<usize>::new());
+        // One the cache has no room for: walked for the call, the same answer.
+        assert_eq!(w.ups_among("a.A", &owners), vec![1]);
+        assert_eq!(w.ups_among("a.A", &owners), vec![1]);
+        assert_eq!(w.ups.read().map(|c| c.by_class.len()).ok(), Some(3));
         assert_eq!(
             w.ups.read().map(|c| (c.by_class.len(), c.bytes)).ok(),
             Some((3, held))
