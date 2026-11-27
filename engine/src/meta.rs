@@ -103,12 +103,14 @@ pub struct Meta {
 
 /// The places of `text` (a file written for a class) that `known` matches. `class_named`
 /// gives the raw name of a class of the input by its whole name as written, for one the
-/// text names (imported, or of its package) that `known` does not.
+/// text names (imported, or of its package) that `known` does not. `under(sub, sup)`:
+/// whether class `sub` is `sup` or has it among its supertypes; None when that is not known
+/// (a supertype of `sub` not known).
 pub fn marks(
     text: &str,
     known: &Known,
     class_named: &dyn Fn(&str) -> Option<String>,
-    under: &dyn Fn(&str, &str) -> bool,
+    under: &dyn Fn(&str, &str) -> Option<bool>,
 ) -> Meta {
     let toks = lex(text);
     let idx = Index::new(text, &toks, known);
@@ -478,8 +480,9 @@ struct Walk<'a, 'k> {
     /// How many anonymous classes' bodies are being read: what an unqualified name there
     /// names is not known (one of the class, of what it extends, or of the outer ones).
     anonymous: usize,
-    /// Whether a class (raw name) is another or that one, or extends or implements it.
-    under: &'a dyn Fn(&str, &str) -> bool,
+    /// Whether a class (raw name) is another or that one, or extends or implements it
+    /// (None: not known).
+    under: &'a dyn Fn(&str, &str) -> Option<bool>,
     /// The parameters only the bytecode has first in the constructors of each class
     /// matched (by its raw name), as its declaration says.
     hidden: HashMap<&'k str, Hidden>,
@@ -887,17 +890,8 @@ impl<'a, 'k> Walk<'a, 'k> {
                     i = close;
                 }
                 "{" => {
-                    // A constant's own body: a class's, matched to none.
-                    let close = self.close(i, end);
-                    self.class_level(
-                        i + 1,
-                        close.saturating_sub(1),
-                        Some(Body {
-                            class: None,
-                            is_enum: false,
-                        }),
-                    );
-                    i = close;
+                    // A constant's own body: an anonymous class's.
+                    i = self.unmatched_body(i, end, false);
                 }
                 w => {
                     if at_start && self.is_name(i) {
@@ -1398,23 +1392,34 @@ impl<'a, 'k> Walk<'a, 'k> {
         let mut i = from;
         while i < end {
             if anonymous.contains(&i) {
-                let close = self.close(i, end);
-                self.anonymous += 1;
-                self.bodies += 1;
-                self.class_level(
-                    i + 1,
-                    close.saturating_sub(1),
-                    Some(Body {
-                        class: None,
-                        is_enum: false,
-                    }),
-                );
-                self.bodies -= 1;
-                self.anonymous -= 1;
-                i = close;
+                i = self.unmatched_body(i, end, false);
                 continue;
             }
             let w = self.word(i);
+            // A local class (`class L extends B {`): its header's types, its body apart.
+            if matches!(w, "class" | "interface" | "enum" | "record")
+                && self.prev(i) != "."
+                && self.is_ident(i + 1)
+                && matches!(self.word(i + 2), "{" | "<" | "(" | "extends" | "implements")
+            {
+                let mut open = i + 2;
+                while open < end && !matches!(self.word(open), "{" | ";") {
+                    open += 1;
+                }
+                self.types(i + 2, open);
+                i = if self.word(open) == "{" {
+                    let is_enum = w == "enum"
+                        && self.constants_at(
+                            open + 1,
+                            self.close(open, end).saturating_sub(1),
+                            self.word(i + 1),
+                        );
+                    self.unmatched_body(open, end, is_enum)
+                } else {
+                    open + 1
+                };
+                continue;
+            }
             if !self.is_name(i) || PRIMITIVES.contains(&w) {
                 i += 1;
                 continue;
@@ -1446,21 +1451,16 @@ impl<'a, 'k> Walk<'a, 'k> {
             let next = self.word(i + 1);
             if prev == "new" {
                 i = self.class_use(i);
-                // Past its type arguments and arguments, a body: an anonymous class's.
+                // Its type arguments' classes; past its arguments, a body: an anonymous
+                // class's.
                 let mut k = i;
-                if self.word(k) == "<" {
-                    let mut depth = 0usize;
-                    while k < end {
-                        match self.word(k) {
-                            "<" => depth += 1,
-                            ">" => depth = depth.saturating_sub(1),
-                            _ => {}
-                        }
-                        k += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
+                if let Some(past) = (self.word(k) == "<")
+                    .then(|| self.type_args_end(k, end))
+                    .flatten()
+                {
+                    self.types(k + 1, past - 1);
+                    k = past;
+                    i = past;
                 }
                 if self.word(k) == "(" {
                     let past = self.close(k, end);
@@ -1480,25 +1480,51 @@ impl<'a, 'k> Walk<'a, 'k> {
                     i += 1;
                     continue;
                 }
-                // Where only a type goes: before a name it declares (`b x`, `b[] x`), or
-                // alone in brackets before a value (a cast `(b) o`).
-                let after = self.word(i + 2);
-                let typed = (self.is_ident(i + 1) && !keyword(next))
-                    || (next == "[" && after == "]")
+                // Where only a type goes (past its type arguments, `b<c>`): before a name
+                // it declares (`b x`, `b[] x`; with type arguments, one given a value or
+                // ending a statement, not `f(a < b, c > d)`), or alone in brackets where a
+                // value begins, before a value (a cast `(b) o`; not `if (b) f()`).
+                let args = (next == "<")
+                    .then(|| self.type_args_end(i + 1, end))
+                    .flatten();
+                let t = args.unwrap_or(i + 1);
+                let (past, after) = (self.word(t), self.word(t + 1));
+                let opens_value = |k: Option<usize>| {
+                    let Some(k) = k else {
+                        return true;
+                    };
+                    let w = self.word(k);
+                    !matches!(w, ")" | "]")
+                        && (!self.is_ident(k)
+                            || matches!(w, "return" | "throw" | "case" | "yield" | "assert"))
+                };
+                let typed = (self.is_ident(t)
+                    && !keyword(past)
+                    && (args.is_none() || matches!(after, "=" | ";" | ":")))
+                    || (past == "[" && after == "]")
                     || (prev == "("
-                        && next == ")"
-                        && (self.is_ident(i + 2) && !keyword(after)
+                        && past == ")"
+                        && opens_value(i.checked_sub(2))
+                        && (self.is_ident(t + 1) && !keyword(after)
                             || matches!(after, "(" | "this" | "new" | "null")
                             || self
                                 .toks
-                                .get(i + 2)
-                                .is_some_and(|t| t.kind == Kind::Literal)));
-                // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field.
+                                .get(t + 1)
+                                .is_some_and(|tok| tok.kind == Kind::Literal)));
+                // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field; then
+                // the classes of its type arguments.
                 match self.class_at(i, typed) {
                     Some((at, raw)) => {
                         self.named(at);
                         self.mark(at, Node::Class(raw), false);
                         i = at + 1;
+                        if let Some(past) = (self.word(i) == "<")
+                            .then(|| self.type_args_end(i, end))
+                            .flatten()
+                        {
+                            self.types(i + 1, past - 1);
+                            i = past;
+                        }
                         continue;
                     }
                     // (A type variable's name is no class's.)
@@ -1506,12 +1532,61 @@ impl<'a, 'k> Walk<'a, 'k> {
                         if !self.tvars.contains_key(w) {
                             self.named(i);
                         }
+                        if let Some(past) = args {
+                            self.types(i + 2, past - 1);
+                            i = past;
+                            continue;
+                        }
                     }
                     None => self.member_use(i, end, method, None),
                 }
             }
             i += 1;
         }
+    }
+
+    /// The body opened at `open` of a class matched to none (an anonymous class's, a local
+    /// class's, an enum constant's; an enum's when `is_enum`), where an unqualified name
+    /// names nothing known; the token after it.
+    fn unmatched_body(&mut self, open: usize, end: usize, is_enum: bool) -> usize {
+        let close = self.close(open, end);
+        self.anonymous += 1;
+        self.bodies += 1;
+        self.class_level(
+            open + 1,
+            close.saturating_sub(1),
+            Some(Body {
+                class: None,
+                is_enum,
+            }),
+        );
+        self.bodies -= 1;
+        self.anonymous -= 1;
+        close
+    }
+
+    /// The token after the `>` closing the type arguments opened at `lt` (`<`), when only
+    /// a type's tokens are between (names, `.`, `,`, `?`, `[]`, `&`, `extends`, `super`).
+    fn type_args_end(&self, lt: usize, end: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut k = lt;
+        while k < end {
+            let w = self.word(k);
+            match w {
+                "<" => depth += 1,
+                ">" => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(k + 1);
+                    }
+                }
+                "." | "," | "?" | "[" | "]" | "&" | "extends" | "super" => {}
+                _ if self.is_ident(k) && (!keyword(w) || PRIMITIVES.contains(&w)) => {}
+                _ => return None,
+            }
+            k += 1;
+        }
+        None
     }
 
     /// Whether `w` is a field's name: one the file refers to, or one a class whose body
@@ -1549,13 +1624,16 @@ impl<'a, 'k> Walk<'a, 'k> {
             return;
         };
         self.named(i);
-        let under = self.under;
+        let maybe = self.under;
+        let under = |a: &str, b: &str| maybe(a, b) == Some(true);
         let field = !(call || self.prev(i) == "::");
         let count = |r: &&Referred| args.is_none_or(|n| r.params == n);
         // Unqualified, a member of the innermost class whose body it is in that has one by
         // that name: one referred to of it or of a supertype, or one it declares (then
-        // none, when none referred to is that one: a constant inlined). In an anonymous
-        // class, none (its own, or what it extends, are not known). Else one imported.
+        // none, when none referred to is that one: a constant inlined), or may have (one
+        // referred to of a class it may extend, a supertype of it not known: none). In an
+        // anonymous or local class, none (its own, or what it extends, are not known).
+        // Else one imported.
         let mut home: Option<Option<&str>> = None;
         if receiver.is_none() && !qualified {
             if self.anonymous > 0 {
@@ -1575,6 +1653,9 @@ impl<'a, 'k> Walk<'a, 'k> {
                     .declared
                     .get(&(c, field))
                     .is_some_and(|d| d.contains(name))
+                    || pool.iter().any(|r| {
+                        count(r) && member_class(&r.node).is_some_and(|k| maybe(c, k).is_none())
+                    })
                 {
                     home = Some(None);
                 }
@@ -1819,7 +1900,7 @@ public class Outer {
     #[test]
     fn declarations_and_uses() {
         let named = |w: &str| (w == "java.util.List").then(|| "java.util.List".to_string());
-        let meta = marks(TEXT, &known(), &named, &|a, b| a == b);
+        let meta = marks(TEXT, &known(), &named, &|a, b| Some(a == b));
         assert_eq!(
             shown(TEXT, &meta),
             [
@@ -1897,7 +1978,7 @@ public class G<K extends Comparable<K>, V> {
             }],
             refs: vec![refer("s", s, 0, Some(&run))],
         };
-        let meta = marks(text, &known, &|_| None, &|a, b| a == b);
+        let meta = marks(text, &known, &|_| None, &|a, b| Some(a == b));
         let missed: Vec<&str> = meta.missed.iter().map(|&(a, b)| &text[a..b]).collect();
         assert_eq!(
             shown(text, &meta),
@@ -1987,7 +2068,7 @@ public class G<K extends Comparable<K>, V> {
         };
         let named =
             |w: &str| matches!(w, "a.b" | "a.d" | "java.lang.String").then(|| w.to_string());
-        let meta = marks(text, &known, &named, &|a, b| a == b);
+        let meta = marks(text, &known, &named, &|a, b| Some(a == b));
         assert_eq!(
             shown(text, &meta),
             [
@@ -2055,7 +2136,7 @@ public class G<K extends Comparable<K>, V> {
             ],
         };
         let named = |w: &str| matches!(w, "a.b" | "a.B").then(|| w.to_string());
-        let under = |a: &str, b: &str| a == b || (a == "a.O$I" && b == "a.B");
+        let under = |a: &str, b: &str| Some(a == b || (a == "a.O$I" && b == "a.B"));
         let meta = marks(text, &known, &named, &under);
         assert_eq!(
             shown(text, &meta),
@@ -2114,7 +2195,7 @@ public class G<K extends Comparable<K>, V> {
             ],
             refs: Vec::new(),
         };
-        let meta = marks(text, &known, &|_| None, &|a, b| a == b);
+        let meta = marks(text, &known, &|_| None, &|a, b| Some(a == b));
         assert_eq!(
             shown(text, &meta),
             [
@@ -2123,6 +2204,95 @@ public class G<K extends Comparable<K>, V> {
                 "I@9=a.O$I",
                 "I@10=a.O$I.<init>(La/O;I)V",
                 "E@14=a.O$E",
+            ]
+        );
+    }
+
+    #[test]
+    fn conditions_type_arguments_and_unmatched_bodies() {
+        // A condition in brackets is no cast; a type argument is a type's place; in a local
+        // class, an enum constant's body, or a class a supertype of which is not known, an
+        // unqualified name: none.
+        let text = "package a;\n\npublic class O {\n    static boolean b;\n\n    \
+                    public void m(Object o) {\n        if (b) foo();\n        \
+                    while (b) this.foo();\n        \
+                    java.util.List<b> l = (java.util.List<b>) o;\n        \
+                    java.util.List<b> k = new java.util.ArrayList<b>();\n        \
+                    class L extends B {\n            void n() {\n                \
+                    foo();\n            }\n        }\n    }\n\n    public void foo() {\n    \
+                    }\n\n    \
+                    enum E {\n        \
+                    A {\n            void k() {\n                foo();\n            }\n        \
+                    };\n    }\n\n    class I extends X {\n        void n() {\n            \
+                    foo();\n        }\n    }\n}\n";
+        let m = method("a.O", "m", "(Ljava/lang/Object;)V");
+        let foo = method("a.O", "foo", "()V");
+        let b = field("a.O", "b", "Z");
+        let n = method("a.O$I", "n", "()V");
+        let known = Known {
+            classes: vec![
+                Declared {
+                    raw: "a.O".into(),
+                    shown: "a.O".into(),
+                    outer: None,
+                    members: vec![
+                        member("b", b.clone(), &[]),
+                        member("m", m.clone(), &["Object"]),
+                        member("foo", foo.clone(), &[]),
+                    ],
+                },
+                Declared {
+                    raw: "a.O$I".into(),
+                    shown: "a.O.I".into(),
+                    outer: Some("a.O".into()),
+                    members: vec![member("n", n.clone(), &[])],
+                },
+            ],
+            refs: vec![
+                refer("b", b, 0, Some(&m)),
+                refer("foo", foo.clone(), 0, Some(&m)),
+                refer("a.b", Node::Class("a.b".into()), 0, Some(&m)),
+                refer("foo", method("a.B", "foo", "()V"), 0, None),
+                refer("foo", method("a.O$E$1", "foo", "()V"), 0, None),
+                refer("foo", method("a.X", "foo", "()V"), 0, Some(&n)),
+            ],
+        };
+        let named = |w: &str| {
+            matches!(
+                w,
+                "a.b" | "a.B" | "a.X" | "java.util.List" | "java.util.ArrayList"
+            )
+            .then(|| w.to_string())
+        };
+        let under = |a: &str, b: &str| match (a, b) {
+            _ if a == b => Some(true),
+            ("a.O$I", _) => None,
+            _ => Some(false),
+        };
+        let meta = marks(text, &known, &named, &under);
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "O@3=a.O",
+                "b@4=a.O.b",
+                "m@6=a.O.m(Ljava/lang/Object;)V",
+                "b@7:a.O.b",
+                "foo@7:a.O.foo()V",
+                "b@8:a.O.b",
+                "foo@8:a.O.foo()V",
+                "List@9:java.util.List",
+                "b@9:a.b",
+                "List@9:java.util.List",
+                "b@9:a.b",
+                "List@10:java.util.List",
+                "b@10:a.b",
+                "ArrayList@10:java.util.ArrayList",
+                "b@10:a.b",
+                "B@11:a.B",
+                "foo@18=a.O.foo()V",
+                "I@29=a.O$I",
+                "X@29:a.X",
+                "n@30=a.O$I.n()V",
             ]
         );
     }

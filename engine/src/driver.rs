@@ -524,9 +524,18 @@ impl Classes<'_> {
                 raw.replace_range(dot..=dot, "$");
             }
         };
-        // A class, or one of its supertypes (as far as the hierarchy is walked).
+        // A class, or one of its supertypes (as far as the hierarchy is walked); not
+        // known when one of them is not, or the walk stopped.
         let hierarchy = &self.prog.hierarchy;
-        let under = |sub: &str, sup: &str| sub == sup || hierarchy.is_subtype_up(sub, sup);
+        let under = |sub: &str, sup: &str| {
+            if sub == sup || hierarchy.is_subtype_up(sub, sup) {
+                Some(true)
+            } else if hierarchy.may_extend(sub, sup) {
+                None
+            } else {
+                Some(false)
+            }
+        };
         crate::meta::marks(text, &known, &named, &under)
     }
 
