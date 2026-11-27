@@ -124,6 +124,9 @@ pub fn marks(
         tvars: HashMap::new(),
         scope: Vec::new(),
         bodies: 0,
+        anonymous: 0,
+        hidden: HashMap::new(),
+        interfaces: HashSet::new(),
     };
     w.tvars = w.type_vars();
     w.class_level(0, toks.len(), None);
@@ -368,6 +371,8 @@ struct Index<'k> {
     fields: HashMap<&'k str, Vec<&'k Referred>>,
     /// Member classes by the raw name of the class they are declared in.
     members_of: HashMap<&'k str, Vec<&'k Declared>>,
+    /// The names of the fields and of the methods each class of the file declares.
+    declared: HashMap<(&'k str, bool), HashSet<&'k str>>,
     /// The classes members are imported from (`import static a.B.c;`, `a.B.*`), whole.
     static_from: Vec<String>,
 }
@@ -383,6 +388,7 @@ impl<'k> Index<'k> {
             methods: HashMap::new(),
             fields: HashMap::new(),
             members_of: HashMap::new(),
+            declared: HashMap::new(),
             static_from: Vec::new(),
         };
         let add = |idx: &mut Index<'k>, shown: &'k str, raw: &'k str| {
@@ -397,6 +403,12 @@ impl<'k> Index<'k> {
             add(&mut idx, &c.shown, &c.raw);
             if let Some(o) = &c.outer {
                 idx.members_of.entry(o).or_default().push(c);
+            }
+            for m in &c.members {
+                idx.declared
+                    .entry((&c.raw, is_field(&m.node)))
+                    .or_default()
+                    .insert(&m.shown);
             }
         }
         for r in &known.refs {
@@ -463,8 +475,27 @@ struct Walk<'a, 'k> {
     scope: Vec<&'k Declared>,
     /// How many class bodies are being read (those of classes not matched too).
     bodies: usize,
+    /// How many anonymous classes' bodies are being read: what an unqualified name there
+    /// names is not known (one of the class, of what it extends, or of the outer ones).
+    anonymous: usize,
     /// Whether a class (raw name) is another or that one, or extends or implements it.
     under: &'a dyn Fn(&str, &str) -> bool,
+    /// The parameters only the bytecode has first in the constructors of each class
+    /// matched (by its raw name), as its declaration says.
+    hidden: HashMap<&'k str, Hidden>,
+    /// The interfaces matched (their member classes are static).
+    interfaces: HashSet<&'k str>,
+}
+
+/// The parameters a class's constructors have in the bytecode only, first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hidden {
+    /// None (a top-level class, a static one, an interface, a record).
+    Nothing,
+    /// The outer instance (an inner class).
+    Outer,
+    /// An enum constant's name and place (`String, int`).
+    NameAndPlace,
 }
 
 /// The class a class body is of (None: one not matched), and whether it is an enum's
@@ -595,7 +626,7 @@ impl<'a, 'k> Walk<'a, 'k> {
     /// simply, then its nested classes): a name beginning with a capital, or (a
     /// lower-case name may be a variable's) one known as a class's simple name and no
     /// field's.
-    fn class_at(&self, i: usize) -> Option<(usize, String)> {
+    fn class_at(&self, i: usize, typed: bool) -> Option<(usize, String)> {
         // The parts after the first, while they are names after dots.
         let mut parts = Vec::new();
         let mut last = i;
@@ -619,9 +650,12 @@ impl<'a, 'k> Walk<'a, 'k> {
         }
         let w = self.word(i);
         let capital = w.starts_with(|c: char| c.is_uppercase());
+        // A lower-case name (an obfuscated class's may be one) is a class's where only a
+        // type goes, else when no field the file refers to has it.
         if self.tvars.contains_key(w)
             || (!capital
-                && !(self.idx.by_simple.contains_key(w) && !self.idx.fields.contains_key(w)))
+                && !(self.idx.by_simple.contains_key(w)
+                    && (typed || !self.idx.fields.contains_key(w))))
         {
             return None;
         }
@@ -765,7 +799,7 @@ impl<'a, 'k> Walk<'a, 'k> {
     /// it may be a class's: one beginning with a capital (not a type variable), or the
     /// last part of a whole name (`java.util.Missing`, its package's parts not).
     fn class_use(&mut self, i: usize) -> usize {
-        match self.class_at(i) {
+        match self.class_at(i, true) {
             Some((at, raw)) => {
                 self.named(at);
                 self.mark(at, Node::Class(raw), false);
@@ -958,7 +992,8 @@ impl<'a, 'k> Walk<'a, 'k> {
                 && self.is_ident(j + 1)
         });
         if let Some(h) = head {
-            return self.class_decl(h, end, class);
+            let is_static = (from..h).any(|j| self.word(j) == "static");
+            return self.class_decl(h, end, class, is_static);
         }
         if self.word(k) == "(" {
             return self.method(i, k, end, class);
@@ -966,8 +1001,15 @@ impl<'a, 'k> Walk<'a, 'k> {
         self.field(i, end, class)
     }
 
-    /// A class declared by the header whose keyword is at `h`, in class `outer`.
-    fn class_decl(&mut self, h: usize, end: usize, outer: Option<&'k Declared>) -> usize {
+    /// A class declared by the header whose keyword is at `h`, in class `outer` (`static`
+    /// or not).
+    fn class_decl(
+        &mut self,
+        h: usize,
+        end: usize,
+        outer: Option<&'k Declared>,
+        is_static: bool,
+    ) -> usize {
         let name = self.word(h + 1);
         let is_enum = self.word(h) == "enum";
         // Of the class whose body it is in; at the top, a top-level class (in the body of a
@@ -988,6 +1030,22 @@ impl<'a, 'k> Walk<'a, 'k> {
         self.named(h + 1);
         if let Some(c) = declared {
             self.mark(h + 1, Node::Class(c.raw.clone()), true);
+            // Its constructors' parameters of the bytecode only: none unless an inner
+            // class's (not static, not of an interface) or an enum's.
+            let hidden = match self.word(h) {
+                "enum" => Hidden::NameAndPlace,
+                "interface" | "record" => Hidden::Nothing,
+                _ if is_static
+                    || outer.is_none_or(|o| self.interfaces.contains(o.raw.as_str())) =>
+                {
+                    Hidden::Nothing
+                }
+                _ => Hidden::Outer,
+            };
+            self.hidden.insert(&c.raw, hidden);
+            if self.word(h) == "interface" {
+                self.interfaces.insert(&c.raw);
+            }
         }
         let mut j = h + 2;
         while j < end && self.word(j) != "{" {
@@ -1129,6 +1187,7 @@ impl<'a, 'k> Walk<'a, 'k> {
                 .as_deref()
                 .and_then(|o| self.idx.shown_of.get(o))
                 .map(|o| simple_of(o));
+            let kind = self.hidden.get(c.raw.as_str()).copied();
             let typed = |m: &&&Member| {
                 let hidden = m.params - n;
                 let (Some(head), Some(tail)) =
@@ -1136,10 +1195,15 @@ impl<'a, 'k> Walk<'a, 'k> {
                 else {
                     return false;
                 };
+                // (As the class's declaration says; not known, either.)
                 let left_out = match head {
                     [] => true,
-                    [o] => Some(o.as_str()) == outer,
-                    [a, b] => a == "String" && b == "int",
+                    [o] => kind.is_none_or(|k| k == Hidden::Outer) && Some(o.as_str()) == outer,
+                    [a, b] => {
+                        kind.is_none_or(|k| k == Hidden::NameAndPlace)
+                            && a == "String"
+                            && b == "int"
+                    }
                     _ => false,
                 };
                 left_out
@@ -1329,8 +1393,27 @@ impl<'a, 'k> Walk<'a, 'k> {
                     .get(w)
                     .is_some_and(|v| v.iter().any(|&(a, b)| a <= at && at < b))
         };
+        // The bodies of anonymous classes (`new X(…) {`), by their `{`.
+        let mut anonymous: HashSet<usize> = HashSet::new();
         let mut i = from;
         while i < end {
+            if anonymous.contains(&i) {
+                let close = self.close(i, end);
+                self.anonymous += 1;
+                self.bodies += 1;
+                self.class_level(
+                    i + 1,
+                    close.saturating_sub(1),
+                    Some(Body {
+                        class: None,
+                        is_enum: false,
+                    }),
+                );
+                self.bodies -= 1;
+                self.anonymous -= 1;
+                i = close;
+                continue;
+            }
             let w = self.word(i);
             if !self.is_name(i) || PRIMITIVES.contains(&w) {
                 i += 1;
@@ -1363,24 +1446,66 @@ impl<'a, 'k> Walk<'a, 'k> {
             let next = self.word(i + 1);
             if prev == "new" {
                 i = self.class_use(i);
+                // Past its type arguments and arguments, a body: an anonymous class's.
+                let mut k = i;
+                if self.word(k) == "<" {
+                    let mut depth = 0usize;
+                    while k < end {
+                        match self.word(k) {
+                            "<" => depth += 1,
+                            ">" => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        k += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                if self.word(k) == "(" {
+                    let past = self.close(k, end);
+                    if self.word(past) == "{" {
+                        anonymous.insert(past);
+                    }
+                }
                 continue;
             }
             if next == "(" {
                 self.member_use(i, end, method, None);
             } else if !local(w, i) {
-                // A field's (a variable comes before a class, and a package, in Java).
-                if self.is_field_name(w) {
+                // A field's before a dot (a variable comes before a class, and a package,
+                // in Java; where only a type goes, `b x`, `(b) o`, a class's).
+                if next == "." && self.word(i + 2) != "class" && self.is_field_name(w) {
                     self.member_use(i, end, method, None);
                     i += 1;
                     continue;
                 }
+                // Where only a type goes: before a name it declares (`b x`, `b[] x`), or
+                // alone in brackets before a value (a cast `(b) o`).
+                let after = self.word(i + 2);
+                let typed = (self.is_ident(i + 1) && !keyword(next))
+                    || (next == "[" && after == "]")
+                    || (prev == "("
+                        && next == ")"
+                        && (self.is_ident(i + 2) && !keyword(after)
+                            || matches!(after, "(" | "this" | "new" | "null")
+                            || self
+                                .toks
+                                .get(i + 2)
+                                .is_some_and(|t| t.kind == Kind::Literal)));
                 // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field.
-                match self.class_at(i) {
+                match self.class_at(i, typed) {
                     Some((at, raw)) => {
                         self.named(at);
                         self.mark(at, Node::Class(raw), false);
                         i = at + 1;
                         continue;
+                    }
+                    // (A type variable's name is no class's.)
+                    None if typed => {
+                        if !self.tvars.contains_key(w) {
+                            self.named(i);
+                        }
                     }
                     None => self.member_use(i, end, method, None),
                 }
@@ -1393,10 +1518,12 @@ impl<'a, 'k> Walk<'a, 'k> {
     /// this is in declares.
     fn is_field_name(&self, w: &str) -> bool {
         self.idx.fields.contains_key(w)
-            || self
-                .scope
-                .iter()
-                .any(|c| c.members.iter().any(|m| is_field(&m.node) && m.shown == w))
+            || self.scope.iter().any(|c| {
+                self.idx
+                    .declared
+                    .get(&(c.raw.as_str(), true))
+                    .is_some_and(|d| d.contains(w))
+            })
     }
 
     /// The use of a member by the name at `i`: a method's when `(` follows (with its
@@ -1423,28 +1550,49 @@ impl<'a, 'k> Walk<'a, 'k> {
         };
         self.named(i);
         let under = self.under;
-        // Unqualified, a member of a class whose body it is in (or of one of its
-        // supertypes), the innermost declaring one by that name if any; or one imported.
         let field = !(call || self.prev(i) == "::");
-        let declaring = self.scope.iter().rev().find(|c| {
-            c.members
-                .iter()
-                .any(|m| m.shown == name && is_field(&m.node) == field)
-        });
-        let statics: Vec<String> = self
-            .idx
-            .static_from
-            .iter()
-            .filter_map(|w| self.whole_class(w))
-            .collect();
-        let reachable = |class: &str| match declaring {
-            Some(c) => c.raw == class || under(&c.raw, class),
-            None => {
-                self.scope
-                    .iter()
-                    .any(|c| c.raw == class || under(&c.raw, class))
-                    || statics.iter().any(|s| s == class)
+        let count = |r: &&Referred| args.is_none_or(|n| r.params == n);
+        // Unqualified, a member of the innermost class whose body it is in that has one by
+        // that name: one referred to of it or of a supertype, or one it declares (then
+        // none, when none referred to is that one: a constant inlined). In an anonymous
+        // class, none (its own, or what it extends, are not known). Else one imported.
+        let mut home: Option<Option<&str>> = None;
+        if receiver.is_none() && !qualified {
+            if self.anonymous > 0 {
+                home = Some(None);
             }
+            for c in self.scope.iter().rev() {
+                if home.is_some() {
+                    break;
+                }
+                let c = c.raw.as_str();
+                if pool.iter().any(|r| {
+                    count(r) && member_class(&r.node).is_some_and(|k| k == c || under(c, k))
+                }) {
+                    home = Some(Some(c));
+                } else if self
+                    .idx
+                    .declared
+                    .get(&(c, field))
+                    .is_some_and(|d| d.contains(name))
+                {
+                    home = Some(None);
+                }
+            }
+        }
+        let statics: Vec<String> = if home.is_none() {
+            self.idx
+                .static_from
+                .iter()
+                .filter_map(|w| self.whole_class(w))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let reachable = |class: &str| match home {
+            Some(Some(c)) => c == class || under(c, class),
+            Some(None) => false,
+            None => statics.iter().any(|s| s == class),
         };
         let fits = |r: &&&Referred| {
             args.is_none_or(|n| r.params == n)
@@ -1709,12 +1857,14 @@ public class Outer {
     #[test]
     fn type_variables() {
         // A wildcard's bound is no field declared; a method's variable bounded by the
-        // class's is erased to that one's bound. A local is one in its block only.
+        // class's is erased to that one's bound (and is no class where a type goes). A
+        // local is one in its block only.
         let text = "package a;
 
 public class G<K extends Comparable<K>, V> {
                         public Map<? extends K, ? super V> w;
                         public <T extends K> int bound(T t) {
+        T u = (T) t;
         return 0;
     }
                         public void run() {
@@ -1755,13 +1905,16 @@ public class G<K extends Comparable<K>, V> {
                 "G@3=a.G",
                 "w@4=a.G.w",
                 "bound@5=a.G.bound(Ljava/lang/Comparable;)I",
-                "run@8=a.G.run()V",
-                "G@10:a.G",
-                "s@10:a.G.s()V",
+                "run@9=a.G.run()V",
+                "G@11:a.G",
+                "s@11:a.G.s()V",
             ]
         );
         // Classes of neither the input nor the platform, a call the bytecode has not.
-        assert_eq!(missed, ["Comparable", "Map", "getMessage"]);
+        assert_eq!(
+            missed,
+            ["Comparable", "Map", "RuntimeException", "getMessage"]
+        );
     }
 
     #[test]
@@ -1854,6 +2007,122 @@ public class G<K extends Comparable<K>, V> {
                 "A@22=a.O$E.A",
                 "E@24=a.O$E.<init>(Ljava/lang/String;I)V",
                 "E@27=a.O$E.<init>(Ljava/lang/String;III)V",
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_and_type_places() {
+        // A class named as a field is where a type goes: the class. An inner class's call
+        // of a method it inherits: that one, not the outer class's of that name. In an
+        // anonymous class, an unqualified name: none.
+        let text = "package a;\n\npublic class O {\n    private b b;\n\n    \
+                    public void m(Object o) {\n        b bVar = (b) o;\n        b.run();\n        \
+                    foo();\n        Runnable r = new Runnable() {\n            \
+                    public void run() {\n                foo();\n            }\n        };\n    \
+                    }\n\n    public void foo() {\n    }\n\n    class I extends B {\n        \
+                    void n() {\n            foo();\n        }\n    }\n}\n";
+        let m = method("a.O", "m", "(Ljava/lang/Object;)V");
+        let n = method("a.O$I", "n", "()V");
+        let foo = method("a.O", "foo", "()V");
+        let bfoo = method("a.B", "foo", "()V");
+        let known = Known {
+            classes: vec![
+                Declared {
+                    raw: "a.O".into(),
+                    shown: "a.O".into(),
+                    outer: None,
+                    members: vec![
+                        member("b", field("a.O", "b", "La/b;"), &[]),
+                        member("m", m.clone(), &["Object"]),
+                        member("foo", foo.clone(), &[]),
+                    ],
+                },
+                Declared {
+                    raw: "a.O$I".into(),
+                    shown: "a.O.I".into(),
+                    outer: Some("a.O".into()),
+                    members: vec![member("n", n.clone(), &[])],
+                },
+            ],
+            refs: vec![
+                refer("a.b", Node::Class("a.b".into()), 0, Some(&m)),
+                refer("a.B", Node::Class("a.B".into()), 0, None),
+                refer("b", field("a.O", "b", "La/b;"), 0, Some(&m)),
+                refer("run", method("a.b", "run", "()V"), 0, Some(&m)),
+                refer("foo", foo.clone(), 0, Some(&m)),
+                refer("foo", bfoo, 0, Some(&n)),
+            ],
+        };
+        let named = |w: &str| matches!(w, "a.b" | "a.B").then(|| w.to_string());
+        let under = |a: &str, b: &str| a == b || (a == "a.O$I" && b == "a.B");
+        let meta = marks(text, &known, &named, &under);
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "O@3=a.O",
+                "b@4:a.b",
+                "b@4=a.O.b",
+                "m@6=a.O.m(Ljava/lang/Object;)V",
+                "b@7:a.b",
+                "b@7:a.b",
+                "b@8:a.O.b",
+                "run@8:a.b.run()V",
+                "foo@9:a.O.foo()V",
+                "foo@17=a.O.foo()V",
+                "I@20=a.O$I",
+                "B@20:a.B",
+                "n@21=a.O$I.n()V",
+                "foo@22:a.B.foo()V",
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_parameters_by_kind() {
+        // A static class's constructor has no outer instance; an inner class's has; an
+        // enum's has only its name and place first.
+        let text = "package a;\n\npublic class O {\n    static class S {\n        \
+                    S(int x) {\n        }\n    }\n\n    class I {\n        I(int x) {\n        \
+                    }\n    }\n\n    enum E {\n        A(1);\n\n        E(int x) {\n        \
+                    }\n    }\n}\n";
+        let class = |raw: &str, shown: &str, ctor: &str| Declared {
+            raw: raw.into(),
+            shown: shown.into(),
+            outer: Some("a.O".into()),
+            members: vec![member(
+                simple_of(shown),
+                method(raw, "<init>", ctor),
+                &if ctor.contains("String") {
+                    vec!["String", "int", "int"]
+                } else {
+                    vec!["O", "int"]
+                },
+            )],
+        };
+        let known = Known {
+            classes: vec![
+                Declared {
+                    raw: "a.O".into(),
+                    shown: "a.O".into(),
+                    outer: None,
+                    members: Vec::new(),
+                },
+                class("a.O$S", "a.O.S", "(La/O;I)V"),
+                class("a.O$I", "a.O.I", "(La/O;I)V"),
+                class("a.O$E", "a.O.E", "(La/O;I)V"),
+            ],
+            refs: Vec::new(),
+        };
+        let meta = marks(text, &known, &|_| None, &|a, b| a == b);
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "O@3=a.O",
+                "S@4=a.O$S",
+                "I@9=a.O$I",
+                "I@10=a.O$I.<init>(La/O;I)V",
+                "E@14=a.O$E",
             ]
         );
     }

@@ -526,12 +526,7 @@ impl Classes<'_> {
         };
         // A class, or one of its supertypes (as far as the hierarchy is walked).
         let hierarchy = &self.prog.hierarchy;
-        let under = |sub: &str, sup: &str| {
-            sub == sup
-                || !hierarchy
-                    .ups_among(sub, &[Box::<str>::from(sup)])
-                    .is_empty()
-        };
+        let under = |sub: &str, sup: &str| sub == sup || hierarchy.is_subtype_up(sub, sup);
         crate::meta::marks(text, &known, &named, &under)
     }
 
