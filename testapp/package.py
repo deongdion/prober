@@ -698,11 +698,63 @@ cases.append({"name": "-m simple --max-lookups", "input": "smali-code.apk", "ref
                                                         "0*(java.lang.Object) v1"]}})
 # Out of lookup work between two calls of overloads (the amount tuned to this method: the
 # first call's types read, the second's not): neither cast, as by the first alone the
-# second would call `pick(List)`.
+# second would call `pick(List)`. That it runs out between them shows in the names: the
+# first looked up, the second (`pick` is renamed in another class) not. (Without the
+# check that every call's types were read, 85 to 195 give the cast; 140 is between.)
 cases.append({"name": "-m simple --max-lookups, partway", "input": "smali-code.apk", "ref": None, **J26,
-              "args": ["-m", "simple", "--max-lookups", "100", "--class", "t.smali.RawPart"],
+              "args": ["-m", "simple", "--max-lookups", "140", "--class", "t.smali.RawPart"],
               "only": ["t.smali.RawPart"], "skip_bodies": True, "warn": ["lookups_out"],
-              "files": {"sources/t/smali/RawPart.java": ["2*t.smali.RawPart.pick(v0);", "0*(java.util.List) v0"]}})
+              "files": {"sources/t/smali/RawPart.java": [
+                  "1*t.smali.RawPart.pick(v0);",
+                  "t.smali.RawPart.pick /* name as in the dex: out of lookup work */(v0);",
+                  "0*(java.util.List) v0"]}})
+# All the lookup work the class takes, and no more: none refused, no warning (the amount
+# what this method takes; one less warns).
+cases.append({"name": "-m simple --max-lookups, all of it", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "236", "--class", "t.smali.RawPart"],
+              "only": ["t.smali.RawPart"], "skip_bodies": True,
+              "files": {"sources/t/smali/RawPart.java": ["2*t.smali.RawPart.pick(v0);"]}})
+cases.append({"name": "-m simple --max-lookups, all but one", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "235", "--class", "t.smali.RawPart"],
+              "only": ["t.smali.RawPart"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/RawPart.java": ["t.smali.RawPart.pick(v0);"]}})
+# A cast and a store Java takes as they are; with the lookup work out, through Object.
+cases.append({"name": "-m simple casts", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--class", "t.smali.CastOut"],
+              "only": ["t.smali.CastOut"], "skip_bodies": True,
+              "files": {"sources/t/smali/CastOut.java": ["r0 = (java.lang.String) v0;", "v1[0] = v2;",
+                                                         "0*(java.lang.Object) v0", "0*java.lang.Object[]"]}})
+cases.append({"name": "-m simple --max-lookups, casts", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.CastOut"],
+              "only": ["t.smali.CastOut"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/CastOut.java": ["r0 = (java.lang.String) (java.lang.Object) v0;",
+                                                         "((java.lang.Object[]) v1)[0] = v2;"]}})
+# Renamed members (differing in type only) named by a body: their names, and with the
+# lookup work out, the dex's, each noted (in the instructions listed too).
+cases.append({"name": "-m simple renamed uses", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--class", "t.smali.RenOut"],
+              "only": ["t.smali.RenOut"], "skip_bodies": True,
+              "files": {"sources/t/smali/RenOut.java": ["t.smali.RenOut.m();", "t.smali.RenOut.m_1();",
+                                                        "r0 = t.smali.RenOut.f;", "r0_1 = t.smali.RenOut.f_1;",
+                                                        "0*out of lookup work"]}})
+cases.append({"name": "-m simple --max-lookups, renamed", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.RenOut"],
+              "only": ["t.smali.RenOut"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/RenOut.java": [
+                  "2*t.smali.RenOut.m /* name as in the dex: out of lookup work */();",
+                  "r0 = t.smali.RenOut.f /* name as in the dex: out of lookup work */;",
+                  "r0_1 = t.smali.RenOut.f /* name as in the dex: out of lookup work */;", "0*m_1", "0*f_1"]}})
+cases.append({"name": "--max-lookups, renamed listed", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["--max-lookups", "1", "--class", "t.smali.RenOut"],
+              "only": ["t.smali.RenOut"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/RenOut.java": [
+                  "0003: invoke-static {}, t.smali.RenOut.m /* name as in the dex: out of lookup work */():java.lang.String",
+                  "0008: sget-object v0, t.smali.RenOut.f /* name as in the dex: out of lookup work */:java.lang.String"]}})
+# No limit (0): nothing runs out.
+cases.append({"name": "--max-lookups 0", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "0", "--class", "t.smali.RenOut"],
+              "only": ["t.smali.RenOut"], "skip_bodies": True,
+              "files": {"sources/t/smali/RenOut.java": ["t.smali.RenOut.m_1();", "0*out of lookup work"]}})
 cases.append({"name": "-m restructure --max-tidy-work", "input": "smali-code.apk", "ref": None, **J26,
               "args": ["-m", "restructure", "--max-tidy-work", "1", "--class", "t.smali.Untidy"],
               "only": ["t.smali.Untidy"], "skip_bodies": True,

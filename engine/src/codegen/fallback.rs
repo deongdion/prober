@@ -85,7 +85,7 @@ pub struct Ctx<'a> {
     /// [`var_params`]).
     pub var_params: &'a std::collections::HashMap<Box<str>, crate::clsp::ParamVars>,
     /// Work of the dex's calls looking up the methods they call (see `simple::look`).
-    pub lookups: &'a crate::input::Budget,
+    pub lookups: &'a crate::input::Lookups,
 }
 
 /// A nested class already written: its raw name, its class def when in the same dex
@@ -293,11 +293,24 @@ impl Ctx<'_> {
         match self.dex.field(idx) {
             Ok(f) => {
                 let name = self.dex.string(f.name).unwrap_or_default();
-                let name = self
-                    .members
-                    .field(self.raw_ty(f.class), &name, self.raw_ty(f.type_));
+                let named = self.members.field_within(
+                    self.raw_ty(f.class),
+                    &name,
+                    self.raw_ty(f.type_),
+                    &|n| self.lookups.spend(n as u64),
+                );
                 out.push_str(self.ty(f.class));
                 out.push('.');
+                let Some(name) = named else {
+                    let _ = write!(
+                        out,
+                        "{} {}:{}",
+                        crate::rename::code_ident(&name),
+                        Note::NotLookedUp,
+                        self.ty(f.type_)
+                    );
+                    return;
+                };
                 out.push_str(&crate::rename::code_ident(name));
                 out.push(':');
                 out.push_str(self.ty(f.type_));
@@ -335,13 +348,21 @@ impl Ctx<'_> {
         match self.dex.method(idx) {
             Ok(m) => {
                 let name = self.dex.string(m.name).unwrap_or_default();
-                let name = self.members.method_lazy(self.raw_ty(m.class), &name, || {
-                    crate::members::method_descriptor(self.dex, self.orig_types, idx)
-                        .unwrap_or_default()
-                });
+                let named = crate::members::renamed_method(
+                    self.members,
+                    self.dex,
+                    self.orig_types,
+                    idx,
+                    self.raw_ty(m.class),
+                    &name,
+                    self.lookups,
+                );
                 out.push_str(self.ty(m.class));
                 out.push('.');
-                out.push_str(&crate::rename::code_ident(name));
+                out.push_str(&crate::rename::code_ident(named.unwrap_or(&name)));
+                if named.is_none() {
+                    let _ = write!(out, " {}", Note::NotLookedUp);
+                }
                 self.proto_sig(out, m.proto);
             }
             Err(_) => {
@@ -2597,7 +2618,13 @@ fn write_method(
                     };
                     let mut raw = base.to_string();
                     for _ in 0..4 {
-                        if ctx.hierarchy.assignable(&format!("{raw}{dims}"), erased) == Some(true) {
+                        if ctx
+                            .hierarchy
+                            .assignable_within(&format!("{raw}{dims}"), erased, &|n| {
+                                ctx.lookups.spend(n as u64)
+                            })
+                            == Some(true)
+                        {
                             return true;
                         }
                         match raw.rfind('.') {

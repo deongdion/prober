@@ -44,6 +44,9 @@ pub(crate) enum Note<'a> {
     MaxStack(&'a dyn Display, &'a dyn Display),
     ConstantValue(&'a str),
     ResourceType(&'a dyn fmt::LowerHex),
+    /// A member's name written as the dex has it, the work looking up what it is renamed
+    /// to being out.
+    NotLookedUp,
     /// Start of a comment around text written in place, closed by [`Note::End`].
     Start,
     /// Start of an element default shown, not declared; closed by [`Note::End`].
@@ -125,6 +128,7 @@ impl Display for Note<'_> {
             }
             Note::ConstantValue(s) => write!(f, "/* ConstantValue: {s} */"),
             Note::ResourceType(t) => write!(f, "/* type 0x{:02x} */", Hex(*t)),
+            Note::NotLookedUp => f.write_str("/* name as in the dex: out of lookup work */"),
             Note::Start => f.write_str("/* "),
             Note::DefaultStart => f.write_str("/* default "),
             Note::End => f.write_str(" */"),

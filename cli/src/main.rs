@@ -120,9 +120,10 @@ struct Args {
     /// body, its finish and its restructuring each; text past it is written untidied.
     #[arg(long, value_name = "STEPS", default_value = "32M", value_parser = parse_size)]
     max_tidy_work: usize,
-    /// Most bytes of names each dex's calls may go over looking up the methods they call
-    /// (default: four times the text it may write); calls past it are written without
-    /// overload casts or declared exceptions.
+    /// Most bytes of names each dex's code may go over looking up the members it names
+    /// (default: four times the text it may write; 0: no limit); past it, calls are
+    /// written without overload casts or declared exceptions, and members renamed
+    /// somewhere by their names in the dex, with a note.
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     max_lookups: Option<usize>,
     /// Print every failure and warning (default: the first 10 failures).
@@ -615,7 +616,7 @@ fn warning_text(w: &Warning) -> String {
         }
         Warning::LookupsOut { dex } => {
             format!(
-                "{dex}: ran out of work looking up called methods; later calls written without overload casts or declared exceptions"
+                "{dex}: ran out of work looking up the members its code names; later calls written without overload casts or declared exceptions, and renamed members by their names in the dex (noted; such a name may be another member's)"
             )
         }
         _ => format!("{w:?}"),

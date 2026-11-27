@@ -789,6 +789,26 @@ impl MemberNames {
             .unwrap_or(name)
     }
 
+    /// [`field`](Self::field), its work taken by `work` as
+    /// [`method_within`](Self::method_within)'s: None when that refuses some.
+    pub fn field_within<'a>(
+        &'a self,
+        class: &str,
+        name: &'a str,
+        ty: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<&'a str> {
+        self.resolve_within(
+            &self.fields,
+            &self.renamed_field_names,
+            class,
+            name,
+            ty,
+            work,
+        )
+        .map(|r| r.unwrap_or(name))
+    }
+
     /// Output name of method `name sig` referenced through `class`.
     pub fn method<'a>(&'a self, class: &str, name: &'a str, sig: &str) -> &'a str {
         self.resolve(&self.methods, &self.renamed_method_names, class, name, sig)
@@ -1129,14 +1149,45 @@ pub fn method_descriptor(dex: &DexFile, types: &[Box<str>], method_idx: u32) -> 
     method_sig(dex, types, method_idx).map(|(_, sig, _)| sig)
 }
 
-/// [`method_descriptor`], when it is no longer than `most` bytes (None otherwise, its
-/// parameters read only as far as that).
+/// The name method `idx` (named `name` in the dex, referenced through `class`, raw) is
+/// written by (see [`MemberNames::method_within`]), its descriptor and the classes looked
+/// in taken from `lookups`: None once that refuses some. A descriptor not read: none
+/// looked for.
+pub(crate) fn renamed_method<'a>(
+    members: &'a MemberNames,
+    dex: &DexFile,
+    types: &[Box<str>],
+    idx: u32,
+    class: &str,
+    name: &'a str,
+    lookups: &crate::input::Lookups,
+) -> Option<&'a str> {
+    members.method_within(
+        class,
+        name,
+        || {
+            let left = usize::try_from(lookups.left()).unwrap_or(usize::MAX);
+            match method_descriptor_within(dex, types, idx, left) {
+                None => Some(String::new()),
+                Some(Some(d)) => lookups.spend(d.len() as u64).then_some(d),
+                Some(None) => {
+                    lookups.refuse();
+                    None
+                }
+            }
+        },
+        &|n| lookups.spend(n as u64),
+    )
+}
+
+/// [`method_descriptor`], when it is no longer than `most` bytes (`Some(None)` when
+/// longer, its parameters read only as far as that; None when it is not read).
 pub fn method_descriptor_within(
     dex: &DexFile,
     types: &[Box<str>],
     method_idx: u32,
     most: usize,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let m = dex.method(method_idx).ok()?;
     let p = dex.proto(m.proto).ok()?;
     // Each parameter takes at least a byte of it.
@@ -1152,14 +1203,14 @@ pub fn method_descriptor_within(
         })
         .saturating_sub(usize::from(!params.is_empty()));
     if len > most {
-        return None;
+        return Some(None);
     }
-    method_descriptor(dex, types, method_idx)
+    method_descriptor(dex, types, method_idx).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MemberNames, key, method_descriptor_within};
+    use super::{MemberNames, key, method_descriptor_within, renamed_method};
 
     #[test]
     fn renamed_within_work() {
@@ -1191,6 +1242,32 @@ mod tests {
     }
 
     #[test]
+    fn fields_within_work() {
+        // a.B extends a.A, whose f: int is renamed `g`.
+        let mut m = MemberNames::default();
+        let k = key("a.A", "f", "int");
+        m.fields.insert(k.clone(), "g".into());
+        m.declared.insert(k);
+        m.renamed_field_names.insert("f".into());
+        m.parents.insert("a.B".into(), vec!["a.A".into()]);
+        let all = |_: usize| true;
+        assert_eq!(m.field_within("a.B", "f", "int", &all), Some("g"));
+        assert_eq!(m.field("a.B", "f", "int"), "g");
+        // Not renamed anywhere: no work.
+        assert_eq!(m.field_within("a.B", "x", "int", &|_| false), Some("x"));
+        assert_eq!(m.field_within("a.B", "f", "int", &|_| false), None);
+        // The work: B looked in (3 + 1 + 3), its supertype queued (3 + 1), A (7).
+        let used = std::cell::Cell::new(0usize);
+        let n = m.field_within("a.B", "f", "int", &|n| {
+            used.set(used.get() + n);
+            true
+        });
+        assert_eq!(n, Some("g"));
+        assert_eq!(used.get(), 7 + 4 + 7);
+        assert_eq!(m.field_within("a.B", "f", "int", &|n| n < 7), None);
+    }
+
+    #[test]
     fn descriptors_within() {
         // (int, int)void, 13 bytes; ()void, 6.
         let dex = crate::dex::test_dex(
@@ -1201,10 +1278,32 @@ mod tests {
         );
         let types: Vec<Box<str>> = vec!["int".into(), "void".into(), "Z".into()];
         let d = |idx, most| method_descriptor_within(&dex, &types, idx, most);
-        assert_eq!(d(0, usize::MAX).as_deref(), Some("(int,int)void"));
-        assert_eq!(d(0, 13).as_deref(), Some("(int,int)void"));
-        assert_eq!(d(0, 12), None);
-        assert_eq!(d(1, 6).as_deref(), Some("()void"));
-        assert_eq!(d(1, 5), None);
+        assert_eq!(d(0, usize::MAX), Some(Some("(int,int)void".into())));
+        assert_eq!(d(0, 13), Some(Some("(int,int)void".into())));
+        assert_eq!(d(0, 12), Some(None));
+        assert_eq!(d(1, 6), Some(Some("()void".into())));
+        assert_eq!(d(1, 5), Some(None));
+        // Not read: none at all.
+        assert_eq!(d(7, usize::MAX), None);
+        // A renamed method's name, its descriptor (13) and Z looked in (1 + 1 + 13) taken
+        // from the lookup work.
+        let mut m = MemberNames::default();
+        let k = key("Z", "m", "(int,int)void");
+        m.methods.insert(k.clone(), "n".into());
+        m.declared.insert(k);
+        m.renamed_method_names.insert("m".into());
+        let named = |idx, most| {
+            let t = crate::input::TextBudget::new(0, 0, Some(most));
+            let n =
+                renamed_method(&m, &dex, &types, idx, "Z", "m", t.lookups()).map(str::to_string);
+            (n, t.lookups().left(), t.lookups().refused())
+        };
+        assert_eq!(named(0, 28), (Some("n".into()), 0, false));
+        // The descriptor, but not the class: refused.
+        assert_eq!(named(0, 13), (None, 0, true));
+        // The descriptor longer than what is left: refused, not built.
+        assert_eq!(named(0, 12), (None, 0, true));
+        // Not read: looked for by no descriptor (Z: 1 + 1), the dex's name.
+        assert_eq!(named(7, 28), (Some("m".into()), 28 - 2, false));
     }
 }

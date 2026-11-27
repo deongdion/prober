@@ -301,17 +301,35 @@ pub fn method_key(
     types: &[Box<str>],
     method_idx: u32,
 ) -> Option<(String, Box<str>)> {
-    method_key_within(dex, types, method_idx, usize::MAX)
+    method_key_within(dex, types, method_idx, usize::MAX).flatten()
 }
 
-/// [`method_key`], when the key is no longer than `most` bytes (None otherwise, its
-/// parameters read only as far as that).
+/// [`method_key`], its bytes taken from `lookups` (one longer than all that is left is
+/// refused, and not built): None once that refuses, or when it is not read.
+pub(crate) fn method_key_looked(
+    dex: &DexFile,
+    types: &[Box<str>],
+    method_idx: u32,
+    lookups: &crate::input::Lookups,
+) -> Option<String> {
+    let left = usize::try_from(lookups.left()).unwrap_or(usize::MAX);
+    match method_key_within(dex, types, method_idx, left)? {
+        Some((key, _)) => lookups.spend(key.len() as u64).then_some(key),
+        None => {
+            lookups.refuse();
+            None
+        }
+    }
+}
+
+/// [`method_key`], when the key is no longer than `most` bytes (`Some(None)` when longer,
+/// its parameters read only as far as that; None when it is not read).
 pub fn method_key_within(
     dex: &DexFile,
     types: &[Box<str>],
     method_idx: u32,
     most: usize,
-) -> Option<(String, Box<str>)> {
+) -> Option<Option<(String, Box<str>)>> {
     let m = dex.method(method_idx).ok()?;
     let p = dex.proto(m.proto).ok()?;
     // Each parameter takes at least a byte of the key.
@@ -328,7 +346,7 @@ pub fn method_key_within(
         })
         .saturating_sub(usize::from(!params.is_empty()));
     if len > most {
-        return None;
+        return Some(None);
     }
     let mut key = String::with_capacity(len);
     key.push_str(&name);
@@ -340,7 +358,7 @@ pub fn method_key_within(
         key.push_str(ty(*t));
     }
     key.push(')');
-    Some((key, ty(p.return_type).into()))
+    Some(Some((key, ty(p.return_type).into())))
 }
 
 impl Hierarchy {
@@ -581,6 +599,20 @@ impl Hierarchy {
     /// class; a package-private one from its package; a protected one from its package or
     /// within a subclass (`from` or a class enclosing it, by name before a `$`).
     pub fn declares(&self, class: &str, key: &str, start: &str, from: &str) -> bool {
+        self.declares_within(class, key, start, from, &|_| true)
+            .unwrap_or(false)
+    }
+
+    /// [`Self::declares`], its work (each class on the superclass chains gone up, by its
+    /// name's length) taken by `work`: None once that refuses some.
+    pub fn declares_within(
+        &self,
+        class: &str,
+        key: &str,
+        start: &str,
+        from: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<bool> {
         const PUBLIC: u32 = 0x1;
         const PRIVATE: u32 = 0x2;
         const PROTECTED: u32 = 0x4;
@@ -589,14 +621,14 @@ impl Hierarchy {
         let (class_flags, flags) = match self.app.get(class) {
             Some(c) => match c.method(hash128(key)) {
                 Some(m) => (c.access.0, m.flags),
-                None => return false,
+                None => return Some(false),
             },
             None => match self.clsp.get(class) {
                 Some(c) => match c.methods.get(key) {
                     Some(&f) => (c.flags, f),
-                    None => return false,
+                    None => return Some(false),
                 },
-                None => return false,
+                None => return Some(false),
             },
         };
         let package = package_of(class);
@@ -604,38 +636,57 @@ impl Hierarchy {
         let member = class == start
             || flags & PRIVATE == 0
                 && (flags & STATIC == 0 || class_flags & INTERFACE == 0)
-                && (!package_private || self.chain_in(start, class, package));
+                && (!package_private || self.chain_in(start, class, package, work)?);
         let top = |c: &str| c.split('$').next().unwrap_or(c).to_string();
         let accessible = if flags & PUBLIC != 0 {
             true
         } else if flags & PRIVATE != 0 {
             top(from) == top(class)
+        } else if package_of(from) == package {
+            true
+        } else if flags & PROTECTED != 0 {
+            let mut sub = false;
+            for c in enclosing(from) {
+                if self.extends_within(c, class, work)? == Some(true) {
+                    sub = true;
+                    break;
+                }
+            }
+            sub
         } else {
-            package_of(from) == package
-                || flags & PROTECTED != 0
-                    && enclosing(from).any(|c| self.extends(c, class) == Some(true))
+            false
         };
-        member && accessible
+        Some(member && accessible)
     }
 
     /// Whether every class on the superclass chain from `start` up to `class` is in
     /// package `package`: false when `class` is not on it, or the chain is unknown or
-    /// longer than 256.
-    fn chain_in(&self, start: &str, class: &str, package: &str) -> bool {
+    /// longer than 256. Each class gone over is taken from `work` by its name's length:
+    /// None once that refuses some.
+    fn chain_in(
+        &self,
+        start: &str,
+        class: &str,
+        package: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<bool> {
         let mut cur = start;
         for _ in 0..256 {
+            if !work(cur.len()) {
+                return None;
+            }
             if package_of(cur) != package {
-                return false;
+                return Some(false);
             }
             if cur == class {
-                return true;
+                return Some(true);
             }
             match self.parents_of(cur).first() {
                 Some(next) => cur = next,
-                None => return false,
+                None => return Some(false),
             }
         }
-        false
+        Some(false)
     }
 
     /// True if app class `class` declares an instance method (not private) of key `key`
@@ -685,21 +736,38 @@ impl Hierarchy {
     /// Whether class `class` is class `sup` or has it on its superclass chain (interfaces
     /// not followed): None when a class on the way is unknown or the chain runs past 256.
     pub fn extends(&self, class: &str, sup: &str) -> Option<bool> {
+        self.extends_within(class, sup, &|_| true).flatten()
+    }
+
+    /// [`Self::extends`], each class gone up taken from `work` by its name's length:
+    /// None once that refuses some.
+    pub fn extends_within(
+        &self,
+        class: &str,
+        sup: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<Option<bool>> {
         let mut cur = class;
         for _ in 0..256 {
+            if !work(cur.len()) {
+                return None;
+            }
             if cur == sup {
-                return Some(true);
+                return Some(Some(true));
             }
             if cur == "java.lang.Object" {
-                return Some(false);
+                return Some(Some(false));
             }
             let parents = match self.app.get(cur) {
                 Some(c) => &c.parents[..],
-                None => &self.clsp.get(cur)?.parents[..],
+                None => match self.clsp.get(cur) {
+                    Some(c) => &c.parents[..],
+                    None => return Some(None),
+                },
             };
             cur = parents.first().map(|p| &**p).unwrap_or("java.lang.Object");
         }
-        None
+        Some(None)
     }
 
     /// `Some(true)` if `class` is a checked exception (a `Throwable` that is no
@@ -815,7 +883,7 @@ impl Hierarchy {
                 if !work(k.len()) {
                     return None;
                 }
-                if !taken.contains(k) && self.declares(c, k, class, from) {
+                if !taken.contains(k) && self.declares_within(c, k, class, from, work)? {
                     taken.insert(k);
                     keys.push(k.into());
                 }
@@ -835,6 +903,18 @@ impl Hierarchy {
     /// reference type `to` without a cast (a widening reference conversion, or the same
     /// type): None when a class on the way is unknown.
     pub fn assignable(&self, from: &str, to: &str) -> Option<bool> {
+        self.assignable_within(from, to, &|_| true)
+    }
+
+    /// [`Self::assignable`], its work (each class looked at by its name's length, and its
+    /// supertypes queued by theirs) taken by `work`: None (as for a class not known) once
+    /// that refuses some.
+    pub fn assignable_within(
+        &self,
+        from: &str,
+        to: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<bool> {
         if from == to || to == "java.lang.Object" {
             return Some(true);
         }
@@ -843,7 +923,7 @@ impl Hierarchy {
                 if is_primitive(f) || is_primitive(t) {
                     return Some(f == t);
                 }
-                return self.assignable(f, t);
+                return self.assignable_within(f, t, work);
             }
             (Some(_), None) => {
                 return Some(matches!(to, "java.lang.Cloneable" | "java.io.Serializable"));
@@ -855,8 +935,15 @@ impl Hierarchy {
         let mut queue: VecDeque<&str> = VecDeque::from([from]);
         let mut unknown = false;
         while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) || seen.len() > 256 {
+            if !seen.insert(c) {
                 continue;
+            }
+            // Past the bound every class left is passed over.
+            if seen.len() > 256 {
+                break;
+            }
+            if !work(c.len()) {
+                return None;
             }
             if c == to {
                 return Some(true);
@@ -865,7 +952,12 @@ impl Hierarchy {
                 continue;
             }
             match self.parents(c) {
-                Some(ps) => queue.extend(ps.iter().map(|p| &**p)),
+                Some(ps) => {
+                    if !work(ps.iter().map(|p| p.len() + 1).sum()) {
+                        return None;
+                    }
+                    queue.extend(ps.iter().map(|p| &**p))
+                }
                 None => unknown = true,
             }
         }
@@ -899,11 +991,22 @@ impl Hierarchy {
     /// class on the way is unknown. (Sealed types, which Java 17 also counts, are not
     /// known here: such a cast stays as it is.)
     pub fn castable(&self, from: &str, to: &str) -> Option<bool> {
+        self.castable_within(from, to, &|_| true)
+    }
+
+    /// [`Self::castable`], its work taken by `work` as [`Self::assignable_within`]'s:
+    /// None once that refuses some.
+    pub fn castable_within(
+        &self,
+        from: &str,
+        to: &str,
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<bool> {
         const INTERFACE: u32 = 0x200;
         // Final, or an enum.
         const FINAL: u32 = 0x10 | 0x4000;
-        let up = self.assignable(from, to);
-        let down = self.assignable(to, from);
+        let up = self.assignable_within(from, to, work);
+        let down = self.assignable_within(to, from, work);
         if up == Some(true) || down == Some(true) {
             return Some(true);
         }
@@ -915,7 +1018,7 @@ impl Hierarchy {
                 if is_primitive(f) || is_primitive(t) {
                     return Some(false);
                 }
-                return self.castable(f, t);
+                return self.castable_within(f, t, work);
             }
             (Some(_), None) | (None, Some(_)) => return Some(false),
             (None, None) => {}
@@ -941,8 +1044,9 @@ impl Hierarchy {
     /// chain from `class` declares first, when it is not abstract; otherwise each that
     /// every abstract declaration (on the chain and on the interfaces reached) allows.
     /// None when a class on the way is unknown or none is found.
-    /// Its work (each class looked in, by its name's and the key's length, and each
-    /// supertype queued) is taken by `work`: None once that refuses some.
+    /// Its work (each class looked in by its name's length, each supertype queued, and
+    /// each class gone up testing one exception against another) is taken by `work`:
+    /// None once that refuses some.
     pub fn throws_of(
         &self,
         class: &str,
@@ -1009,16 +1113,27 @@ impl Hierarchy {
             }
         }
         let (first, rest) = found.split_first()?;
-        Some(
-            first
-                .iter()
-                .filter(|e| {
-                    rest.iter()
-                        .all(|l| l.iter().any(|d| self.extends(e, d) == Some(true)))
-                })
-                .cloned()
-                .collect(),
-        )
+        let mut thrown = Vec::new();
+        for e in first {
+            let mut all = true;
+            for l in rest {
+                let mut any = false;
+                for d in l {
+                    if self.extends_within(e, d, work)? == Some(true) {
+                        any = true;
+                        break;
+                    }
+                }
+                if !any {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                thrown.push(e.clone());
+            }
+        }
+        Some(thrown)
     }
 
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
@@ -1193,6 +1308,95 @@ mod tests {
         assert_eq!(used.get(), 3 + 2 + 3);
     }
 
+    /// Runs `f` with a work that counts what it takes; that count, and whether `f` gives
+    /// the same with less refused (once for each amount short of it).
+    fn counted<T: PartialEq + std::fmt::Debug>(
+        f: impl Fn(&dyn Fn(usize) -> bool) -> Option<T>,
+    ) -> (Option<T>, usize) {
+        let used = std::cell::Cell::new(0usize);
+        let all = f(&|n| {
+            used.set(used.get() + n);
+            true
+        });
+        for most in 0..used.get() {
+            let left = std::cell::Cell::new(most);
+            let within = f(&|n| {
+                let ok = n <= left.get();
+                left.set(left.get().saturating_sub(n));
+                ok
+            });
+            assert_eq!(within, None, "{most}");
+        }
+        (all, used.get())
+    }
+
+    #[test]
+    fn walks_within() {
+        let mut app = HashMap::new();
+        app.insert(
+            "a.A".into(),
+            class(
+                &["java.lang.Object"],
+                &[("m()", F::PROTECTED, &[]), ("n()", 0, &[])],
+            ),
+        );
+        app.insert("a.B".into(), class(&["a.A", "a.I"], &[]));
+        app.insert("a.I".into(), class(&["java.lang.Object"], &[]));
+        app.insert("b.C$D".into(), class(&["a.B"], &[]));
+        // X's m() throws E1, Y's E0, which E1 extends.
+        app.insert(
+            "a.X".into(),
+            class(
+                &["java.lang.Object", "a.Y"],
+                &[("m()", F::ABSTRACT, &["a.E1"])],
+            ),
+        );
+        app.insert(
+            "a.Y".into(),
+            class(&["java.lang.Object"], &[("m()", F::ABSTRACT, &["a.E0"])]),
+        );
+        app.insert("a.E1".into(), class(&["a.E0"], &[]));
+        app.insert("a.E0".into(), class(&["java.lang.Object"], &[]));
+        let h = Hierarchy {
+            app,
+            finalizers: Box::default(),
+            clsp: std::sync::Arc::new(Classpath::default()),
+        };
+        // B looked at (3), its supertypes queued (4 + 4), A (3), its queued (17), I (3).
+        let (r, n) = counted(|w| h.assignable_within("a.B", "a.I", w).map(Some));
+        assert_eq!((r, n), (Some(Some(true)), 3 + 8 + 3 + 17 + 3));
+        // Each way: A to B (A, Object queued, Object), B to A (B, two queued, A).
+        let (r, n) = counted(|w| h.castable_within("a.A", "a.B", w).map(Some));
+        assert_eq!((r, n), (Some(Some(true)), 3 + 17 + 16 + 3 + 8 + 3));
+        assert_eq!(h.castable("a.A", "a.B"), Some(true));
+        // Up the superclasses: D (5), B (3), A (3).
+        let (r, n) = counted(|w| h.extends_within("b.C$D", "a.A", w));
+        assert_eq!((r, n), (Some(Some(true)), 11));
+        assert_eq!(h.extends_within("x.U", "a.A", &|_| true), Some(None));
+        // A protected method, from a subclass in another package: D's superclasses
+        // gone up (as above).
+        let (r, n) = counted(|w| h.declares_within("a.A", "m()", "a.B", "b.C$D", w));
+        assert_eq!((r, n), (Some(true), 11));
+        assert!(h.declares("a.A", "m()", "a.B", "b.C$D"));
+        // A package-private one, as B's: the chain from B to A in its package (3, 3).
+        let (r, n) = counted(|w| h.declares_within("a.A", "n()", "a.B", "a.Z", w));
+        assert_eq!((r, n), (Some(true), 6));
+        // A's package-private n() as B's: B (3, no methods), its supertypes queued (2), A
+        // (3, 2 methods), its key (3) with the chain from B to A (3, 3) that makes it a
+        // member of B, A's queued (1), I (3), its queued (1), Object (16, not known).
+        let (r, n) = counted(|w| h.overload_keys("a.B", "n", 0, "a.Z", w));
+        assert_eq!(r.map(|k| k.len()), Some(1));
+        assert_eq!(n, 3 + 2 + 5 + 3 + 6 + 1 + 3 + 1 + 16);
+        // Exceptions both allow: X (3), its interfaces queued (2), Y (3); E1 against E0
+        // (4, 4).
+        let (r, n) = counted(|w| h.throws_of("a.X", "m()", w));
+        assert_eq!(n, 3 + 2 + 3 + 8);
+        assert_eq!(
+            r.map(|t| t.iter().map(|e| e.to_string()).collect::<Vec<_>>()),
+            Some(vec!["a.E1".to_string()])
+        );
+    }
+
     #[test]
     fn enclosing_classes() {
         let all = |n| enclosing(n).collect::<Vec<_>>();
@@ -1213,14 +1417,27 @@ mod tests {
             &[(2, 0, 3), (2, 1, 3)],
         );
         let types: Vec<Box<str>> = vec!["int".into(), "void".into(), "Z".into()];
-        let key = |most| super::method_key_within(&dex, &types, 0, most).map(|k| k.0);
-        assert_eq!(key(usize::MAX).as_deref(), Some("m(int,int)"));
-        assert_eq!(key(10).as_deref(), Some("m(int,int)"));
-        assert_eq!(key(9), None);
-        assert_eq!(key(0), None);
-        let bare = |most| super::method_key_within(&dex, &types, 1, most).map(|k| k.0);
-        assert_eq!(bare(3).as_deref(), Some("m()"));
-        assert_eq!(bare(2), None);
+        let key = |idx, most| super::method_key_within(&dex, &types, idx, most);
+        let k = |idx, most| key(idx, most).map(|k| k.map(|k| k.0));
+        assert_eq!(k(0, usize::MAX), Some(Some("m(int,int)".into())));
+        assert_eq!(k(0, 10), Some(Some("m(int,int)".into())));
+        assert_eq!(k(0, 9), Some(None));
+        assert_eq!(k(0, 0), Some(None));
+        assert_eq!(k(1, 3), Some(Some("m()".into())));
+        assert_eq!(k(1, 2), Some(None));
+        // Not read: none at all.
+        assert_eq!(k(7, usize::MAX), None);
+        // Taken from the lookup work: its bytes; one longer than what is left refused.
+        let t = crate::input::TextBudget::new(0, 0, Some(12));
+        let looked = super::method_key_looked(&dex, &types, 0, t.lookups());
+        assert_eq!(looked.as_deref(), Some("m(int,int)"));
+        assert_eq!((t.lookups().left(), t.lookups().refused()), (2, false));
+        assert_eq!(super::method_key_looked(&dex, &types, 0, t.lookups()), None);
+        assert_eq!((t.lookups().left(), t.lookups().refused()), (0, true));
+        // Not read: nothing taken, nothing refused.
+        let t = crate::input::TextBudget::new(0, 0, Some(12));
+        assert_eq!(super::method_key_looked(&dex, &types, 7, t.lookups()), None);
+        assert_eq!((t.lookups().left(), t.lookups().refused()), (12, false));
         assert_eq!(
             super::method_key(&dex, &types, 0).map(|k| (k.0, k.1)),
             Some(("m(int,int)".to_string(), "void".into()))

@@ -69,7 +69,7 @@ pub struct TextLimits {
     pub method: usize,
     pub tidy: u64,
     /// Bytes of names each dex's calls may go over looking up the methods they call;
-    /// None: by its text (see [`crate::input::TextBudget::lookups`]).
+    /// None: by its text; 0: no limit (see [`crate::input::TextBudget::lookups`]).
     pub lookups: Option<u64>,
 }
 
@@ -1282,7 +1282,7 @@ fn lookups_out(
             continue;
         }
         last = Some(t);
-        if t.lookups().left() == 0 {
+        if t.lookups().refused() {
             report.warnings.push(crate::input::Warning::LookupsOut {
                 dex: d.name().to_string(),
             });

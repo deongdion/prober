@@ -43,8 +43,9 @@ pub enum Warning {
     ExtraDex { dex: String },
     /// The work the dex's calls may do looking up the methods they call ran out (see
     /// [`TextBudget::lookups`]): calls written after it as of methods not known (no
-    /// casts picking among overloads, no exceptions they declare), which ones depending
-    /// on the order classes were written in.
+    /// casts picking among overloads, no exceptions they declare), and members renamed
+    /// somewhere written by their names in the dex, each with a note (it may be another
+    /// member's name); which ones depending on the order classes were written in.
     LookupsOut { dex: String },
 }
 
@@ -142,7 +143,7 @@ pub(crate) struct TextBudget {
     written: Budget,
     wasted: Budget,
     /// Work its calls may do looking up the methods they call (see [`Self::lookups`]).
-    lookups: Budget,
+    lookups: Lookups,
 }
 
 impl TextBudget {
@@ -153,14 +154,24 @@ impl TextBudget {
         TextBudget {
             written: Budget::new(total),
             wasted: Budget::new(total),
-            lookups: Budget::new(lookups.unwrap_or_else(|| total.saturating_mul(LOOKUPS_PER_TEXT))),
+            lookups: Lookups {
+                budget: Budget::new(match lookups {
+                    // None: no limit.
+                    Some(0) => u64::MAX,
+                    Some(n) => n,
+                    None => total.saturating_mul(LOOKUPS_PER_TEXT),
+                }),
+                refused: std::sync::atomic::AtomicBool::new(false),
+            },
         }
     }
 
-    /// Bytes of names its method bodies' calls may go over looking up the methods they
-    /// call (keys, overloads, the supertypes declaring them): [`LOOKUPS_PER_TEXT`] times
-    /// the text. Real calls go over about a key each, under the text they write.
-    pub(crate) fn lookups(&self) -> &Budget {
+    /// Bytes of names its method bodies may go over looking up the members they name
+    /// (methods' keys and descriptors, overloads, the supertypes declaring them or
+    /// renaming them, the supertypes a cast or a store checks): [`LOOKUPS_PER_TEXT`]
+    /// times the text, or as given (0: no limit). Real code goes over about a key a call,
+    /// under the text it writes.
+    pub(crate) fn lookups(&self) -> &Lookups {
         &self.lookups
     }
 
@@ -184,6 +195,40 @@ impl TextBudget {
 /// archive, or many entries each under the per-entry limits, are refused beyond it.
 #[derive(Debug)]
 pub struct Budget(std::sync::atomic::AtomicU64);
+
+/// Work looking up members (see [`TextBudget::lookups`]): a [`Budget`], and whether it
+/// refused some.
+#[derive(Debug)]
+pub struct Lookups {
+    budget: Budget,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl Lookups {
+    pub(crate) fn left(&self) -> u64 {
+        self.budget.left()
+    }
+
+    /// Spends `n` bytes of work done: all that is left if fewer, refused then (`false`).
+    pub(crate) fn spend(&self, n: u64) -> bool {
+        let ok = self.budget.spend(n);
+        if !ok {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Refuses work beyond all that is left (as [`Self::spend`] of more than that).
+    pub(crate) fn refuse(&self) {
+        self.spend(self.left().saturating_add(1));
+    }
+
+    /// Whether it refused some work.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 impl Budget {
     /// A budget of `total` bytes.
@@ -750,7 +795,32 @@ fn load_one(path: &Path) -> Result<Loaded> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Slot, dex_order, slot};
+    use super::{Slot, TextBudget, dex_order, slot};
+
+    #[test]
+    fn lookups_refused() {
+        // All of it spent, nothing more asked: not refused.
+        let t = TextBudget::new(0, 0, Some(10));
+        let l = t.lookups();
+        assert!(l.spend(10));
+        assert_eq!(l.left(), 0);
+        assert!(l.spend(0));
+        assert!(!l.refused());
+        assert!(!l.spend(1));
+        assert!(l.refused());
+        // Refused outright: all of it gone.
+        let t = TextBudget::new(0, 0, Some(5));
+        t.lookups().refuse();
+        assert!(t.lookups().refused());
+        assert_eq!(t.lookups().left(), 0);
+        // More than is left: what is left spent, refused.
+        let t = TextBudget::new(0, 0, Some(5));
+        assert!(!t.lookups().spend(6));
+        assert_eq!(t.lookups().left(), 0);
+        // 0: no limit; none given: four times the text.
+        assert_eq!(TextBudget::new(0, 0, Some(0)).lookups().left(), u64::MAX);
+        assert_eq!(TextBudget::new(1, 1, None).lookups().left(), 65 * 4);
+    }
 
     #[test]
     fn dex_entry_names() {

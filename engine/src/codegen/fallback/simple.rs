@@ -4700,7 +4700,11 @@ fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
         {
             return None;
         }
-        if bounds.is_none() && ctx.hierarchy.declares(&c, &key, start, from) {
+        if bounds.is_none()
+            && ctx
+                .hierarchy
+                .declares_within(&c, &key, start, from, &work(ctx))?
+        {
             bounds = Some(app.into_iter().chain(platform).find_map(|vars| {
                 vars.bounds
                     .iter()
@@ -4753,8 +4757,7 @@ fn other_overloads(
             .filter(|t| {
                 *t != owner
                     && !t.ends_with("[]")
-                    && look(ctx, t.len() + owner.len())
-                    && ctx.hierarchy.assignable(t, owner) == Some(true)
+                    && ctx.hierarchy.assignable_within(t, owner, &work(ctx)) == Some(true)
             })
             .unwrap_or(owner),
         _ => owner,
@@ -4805,7 +4808,13 @@ fn overload_casts(
             out.set(true);
             return None;
         }
-        ctx.hierarchy.assignable(a, b)
+        ctx.hierarchy.assignable_within(a, b, &|n| {
+            let ok = look(ctx, n);
+            if !ok {
+                out.set(true);
+            }
+            ok
+        })
     };
     // An unknown argument fits as its parameter does.
     let fits = |ps: &[String], args: &[Option<String>]| {
@@ -7964,9 +7973,19 @@ fn look(ctx: &Ctx, n: usize) -> bool {
 /// The key of method `idx` a call names (see [`crate::hierarchy::method_key`]), while
 /// the lookup work left covers it (built no longer than that).
 fn call_key(ctx: &Ctx, idx: u32) -> Option<String> {
-    let left = usize::try_from(ctx.lookups.left()).unwrap_or(usize::MAX);
-    let (key, _) = crate::hierarchy::method_key_within(ctx.dex, ctx.orig_types, idx, left)?;
-    look(ctx, key.len()).then_some(key)
+    crate::hierarchy::method_key_looked(ctx.dex, ctx.orig_types, idx, ctx.lookups)
+}
+
+/// Whether a test of types (`known`: whether Java takes it, None when not known) is to be
+/// written as not taken: known not to be, or not known once the lookup work ran out (the
+/// way around it is taken in any case).
+fn not_taken(ctx: &Ctx, known: Option<bool>) -> bool {
+    known == Some(false) || known.is_none() && ctx.lookups.refused()
+}
+
+/// [`look`] as a closure of the work a walk takes.
+fn work<'c>(ctx: &'c Ctx) -> impl Fn(usize) -> bool + 'c {
+    move |n| look(ctx, n)
 }
 
 /// Starts the passes of one method with `work` to do (steps of their searches, each a
@@ -8622,10 +8641,12 @@ pub fn write_body(
                 let from = typed
                     .as_ref()
                     .and_then(|t| t.raw_type_at(insn.offset, reg(0)));
+                // With the lookup work out, through `Object` too: Java takes that cast
+                // whatever the value's type.
                 let via = match from {
                     // Named in full, as any type here (a class of the package may be named
                     // `Object`; restructure mode shortens it where nothing clashes).
-                    Some(f) if ctx.hierarchy.castable(f, to) == Some(false) => {
+                    Some(f) if not_taken(ctx, ctx.hierarchy.castable_within(f, to, &work(ctx))) => {
                         "(java.lang.Object) "
                     }
                     _ => "",
@@ -8836,13 +8857,15 @@ pub fn write_body(
                 // A reference of a type Java does not store in the array's elements (one
                 // the verifier lets through, the store checking it as it runs): through
                 // `Object[]`, whose store checks the same; a cast of the value would throw
-                // another exception.
+                // another exception. With the lookup work out, so too: Java takes that
+                // store whatever the value's type.
                 let raw = |r: u32| typed.as_ref().and_then(|t| t.raw_type_at(insn.offset, r));
                 let elem = raw(reg(1)).and_then(|a| a.strip_suffix("[]"));
                 let wide = insn.opcode == 0x4d
                     && matches!(
                         (raw(reg(0)), elem),
-                        (Some(v), Some(e)) if ctx.hierarchy.assignable(v, e) == Some(false)
+                        (Some(v), Some(e))
+                            if not_taken(ctx, ctx.hierarchy.assignable_within(v, e, &work(ctx)))
                     );
                 if wide {
                     let _ = write!(s, "((java.lang.Object[]) {})[{}] = {v};", u(1), u(2));
@@ -9958,12 +9981,17 @@ pub(super) fn field_name(ctx: &Ctx, idx: u32) -> String {
     match ctx.dex.field(idx) {
         Ok(f) => {
             let name = ctx.dex.string(f.name).unwrap_or_default();
-            crate::rename::code_ident(ctx.members.field(
+            // The name it is renamed to, looked up within the lookup work; past it, the
+            // dex's, with a note (it may be another field's).
+            match ctx.members.field_within(
                 ctx.raw_ty(f.class),
                 &name,
                 ctx.raw_ty(f.type_),
-            ))
-            .into_owned()
+                &work(ctx),
+            ) {
+                Some(n) => crate::rename::code_ident(n).into_owned(),
+                None => format!("{} {}", crate::rename::code_ident(&name), Note::NotLookedUp),
+            }
         }
         Err(_) => format!("field@{idx}"),
     }
@@ -10120,18 +10148,21 @@ pub(super) fn method_parts(
         );
     };
     let name = ctx.dex.string(m.name).unwrap_or_default();
-    // The name it is renamed to, looked up within the lookup work (past it, the dex's).
-    let renamed = ctx.members.method_within(
+    // The name it is renamed to, looked up within the lookup work; past it, the dex's,
+    // with a note (it may be another method's).
+    let renamed = crate::members::renamed_method(
+        ctx.members,
+        ctx.dex,
+        ctx.orig_types,
+        idx,
         ctx.raw_ty(m.class),
         &name,
-        || {
-            let left = usize::try_from(ctx.lookups.left()).unwrap_or(usize::MAX);
-            let d = crate::members::method_descriptor_within(ctx.dex, ctx.orig_types, idx, left)?;
-            look(ctx, d.len()).then_some(d)
-        },
-        &|n| look(ctx, n),
+        ctx.lookups,
     );
-    let name = crate::rename::code_ident(renamed.unwrap_or(&name)).into_owned();
+    let name = match renamed {
+        Some(n) => crate::rename::code_ident(n).into_owned(),
+        None => format!("{} {}", crate::rename::code_ident(&name), Note::NotLookedUp),
+    };
     let params = ctx
         .dex
         .proto(m.proto)
