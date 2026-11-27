@@ -630,10 +630,10 @@ impl<'a, 'k> Walk<'a, 'k> {
     /// lower-case name may be a variable's) one known as a class's simple name and no
     /// field's.
     fn class_at(&self, i: usize, typed: bool) -> Option<(usize, String)> {
-        // The parts after the first, while they are names after dots.
+        // The parts after the first, while they are names after dots (not `.class`).
         let mut parts = Vec::new();
         let mut last = i;
-        while self.word(last + 1) == "." && self.is_ident(last + 2) {
+        while self.word(last + 1) == "." && self.is_name(last + 2) {
             last += 2;
             parts.push(last);
         }
@@ -664,7 +664,12 @@ impl<'a, 'k> Walk<'a, 'k> {
         }
         let raw = self.simple_class(w)?;
         let shown = self.idx.shown_of.get(raw.as_str()).map(|s| s.to_string());
-        Some(shown.and_then(longest).unwrap_or((i, raw)))
+        let nested = shown.and_then(longest);
+        // Where only a type goes, `a.z` (`z` of no class `a` has): `a` a package's.
+        if typed && !capital && !parts.is_empty() && nested.is_none() {
+            return None;
+        }
+        Some(nested.unwrap_or((i, raw)))
     }
 
     /// The type variables declared in the text: the names first in each part of the
@@ -840,7 +845,7 @@ impl<'a, 'k> Walk<'a, 'k> {
             };
             let declared = matches!(self.word(i + 1), "," | ")")
                 && !annotation
-                && (matches!(p, ">" | "]")
+                && (matches!(p, ">" | "]" | "...")
                     || (i > from
                         && self.is_ident(i - 1)
                         && (!keyword(p) || PRIMITIVES.contains(&p))));
@@ -1498,7 +1503,7 @@ impl<'a, 'k> Walk<'a, 'k> {
             }
             if next == "(" {
                 self.member_use(i, end, method, None);
-            } else if !local(w, i) {
+            } else if !local(w, i) || next == "." {
                 // Where only a type goes (past its whole name, `a.b`, and its type
                 // arguments, `b<c>`): after `instanceof`; before `.class`, `::new`, a name
                 // it declares (`b x`, `b[] x`; with type arguments, one given a value or
@@ -1539,8 +1544,14 @@ impl<'a, 'k> Walk<'a, 'k> {
                                 .toks
                                 .get(t + 1)
                                 .is_some_and(|tok| tok.kind == Kind::Literal)));
-                // Elsewhere a field's before a dot (a variable comes before a class, and a
-                // package, in Java).
+                // Elsewhere a local's (nothing marked), else a field's before a dot (a
+                // variable comes before a class, and a package, in Java); where only a type
+                // goes, a whole name's first part is a package's or a class's, a local of
+                // that name or not.
+                if !typed && local(w, i) {
+                    i += 1;
+                    continue;
+                }
                 if !typed && next == "." && self.is_field_name(w) {
                     self.member_use(i, end, method, None);
                     i += 1;
@@ -2480,6 +2491,49 @@ public class G<K extends Comparable<K>, V> {
         // Not where a type goes: field `a` (its method not referred to: none).
         assert_eq!(on("14"), ["a@14:a.O.a"]);
         assert_eq!(on("17"), ["b@17:a.b"]);
+    }
+
+    #[test]
+    fn locals_and_packages_where_types_go() {
+        // A local's name first in a whole name where only a type goes: still the class's
+        // (a type's name is no variable's); a lower-case first part of a whole name no
+        // class has: a package's; a varargs component's name: no type.
+        let text = "package a;\n\npublic class O {\n    static int b;\n\n    \
+                    public void m(Object a) {\n        a.b r = (a.b) a;\n        \
+                    a.z q = null;\n        int n = a.hashCode();\n    }\n\n    \
+                    record R(b... f) {\n    }\n}\n";
+        let m = method("a.O", "m", "(Ljava/lang/Object;)V");
+        let fb = field("a.O", "b", "I");
+        let known = Known {
+            classes: vec![Declared {
+                raw: "a.O".into(),
+                shown: "a.O".into(),
+                outer: None,
+                members: vec![
+                    member("b", fb.clone(), &[]),
+                    member("m", m.clone(), &["Object"]),
+                ],
+            }],
+            refs: vec![
+                refer("b", fb, 0, Some(&m)),
+                refer("a.b", Node::Class("a.b".into()), 0, Some(&m)),
+                refer("a.a", Node::Class("a.a".into()), 0, Some(&m)),
+                refer("a.f", Node::Class("a.f".into()), 0, None),
+            ],
+        };
+        let named = |w: &str| matches!(w, "a.b" | "a.a" | "a.f").then(|| w.to_string());
+        let meta = marks(text, &known, &named, &|a, b| Some(a == b));
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "O@3=a.O",
+                "b@4=a.O.b",
+                "m@6=a.O.m(Ljava/lang/Object;)V",
+                "b@7:a.b",
+                "b@7:a.b",
+                "b@12:a.b",
+            ]
+        );
     }
 
     #[test]
