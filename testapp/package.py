@@ -729,6 +729,27 @@ cases.append({"name": "-m simple --max-lookups, casts", "input": "smali-code.apk
               "only": ["t.smali.CastOut"], "skip_bodies": True, "warn": ["lookups_out"],
               "files": {"sources/t/smali/CastOut.java": ["r0 = (java.lang.String) (java.lang.Object) v0;",
                                                          "((java.lang.Object[]) v1)[0] = v2;"]}})
+# With the lookup work out, what Java takes is not known: each store through Object[],
+# each erased local returned as a type variable cast (Java takes both whatever the types).
+cases.append({"name": "-m simple --max-lookups, stores and returns", "input": "smali-code.apk", "ref": None,
+              **J26, "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.StoreVia"],
+              "only": ["t.smali.StoreVia"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/StoreVia.java": ["4*((java.lang.Object[]) v1)[0] = v2;",
+                                                         "0*v1[0] = v2;", "4*return (T) v0;", "1*return v0;",
+                                                         "return (T) named;"]}})
+# Annotation elements differing in return type only, one renamed: each by the name it is
+# declared with, the value's type telling them apart; with the lookup work out, the dex's,
+# noted.
+cases.append({"name": "-m simple renamed elements", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--class", "t.smali.AnRUse"],
+              "only": ["t.smali.AnRUse"], "skip_bodies": True,
+              "files": {"sources/t/smali/AnRUse.java": ["@t.smali.AnR(v = 1)", "@t.smali.AnR(v_1 = \"s\")"]}})
+cases.append({"name": "-m simple --max-lookups, renamed elements", "input": "smali-code.apk", "ref": None, **J26,
+              "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.AnRUse"],
+              "only": ["t.smali.AnRUse"], "skip_bodies": True, "warn": ["lookups_out"],
+              "files": {"sources/t/smali/AnRUse.java": [
+                  "@t.smali.AnR(v /* name as in the dex: out of lookup work */ = 1)",
+                  "@t.smali.AnR(v /* name as in the dex: out of lookup work */ = \"s\")"]}})
 # Renamed members (differing in type only) named by a body: their names, and with the
 # lookup work out, the dex's, each noted (in the instructions listed too).
 cases.append({"name": "-m simple renamed uses", "input": "smali-code.apk", "ref": None, **J26,

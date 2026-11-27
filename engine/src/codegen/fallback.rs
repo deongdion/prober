@@ -699,15 +699,16 @@ impl Ctx<'_> {
         }
         out.push('(');
         // `@Ann(x)` only if the element is still named `value`.
+        let work = |n: usize| self.lookups.spend(n as u64);
         let single_value = elements.len() == 1
             && self.dex.string(elements[0].0).is_ok_and(|n| {
                 n == "value"
-                    && self
-                        .members
-                        .annotation_element(self.raw_ty(type_), "value", || {
-                            self.value_type(&elements[0].1)
-                        })
-                        == "value"
+                    && self.members.annotation_element(
+                        self.raw_ty(type_),
+                        "value",
+                        || self.value_type(&elements[0].1),
+                        &work,
+                    ) == Some("value")
             });
         for (k, (name, v)) in elements.iter().enumerate() {
             if out.len() > self.limit {
@@ -719,10 +720,25 @@ impl Ctx<'_> {
             }
             if !single_value {
                 let n = self.dex.string(*name).unwrap_or_default();
-                let n = self
-                    .members
-                    .annotation_element(self.raw_ty(type_), &n, || self.value_type(v));
-                let _ = write!(out, "{} = ", crate::rename::code_ident(n));
+                // Past the lookup work, the dex's name, noted.
+                match self.members.annotation_element(
+                    self.raw_ty(type_),
+                    &n,
+                    || self.value_type(v),
+                    &work,
+                ) {
+                    Some(a) => {
+                        let _ = write!(out, "{} = ", crate::rename::code_ident(a));
+                    }
+                    None => {
+                        let _ = write!(
+                            out,
+                            "{} {} = ",
+                            crate::rename::code_ident(&n),
+                            Note::NotLookedUp
+                        );
+                    }
+                }
             }
             self.value(out, v);
         }
@@ -1514,7 +1530,7 @@ pub fn write_class(
     let static_names: std::collections::HashSet<String> = data
         .static_fields
         .iter()
-        .map(|f| simple::field_name(ctx, f.field))
+        .map(|f| simple::own_field_name(ctx, f.field))
         .collect();
     // Names that may name an instance method of the class (its own, or any when its
     // superclass is not `Object` or it implements an interface, which may give it a
@@ -1528,7 +1544,7 @@ pub fn write_class(
             .iter()
             .chain(&data.virtual_methods)
             .filter(|m| m.access_flags & F::STATIC == 0)
-            .map(|m| simple::method_parts(ctx, m.method, 0).0)
+            .map(|m| simple::own_method_name(ctx, m.method))
             .collect()
     });
     let class = ClassInfo {
@@ -2207,9 +2223,13 @@ fn write_method(
 
     let mut hide: &[&str] = &[];
     if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
+        // Past the lookup work, as overriding nothing.
         let ov = ctx
             .hierarchy
-            .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
+            .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc, &|n| {
+                ctx.lookups.spend(n as u64)
+            })
+            .unwrap_or_default();
         if !ov.is_empty() {
             let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
             let _ = writeln!(
@@ -2618,14 +2638,15 @@ fn write_method(
                     };
                     let mut raw = base.to_string();
                     for _ in 0..4 {
-                        if ctx
-                            .hierarchy
-                            .assignable_within(&format!("{raw}{dims}"), erased, &|n| {
-                                ctx.lookups.spend(n as u64)
-                            })
-                            == Some(true)
-                        {
-                            return true;
+                        // Past the lookup work, cast: Java takes it whatever the types.
+                        match ctx.hierarchy.assignable_within(
+                            &format!("{raw}{dims}"),
+                            erased,
+                            &|n| ctx.lookups.spend(n as u64),
+                        ) {
+                            Some(true) => return true,
+                            None if ctx.lookups.refused() => return true,
+                            _ => {}
                         }
                         match raw.rfind('.') {
                             Some(k) => raw.replace_range(k..=k, "$"),
@@ -3323,9 +3344,13 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
     let Some((key, ret)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, m.method) else {
         return false;
     };
+    // Past the lookup work, as overriding nothing.
     let owners = ctx
         .hierarchy
-        .overridden_in(raw, &key, &ret, m.access_flags)
+        .overridden_in(raw, &key, &ret, m.access_flags, &|n| {
+            ctx.lookups.spend(n as u64)
+        })
+        .unwrap_or_default()
         .owners;
     let below = |g: &str, o: &str| subtype_or_same(ctx, g, o);
     // A type between written raw would leave the method its own erased type, but the
@@ -3347,7 +3372,10 @@ fn bridged_supers<'a>(
     };
     let owners = ctx
         .hierarchy
-        .overridden_in(raw, &key, &ret, m.access_flags)
+        .overridden_in(raw, &key, &ret, m.access_flags, &|n| {
+            ctx.lookups.spend(n as u64)
+        })
+        .unwrap_or_default()
         .owners;
     generic
         .iter()

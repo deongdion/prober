@@ -68,7 +68,7 @@ pub struct TextLimits {
     pub class: usize,
     pub method: usize,
     pub tidy: u64,
-    /// Bytes of names each dex's calls may go over looking up the methods they call;
+    /// Bytes of names each dex's code may go over looking up the members it names;
     /// None: by its text; 0: no limit (see [`crate::input::TextBudget::lookups`]).
     pub lookups: Option<u64>,
 }

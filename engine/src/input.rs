@@ -43,9 +43,11 @@ pub enum Warning {
     ExtraDex { dex: String },
     /// The work the dex's calls may do looking up the methods they call ran out (see
     /// [`TextBudget::lookups`]): calls written after it as of methods not known (no
-    /// casts picking among overloads, no exceptions they declare), and members renamed
-    /// somewhere written by their names in the dex, each with a note (it may be another
-    /// member's name); which ones depending on the order classes were written in.
+    /// casts picking among overloads, no exceptions they declare, no `@Override`),
+    /// members renamed somewhere written by their names in the dex, each with a note (it
+    /// may be another member's name), casts and array stores through `Object` and
+    /// generic returns cast (Java takes those whatever the types); which ones depending
+    /// on the order classes were written in.
     LookupsOut { dex: String },
 }
 
@@ -156,7 +158,7 @@ impl TextBudget {
             wasted: Budget::new(total),
             lookups: Lookups {
                 budget: Budget::new(match lookups {
-                    // None: no limit.
+                    // 0: no limit.
                     Some(0) => u64::MAX,
                     Some(n) => n,
                     None => total.saturating_mul(LOOKUPS_PER_TEXT),
@@ -221,7 +223,9 @@ impl Lookups {
 
     /// Refuses work beyond all that is left (as [`Self::spend`] of more than that).
     pub(crate) fn refuse(&self) {
-        self.spend(self.left().saturating_add(1));
+        self.budget.spend(self.left());
+        self.refused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether it refused some work.
@@ -819,6 +823,10 @@ mod tests {
         assert_eq!(t.lookups().left(), 0);
         // 0: no limit; none given: four times the text.
         assert_eq!(TextBudget::new(0, 0, Some(0)).lookups().left(), u64::MAX);
+        // Refused with no limit: refused all the same.
+        let t = TextBudget::new(0, 0, Some(0));
+        t.lookups().refuse();
+        assert!(t.lookups().refused());
         assert_eq!(TextBudget::new(1, 1, None).lookups().left(), 65 * 4);
     }
 

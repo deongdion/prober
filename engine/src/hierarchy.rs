@@ -385,6 +385,8 @@ impl Hierarchy {
                             parents.push(ty(def.superclass));
                         }
                         parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
+                        // An interface named again adds nothing.
+                        crate::members::each_once(&mut parents);
                         let data = dex.class_data(def.class_data_off).ok()?;
                         let mut ctor_list: Vec<AppCtor> = Vec::new();
                         let own_fields: Vec<u32> =
@@ -1138,36 +1140,49 @@ impl Hierarchy {
 
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
+    /// Up to 256 supertypes; their work (each looked in by its name's length, and each
+    /// one's supertypes queued) is taken by `work`: None once that refuses some.
     pub fn overridden_in<'s>(
         &'s self,
         class: &'s str,
         key: &str,
         ret: &str,
         flags: u32,
-    ) -> Overrides {
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<Overrides> {
         let mut found = Overrides::default();
         if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0
             || key.starts_with("<init>(")
             || key.starts_with("<clinit>(")
         {
-            return found;
+            return Some(found);
         }
         let package = package_of(class);
         let key_hash = hash128(key);
         let ret_kind = RetKind::of(ret);
         let mut queue: VecDeque<&'s str> = VecDeque::new();
         let mut seen: HashSet<&'s str> = HashSet::new();
-        let push_parents = |q: &mut VecDeque<&'s str>, name: &str| {
-            if let Some(c) = self.app.get(name) {
-                q.extend(c.parents.iter().map(|p| &**p));
-            } else if let Some(c) = self.clsp.get(name) {
-                q.extend(c.parents.iter().map(|p| &**p));
+        let push_parents = |q: &mut VecDeque<&'s str>, name: &str| -> bool {
+            let ps = self.parents_of(name);
+            if !work(ps.iter().map(|p| p.len() + 1).sum()) {
+                return false;
             }
+            q.extend(ps.iter().map(|p| &**p));
+            true
         };
-        push_parents(&mut queue, class);
+        if !push_parents(&mut queue, class) {
+            return None;
+        }
         while let Some(sup) = queue.pop_front() {
             if !seen.insert(sup) {
                 continue;
+            }
+            // Past the bound every supertype left is passed over.
+            if seen.len() > 256 {
+                break;
+            }
+            if !work(sup.len()) {
+                return None;
             }
             if let Some(c) = self.app.get(sup) {
                 if let Some(m) = c.method(key_hash) {
@@ -1184,9 +1199,11 @@ impl Hierarchy {
             {
                 found.add(sup, f);
             }
-            push_parents(&mut queue, sup);
+            if !push_parents(&mut queue, sup) {
+                return None;
+            }
         }
-        found
+        Some(found)
     }
 }
 
@@ -1387,6 +1404,19 @@ mod tests {
         let (r, n) = counted(|w| h.overload_keys("a.B", "n", 0, "a.Z", w));
         assert_eq!(r.map(|k| k.len()), Some(1));
         assert_eq!(n, 3 + 2 + 5 + 3 + 6 + 1 + 3 + 1 + 16);
+        // B's m() overrides A's: B's supertypes queued (4 + 4), A (3), its queued (17),
+        // I (3), its queued (17), Object (16, not known: none queued).
+        let (r, n) = counted(|w| {
+            h.overridden_in("a.B", "m()", "void", 0, w)
+                .map(|o| o.owners.iter().map(|c| c.to_string()).collect::<Vec<_>>())
+        });
+        assert_eq!(r, Some(vec!["a.A".to_string()]));
+        assert_eq!(n, 8 + 3 + 17 + 3 + 17 + 16);
+        // Static: none, and no work.
+        assert!(
+            h.overridden_in("a.B", "m()", "void", F::STATIC, &|_| false)
+                .is_some_and(|o| o.is_empty())
+        );
         // Exceptions both allow: X (3), its interfaces queued (2), Y (3); E1 against E0
         // (4, 4).
         let (r, n) = counted(|w| h.throws_of("a.X", "m()", w));

@@ -9997,6 +9997,36 @@ pub(super) fn field_name(ctx: &Ctx, idx: u32) -> String {
     }
 }
 
+/// Name field `idx` is written by where its class declares it (looked for there only).
+pub(super) fn own_field_name(ctx: &Ctx, idx: u32) -> String {
+    match ctx.dex.field(idx) {
+        Ok(f) => {
+            let name = ctx.dex.string(f.name).unwrap_or_default();
+            crate::rename::code_ident(ctx.members.field(
+                ctx.raw_ty(f.class),
+                &name,
+                ctx.raw_ty(f.type_),
+            ))
+            .into_owned()
+        }
+        Err(_) => format!("field@{idx}"),
+    }
+}
+
+/// Name method `idx` is written by where its class declares it (looked for there only).
+pub(super) fn own_method_name(ctx: &Ctx, idx: u32) -> String {
+    match ctx.dex.method(idx) {
+        Ok(m) => {
+            let name = ctx.dex.string(m.name).unwrap_or_default();
+            let desc =
+                crate::members::method_descriptor(ctx.dex, ctx.orig_types, idx).unwrap_or_default();
+            crate::rename::code_ident(ctx.members.method(ctx.raw_ty(m.class), &name, &desc))
+                .into_owned()
+        }
+        Err(_) => format!("method@{idx}"),
+    }
+}
+
 fn static_field(ctx: &Ctx, idx: u32) -> String {
     match ctx.dex.field(idx) {
         Ok(f) => format!("{}.{}", ctx.ty(f.class), field_name(ctx, idx)),

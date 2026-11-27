@@ -288,6 +288,8 @@ fn read_class(dex: &DexFile, types: &[Box<str>], d: u32) -> Option<ClassMembers>
         parents.push(ty(def.superclass));
     }
     parents.extend(dex.type_list(def.interfaces_off).ok()?.into_iter().map(ty));
+    // An interface named again adds nothing.
+    each_once(&mut parents);
     let data = dex.class_data(def.class_data_off).ok()?;
     let fields = data
         .static_fields
@@ -783,10 +785,11 @@ impl MemberNames {
         }
     }
 
-    /// Output name of field `name: ty` referenced through `class`.
+    /// Output name of field `name: ty` that class `class` declares (looked for there
+    /// only: its work is the key's; a field referenced through a class, see
+    /// [`field_within`](Self::field_within)).
     pub fn field<'a>(&'a self, class: &str, name: &'a str, ty: &str) -> &'a str {
-        self.resolve(&self.fields, &self.renamed_field_names, class, name, ty)
-            .unwrap_or(name)
+        own(&self.fields, &self.renamed_field_names, class, name, ty).unwrap_or(name)
     }
 
     /// [`field`](Self::field), its work taken by `work` as
@@ -809,10 +812,11 @@ impl MemberNames {
         .map(|r| r.unwrap_or(name))
     }
 
-    /// Output name of method `name sig` referenced through `class`.
+    /// Output name of method `name sig` that class `class` declares (looked for there
+    /// only, as [`field`](Self::field); a method referenced through a class, see
+    /// [`method_within`](Self::method_within)).
     pub fn method<'a>(&'a self, class: &str, name: &'a str, sig: &str) -> &'a str {
-        self.resolve(&self.methods, &self.renamed_method_names, class, name, sig)
-            .unwrap_or(name)
+        own(&self.methods, &self.renamed_method_names, class, name, sig).unwrap_or(name)
     }
 
     /// Output name of element `name` of annotation class `class`: the name of its method
@@ -820,15 +824,18 @@ impl MemberNames {
     /// return type only), the nearest one whose return type accepts the value's type
     /// (`ret`, computed only for names renamed somewhere), else the nearest one, first by
     /// return type. Supertypes at the same depth are searched in the order they are
-    /// declared.
+    /// declared, up to 256 classes. Its work (each class looked in, by its name's and
+    /// `name`'s length and the methods there, and each supertype queued) is taken by
+    /// `work`: None once that refuses some.
     pub fn annotation_element<'a, 'v>(
         &'a self,
         class: &str,
         name: &'a str,
         ret: impl FnOnce() -> ValueType<'v>,
-    ) -> &'a str {
+        work: &dyn Fn(usize) -> bool,
+    ) -> Option<&'a str> {
         if !self.renamed_method_names.contains(name) {
-            return name;
+            return Some(name);
         }
         let ret = ret();
         let mut queue = std::collections::VecDeque::from([class.to_string()]);
@@ -838,34 +845,36 @@ impl MemberNames {
             if !seen.insert(c.clone()) {
                 continue;
             }
+            // Past the bound every class left is passed over.
+            if seen.len() > 256 {
+                break;
+            }
+            if !work(c.len() + 1 + name.len()) {
+                return None;
+            }
             if let Some(v) = self.nullary.get(&format!("{c}\0{name}")) {
+                if !work(v.len()) {
+                    return None;
+                }
                 if let Some((_, a)) = v.iter().find(|(t, _)| ret.accepts(t)) {
-                    return a;
+                    return Some(a);
                 }
                 nearest = nearest.or(v.first().map(|(_, a)| &**a));
             }
             if let Some(ps) = self.parents.get(c.as_str()) {
+                if !work(ps.iter().map(|p| p.len() + 1).sum()) {
+                    return None;
+                }
                 queue.extend(ps.iter().map(|p| p.to_string()));
             }
         }
-        nearest.unwrap_or(name)
+        Some(nearest.unwrap_or(name))
     }
 
-    /// Like [`method`](Self::method); `sig` is computed only for names renamed somewhere.
-    pub fn method_lazy<'a>(
-        &'a self,
-        class: &str,
-        name: &'a str,
-        sig: impl FnOnce() -> String,
-    ) -> &'a str {
-        if !self.renamed_method_names.contains(name) {
-            return name;
-        }
-        self.method(class, name, &sig())
-    }
-
-    /// Like [`method_lazy`](Self::method_lazy), its work (each class looked in, by its
-    /// name's, `name`'s and the descriptor's length, and each supertype queued) taken by
+    /// Output name of method `name` referenced through `class`: the one it is declared
+    /// with there or in the nearest supertype declaring it (`sig`, its descriptor,
+    /// computed only for names renamed somewhere). Its work (each class looked in, by its
+    /// name's, `name`'s and the descriptor's length, and each supertype queued) is taken by
     /// `work`: None when `sig` gives none or `work` refuses some.
     pub fn method_within<'a>(
         &'a self,
@@ -889,19 +898,8 @@ impl MemberNames {
         .map(|r| r.unwrap_or(name))
     }
 
-    fn resolve<'a>(
-        &'a self,
-        table: &'a HashMap<String, Box<str>>,
-        renamed: &HashSet<Box<str>>,
-        class: &str,
-        name: &str,
-        sig: &str,
-    ) -> Option<&'a str> {
-        self.resolve_within(table, renamed, class, name, sig, &|_| true)
-            .flatten()
-    }
-
-    /// [`Self::resolve`] within `work`: None once it refuses some.
+    /// The name member `name sig` is renamed to as `class` or the nearest supertype
+    /// declaring it has it (None: not renamed), within `work`: None once it refuses some.
     fn resolve_within<'a>(
         &'a self,
         table: &'a HashMap<String, Box<str>>,
@@ -936,6 +934,27 @@ impl MemberNames {
         }
         Some(None)
     }
+}
+
+/// The name member `name sig` that `class` declares is renamed to, from `table` (None:
+/// not renamed, or not declared there).
+fn own<'a>(
+    table: &'a HashMap<String, Box<str>>,
+    renamed: &HashSet<Box<str>>,
+    class: &str,
+    name: &str,
+    sig: &str,
+) -> Option<&'a str> {
+    if !renamed.contains(name) {
+        return None;
+    }
+    table.get(&key(class, name, sig)).map(|s| &**s)
+}
+
+/// The names of `parents` each once, in their order.
+pub(crate) fn each_once(parents: &mut Vec<Box<str>>) {
+    let mut seen = HashSet::new();
+    parents.retain(|p| seen.insert(p.clone()));
 }
 
 /// Override groups: overridable methods (not static, private or constructors) of the
@@ -1210,7 +1229,47 @@ pub fn method_descriptor_within(
 
 #[cfg(test)]
 mod tests {
-    use super::{MemberNames, key, method_descriptor_within, renamed_method};
+    use super::{MemberNames, ValueType, each_once, key, method_descriptor_within, renamed_method};
+
+    #[test]
+    fn parents_once() {
+        let mut ps: Vec<Box<str>> = vec!["a.A".into(), "a.I".into(), "a.A".into(), "a.I".into()];
+        each_once(&mut ps);
+        assert_eq!(ps, vec![Box::<str>::from("a.A"), "a.I".into()]);
+    }
+
+    #[test]
+    fn elements_within_work() {
+        // a.B extends a.A, whose v() is renamed `w` (returning int).
+        let mut m = MemberNames::default();
+        m.nullary
+            .insert("a.A\0v".into(), vec![("int".into(), "w".into())]);
+        m.renamed_method_names.insert("v".into());
+        m.parents.insert("a.B".into(), vec!["a.A".into()]);
+        let int = || ValueType::Exact("int".into());
+        let el = |name, work: &dyn Fn(usize) -> bool| m.annotation_element("a.B", name, int, work);
+        assert_eq!(el("v", &|_| true), Some("w"));
+        // Not renamed anywhere: no work.
+        assert_eq!(el("x", &|_| false), Some("x"));
+        // The work: B looked in (3 + 1 + 1), its supertype queued (4), A (5) and its one
+        // method.
+        let used = std::cell::Cell::new(0usize);
+        let n = el("v", &|n| {
+            used.set(used.get() + n);
+            true
+        });
+        assert_eq!(n, Some("w"));
+        assert_eq!(used.get(), 5 + 4 + 5 + 1);
+        for most in 0..used.get() {
+            let left = std::cell::Cell::new(most);
+            let within = el("v", &|n| {
+                let ok = n <= left.get();
+                left.set(left.get().saturating_sub(n));
+                ok
+            });
+            assert_eq!(within, None, "{most}");
+        }
+    }
 
     #[test]
     fn renamed_within_work() {
@@ -1224,7 +1283,9 @@ mod tests {
         let sig = || Some("(int)void".to_string());
         let all = |_: usize| true;
         assert_eq!(m.method_within("a.B", "m", sig, &all), Some("n"));
-        assert_eq!(m.method_lazy("a.B", "m", || "(int)void".into()), "n");
+        // Declared: as A has it; B declares none.
+        assert_eq!(m.method("a.A", "m", "(int)void"), "n");
+        assert_eq!(m.method("a.B", "m", "(int)void"), "m");
         // Not renamed anywhere: no descriptor asked for.
         assert_eq!(m.method_within("a.B", "x", || None, &all), Some("x"));
         // No descriptor, or the work refused: none.
@@ -1252,7 +1313,8 @@ mod tests {
         m.parents.insert("a.B".into(), vec!["a.A".into()]);
         let all = |_: usize| true;
         assert_eq!(m.field_within("a.B", "f", "int", &all), Some("g"));
-        assert_eq!(m.field("a.B", "f", "int"), "g");
+        assert_eq!(m.field("a.A", "f", "int"), "g");
+        assert_eq!(m.field("a.B", "f", "int"), "f");
         // Not renamed anywhere: no work.
         assert_eq!(m.field_within("a.B", "x", "int", &|_| false), Some("x"));
         assert_eq!(m.field_within("a.B", "f", "int", &|_| false), None);
