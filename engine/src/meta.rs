@@ -830,7 +830,16 @@ impl<'a, 'k> Walk<'a, 'k> {
             // Not an annotation's element (`name = …`), nor a name declared after its type
             // (a record's component, `b a,`).
             let p = self.prev(i);
+            // (After an annotation's name, `@N b`, a type.)
+            let annotation = i > from && {
+                let mut k = i - 1;
+                while k >= from + 2 && self.word(k - 1) == "." && self.is_ident(k - 2) {
+                    k -= 2;
+                }
+                self.prev(k) == "@"
+            };
             let declared = matches!(self.word(i + 1), "," | ")")
+                && !annotation
                 && (matches!(p, ">" | "]")
                     || (i > from
                         && self.is_ident(i - 1)
@@ -1490,21 +1499,20 @@ impl<'a, 'k> Walk<'a, 'k> {
             if next == "(" {
                 self.member_use(i, end, method, None);
             } else if !local(w, i) {
-                // A field's before a dot (a variable comes before a class, and a package,
-                // in Java; where only a type goes, `b x`, `(b) o`, a class's).
-                if next == "." && self.word(i + 2) != "class" && self.is_field_name(w) {
-                    self.member_use(i, end, method, None);
-                    i += 1;
-                    continue;
-                }
-                // Where only a type goes (past its type arguments, `b<c>`): before a name
+                // Where only a type goes (past its whole name, `a.b`, and its type
+                // arguments, `b<c>`): after `instanceof`; before `.class`, `::new`, a name
                 // it declares (`b x`, `b[] x`; with type arguments, one given a value or
-                // ending a statement, not `f(a < b, c > d)`), or alone in brackets where a
+                // ending a statement, not `f(a < b, c > d)`); or alone in brackets where a
                 // value begins, before a value (a cast `(b) o`; not `if (b) f()`).
-                let args = (next == "<")
-                    .then(|| self.type_args_end(i + 1, end))
+                let mut q = i;
+                while self.word(q + 1) == "." && self.is_name(q + 2) {
+                    q += 2;
+                }
+                let q = q + 1;
+                let args = (self.word(q) == "<")
+                    .then(|| self.type_args_end(q, end))
                     .flatten();
-                let t = args.unwrap_or(i + 1);
+                let t = args.unwrap_or(q);
                 let (past, after) = (self.word(t), self.word(t + 1));
                 let opens_value = |k: Option<usize>| {
                     let Some(k) = k else {
@@ -1516,11 +1524,11 @@ impl<'a, 'k> Walk<'a, 'k> {
                             || matches!(w, "return" | "throw" | "case" | "yield" | "assert"))
                 };
                 let typed = prev == "instanceof"
-                    || (next == "." && self.word(i + 2) == "class")
-                    || (next == "::" && self.word(i + 2) == "new")
+                    || (past == "." && after == "class")
+                    || (past == "::" && after == "new")
                     || (self.is_ident(t)
                         && !keyword(past)
-                        && (args.is_none() || matches!(after, "=" | ";" | ":")))
+                        && (args.is_none() || matches!(self.word(t + 1), "=" | ";" | ":")))
                     || (past == "[" && after == "]")
                     || (prev == "("
                         && past == ")"
@@ -1531,13 +1539,21 @@ impl<'a, 'k> Walk<'a, 'k> {
                                 .toks
                                 .get(t + 1)
                                 .is_some_and(|tok| tok.kind == Kind::Literal)));
-                // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field; then
-                // the classes of its type arguments.
+                // Elsewhere a field's before a dot (a variable comes before a class, and a
+                // package, in Java).
+                if !typed && next == "." && self.is_field_name(w) {
+                    self.member_use(i, end, method, None);
+                    i += 1;
+                    continue;
+                }
+                // A class (`Foo.bar`, `(Foo) x`, `Foo x`, `new Foo`), else a field; where
+                // only a type goes, the rest of its name a type's too; then the classes of
+                // its type arguments.
                 match self.class_at(i, typed) {
                     Some((at, raw)) => {
                         self.named(at);
                         self.mark(at, Node::Class(raw), false);
-                        i = at + 1;
+                        i = if typed { q.max(at + 1) } else { at + 1 };
                         if let Some(past) = (self.word(i) == "<")
                             .then(|| self.type_args_end(i, end))
                             .flatten()
@@ -1547,16 +1563,20 @@ impl<'a, 'k> Walk<'a, 'k> {
                         }
                         continue;
                     }
-                    // (A type variable's name is no class's.)
+                    // (A type variable's name is no class's; of a whole name, its last
+                    // part.)
                     None if typed => {
-                        if !self.tvars.contains_key(w) {
+                        if q > i + 1 {
+                            self.named(q - 1);
+                        } else if !self.tvars.contains_key(w) {
                             self.named(i);
                         }
+                        i = q;
                         if let Some(past) = args {
-                            self.types(i + 2, past - 1);
+                            self.types(q + 1, past - 1);
                             i = past;
-                            continue;
                         }
+                        continue;
                     }
                     None => self.member_use(i, end, method, None),
                 }
@@ -2395,6 +2415,71 @@ public class G<K extends Comparable<K>, V> {
                 "b@16:a.b",
             ]
         );
+    }
+
+    #[test]
+    fn whole_names_where_types_go() {
+        // A whole name where only a type goes is a class's though its first part is a
+        // field's; as one with type arguments before `::new`; after an annotation, a type.
+        let text = "package a;\n\npublic class O {\n    static int a;\n    static int b;\n\n    \
+                    public void m(Object o) {\n        boolean z = o instanceof a.b;\n        \
+                    Object k = a.b.class;\n        Object j = a.b[].class;\n        \
+                    java.util.function.Supplier<a.b> s = a.b::new;\n        \
+                    a.b y = (a.b) o;\n        Object g = b<O>::new;\n        \
+                    int n = a.hashCode();\n    }\n\n    \
+                    static class I implements @N b, Runnable {\n    }\n}\n";
+        let m = method("a.O", "m", "(Ljava/lang/Object;)V");
+        let fa = field("a.O", "a", "I");
+        let fb = field("a.O", "b", "I");
+        let known = Known {
+            classes: vec![Declared {
+                raw: "a.O".into(),
+                shown: "a.O".into(),
+                outer: None,
+                members: vec![
+                    member("a", fa.clone(), &[]),
+                    member("b", fb.clone(), &[]),
+                    member("m", m.clone(), &["Object"]),
+                ],
+            }],
+            refs: vec![
+                refer("a", fa, 0, Some(&m)),
+                refer("b", fb.clone(), 0, Some(&m)),
+                refer("a.b", Node::Class("a.b".into()), 0, Some(&m)),
+            ],
+        };
+        let named = |w: &str| {
+            matches!(w, "a.b" | "a.O" | "java.util.function.Supplier").then(|| w.to_string())
+        };
+        let meta = marks(text, &known, &named, &|a, b| Some(a == b));
+        let shown = shown(text, &meta);
+        let on = |line: &str| -> Vec<String> {
+            let at = format!("@{line}");
+            shown.iter().filter(|s| s.contains(&at)).cloned().collect()
+        };
+        for line in ["8", "9", "10", "12"] {
+            assert!(
+                on(line)
+                    .iter()
+                    .all(|s| s.starts_with("b@") && s.ends_with(":a.b")),
+                "{line}: {:?}",
+                on(line)
+            );
+        }
+        assert_eq!(on("8").len(), 1);
+        assert_eq!(on("12").len(), 2);
+        assert_eq!(
+            on("11"),
+            [
+                "Supplier@11:java.util.function.Supplier",
+                "b@11:a.b",
+                "b@11:a.b"
+            ]
+        );
+        assert_eq!(on("13"), ["b@13:a.b", "O@13:a.O"]);
+        // Not where a type goes: field `a` (its method not referred to: none).
+        assert_eq!(on("14"), ["a@14:a.O.a"]);
+        assert_eq!(on("17"), ["b@17:a.b"]);
     }
 
     #[test]
