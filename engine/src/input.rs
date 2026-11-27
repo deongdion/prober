@@ -43,11 +43,11 @@ pub enum Warning {
     ExtraDex { dex: String },
     /// The work the dex's calls may do looking up the methods they call ran out (see
     /// [`TextBudget::lookups`]): calls written after it as of methods not known (no
-    /// casts picking among overloads, no exceptions they declare, no `@Override`),
-    /// members renamed somewhere written by their names in the dex, each with a note (it
-    /// may be another member's name), casts and array stores through `Object` and
-    /// generic returns cast (Java takes those whatever the types); which ones depending
-    /// on the order classes were written in.
+    /// casts picking among overloads, no exceptions they declare), members renamed
+    /// somewhere written by their names in the dex, each with a note (it may be another
+    /// member's name), and casts, array stores and generic returns through `Object` (Java
+    /// takes those whatever the types); which ones depending on the order classes were
+    /// written in.
     LookupsOut { dex: String },
 }
 

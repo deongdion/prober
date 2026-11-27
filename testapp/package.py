@@ -730,13 +730,23 @@ cases.append({"name": "-m simple --max-lookups, casts", "input": "smali-code.apk
               "files": {"sources/t/smali/CastOut.java": ["r0 = (java.lang.String) (java.lang.Object) v0;",
                                                          "((java.lang.Object[]) v1)[0] = v2;"]}})
 # With the lookup work out, what Java takes is not known: each store through Object[],
-# each erased local returned as a type variable cast (Java takes both whatever the types).
+# each erased local returned as a type variable cast through Object (Java takes both
+# whatever the types); one of the erasure (Object) cast as it is.
 cases.append({"name": "-m simple --max-lookups, stores and returns", "input": "smali-code.apk", "ref": None,
               **J26, "args": ["-m", "simple", "--max-lookups", "1", "--class", "t.smali.StoreVia"],
               "only": ["t.smali.StoreVia"], "skip_bodies": True, "warn": ["lookups_out"],
               "files": {"sources/t/smali/StoreVia.java": ["4*((java.lang.Object[]) v1)[0] = v2;",
-                                                         "0*v1[0] = v2;", "4*return (T) v0;", "1*return v0;",
+                                                         "0*v1[0] = v2;", "1*return (T) v0;",
+                                                         "3*return (T) (java.lang.Object) v0;", "1*return v0;",
                                                          "return (T) named;"]}})
+# A declaration's overrides are found within a bound of their own, not the lookup work:
+# with as little as 1 of it, none taken (no warning), `@Override` and the access widened.
+cases.append({"name": "--max-lookups, overrides", "input": "smali-decl.apk", "ref": None, **LOAD,
+              "dexes": ["classes.dex"], "args": ["--max-lookups", "1", "--class", "t.d.Weak"],
+              "only": ["t.d.Weak"], "skip_bodies": True,
+              "files": {"sources/t/d/Weak.java": [
+                  ">@Override // t.d.AbsBase" + chr(10) + "/* access modified from: protected */" + chr(10) + "public void m() {",
+                  ">@Override // t.d.AbsBase" + chr(10) + "/* access modified from: package-private */" + chr(10) + "protected void p() {"]}})
 # Annotation elements differing in return type only, one renamed: each by the name it is
 # declared with, the value's type telling them apart; with the lookup work out, the dex's,
 # noted.

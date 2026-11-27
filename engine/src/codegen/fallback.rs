@@ -2016,6 +2016,7 @@ fn static_puts(
 fn may_extend(ctx: &Ctx, sub: &str, sup: &str) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut todo = vec![sub];
+    let mut queued = 0usize;
     while let Some(cur) = todo.pop() {
         if cur == sup {
             return true;
@@ -2029,7 +2030,14 @@ fn may_extend(ctx: &Ctx, sub: &str, sup: &str) -> bool {
         match ctx.hierarchy.parents(cur) {
             None if cur != "java.lang.Object" => return true,
             None => {}
-            Some(p) => todo.extend(p.iter().map(|x| &**x)),
+            Some(p) => {
+                // Past the bound, as at the bound on classes.
+                queued = queued.saturating_add(p.len());
+                if queued > crate::hierarchy::WALK_QUEUED {
+                    return true;
+                }
+                todo.extend(p.iter().map(|x| &**x))
+            }
         }
     }
     false
@@ -2223,13 +2231,9 @@ fn write_method(
 
     let mut hide: &[&str] = &[];
     if let Some((key, ret)) = crate::hierarchy::method_key(dex, ctx.orig_types, m.method) {
-        // Past the lookup work, as overriding nothing.
         let ov = ctx
             .hierarchy
-            .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc, &|n| {
-                ctx.lookups.spend(n as u64)
-            })
-            .unwrap_or_default();
+            .overridden_in(ctx.raw_ty(mid.class), &key, &ret, acc);
         if !ov.is_empty() {
             let owners: Vec<_> = ov.owners.iter().map(|o| ctx.names.display(o)).collect();
             let _ = writeln!(
@@ -2638,14 +2642,15 @@ fn write_method(
                     };
                     let mut raw = base.to_string();
                     for _ in 0..4 {
-                        // Past the lookup work, cast: Java takes it whatever the types.
+                        // Past the lookup work, cast through `Object`: Java takes that
+                        // whatever the types.
                         match ctx.hierarchy.assignable_within(
                             &format!("{raw}{dims}"),
                             erased,
                             &|n| ctx.lookups.spend(n as u64),
                         ) {
-                            Some(true) => return true,
-                            None if ctx.lookups.refused() => return true,
+                            Some(true) => return Some(""),
+                            None if ctx.lookups.refused() => return Some("(java.lang.Object) "),
                             _ => {}
                         }
                         match raw.rfind('.') {
@@ -2653,7 +2658,7 @@ fn write_method(
                             None => break,
                         }
                     }
-                    class
+                    class.then_some("")
                 };
                 simple::cast_returns(b, rt, &names, &types, &fits)
             })
@@ -3344,13 +3349,9 @@ fn bridges_generic(ctx: &Ctx, raw: &str, m: &EncodedMethod, generic: &[&str]) ->
     let Some((key, ret)) = crate::hierarchy::method_key(ctx.dex, ctx.orig_types, m.method) else {
         return false;
     };
-    // Past the lookup work, as overriding nothing.
     let owners = ctx
         .hierarchy
-        .overridden_in(raw, &key, &ret, m.access_flags, &|n| {
-            ctx.lookups.spend(n as u64)
-        })
-        .unwrap_or_default()
+        .overridden_in(raw, &key, &ret, m.access_flags)
         .owners;
     let below = |g: &str, o: &str| subtype_or_same(ctx, g, o);
     // A type between written raw would leave the method its own erased type, but the
@@ -3372,10 +3373,7 @@ fn bridged_supers<'a>(
     };
     let owners = ctx
         .hierarchy
-        .overridden_in(raw, &key, &ret, m.access_flags, &|n| {
-            ctx.lookups.spend(n as u64)
-        })
-        .unwrap_or_default()
+        .overridden_in(raw, &key, &ret, m.access_flags)
         .owners;
     generic
         .iter()
@@ -3456,14 +3454,23 @@ fn calls_super(ctx: &Ctx, m: &EncodedMethod) -> bool {
 fn subtype_or_same(ctx: &Ctx, g: &str, o: &str) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut todo = vec![g];
+    let mut queued = 0usize;
     while let Some(c) = todo.pop() {
         if c == o {
             return true;
         }
-        if seen.len() > 4096 || !seen.insert(c) {
+        if !seen.insert(c) {
             continue;
         }
-        todo.extend(ctx.hierarchy.parents(c).into_iter().flatten().map(|p| &**p));
+        if seen.len() > 4096 {
+            break;
+        }
+        let ps = ctx.hierarchy.parents(c).unwrap_or_default();
+        queued = queued.saturating_add(ps.len());
+        if queued > crate::hierarchy::WALK_QUEUED {
+            break;
+        }
+        todo.extend(ps.iter().map(|p| &**p));
     }
     false
 }
@@ -3473,6 +3480,7 @@ fn subtype_or_same(ctx: &Ctx, g: &str, o: &str) -> bool {
 fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
     let mut queue: Vec<String> = vec![raw.to_string()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queued = 0usize;
     while let Some(cur) = queue.pop() {
         if !seen.insert(cur.clone()) {
             continue;
@@ -3482,7 +3490,14 @@ fn named_up(ctx: &Ctx, raw: &str, name: &str) -> bool {
         }
         // A supertype neither the app nor the platform knows may have one.
         match ctx.hierarchy.parents(&cur) {
-            Some(ps) => queue.extend(ps.iter().map(|p| p.to_string())),
+            Some(ps) => {
+                // Past the bound, as at the bound on classes.
+                queued = queued.saturating_add(ps.len());
+                if queued > crate::hierarchy::WALK_QUEUED {
+                    return true;
+                }
+                queue.extend(ps.iter().map(|p| p.to_string()))
+            }
             None if cur != "java.lang.Object" => return true,
             None => {}
         }

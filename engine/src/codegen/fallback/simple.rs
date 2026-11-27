@@ -3509,13 +3509,14 @@ fn record_once(
 /// declared types `types`) declared of another reference type (its erasure, as the
 /// instructions know it) that `fits` written `return (ret) x;`: the cast a compiler leaves
 /// out of the instructions, or checks against the erasure; `fits` says that check passes
-/// for each value the instructions return. None when there is none.
+/// for each value the instructions return, giving what goes between the cast and the
+/// value (`(java.lang.Object) ` where the check is not known). None when there is none.
 pub fn cast_returns(
     body: &str,
     ret: &str,
     names: &[String],
     types: &[String],
-    fits: &dyn Fn(&str) -> bool,
+    fits: &dyn Fn(&str) -> Option<&'static str>,
 ) -> Option<String> {
     let primitive = |t: &str| {
         matches!(
@@ -3550,17 +3551,19 @@ pub fn cast_returns(
             .trim_end()
             .strip_prefix("return ")
             .and_then(|x| x.strip_suffix(';'));
-        let cast = x.filter(|x| {
+        let cast = x.and_then(|x| {
             decls
-                .get(*x)
+                .get(x)
                 .and_then(Option::as_deref)
-                .is_some_and(|d| d != ret && !primitive(d) && fits(d))
+                .filter(|d| *d != ret && !primitive(d))
+                .and_then(fits)
+                .map(|via| (x, via))
         });
         match cast {
-            Some(x) => {
+            Some((x, via)) => {
                 let ind = l.len() - t.len();
                 out.push_str(l.get(..ind)?);
-                out.push_str(&format!("return ({ret}) {x};"));
+                out.push_str(&format!("return ({ret}) {via}{x};"));
                 out.push_str(l.get(l.trim_end().len()..)?);
                 changed = true;
             }
@@ -11900,11 +11903,19 @@ mod tests {
     fn returns_cast() {
         let body = "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return r1;\n        }\n        return r3;\n";
         assert_eq!(
-            cast_returns(body, "T", &[], &[], &|_| true).as_deref(),
+            cast_returns(body, "T", &[], &[], &|_| Some("")).as_deref(),
             Some(
                 "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) r1;\n        }\n        return r3;\n"
             )
         );
+        // Its check not known: through Object.
+        assert_eq!(
+            cast_returns(body, "T", &[], &[], &|_| Some("(java.lang.Object) ")).as_deref(),
+            Some(
+                "        java.lang.Object r1;\n        int r2;\n        T r3;\n        if (r2 != 0) {\n            return (T) (java.lang.Object) r1;\n        }\n        return r3;\n"
+            )
+        );
+        assert_eq!(cast_returns(body, "T", &[], &[], &|_| None), None);
         // A comment naming it; no newline at the end.
         assert!(
             cast_returns(
@@ -11912,7 +11923,7 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             )
             .is_some_and(|b| b.contains("return (T) r1;"))
         );
@@ -11922,7 +11933,7 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             )
             .as_deref(),
             Some("        java.lang.Object r1;\n        return (T) r1;")
@@ -11934,7 +11945,7 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             ),
             None
         );
@@ -11944,7 +11955,7 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             ),
             None
         );
@@ -11955,7 +11966,7 @@ mod tests {
                 "T",
                 &["v1".to_string()],
                 &[t.to_string()],
-                &|_| true,
+                &|_| Some(""),
             )
         };
         assert!(param("java.lang.Object").is_some_and(|b| b.contains("return (T) v1;")));
@@ -11963,7 +11974,8 @@ mod tests {
         assert_eq!(param("int"), None);
         // One the erasure does not take: a cast a compiler would check.
         assert_eq!(
-            cast_returns(body, "T", &[], &[], &|d| d != "java.lang.Object"),
+            cast_returns(body, "T", &[], &[], &|d| (d != "java.lang.Object")
+                .then_some("")),
             None
         );
         assert_eq!(
@@ -11972,7 +11984,7 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             ),
             None
         );
@@ -11982,12 +11994,12 @@ mod tests {
                 "T",
                 &[],
                 &[],
-                &|_| true
+                &|_| Some("")
             ),
             None
         );
         assert!(
-            cast_returns(body, "T[]", &[], &[], &|_| true)
+            cast_returns(body, "T[]", &[], &[], &|_| Some(""))
                 .is_some_and(|b| b.contains("return (T[]) r1;") && b.contains("return (T[]) r3;"))
         );
     }
