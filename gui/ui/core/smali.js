@@ -10,7 +10,7 @@ const TOKEN = new RegExp([
   "(->(?:`[^`\\n]*`|[^\\s(:`]+))", // 3 member name
   "((?<![\\w$])\\.[a-z][\\w-]*)", // 4 directive
   "(:(?:goto|cond|array|pswitch_data|sswitch_data|pswitch|sswitch|try_start|try_end|catch|catchall)_-?[0-9a-f]+\\b)", // 5 label
-  "(\\[*L[^;:\\s(){},\"`]*;?)", // 6 class type (or, with no `;`, what one would start: plain)
+  "(\\[+(?:L[^;:\\s(){},\"`]*;?)?|L[^;:\\s(){},\"`]*;?)", // 6 class type (else, what one would start: plain)
   "\\b([vp]\\d+)\\b", // 7 register
   "((?<![\\w$.])-?(?:0x[0-9a-fA-F]+[tsL]?|\\d+(?:\\.\\d+)?(?:E-?\\d+)?f?|NaNf?|Infinityf?)(?![\\w$]))", // 8 number
   "([A-Za-z_$][\\w$/-]*)", // 9 word (taken whole, so no type or number starts inside one)
@@ -23,8 +23,10 @@ const escape = (s) =>
 // A class type in a list of parameters (`(IL…;[L…;)`, read whole so that no word is
 // taken from inside it).
 const PARAM_TYPE = /\[*L[^;]*;/g;
-// Characters a type descriptor may follow: anything not part of a word.
-const TYPE_AFTER = /[^\w$]/;
+// Characters a type descriptor may follow (where smali writes one: after a space, a
+// field's `:`, the `)` of a method's parameters, a list's `{` or `,`, an `=`, a method
+// handle's `@`).
+const TYPE_AFTER = /[\s:(){},=@]/;
 
 /**
  * HTML of smali `text`. `classOf(raw)` gives whether `raw` (a type's name as Java has it,
@@ -50,10 +52,12 @@ export function highlightSmali(text, classOf) {
     else if (m[5] !== undefined) out += `<span class="lbl">${e}</span>`;
     else if (m[7] !== undefined) out += `<span class="reg">${e}</span>`;
     else if (m[8] !== undefined) out += `<span class="num">${e}</span>`;
-    // A type is one only where one starts (not in `éL…;` of a name), ended by its `;`; else
-    // what was read is plain (read whole all the same, so no part is read again).
+    // A type is one only where one starts (not in `éL…;` of a name), with its `L` and
+    // ended by its `;`; else what was read is plain (read whole all the same, so no part
+    // is read again: a run of `[` or of a name's characters).
     else if (m[6] !== undefined) {
-      out += s.endsWith(";") && (m.index === 0 || TYPE_AFTER.test(text[m.index - 1])) ? type(s) : e;
+      const typed = s.endsWith(";") && s.includes("L") && (m.index === 0 || TYPE_AFTER.test(text[m.index - 1]));
+      out += typed ? type(s) : e;
     } else if (m[10] !== undefined) {
       let at = 0;
       for (const t of s.matchAll(PARAM_TYPE)) {

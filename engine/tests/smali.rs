@@ -49,3 +49,26 @@ fn shared_and_unnamed_payloads_unknown_opcodes() {
 fn duplicate_methods() {
     check("edge3.dex", 1, "edge3.smali");
 }
+
+/// The smali of a class's file through a session: the top-level class, then the class
+/// nested in it, each after its head; the heads where said, though a method's name holds
+/// a line break (`nest.dex`: `Nest.smali` and `NestIn.smali` assembled, then
+/// `patch_nest.py`).
+#[test]
+fn heads_of_a_file() {
+    let opts = engine::session::Session::options(true);
+    let (session, _) = engine::session::Session::open(vec![data("nest.dex")], opts).unwrap();
+    let smali = session.class_smali("e.Out$In").unwrap().unwrap();
+    let names: Vec<&str> = smali.heads.iter().map(|(raw, _)| raw.as_str()).collect();
+    assert_eq!(names, ["e.Out", "e.Out$In"]);
+    let lines: Vec<&str> = smali.text.split('\n').collect();
+    assert!(lines.contains(&".method public z"));
+    for (raw, at) in &smali.heads {
+        let head = lines.get(*at).copied().unwrap_or_default();
+        assert!(
+            head.starts_with("###### Class ") && head.ends_with(&format!(" ({raw})")),
+            "{head:?}"
+        );
+    }
+    assert_eq!(smali.heads.first().map(|h| h.1), Some(0));
+}

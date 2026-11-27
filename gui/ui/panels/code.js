@@ -119,12 +119,20 @@ export function mountCode(host) {
     else if (raw !== top) toDeclaration(raw);
   }
 
+  /**
+   * `text` with each character but `\n` that a browser takes for a line break (`\r`, as
+   * a name in a dex may hold; U+0085, U+2028, U+2029) shown as a sign of one character, so
+   * that lines counted (numbers, heads, finds) are the lines shown.
+   */
+  const unbroken = (text) =>
+    text.replace(/[\r\u0085\u2028\u2029]/g, (c) => (c === "\r" ? "\u240d" : "\u2424"));
+
   /** The text of view `kind` of the file of top-level class `top`, and its notes. */
   function load(kind, top) {
     if (kind === "smali") {
       return api.classSmali(top).then(
         (t) => ({
-          text: t ? t.text : `# No smali of ${top} in this input (a class file has none).`,
+          text: t ? unbroken(t.text) : `# No smali of ${top} in this input (a class file has none).`,
           heads: t ? t.heads : [],
           notes: [],
         }),
@@ -132,7 +140,7 @@ export function mountCode(host) {
       );
     }
     return api.classText(top).then(
-      (r) => ({ text: r ? r.text : `// No class ${top} in this input.`, notes: r ? notes(r) : [] }),
+      (r) => ({ text: r ? unbroken(r.text) : `// No class ${top} in this input.`, notes: r ? notes(r) : [] }),
       (e) => ({ text: `// Could not decompile ${top}:\n// ${e}`, notes: [] }),
     );
   }
