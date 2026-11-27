@@ -145,70 +145,285 @@ export function scan(text) {
       }
     }
     const last = sig.length - 1;
-    const GOES_ON = new Set([")", ";", ",", ".", "else", "catch", "finally", "while"]);
-    const stmtEnd = (k) => {
-      if (sig[k]?.s === "{") return pair[k] ?? last;
-      for (let m = k; m < sig.length; m++) {
+    const opens = (x) => x === "(" || x === "[" || x === "{";
+    const closes = (x) => x === ")" || x === "]" || x === "}";
+    const word = (k, w) => sig[k]?.kind === "word" && sig[k].s === w && sig[k - 1]?.s !== ".";
+    // Whether a name at `k` before a `:` labels a statement (one at a statement's start).
+    const labels = (k) => {
+      if (!isName(sig[k]) || sig[k + 1]?.s !== ":") return false;
+      const before = sig[k - 1];
+      return !before || before.s === "{" || before.s === "}" || before.s === ";" ||
+        before.s === ":" || (before.kind === "word" && (before.s === "else" || before.s === "do"));
+    };
+    // The end of a statement with no keyword of its own (an expression's, a declaration's:
+    // its `;`; a local class's: its body's brace).
+    const plainEnd = (k) => {
+      let m = k;
+      while (sig[m] && (sig[m].kind === "ann" || (sig[m].kind === "word" && MODIFIERS.has(sig[m].s)))) {
+        m = sig[m].kind === "ann" && sig[m + 1]?.s === "(" ? (pair[m + 1] ?? last) + 1 : m + 1;
+      }
+      const w = sig[m];
+      if (w?.kind === "word" && (w.s === "class" || w.s === "interface" || w.s === "enum" ||
+        (w.s === "record" && isName(sig[m + 1])))) {
+        for (; m < sig.length; m++) if (sig[m].s === "{") return pair[m] ?? last;
+        return last;
+      }
+      for (m = k; m < sig.length; m++) {
         const x = sig[m].s;
-        if (x === "(" || x === "[" || x === "{") {
+        if (opens(x)) {
           if (pair[m] === undefined) return last;
-          const after = sig[pair[m] + 1];
-          if (x === "{" && !(after && GOES_ON.has(after.s))) return pair[m];
           m = pair[m];
         } else if (x === ";") return m;
-        else if (x === ")" || x === "]" || x === "}") return m - 1;
+        else if (closes(x)) return m - 1;
       }
       return last;
     };
-    const JUMPS = new Set(["return", "throw", "break", "continue", "yield"]);
-    // Whether the statement at `k` cannot complete normally, as far as is seen: one that
-    // jumps, or a block whose last statement is one.
-    const abrupt = (k) => {
-      for (let n = 0; n < 64; n++) {
+    // The end of the statement that starts at `k`, as its kind has it (an `if` with its
+    // `else`, a `try` with its `catch`es and `finally`, a `do` with its `while`).
+    const ends = [];
+    const endOf = (k, depth = 0) => {
+      if (ends[k] !== undefined) return ends[k];
+      const from = k;
+      // (The statements gone into on the way, ending where it does: a body, an else's
+      // statement, a labeled one.)
+      const along = [];
+      let e = last;
+      for (;;) {
+        if (ends[k] !== undefined) {
+          e = ends[k];
+          break;
+        }
+        along.push(k);
         const t = sig[k];
-        if (!t) return false;
-        if (t.s !== "{") return t.kind === "word" && JUMPS.has(t.s);
-        const e = pair[k] ?? last;
-        let at = -1;
-        for (let m = k + 1; m < e; m = Math.max(m + 1, stmtEnd(m) + 1)) at = m;
-        if (at < 0) return false;
-        k = at;
+        if (!t) break;
+        if (t.s === "{") {
+          e = pair[k] ?? last;
+          break;
+        }
+        if (t.s === ";") {
+          e = k;
+          break;
+        }
+        if (labels(k)) {
+          k += 2;
+          continue;
+        }
+        const head = sig[k + 1]?.s === "(" ? pair[k + 1] : undefined;
+        const inner = (at) => (depth > 200 ? plainEnd(at) : endOf(at, depth + 1));
+        if (word(k, "if") && head !== undefined) {
+          const then = inner(head + 1);
+          if (word(then + 1, "else")) {
+            k = then + 2;
+            continue;
+          }
+          e = then;
+          break;
+        }
+        if ((word(k, "while") || word(k, "for")) && head !== undefined) {
+          k = head + 1;
+          continue;
+        }
+        if ((word(k, "switch") || word(k, "synchronized")) && head !== undefined) {
+          e = sig[head + 1]?.s === "{" ? pair[head + 1] ?? last : head;
+          break;
+        }
+        if (word(k, "do")) {
+          const body = inner(k + 1);
+          const c = word(body + 1, "while") && sig[body + 2]?.s === "(" ? pair[body + 2] : undefined;
+          e = c === undefined ? body : sig[c + 1]?.s === ";" ? c + 1 : c;
+          break;
+        }
+        if (word(k, "try")) {
+          let m = k + 1;
+          if (sig[m]?.s === "(") m = (pair[m] ?? last) + 1;
+          m = pair[m] ?? last;
+          while (word(m + 1, "catch") && sig[m + 2]?.s === "(") m = pair[(pair[m + 2] ?? last) + 1] ?? last;
+          if (word(m + 1, "finally")) m = pair[m + 2] ?? last;
+          e = m;
+          break;
+        }
+        e = plainEnd(k);
+        break;
       }
-      return false;
+      e = Math.max(e, from);
+      for (const at of along) ends[at] = e;
+      return e;
     };
     const LOOPS = new Set(["for", "while", "do", "switch"]);
-    // Whether the statements from `from` to `to` hold a `break` of the loop they are the
-    // body of (`label` its label, if any; `nested`: of a loop in it, where only a
-    // `break` of that label is).
-    const breaks = (from, to, label, nested) => {
-      for (let m = from; m <= to && m < sig.length; m++) {
-        const t = sig[m];
-        if (t.kind !== "word") continue;
-        if (t.s === "break") {
-          const n = sig[m + 1];
-          if ((!nested && n?.s === ";") || (label !== null && n?.s === label)) return true;
-        } else if (LOOPS.has(t.s) && sig[m - 1]?.s !== ".") {
-          const e = stmtEnd(m);
-          if (label !== null && breaks(m + 1, e, label, true)) return true;
-          m = e;
+    // The loops, switches and labeled statements a `break` leaves (by where each starts):
+    // each `break` read once, its target found by a stack of those open (by label too),
+    // and all from it out to the target marked (by the depth marked down to, passed out
+    // as each closes).
+    const broken = new Set();
+    {
+      const open = []; // { start, end, labels, kind, min }
+      const byLabel = new Map();
+      const tails = new Set(); // the `while`s of `do`s
+      const close = () => {
+        const e = open.pop();
+        for (const l of e.labels) byLabel.get(l)?.pop();
+        const d = open.length;
+        if (e.min <= d) {
+          broken.add(e.start);
+          const up = open[d - 1];
+          if (e.min < d && up) up.min = Math.min(up.min, e.min);
         }
+      };
+      const push = (start, kind, names) => {
+        open.push({ start, end: endOf(start), labels: names, kind, min: Infinity });
+        for (const l of names) {
+          if (!byLabel.has(l)) byLabel.set(l, []);
+          byLabel.get(l).push(open.length - 1);
+        }
+      };
+      let names = [];
+      let namedAt = -1;
+      for (let j = 0; j < sig.length; j++) {
+        while (open.length > 0 && open[open.length - 1].end < j) close();
+        const t = sig[j];
+        if (t.kind !== "word" || sig[j - 1]?.s === ".") continue;
+        const own = j === namedAt ? names : [];
+        if (labels(j)) {
+          names = [...own, t.s];
+          namedAt = j + 2;
+          const s = sig[j + 2];
+          if (s && !(s.kind === "word" && LOOPS.has(s.s)) && !labels(j + 2)) push(j + 2, "labeled", names);
+          continue;
+        }
+        if (LOOPS.has(t.s) && !tails.has(j)) {
+          if (t.s === "do") tails.add(endOf(j + 1) + 1);
+          push(j, t.s === "switch" ? "switch" : "loop", own);
+          continue;
+        }
+        if (t.s === "break" && open.length > 0) {
+          const n = sig[j + 1];
+          let at = -1;
+          if (n?.s === ";") {
+            for (let i = open.length - 1; i >= 0; i--) {
+              if (open[i].kind !== "labeled") {
+                at = i;
+                break;
+              }
+            }
+          } else if (n) {
+            const found = byLabel.get(n.s);
+            at = found?.[found.length - 1] ?? -1;
+          }
+          const top = open[open.length - 1];
+          if (at >= 0) top.min = Math.min(top.min, at);
+        }
+      }
+      while (open.length > 0) close();
+    }
+    const JUMPS = new Set(["return", "throw", "break", "continue"]);
+    // Whether the brackets from `a` to `b` (exclusive) hold `true` alone (or nothing).
+    const always = (a, b, empty) => (b - a === 1 && sig[a].s === "true") || (empty && b === a);
+    // Whether the statement at `k` cannot complete normally, as the reference language
+    // has it (as far as is seen from the tokens: a `switch`'s cases are not matched
+    // against its type).
+    const abr = [];
+    const abrupt = (k, depth = 0) => {
+      if (abr[k] !== undefined) return abr[k];
+      const r = depth > 200 ? false : abruptOf(k, depth + 1);
+      abr[k] = r;
+      return r;
+    };
+    const abruptOf = (k, depth) => {
+      const t = sig[k];
+      if (!t) return false;
+      if (t.s === "{") {
+        const e = pair[k] ?? last;
+        let at = -1;
+        for (let m = k + 1; m < e; m = Math.max(m + 1, endOf(m) + 1)) at = m;
+        return at >= 0 && abrupt(at, depth);
+      }
+      if (labels(k)) return abrupt(k + 2, depth) && !broken.has(k + 2);
+      if (t.kind !== "word" || sig[k - 1]?.s === ".") return false;
+      if (JUMPS.has(t.s)) return true;
+      if (t.s === "yield") {
+        const n = sig[k + 1];
+        return !!n && !(n.s === "=" || n.s === "." || n.s === "[" || n.s === ";" ||
+          ((n.s === "+" || n.s === "-") && sig[k + 2]?.s === n.s));
+      }
+      const head = sig[k + 1]?.s === "(" ? pair[k + 1] : undefined;
+      if (t.s === "if" && head !== undefined) {
+        const then = endOf(head + 1);
+        return word(then + 1, "else") && abrupt(head + 1, depth) && abrupt(then + 2, depth);
+      }
+      if (t.s === "while" && head !== undefined) return always(k + 2, head, false) && !broken.has(k);
+      if (t.s === "do") {
+        const body = endOf(k + 1);
+        const c = sig[body + 2]?.s === "(" ? pair[body + 2] : undefined;
+        return c !== undefined && always(body + 3, c, false) && !broken.has(k);
+      }
+      if (t.s === "for" && head !== undefined) {
+        const semis = [];
+        for (let m = k + 2; m < head; m++) {
+          if (opens(sig[m].s)) m = pair[m] ?? head;
+          else if (sig[m].s === ";") semis.push(m);
+        }
+        return semis.length === 2 && always(semis[0] + 1, semis[1], true) && !broken.has(k);
+      }
+      if (t.s === "synchronized" && head !== undefined) return abrupt(head + 1, depth);
+      if (t.s === "try") {
+        let m = k + 1;
+        if (sig[m]?.s === "(") m = (pair[m] ?? last) + 1;
+        let all = abrupt(m, depth);
+        m = pair[m] ?? last;
+        while (word(m + 1, "catch") && sig[m + 2]?.s === "(") {
+          const body = (pair[m + 2] ?? last) + 1;
+          all = all && abrupt(body, depth);
+          m = pair[body] ?? last;
+        }
+        return all || (word(m + 1, "finally") && abrupt(m + 2, depth));
+      }
+      if (t.s === "switch" && head !== undefined && sig[head + 1]?.s === "{") {
+        // With a default, no break of its own, and each rule (or the last group) not
+        // completing normally.
+        const e = pair[head + 1] ?? last;
+        let fallback = false;
+        let rules = 0;
+        let rulesOk = true;
+        let at = -1;
+        for (let m = head + 2; m < e;) {
+          if (word(m, "case") || word(m, "default")) {
+            if (word(m, "default")) fallback = true;
+            let c = m + 1;
+            for (; c < e; c++) {
+              const x = sig[c].s;
+              if (opens(x)) c = pair[c] ?? e;
+              else if (x === ":" || (x === "-" && sig[c + 1]?.s === ">" && adjacent(sig[c], sig[c + 1]))) break;
+            }
+            if (sig[c]?.s === ":") {
+              m = c + 1;
+              continue;
+            }
+            rules++;
+            const body = c + 2;
+            const end = sig[body]?.s === "{" || word(body, "throw") ? endOf(body) : plainEnd(body);
+            if (!(sig[body]?.s === "{" || word(body, "throw")) || !abrupt(body, depth)) rulesOk = false;
+            m = Math.max(m + 1, end + 1);
+            continue;
+          }
+          at = m;
+          m = Math.max(m + 1, endOf(m) + 1);
+        }
+        return fallback && !broken.has(k) && (rules > 0 ? rulesOk : at >= 0 && abrupt(at, depth));
       }
       return false;
     };
-    const labelOf = (k) => (sig[k - 1]?.s === ":" && isName(sig[k - 2]) ? sig[k - 2].s : null);
     // The condition of the statement whose keyword is at `stmt` (an `if`, a `while`, a
     // `do`'s `while` at `kw`, or a `for`: its brackets `b`, closing at `j`) read: its
     // variables known after it as the reference language has it. After `if (c) S`, what
     // `c` brings when false if S cannot complete normally; with `else T`, that if T can,
-    // or what it brings when true if S can and T cannot. After a loop with no `break` of
-    // its own, what its condition brings when false. (Whether a statement can complete
-    // normally is seen from its last statement only.)
+    // or what it brings when true if S can and T cannot. After a loop no `break` leaves,
+    // what its condition brings when false.
     const bringAfter = (b, stmt, kw, j) => {
       if (b.after === "if") {
         const r = finish(b);
-        const end = stmtEnd(j + 1);
+        const end = endOf(j + 1);
         const then = abrupt(j + 1);
-        if (sig[end + 1]?.s !== "else") {
+        if (!word(end + 1, "else")) {
           if (then) knownAfter(r.F);
         } else {
           const other = abrupt(end + 2);
@@ -218,9 +433,7 @@ export function scan(text) {
         return;
       }
       const F = b.after === "for" ? b.forF : finish(b).F;
-      const label = labelOf(stmt);
-      const body = stmt === kw ? [j + 1, stmtEnd(j + 1)] : [stmt + 1, kw - 1];
-      if (F && !breaks(body[0], body[1], label, false)) knownAfter(F);
+      if (F && !broken.has(stmt)) knownAfter(F);
     };
     // The `do`s whose `while` is still to come (where, and in how many blocks), and the
     // `do` of each `while` that ends one.
