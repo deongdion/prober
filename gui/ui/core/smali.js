@@ -26,8 +26,9 @@ const escape = (s) =>
   s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
 // A type in a list of parameters (`(IL…;[L…;)`, read whole so that no word is taken
-// from inside it), its `[`s read with it (so none is read again); a class type ends in `;`.
-const PARAM_TYPE = /\[*(?:L[^;]*;|[ZBSCIJFDV])/g;
+// from inside it), its `[`s read with it (so none is read again); a class type ends in
+// `;` (not one in backquotes: its names are read as the token's).
+const PARAM_TYPE = new RegExp(`\\[*(?:L${CLASS_NAMES};|[ZBSCIJFDV])`, "g");
 // Characters a type descriptor may follow (where smali writes one: after a space, a
 // field's `:`, the `)` of a method's parameters, a list's `{` or `,`, an `=`, a method
 // handle's `@`, the `;` of a type before it in a list of parameters not read whole).
