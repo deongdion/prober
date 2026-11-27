@@ -96,7 +96,43 @@ fn main() {
         eat(env::var(v).unwrap_or_default().as_bytes());
         eat(&[0]);
     }
-    // A profile's settings given in the environment (`CARGO_PROFILE_RELEASE_…`).
+    // A profile's settings given in the environment (`CARGO_PROFILE_RELEASE_…`): those
+    // that change what is compiled watched whether set or not (a build script is run
+    // again only for the variables it names), for the workspace's profiles and Cargo's.
+    let mut profiles = vec![
+        "DEV".to_string(),
+        "RELEASE".to_string(),
+        "TEST".into(),
+        "BENCH".into(),
+    ];
+    if let Ok(text) = fs::read_to_string(manifest_dir.join("..").join("Cargo.toml")) {
+        for line in text.lines() {
+            if let Some(name) = line
+                .trim()
+                .strip_prefix("[profile.")
+                .and_then(|l| l.strip_suffix(']'))
+            {
+                let name = name.to_uppercase().replace('-', "_");
+                if !profiles.contains(&name) {
+                    profiles.push(name);
+                }
+            }
+        }
+    }
+    for p in &profiles {
+        for setting in [
+            "OPT_LEVEL",
+            "DEBUG_ASSERTIONS",
+            "OVERFLOW_CHECKS",
+            "PANIC",
+            "LTO",
+            "CODEGEN_UNITS",
+            "INHERITS",
+        ] {
+            println!("cargo:rerun-if-env-changed=CARGO_PROFILE_{p}_{setting}");
+            println!("cargo:rerun-if-env-changed=CARGO_PROFILE_{p}_BUILD_OVERRIDE_{setting}");
+        }
+    }
     let mut profile: Vec<(String, String)> = env::vars()
         .filter(|(k, _)| k.starts_with("CARGO_PROFILE_"))
         .collect();

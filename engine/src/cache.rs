@@ -204,6 +204,7 @@ impl CodeCache {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(&lock_path)
             .map_err(io(&lock_path))?;
@@ -212,9 +213,10 @@ impl CodeCache {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(e)) => return Err(io(&lock_path)(e)),
         }
-        // The lock removed meanwhile (a directory left empty long, removed): another
-        // session may lock a new one there, so this one is not held.
-        if !lock_path.is_file() {
+        // The lock removed meanwhile (a directory left empty long, removed; its lock
+        // marked first): another session may lock a new one there, so this one, not
+        // that file, is not held.
+        if gone(&lock) {
             return Ok(None);
         }
         let code_path = dir.join("code.bin");
@@ -344,8 +346,10 @@ impl CodeCache {
         // may be growing beside this one), or when it is short and was looked at a while
         // ago (another may have been emptied or closed and removed).
         let (at, when) = w.looked;
-        if now.saturating_sub(at) >= LOOK_AGAIN_BYTES
-            || (grown > w.budget && when.elapsed() >= LOOK_AGAIN_TIME)
+        // (Not when this one alone is past the size: emptying the others gives no room.)
+        if grown <= self.size
+            && (now.saturating_sub(at) >= LOOK_AGAIN_BYTES
+                || (grown > w.budget && when.elapsed() >= LOOK_AGAIN_TIME))
         {
             // The others emptied down to what leaves this one room past this text.
             let others = self
@@ -489,6 +493,17 @@ impl<'a> Bytes<'a> {
     }
 }
 
+/// What a lock is marked with before it is removed (see [`evict`]): a session that took
+/// it meanwhile holds a file no one else will.
+const GONE: &[u8] = b"gone";
+
+/// Whether lock `file` (held) was marked [`GONE`].
+fn gone(file: &File) -> bool {
+    let mut buf = [0u8; 4];
+    let mut f = file;
+    f.seek(SeekFrom::Start(0)).is_ok() && f.read_exact(&mut buf).is_ok() && buf == GONE
+}
+
 /// Whether directory `path` holds a `lock` only, changed longer ago than
 /// [`EMPTIED_KEPT`].
 fn emptied_long_ago(path: &Path) -> bool {
@@ -506,10 +521,10 @@ fn emptied_long_ago(path: &Path) -> bool {
 
 /// Empties stores of `root` other than `keep`, those used least lately first, while
 /// they are over `size` bytes (or more than `MOST_STORES`); gives the bytes of those
-/// left. Directories left of stores emptied a while ago ([`EMPTIED_KEPT`]: a `lock`
-/// only) are removed, their lock held (a session opening one meanwhile finds its lock
-/// gone and goes without). A store is a directory (not a link) named as a key, with a `lock` and an
-/// `index.bin` of this format; nothing else is touched. One whose lock another session
+/// left. Directories left of stores emptied a while ago ([`EMPTIED_KEPT`] since: a
+/// `lock` only) are removed, their lock held (a session opening one meanwhile finds the
+/// lock it holds gone and goes without). A store is a directory (not a link) named as a
+/// key, with a `lock` and an `index.bin` of this format; nothing else is touched. One whose lock another session
 /// holds (or that cannot be opened) is left; one held by no one is emptied while this
 /// holds its lock (its directory and `lock` left: removing a lock another session may
 /// have taken since would let a third take the store beside it).
@@ -533,8 +548,12 @@ fn evict(root: &Path, keep: &str, size: u64) -> u64 {
         }
         let path = d.path();
         if emptied_long_ago(&path) {
-            if let Ok(lock) = OpenOptions::new().write(true).open(path.join("lock"))
+            if let Ok(mut lock) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.join("lock"))
                 && lock.try_lock().is_ok()
+                && lock.set_len(0).and_then(|()| lock.write_all(GONE)).is_ok()
                 && fs::remove_file(path.join("lock")).is_ok()
             {
                 drop(lock);
@@ -578,6 +597,10 @@ fn evict(root: &Path, keep: &str, size: u64) -> u64 {
                     Ok(()) => true,
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 });
+        // When it was emptied (its directory removed that long after).
+        if emptied {
+            let _ = lock.set_modified(std::time::SystemTime::now());
+        }
         drop(lock);
         if emptied {
             total = total.saturating_sub(bytes);
@@ -784,6 +807,39 @@ mod tests {
     }
 
     #[test]
+    fn lock_marked_gone_not_held() {
+        // A session that opened the lock of a directory being removed, and takes it once
+        // the removal lets go: it holds a file no one else will, so it goes without.
+        let r = root("anew");
+        fs::create_dir_all(r.join(OLD)).unwrap();
+        fs::write(r.join(OLD).join("lock"), GONE).unwrap();
+        assert!(CodeCache::open(&r, OLD, DEFAULT_SIZE).unwrap().is_none());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn emptied_lately_kept() {
+        // A store made long ago, emptied now: its directory kept a while from now.
+        let r = root("lately");
+        {
+            let c = CodeCache::open(&r, OLD, 1000).unwrap().unwrap();
+            c.put("a.B", &"x".repeat(40), false, &[]);
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(r.join(OLD).join("lock"))
+            .unwrap();
+        lock.set_modified(std::time::SystemTime::now() - EMPTIED_KEPT * 2)
+            .unwrap();
+        drop(lock);
+        drop(CodeCache::open(&r, NEW, 0).unwrap().unwrap());
+        assert!(!r.join(OLD).join("index.bin").exists());
+        drop(CodeCache::open(&r, NEW, 0).unwrap().unwrap());
+        assert!(r.join(OLD).join("lock").exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
     fn emptied_long_ago_removed() {
         let r = root("gone");
         let old = r.join(OLD);
@@ -796,7 +852,17 @@ mod tests {
         let held = r.join(HELD);
         fs::create_dir_all(&held).unwrap();
         fs::write(held.join("lock"), b"").unwrap();
+        // A session's handle of its lock, opened before: marked gone once removed.
+        let early = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(old.join("lock"))
+            .unwrap();
         let _new = CodeCache::open(&r, NEW, DEFAULT_SIZE).unwrap().unwrap();
+        assert!(!old.join("lock").exists());
+        assert!(gone(&early));
+        drop(early);
+        let _ = fs::remove_dir(&old);
         assert!(!old.exists());
         assert!(held.join("lock").exists());
         drop(_new);
