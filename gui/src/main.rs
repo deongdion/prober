@@ -1,0 +1,19 @@
+//! Desktop app: a window to browse an input's decompiled classes.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+
+fn main() -> anyhow::Result<()> {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(api::Open::default())
+        .invoke_handler(tauri::generate_handler![
+            api::about,
+            api::startup_input,
+            api::pick_input,
+            api::open,
+            api::class_text
+        ])
+        .run(tauri::generate_context!())?;
+    Ok(())
+}

@@ -1,0 +1,68 @@
+// The window: panels registered in their slots, the commands they offer bound to keys,
+// and opening an input.
+
+import { api } from "./core/api.js";
+import { registerPanel, registerCommand, run, mountAll, on, emit } from "./core/registry.js";
+import { mountTree } from "./panels/tree.js";
+import { mountCode } from "./panels/code.js";
+
+// Commands a panel offers (registered when it mounts), with their keys.
+const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W" };
+on("command", ([name, fn]) => registerCommand(name, fn, KEYS[name]));
+
+registerPanel({ id: "tree", slot: "side", mount: mountTree });
+registerPanel({ id: "code", slot: "center", mount: mountCode });
+
+const status = document.querySelector("#status");
+const info = document.querySelector("#info");
+const inputName = document.querySelector("#input-name");
+const openButton = document.querySelector("#open");
+
+on("status", (s) => (info.textContent = s));
+
+registerCommand("open-input", async () => {
+  const path = await api.pickInput();
+  if (path) await openInput(path);
+}, "Ctrl+O");
+
+async function openInput(path) {
+  openButton.disabled = true;
+  status.textContent = "Loading and planning…";
+  try {
+    const input = await api.open(path);
+    inputName.textContent = path;
+    inputName.title = path;
+    inputName.classList.remove("muted");
+    const top = input.classes.filter((c) => !c.raw.includes("$")).length;
+    status.textContent = `${top} classes · ${(input.ms / 1000).toFixed(1)} s`;
+    info.textContent = input.warnings.length || input.failures.length
+      ? `${input.warnings.length} warnings, ${input.failures.length} classes failed to load`
+      : "Ready";
+    emit("input-opened", input);
+  } catch (e) {
+    status.textContent = "";
+    info.textContent = `Could not open ${path}: ${e}`;
+  } finally {
+    openButton.disabled = false;
+  }
+}
+
+openButton.addEventListener("click", () => run("open-input"));
+
+// Resizing the side panel.
+const split = document.querySelector("#split");
+const side = document.querySelector("#side");
+split.addEventListener("pointerdown", (e) => {
+  split.setPointerCapture(e.pointerId);
+  split.classList.add("drag");
+  const move = (m) => (side.style.width = `${Math.max(180, Math.min(m.clientX, innerWidth - 300))}px`);
+  split.addEventListener("pointermove", move);
+  split.addEventListener("pointerup", () => {
+    split.classList.remove("drag");
+    split.removeEventListener("pointermove", move);
+  }, { once: true });
+});
+
+mountAll({});
+api.about().then(([name, version]) => (document.title = `${name} ${version}`));
+api.startupInput().then((path) => path && openInput(path));

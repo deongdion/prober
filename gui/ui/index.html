@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>redex</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="toolbar">
+    <button id="open" title="Open an APK, dex, jar or class file (Ctrl+O)">Open…</button>
+    <span id="input-name" class="muted">No input open</span>
+    <span class="spacer"></span>
+    <span id="status" class="muted"></span>
+  </header>
+  <main id="layout">
+    <aside id="side" data-slot="side"></aside>
+    <div id="split" title="Drag to resize"></div>
+    <section id="center" data-slot="center"></section>
+  </main>
+  <footer id="statusbar"><span id="info" class="muted"></span></footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
