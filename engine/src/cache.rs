@@ -200,24 +200,17 @@ impl CodeCache {
             move |source| Error::Io { path, source }
         };
         let lock_path = dir.join("lock");
-        // The directory made, then its lock; made again when an emptying removed the
-        // directory (left empty long) between the two.
-        let mut tries = 0;
-        let lock = loop {
-            fs::create_dir_all(&dir).map_err(io(&dir))?;
-            match OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                Ok(lock) => break lock,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 3 => tries += 1,
-                Err(e) => return Err(io(&lock_path)(e)),
+        // Locked; once more when not its own (an emptying marked and removed it between
+        // opening and locking it: a new one may be there), else held by another session.
+        let mut taken = None;
+        for _ in 0..2 {
+            let lock = open_lock(&dir, &lock_path, &mut || {})?;
+            taken = take_lock(lock, &lock_path).map_err(io(&lock_path))?;
+            if taken.is_some() {
+                break;
             }
-        };
-        let Some(lock) = take_lock(lock, &lock_path).map_err(io(&lock_path))? else {
+        }
+        let Some(lock) = taken else {
             return Ok(None);
         };
         let code_path = dir.join("code.bin");
@@ -408,6 +401,44 @@ fn record(raw: &str, e: &Entry) -> Option<Vec<u8>> {
     out.extend(crc32fast::hash(&p).to_le_bytes());
     out.extend(p);
     Some(out)
+}
+
+/// The lock file `lock_path` of store directory `dir`, both made if need be: the directory,
+/// then the lock; made again (three times at most) when the directory is gone between the
+/// two (an emptying removed it, left empty long), or is being removed (where a removal
+/// waits for others' handles, making a file in it is denied meanwhile: a moment later).
+/// `between` runs between the two (a test's emptying).
+fn open_lock(dir: &Path, lock_path: &Path, between: &mut dyn FnMut()) -> Result<File> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let mut tries: u64 = 0;
+    loop {
+        let made = fs::create_dir_all(dir).map_err(|e| (dir, e));
+        let opened = made.and_then(|()| {
+            between();
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .map_err(|e| (lock_path, e))
+        });
+        match opened {
+            Ok(lock) => return Ok(lock),
+            Err((_, e)) if tries < 3 && matches!(e.kind(), NotFound | PermissionDenied) => {
+                if e.kind() == PermissionDenied {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (tries + 1)));
+                }
+                tries += 1;
+            }
+            Err((path, source)) => {
+                return Err(Error::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
 }
 
 /// The entries of an index (a later record of a class over an earlier one), where its
@@ -936,6 +967,34 @@ mod tests {
         drop(lock);
         drop(CodeCache::open(&r, NEW, DEFAULT_SIZE).unwrap().unwrap());
         assert!(!old.exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn lock_made_again_when_dir_removed() {
+        // The directory removed between making it and opening the lock: made again, up to
+        // three times more; removed every time, an error.
+        let r = root("lock-again");
+        let dir = r.join("0123456789abcdef0123456789abcdef");
+        let lock = dir.join("lock");
+        let mut removed = 0;
+        let mut remove = || {
+            if removed < 3 {
+                removed += 1;
+                fs::remove_dir(&dir).unwrap();
+            }
+        };
+        assert!(open_lock(&dir, &lock, &mut remove).is_ok());
+        assert_eq!(removed, 3);
+        assert!(lock.exists());
+        fs::remove_file(&lock).unwrap();
+        let mut calls = 0;
+        let mut always = || {
+            calls += 1;
+            fs::remove_dir(&dir).unwrap();
+        };
+        assert!(open_lock(&dir, &lock, &mut always).is_err());
+        assert_eq!(calls, 4);
         let _ = fs::remove_dir_all(&r);
     }
 
