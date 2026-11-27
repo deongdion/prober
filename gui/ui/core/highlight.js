@@ -155,7 +155,12 @@ export function scan(text) {
     // Whether a name at `k` before a `:` labels a statement (one at a statement's start:
     // after a block's brace, a `;`, an `else` or a `do`, the head of an `if`, a `while` or
     // a `for`, or another label or a case's `:`, not a ternary's).
+    const labeled = [];
     const labels = (k) => {
+      if (labeled[k] === undefined) labeled[k] = isLabel(k);
+      return labeled[k];
+    };
+    const isLabel = (k) => {
       if (!isName(sig[k]) || sig[k + 1]?.s !== ":") return false;
       const before = sig[k - 1];
       if (!before || before.s === "{" || before.s === "}" || before.s === ";") return true;
@@ -165,12 +170,24 @@ export function scan(text) {
         return o !== undefined && (word(o - 1, "if") || word(o - 1, "while") || word(o - 1, "for"));
       }
       if (before.s !== ":") return false;
-      // Of a `case` (or a `default`), or of a label: no `?` back to the statement's start.
-      for (let m = k - 2, n = 0; m >= 0 && n < 64; m--, n++) {
+      // After a label known already (a chain of them, read from its start).
+      if (labeled[k - 2] === true) return true;
+      // The `:` of a `case` (or a `default`: as many ternaries' `?`s as `:`s back to it,
+      // `case c ? 1 : 2:`), or of a label (no ternary back to the statement's start).
+      // A wildcard's `?` (`case List<?> l:`) is none.
+      let asks = 0;
+      let colons = 0;
+      for (let m = k - 2, n = 0; m >= 0 && n < 4096; m--, n++) {
         const x = sig[m].s;
         if (closes(x)) m = back[m] ?? m;
-        else if (x === "?") return false;
-        else if (x === ";" || x === "{" || x === "}") return true;
+        else if (word(m, "case") || word(m, "default")) return asks === colons;
+        else if (x === "?") {
+          const after = sig[m + 1]?.s;
+          const wildcard = sig[m - 1]?.s === "<" || after === ">" || after === "," ||
+            after === "extends" || after === "super";
+          if (!wildcard) asks++;
+        } else if (x === ":") colons++;
+        else if (x === ";" || x === "{" || x === "}") return asks === 0;
       }
       return false;
     };
@@ -349,46 +366,64 @@ export function scan(text) {
     // Whether the statement at `k` cannot complete normally, as the reference language
     // has it (as far as is seen from the tokens: a `switch`'s cases are not matched
     // against its type).
-    // (Past 200 statements in one another, taken as completing normally; what that was
-    // taken in is not kept, so a later look from nearer finds it.)
+    // (Worked out with no recursion: a statement whose parts are not known yet waits on
+    // a stack while they are worked out first, each once.)
     const abr = [];
-    let cut = 0;
-    const abrupt = (k, depth = 0) => {
-      if (abr[k] !== undefined) return abr[k];
-      if (depth > 200) {
-        cut++;
-        return false;
+    const abrupt = (from) => {
+      if (abr[from] !== undefined) return abr[from];
+      const todo = [from];
+      while (todo.length > 0) {
+        const k = todo[todo.length - 1];
+        if (abr[k] !== undefined) {
+          todo.pop();
+          continue;
+        }
+        const missing = [];
+        // (A part is after the statement's start; one that is not is taken as completing
+        // normally.)
+        const get = (c) => {
+          if (!(c > k)) return false;
+          const v = abr[c];
+          if (v === undefined) missing.push(c);
+          return v === true;
+        };
+        const r = abruptOf(k, get);
+        if (missing.length === 0) {
+          abr[k] = r;
+          todo.pop();
+        } else todo.push(...missing);
       }
-      const before = cut;
-      const r = abruptOf(k, depth + 1);
-      if (cut === before) abr[k] = r;
-      return r;
+      return abr[from];
     };
-    const abruptOf = (k, depth) => {
+    const abruptOf = (k, get) => {
       const t = sig[k];
       if (!t) return false;
       if (t.s === "{") {
         const e = pair[k] ?? last;
         let at = -1;
         for (let m = k + 1; m < e; m = Math.max(m + 1, endOf(m) + 1)) at = m;
-        return at >= 0 && abrupt(at, depth);
+        return at >= 0 && get(at);
       }
-      if (labels(k)) return abrupt(k + 2, depth) && !targeted.has(k + 2);
+      if (labels(k)) return get(k + 2) && !targeted.has(k + 2);
       if (t.kind !== "word" || sig[k - 1]?.s === ".") return false;
       if (JUMPS.has(t.s)) return true;
       if (t.s === "yield") {
-        // (Not a variable's: `yield = 1;`, `yield += 1;`, `yield++;`, `yield.x();`.)
+        // (Not a variable's: `yield = 1;`, `yield += 1;`, `yield++;`, `yield.x();`; but
+        // `yield ++x;` is a yield.)
         const n = sig[k + 1];
         const n2 = sig[k + 2];
         return !!n && !(n.s === "=" || n.s === "." || n.s === "[" || n.s === ";" ||
-          ((n.s === "+" || n.s === "-") && n2?.s === n.s && adjacent(n, n2)) ||
+          ((n.s === "+" || n.s === "-") && n2?.s === n.s && adjacent(n, n2) && sig[k + 3]?.s === ";") ||
           (n.kind === "punct" && n2?.s === "=" && adjacent(n, n2)) ||
           (n.s === "<" && n2?.s === "<") || (n.s === ">" && n2?.s === ">"));
       }
       const head = sig[k + 1]?.s === "(" ? pair[k + 1] : undefined;
       if (t.s === "if" && head !== undefined) {
         const then = endOf(head + 1);
-        return word(then + 1, "else") && abrupt(head + 1, depth) && abrupt(then + 2, depth);
+        if (!word(then + 1, "else")) return false;
+        const a = get(head + 1);
+        const b = get(then + 2);
+        return a && b;
       }
       if (t.s === "while" && head !== undefined) return always(k + 2, head, false) && !targeted.has(k);
       if (t.s === "do") {
@@ -404,18 +439,20 @@ export function scan(text) {
         }
         return semis.length === 2 && always(semis[0] + 1, semis[1], true) && !targeted.has(k);
       }
-      if (t.s === "synchronized" && head !== undefined) return abrupt(head + 1, depth);
+      if (t.s === "synchronized" && head !== undefined) return get(head + 1);
       if (t.s === "try") {
         let m = k + 1;
         if (sig[m]?.s === "(") m = (pair[m] ?? last) + 1;
-        let all = abrupt(m, depth);
+        let all = get(m);
         m = pair[m] ?? last;
         while (word(m + 1, "catch") && sig[m + 2]?.s === "(") {
           const body = (pair[m + 2] ?? last) + 1;
-          all = all && abrupt(body, depth);
+          const v = get(body);
+          all = all && v;
           m = pair[body] ?? last;
         }
-        return all || (word(m + 1, "finally") && abrupt(m + 2, depth));
+        const fin = word(m + 1, "finally") && get(m + 2);
+        return all || fin;
       }
       if (t.s === "switch" && head !== undefined && sig[head + 1]?.s === "{") {
         // With a default, no break of its own, and each rule (or the last group) not
@@ -445,14 +482,14 @@ export function scan(text) {
             rules++;
             const body = c + 2;
             const end = sig[body]?.s === "{" || word(body, "throw") ? endOf(body) : plainEnd(body);
-            if (!(sig[body]?.s === "{" || word(body, "throw")) || !abrupt(body, depth)) rulesOk = false;
+            if (!(sig[body]?.s === "{" || word(body, "throw")) || !get(body)) rulesOk = false;
             m = Math.max(m + 1, end + 1);
             continue;
           }
           at = m;
           m = Math.max(m + 1, endOf(m) + 1);
         }
-        return fallback && !targeted.has(k) && (rules > 0 ? rulesOk : at >= 0 && abrupt(at, depth));
+        return fallback && !targeted.has(k) && (rules > 0 ? rulesOk : at >= 0 && get(at));
       }
       return false;
     };
