@@ -55,6 +55,9 @@ def own_code(code, cls):
         end = next((j for j in range(i + 1, hi) if lines[j].startswith(ind + "}")), None)
         if end is None:
             return code
+        # Its annotations, on the lines right above its head.
+        while i > lo and lines[i - 1].startswith(ind + "@"):
+            i -= 1
         lo, hi, pad = i, end + 1, len(ind)
     if pad == 0 and lo == 0:
         return code
@@ -64,7 +67,7 @@ def own_code(code, cls):
     def used(imp):
         # The name an import brings in (a wildcard's any), used in the block.
         name = imp.rstrip(";").split(".")[-1]
-        return name == "*" or re.search(r"\b" + re.escape(name) + r"\b", text) is not None
+        return name == "*" or re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text) is not None
 
     package = [l for l in lines if l.startswith("package ")][:1]
     imports = [l for l in lines if l.startswith("import ") and used(l)]
