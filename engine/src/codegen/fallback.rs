@@ -1596,6 +1596,33 @@ pub fn write_class(
                 bridged.entry(called).or_default().push(m);
             }
         }
+        // A bridge calling another left out: its overrides go on to the method that one
+        // calls (a few steps at most).
+        for _ in 0..8 {
+            let chained: Vec<u32> = bridged
+                .keys()
+                .copied()
+                .filter(|k| bridged.values().flatten().any(|b| b.method == *k))
+                .collect();
+            if chained.is_empty() {
+                break;
+            }
+            for k in chained {
+                let Some(those) = bridged.remove(&k) else {
+                    continue;
+                };
+                let next = bridged
+                    .iter()
+                    .find(|(_, v)| v.iter().any(|b| b.method == k))
+                    .map(|(&t, _)| t);
+                match next {
+                    Some(t) => bridged.entry(t).or_default().extend(those),
+                    None => {
+                        bridged.insert(k, those);
+                    }
+                }
+            }
+        }
     }
     let class = ClassInfo {
         bridged: &bridged,

@@ -1377,15 +1377,18 @@ impl Overrides {
         self.owners.is_empty()
     }
 
-    /// These and `other`'s owners (each once), with the widest access of them all.
+    /// These and `other`'s owners (each once), with the widest access of them all (one
+    /// owner's two methods, overridden by a method and its bridge, may differ in it).
     pub fn merge(&mut self, other: Overrides) {
+        if other.owners.is_empty() {
+            return;
+        }
+        if self.owners.is_empty() || access_rank(other.access) > access_rank(self.access) {
+            self.access = other.access;
+        }
         for o in other.owners {
             if !self.owners.contains(&o) {
-                let first = self.owners.is_empty();
                 self.owners.push(o);
-                if first || access_rank(other.access) > access_rank(self.access) {
-                    self.access = other.access;
-                }
             }
         }
     }
@@ -1412,6 +1415,12 @@ mod tests {
         none.merge(c);
         assert_eq!(none.owners, vec![Box::<str>::from("p.B")]);
         assert_eq!(none.access, 0);
+        // An owner already there, overridden public through the bridge: public.
+        let mut d = Overrides::default();
+        d.add("p.B", F::PUBLIC);
+        none.merge(d);
+        assert_eq!(none.owners, vec![Box::<str>::from("p.B")]);
+        assert_eq!(none.access, F::PUBLIC);
     }
 
     fn class(parents: &[&str], methods: &[(&str, u32, &[&str])]) -> AppClass {
