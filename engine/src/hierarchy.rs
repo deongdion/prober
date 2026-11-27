@@ -247,6 +247,9 @@ pub struct Hierarchy {
     ups: std::sync::RwLock<UpsCache>,
 }
 
+/// Most classes [`Hierarchy::ups_among`] looks for along a list, not through a set.
+const AMONG_ALONG: usize = 4;
+
 /// Most bytes the cached [`Ups`] hold (see [`Ups::bytes`]): past it, a class's is
 /// walked each time it is asked for, its work still bounded.
 const UPS_CACHED: usize = 1 << 26;
@@ -634,14 +637,20 @@ impl Hierarchy {
     }
 
     /// Which of `among` class `sub` is or has among its supertypes as far as
-    /// [`Self::ups`] goes, by index: its list taken once for all of them.
+    /// [`Self::ups`] goes, by index: its list taken once for all of them. A few looked
+    /// for along the list each; more through a set of its names.
     pub fn ups_among(&self, sub: &str, among: &[Box<str>]) -> Vec<usize> {
         let u = self.ups(sub);
-        let names: HashSet<&str> = u.names.iter().map(|n| &**n).collect();
-        among
+        let found: Vec<bool> = if among.len() <= AMONG_ALONG {
+            among.iter().map(|o| u.names.contains(o)).collect()
+        } else {
+            let names: HashSet<&str> = u.names.iter().map(|n| &**n).collect();
+            among.iter().map(|o| names.contains(&**o)).collect()
+        };
+        found
             .iter()
             .enumerate()
-            .filter(|(_, o)| names.contains(&***o))
+            .filter(|&(_, &f)| f)
             .map(|(i, _)| i)
             .collect()
     }
@@ -1604,6 +1613,13 @@ mod tests {
         // One the cache has no room for: walked for the call, the same answer.
         assert_eq!(w.ups_among("a.A", &owners), vec![1]);
         assert_eq!(w.ups_among("a.A", &owners), vec![1]);
+        // More than looked for along the list: through a set, the same answer.
+        let many: Vec<Box<str>> = ["a.Q", "a.A", "a.D", "a.R", "a.A", "java.lang.Object"]
+            .iter()
+            .map(|&n| n.into())
+            .collect();
+        assert!(many.len() > super::AMONG_ALONG);
+        assert_eq!(w.ups_among("a.D", &many), vec![1, 2, 4, 5]);
         assert_eq!(w.ups.read().map(|c| c.by_class.len()).ok(), Some(3));
         assert_eq!(
             w.ups.read().map(|c| (c.by_class.len(), c.bytes)).ok(),
