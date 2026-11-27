@@ -156,8 +156,13 @@ export function scan(text) {
     // after a block's brace, a `;`, an `else` or a `do`, the head of an `if`, a `while` or
     // a `for`, or another label or a case's `:`, not a ternary's).
     const labeled = [];
+    // (A chain of labels, `a: b: while`, is read from its start, each knowing the one
+    // before it, whichever is asked first.)
     const labels = (k) => {
-      if (labeled[k] === undefined) labeled[k] = isLabel(k);
+      if (labeled[k] !== undefined) return labeled[k];
+      let m = k;
+      while (m >= 2 && labeled[m - 2] === undefined && sig[m - 1]?.s === ":" && isName(sig[m - 2])) m -= 2;
+      for (; m <= k; m += 2) labeled[m] = isLabel(m);
       return labeled[k];
     };
     const isLabel = (k) => {
@@ -182,9 +187,8 @@ export function scan(text) {
         if (closes(x)) m = back[m] ?? m;
         else if (word(m, "case") || word(m, "default")) return asks === colons;
         else if (x === "?") {
-          const after = sig[m + 1]?.s;
-          const wildcard = sig[m - 1]?.s === "<" || after === ">" || after === "," ||
-            after === "extends" || after === "super";
+          // (A wildcard's comes right after a `<` or a `,` of type arguments.)
+          const wildcard = sig[m - 1]?.s === "<" || sig[m - 1]?.s === ",";
           if (!wildcard) asks++;
         } else if (x === ":") colons++;
         else if (x === ";" || x === "{" || x === "}") return asks === 0;
@@ -391,7 +395,7 @@ export function scan(text) {
         if (missing.length === 0) {
           abr[k] = r;
           todo.pop();
-        } else todo.push(...missing);
+        } else for (const c of missing) todo.push(c);
       }
       return abr[from];
     };
