@@ -4,17 +4,22 @@
 // names a class of the input. A member's name after `->` is left as it is (it may look
 // like a type or a label).
 
+// The names of a class type after its `L`: each in backquotes when it holds a space
+// (`Lpkg/`a b`;`), read one character or one quoted name at a time (so a type not
+// ended backtracks over no choice).
+const CLASS_NAMES = "(?:[^;:\\s(){},\"`]|`[^`\\n]*`)*";
+
 const TOKEN = new RegExp([
   "(#[^\\n]*)", // 1 comment
   "(\"(?:[^\"\\\\\\n]|\\\\.)*\"?|'(?:[^'\\\\\\n]|\\\\.)*'?)", // 2 string or character
   "(->(?:`[^`\\n]*`|[^\\s(:`]+))", // 3 member name
   "((?<![\\w$])\\.[a-z][\\w-]*)", // 4 directive
   "(:(?:goto|cond|array|pswitch_data|sswitch_data|pswitch|sswitch|try_start|try_end|catch|catchall)_-?[0-9a-f]+\\b)", // 5 label
-  "(\\[+(?:L[^;:\\s(){},\"`]*;?)?|L[^;:\\s(){},\"`]*;?)", // 6 class type (else, what one would start: plain)
+  `(\\[+(?:L${CLASS_NAMES};?)?|L${CLASS_NAMES};?)`, // 6 class type (else, what one would start: plain)
   "\\b([vp]\\d+)\\b", // 7 register
   "((?<![\\w$.])-?(?:0x[0-9a-fA-F]+[tsL]?|\\d+(?:\\.\\d+)?(?:E-?\\d+)?f?|NaNf?|Infinityf?)(?![\\w$]))", // 8 number
   "([A-Za-z_$][\\w$/-]*)", // 9 word (taken whole, so no type or number starts inside one)
-  "(\\((?:\\[*(?:L[^;:\\s(){},\"`]*;|[ZBSCIJFDV]))*\\))", // 10 list of parameters
+  `(\\((?:\\[*(?:L${CLASS_NAMES};|[ZBSCIJFDV]))*\\))`, // 10 list of parameters
 ].join("|"), "g");
 
 const escape = (s) =>
@@ -34,7 +39,7 @@ const TYPE_AFTER = /[\s:(){},=@;]/;
  */
 export function highlightSmali(text, classOf) {
   const type = (s) => {
-    const raw = s.replace(/^\[*L/, "").slice(0, -1).replaceAll("/", ".");
+    const raw = s.replace(/^\[*L/, "").slice(0, -1).replaceAll("`", "").replaceAll("/", ".");
     return classOf(raw)
       ? `<span class="ty name" data-raw="${escape(raw)}">${escape(s)}</span>`
       : `<span class="ty">${escape(s)}</span>`;
