@@ -14,6 +14,12 @@ pub enum Error {
     /// signatures repeated at every use can be far larger than the input).
     #[error("generated text beyond what its code may produce")]
     TextBudget,
+    /// An input opened to be served stopped before it was planned.
+    #[error("input closed before its classes were planned")]
+    NotServed,
+    /// A session's worker is gone (it stopped, or a request to it was dropped).
+    #[error("session closed")]
+    SessionClosed,
     /// The worker thread pool could not be started.
     #[error("thread pool could not be started")]
     ThreadPool(#[source] rayon::ThreadPoolBuildError),

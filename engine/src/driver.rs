@@ -272,16 +272,157 @@ pub fn decompile_fallback(input: &[PathBuf], opts: &Options) -> Result<Report> {
         .build()
         .map_err(Error::ThreadPool)?;
     let t = Instant::now();
-    let mut report = pool.install(|| run(input, opts, &pool))?;
+    let mut report = pool.install(|| run(input, opts, &pool, None))?;
     let t_end = t.elapsed().as_secs_f64() * 1000.0;
     report.timings.teardown_ms = t_end - report.timings.run_ms;
     Ok(report)
 }
 
+/// Plans `input` as [`decompile_fallback`] does, then, instead of writing anything,
+/// calls `serve` with its classes, to be written one at a time while it runs (see
+/// [`Classes`]), and the report of loading and planning (its index moved to the
+/// classes, filled whatever `opts.index`); returns what `serve` does. Resources and
+/// `opts.output_dir`, `zip` and `classes` are not used. `serve` runs on a worker of the
+/// run's own thread pool.
+pub fn open_with<R: Send>(
+    input: &[PathBuf],
+    opts: &Options,
+    serve: impl for<'p> FnOnce(&Classes<'p>, Report) -> R + Send,
+) -> Result<R> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.threads.unwrap_or(0))
+        .build()
+        .map_err(Error::ThreadPool)?;
+    let opts = Options {
+        index: true,
+        resources: false,
+        sources: true,
+        zip: None,
+        classes: Vec::new(),
+        ..opts.clone()
+    };
+    let mut serve = Some(serve);
+    let mut out = None;
+    let mut each = |c: &Classes<'_>, report: Report| {
+        if let Some(f) = serve.take() {
+            out = Some(f(c, report));
+        }
+    };
+    pool.install(|| run(input, &opts, &pool, Some(&mut each)))?;
+    // `run` calls it once its classes are planned (an error before returns above).
+    out.ok_or(Error::NotServed)
+}
+
+/// An input's classes, planned and written one at a time (see [`open_with`]). Each
+/// writing is the same whatever was written before: it takes text and lookup work from
+/// budgets of its own, as large as a whole run's of the class's dex.
+pub struct Classes<'p> {
+    prog: Program<'p>,
+    index: &'p [ClassIndex],
+    jvm_files: &'p [(PathBuf, String)],
+    lookups: Option<u64>,
+}
+
+/// A class written by [`Classes::text`].
+#[derive(Debug)]
+pub struct ClassText {
+    /// The text of the file of its top-level class.
+    pub text: String,
+    /// Nested classes left out of it, as a run reports them.
+    pub failures: Vec<ClassFailure>,
+    /// Its dex's lookup work ran out while it was written (see
+    /// [`crate::input::Warning::LookupsOut`]).
+    pub lookups_out: bool,
+}
+
+impl Classes<'_> {
+    /// Every class (nested ones too), in load order, as [`Report::index`] lists them.
+    pub fn index(&self) -> &[ClassIndex] {
+        self.index
+    }
+
+    /// The file written for class `raw` (as in the input, with `$`; a nested one gives its
+    /// top-level class's). None when the input has no such class.
+    pub fn text(&self, raw: &str) -> Option<Result<ClassText>> {
+        let mut top = raw;
+        while let Some(o) = self.prog.names.outer.get(top) {
+            top = o;
+        }
+        let Some(&(di, def)) = self.prog.first.get(top) else {
+            // A class read from a class file: written when it was planned.
+            let e = self
+                .index
+                .iter()
+                .find(|c| c.raw == raw && c.dex.is_empty())?;
+            let (_, text) = self.jvm_files.iter().find(|(p, _)| *p == e.file)?;
+            return Some(Ok(ClassText {
+                text: text.clone(),
+                failures: Vec::new(),
+                lookups_out: false,
+            }));
+        };
+        let texts = dex_budgets(self.prog.dexes, self.lookups);
+        let prog = Program {
+            dex_texts: &texts,
+            ..self.prog
+        };
+        let mut text = String::new();
+        let mut stats = Stats::default();
+        let mut failures = Vec::new();
+        let r = prog.render(di, def, false, &mut text, &mut stats, &mut failures);
+        let lookups_out = texts.get(di).is_some_and(|t| t.lookups().refused());
+        Some(r.map(|()| ClassText {
+            text,
+            failures,
+            lookups_out,
+        }))
+    }
+}
+
+/// Size counted for a budget: at most 16 times the input bytes it took, so zeros padded
+/// onto a compressed dex add nothing (real dex and class files compress to no less than
+/// 0.15 of their size).
+fn counted(size: u64, weight: u64) -> u64 {
+    size.min(weight.saturating_mul(16))
+}
+
+/// The text budget of each of `dexes`: 16 KiB plus 64 times its size (real dex files
+/// write at most 8.2 times their size; the smallest, under 2 KB, under 3 KB). No budget
+/// is shared, so a dex cannot take what another's classes need; but sub-dexes of one v41
+/// container share one, as each reads the whole container.
+fn dex_budgets(
+    dexes: &[DexFile],
+    lookups: Option<u64>,
+) -> Vec<std::sync::Arc<crate::input::TextBudget>> {
+    let mut texts: Vec<std::sync::Arc<crate::input::TextBudget>> = Vec::with_capacity(dexes.len());
+    for (i, d) in dexes.iter().enumerate() {
+        let shared = i
+            .checked_sub(1)
+            .filter(|&p| dexes.get(p).is_some_and(|p| p.same_file(d)))
+            .and_then(|p| texts.get(p).cloned());
+        texts.push(shared.unwrap_or_else(|| {
+            std::sync::Arc::new(crate::input::TextBudget::new(
+                16 << 10,
+                counted(d.byte_len() as u64, d.weight()),
+                lookups,
+            ))
+        }));
+    }
+    texts
+}
+
 /// First definition of a class: dex index and class_def index.
 type ClassRef = (usize, u32);
 
-fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Report> {
+/// What [`open_with`] serves an input's classes to.
+type Serve<'s> = dyn for<'p> FnMut(&Classes<'p>, Report) + 's;
+
+fn run(
+    input: &[PathBuf],
+    opts: &Options,
+    pool: &rayon::ThreadPool,
+    serve: Option<&mut Serve<'_>>,
+) -> Result<Report> {
     let mut report = Report::default();
     let t0 = Instant::now();
     let (loaded, resources) = rayon::join(
@@ -1018,30 +1159,10 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         }
         // Java class files: one file per top-level class not already defined in dex.
         let mut jvm_files: Vec<(PathBuf, String)> = Vec::new();
-        // Source text: each dex may write 16 KiB plus 64 times its size, all class files
-        // together 4 MiB plus 64 times theirs (real dex files write at most 8.2 times
-        // their size; the smallest, under 2 KB, under 3 KB). No budget is shared, so a
-        // dex cannot take what another's classes need.
+        // Source text: each dex's own (see `dex_budgets`), all class files together 4 MiB
+        // plus 64 times theirs.
         use crate::input::TextBudget;
-        // Size counted for a budget: at most 16 times the input bytes it took, so zeros
-        // padded onto a compressed dex add nothing (real dex and class files compress to
-        // no less than 0.15 of their size).
-        let counted = |size: u64, weight: u64| size.min(weight.saturating_mul(16));
-        // Sub-dexes of one v41 container share one budget: each reads the whole container.
-        let mut dex_texts: Vec<std::sync::Arc<TextBudget>> = Vec::with_capacity(dexes.len());
-        for (i, d) in dexes.iter().enumerate() {
-            let shared = i
-                .checked_sub(1)
-                .filter(|&p| dexes[p].same_file(d))
-                .map(|p| dex_texts[p].clone());
-            dex_texts.push(shared.unwrap_or_else(|| {
-                std::sync::Arc::new(TextBudget::new(
-                    16 << 10,
-                    counted(d.byte_len() as u64, d.weight()),
-                    opts.text_limits.lookups,
-                ))
-            }));
-        }
+        let dex_texts = dex_budgets(&dexes, opts.text_limits.lookups);
         if opts.sources && !class_files.is_empty() {
             let class_bytes: u64 = class_files.iter().map(|(_, b)| b.len() as u64).sum();
             let texts = TextBudget::new(
@@ -1134,7 +1255,7 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
         drop(class_files);
         drop(planned_raw);
         let root = opts.output_dir.join("sources");
-        if opts.zip.is_none() && !(planned.is_empty() && jvm_files.is_empty()) {
+        if serve.is_none() && opts.zip.is_none() && !(planned.is_empty() && jvm_files.is_empty()) {
             let dirs: HashSet<PathBuf> = planned
                 .iter()
                 .map(|p| &p.rel_path)
@@ -1201,6 +1322,18 @@ fn run(input: &[PathBuf], opts: &Options, pool: &rayon::ThreadPool) -> Result<Re
             annotation_targets: &annotation_targets,
             var_params: &var_params,
         };
+        if let Some(serve) = serve {
+            report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let index = std::mem::take(&mut report.index);
+            let classes = Classes {
+                prog,
+                index: &index,
+                jvm_files: &jvm_files,
+                lookups: opts.text_limits.lookups,
+            };
+            serve(&classes, std::mem::take(&mut report));
+            return Ok(report);
+        }
         let progress = opts.progress.as_deref();
         if let Some(p) = progress {
             p.add_total((planned.len() + jvm_files.len()) as u64);
@@ -1464,6 +1597,7 @@ fn write_resources_zip(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct Program<'a> {
     dexes: &'a [DexFile],
     types: &'a [Vec<Box<str>>],
