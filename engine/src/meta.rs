@@ -827,10 +827,18 @@ impl<'a, 'k> Walk<'a, 'k> {
     fn types(&mut self, from: usize, end: usize) {
         let mut i = from;
         while i < end {
-            // Not an annotation's element (`name = …`).
+            // Not an annotation's element (`name = …`), nor a name declared after its type
+            // (a record's component, `b a,`).
+            let p = self.prev(i);
+            let declared = matches!(self.word(i + 1), "," | ")")
+                && (matches!(p, ">" | "]")
+                    || (i > from
+                        && self.is_ident(i - 1)
+                        && (!keyword(p) || PRIMITIVES.contains(&p))));
             if self.is_name(i)
-                && self.prev(i) != "."
+                && p != "."
                 && self.word(i + 1) != "="
+                && !declared
                 && !PRIMITIVES.contains(&self.word(i))
             {
                 i = self.class_use(i);
@@ -1396,6 +1404,15 @@ impl<'a, 'k> Walk<'a, 'k> {
                 continue;
             }
             let w = self.word(i);
+            // A call's type arguments (`x.<b>m()`): types.
+            if w == "<"
+                && self.prev(i) == "."
+                && let Some(past) = self.type_args_end(i, end)
+            {
+                self.types(i + 1, past - 1);
+                i = past;
+                continue;
+            }
             // A local class (`class L extends B {`): its header's types, its body apart.
             if matches!(w, "class" | "interface" | "enum" | "record")
                 && self.prev(i) != "."
@@ -1498,9 +1515,12 @@ impl<'a, 'k> Walk<'a, 'k> {
                         && (!self.is_ident(k)
                             || matches!(w, "return" | "throw" | "case" | "yield" | "assert"))
                 };
-                let typed = (self.is_ident(t)
-                    && !keyword(past)
-                    && (args.is_none() || matches!(after, "=" | ";" | ":")))
+                let typed = prev == "instanceof"
+                    || (next == "." && self.word(i + 2) == "class")
+                    || (next == "::" && self.word(i + 2) == "new")
+                    || (self.is_ident(t)
+                        && !keyword(past)
+                        && (args.is_none() || matches!(after, "=" | ";" | ":")))
                     || (past == "[" && after == "]")
                     || (prev == "("
                         && past == ")"
@@ -1566,7 +1586,9 @@ impl<'a, 'k> Walk<'a, 'k> {
     }
 
     /// The token after the `>` closing the type arguments opened at `lt` (`<`), when only
-    /// a type's tokens are between (names, `.`, `,`, `?`, `[]`, `&`, `extends`, `super`).
+    /// type arguments' tokens are between: names, `.`, `,`, `[]`, a wildcard (`?` before
+    /// `extends`, `super`, `,` or `>`) and its bound (not `&`: no type argument has one;
+    /// `a < b && c > d` is a condition).
     fn type_args_end(&self, lt: usize, end: usize) -> Option<usize> {
         let mut depth = 0usize;
         let mut k = lt;
@@ -1580,7 +1602,9 @@ impl<'a, 'k> Walk<'a, 'k> {
                         return Some(k + 1);
                     }
                 }
-                "." | "," | "?" | "[" | "]" | "&" | "extends" | "super" => {}
+                "[" if self.word(k + 1) == "]" => {}
+                "?" if matches!(self.word(k + 1), "extends" | "super" | "," | ">") => {}
+                "." | "," | "]" | "extends" | "super" => {}
                 _ if self.is_ident(k) && (!keyword(w) || PRIMITIVES.contains(&w)) => {}
                 _ => return None,
             }
@@ -2293,6 +2317,82 @@ public class G<K extends Comparable<K>, V> {
                 "I@29=a.O$I",
                 "X@29:a.X",
                 "n@30=a.O$I.n()V",
+            ]
+        );
+    }
+
+    #[test]
+    fn conditions_calls_type_arguments_and_components() {
+        // `a < b && c > d` is a condition (its names fields); a call's type argument, an
+        // `instanceof`'s type, a class literal's, a constructor reference's: classes; a
+        // record's components: no types.
+        let text = "package a;\n\npublic class O {\n    static int a;\n    \
+                    static int b;\n    static int c;\n\n    \
+                    public boolean m(Object o) {\n        \
+                    boolean z = a < b && c > a;\n        \
+                    java.util.List<b> l = java.util.Collections.<b>emptyList();\n        \
+                    Object k = b.class;\n        \
+                    java.util.function.Supplier<b> s = b::new;\n        \
+                    return o instanceof b;\n    }\n\n    \
+                    record R(b a, int c) {\n    }\n}\n";
+        let m = method("a.O", "m", "(Ljava/lang/Object;)Z");
+        let fa = field("a.O", "a", "I");
+        let fb = field("a.O", "b", "I");
+        let fc = field("a.O", "c", "I");
+        let known = Known {
+            classes: vec![Declared {
+                raw: "a.O".into(),
+                shown: "a.O".into(),
+                outer: None,
+                members: vec![
+                    member("a", fa.clone(), &[]),
+                    member("b", fb.clone(), &[]),
+                    member("c", fc.clone(), &[]),
+                    member("m", m.clone(), &["Object"]),
+                ],
+            }],
+            refs: vec![
+                refer("a", fa, 0, Some(&m)),
+                refer("b", fb, 0, Some(&m)),
+                refer("c", fc, 0, Some(&m)),
+                refer("a.b", Node::Class("a.b".into()), 0, Some(&m)),
+            ],
+        };
+        let named = |w: &str| {
+            matches!(
+                w,
+                "a.a"
+                    | "a.b"
+                    | "a.c"
+                    | "java.util.List"
+                    | "java.util.Collections"
+                    | "java.util.function.Supplier"
+            )
+            .then(|| w.to_string())
+        };
+        let meta = marks(text, &known, &named, &|a, b| Some(a == b));
+        assert_eq!(
+            shown(text, &meta),
+            [
+                "O@3=a.O",
+                "a@4=a.O.a",
+                "b@5=a.O.b",
+                "c@6=a.O.c",
+                "m@8=a.O.m(Ljava/lang/Object;)Z",
+                "a@9:a.O.a",
+                "b@9:a.O.b",
+                "c@9:a.O.c",
+                // (`> a;` read as a local's declaration, `List<X> a;`: none, not wrong.)
+                "List@10:java.util.List",
+                "b@10:a.b",
+                "Collections@10:java.util.Collections",
+                "b@10:a.b",
+                "b@11:a.b",
+                "Supplier@12:java.util.function.Supplier",
+                "b@12:a.b",
+                "b@12:a.b",
+                "b@13:a.b",
+                "b@16:a.b",
             ]
         );
     }
