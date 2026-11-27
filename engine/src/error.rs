@@ -27,6 +27,9 @@ pub enum Error {
     /// expression).
     #[error("bad search pattern: {0}")]
     Pattern(String),
+    /// Writing a class stopped on a bug of the engine (a panic, caught).
+    #[error("writing the class stopped on an internal error")]
+    Panicked,
     /// A session's worker thread could not be started.
     #[error("session thread could not be started")]
     Thread(#[source] std::io::Error),

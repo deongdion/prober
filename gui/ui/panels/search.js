@@ -78,9 +78,10 @@ export function mountSearch(host) {
         state.textContent = `Searching… ${m.done} of ${m.total} classes, ${shown} hits`;
       } else {
         setRunning(false);
+        // (Hits shown: those found after a Stop are not.)
         state.textContent = m.error
           ? `Search failed: ${m.error}`
-          : `${m.hits} hits in ${m.classes} classes` +
+          : `${shown} hits in ${m.classes} classes` +
             (m.failed ? `, ${m.failed} could not be written` : "") +
             (m.stopped ? (m.hits >= LIMIT ? ` (stopped at ${LIMIT})` : " (stopped)") : "") +
             ` · ${(m.ms / 1000).toFixed(1)} s`;
@@ -99,18 +100,21 @@ export function mountSearch(host) {
   function hitRow(h) {
     const row = document.createElement("div");
     row.className = "hit";
+    // The line's text (or a part of a long line), the match's place in it.
     const chars = [...h.text];
+    const start = h.start - h.text_start;
+    const end = h.end - h.text_start;
     const n = document.createElement("span");
     n.className = "n";
     n.textContent = String(h.line);
     const mark = document.createElement("mark");
-    mark.textContent = chars.slice(h.start, h.end).join("");
+    mark.textContent = chars.slice(start, end).join("");
     // What comes before the match, cut to its last few words so the match shows.
-    let before = chars.slice(0, h.start).join("").trimStart();
+    let before = (h.text_start > 0 ? "…" : "") + chars.slice(0, start).join("").trimStart();
     const room = [...before];
     if (room.length > BEFORE) before = "…" + room.slice(room.length - BEFORE).join("");
     row.title = h.text.trim();
-    row.append(n, before, mark, chars.slice(h.end).join(""));
+    row.append(n, before, mark, chars.slice(end).join(""));
     row.addEventListener("click", () => emit("open-at", { raw: h.class, line: h.line, start: h.start, end: h.end }));
     return row;
   }

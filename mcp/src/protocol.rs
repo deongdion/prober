@@ -13,8 +13,68 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// What to write back for one line read (bytes, maybe not UTF-8); None when nothing is.
-pub fn answer(server: &mut Server, line: &[u8]) -> Option<String> {
+/// What comes in while a tool runs, seen to by whoever reads the messages.
+pub trait Meanwhile {
+    /// While request `id` runs (`done` of `total` steps, its progress asked for with
+    /// `token`): takes the messages come meanwhile, and tells whether it is cancelled.
+    fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool;
+}
+
+/// Nothing comes meanwhile (one line answered alone, in tests).
+#[cfg(test)]
+pub struct Quiet;
+
+#[cfg(test)]
+impl Meanwhile for Quiet {
+    fn check(&mut self, _: &Value, _: Option<&Value>, _: usize, _: usize) -> bool {
+        false
+    }
+}
+
+/// What a line read while request `id` runs is to it.
+pub enum Seen {
+    /// Its cancelling.
+    Cancel,
+    /// A ping, answered now (this).
+    Answer(String),
+    /// Anything else, answered after it.
+    Later,
+}
+
+/// What line `line`, read while request `id` runs, is to it.
+pub fn seen(line: &[u8], id: &Value) -> Seen {
+    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
+        return Seen::Later;
+    };
+    if m.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Seen::Later;
+    }
+    match (m.get("method").and_then(Value::as_str), m.get("id")) {
+        (Some("notifications/cancelled"), None)
+            if m.get("params").and_then(|p| p.get("requestId")) == Some(id) =>
+        {
+            Seen::Cancel
+        }
+        (Some("ping"), Some(pid)) if pid.is_string() || pid.is_number() => {
+            Seen::Answer(result(pid.clone(), json!({})).to_string())
+        }
+        _ => Seen::Later,
+    }
+}
+
+/// A notification of the progress of the request whose progress token is `token`.
+pub fn progress(token: &Value, done: usize, total: usize) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": { "progressToken": token, "progress": done, "total": total },
+    })
+    .to_string()
+}
+
+/// What to write back for one line read (bytes, maybe not UTF-8); None when nothing is
+/// (a notification, an answer, a request cancelled while it ran).
+pub fn answer(server: &mut Server, line: &[u8], meanwhile: &mut dyn Meanwhile) -> Option<String> {
     let message: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => return Some(error(Value::Null, PARSE_ERROR, &e.to_string()).to_string()),
@@ -25,14 +85,17 @@ pub fn answer(server: &mut Server, line: &[u8]) -> Option<String> {
             Some(error(Value::Null, INVALID_REQUEST, "empty batch").to_string())
         }
         Value::Array(batch) => {
-            let answers: Vec<Value> = batch.into_iter().filter_map(|m| one(server, m)).collect();
+            let answers: Vec<Value> = batch
+                .into_iter()
+                .filter_map(|m| one(server, m, meanwhile))
+                .collect();
             (!answers.is_empty()).then(|| Value::Array(answers).to_string())
         }
-        m => one(server, m).map(|a| a.to_string()),
+        m => one(server, m, meanwhile).map(|a| a.to_string()),
     }
 }
 
-fn one(server: &mut Server, message: Value) -> Option<Value> {
+fn one(server: &mut Server, message: Value, meanwhile: &mut dyn Meanwhile) -> Option<Value> {
     let Value::Object(message) = message else {
         return Some(error(
             Value::Null,
@@ -106,7 +169,20 @@ fn one(server: &mut Server, message: Value) -> Option<Value> {
                 return Some(error(id, INVALID_PARAMS, "no tool named"));
             };
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match server.call(name, &args) {
+            let token = params
+                .get("_meta")
+                .and_then(|m| m.get("progressToken"))
+                .cloned();
+            let mut cancelled = false;
+            let answered = server.call(name, &args, &mut |done, total| {
+                cancelled |= meanwhile.check(&id, token.as_ref(), done, total);
+                cancelled
+            });
+            // A request cancelled takes no answer.
+            if cancelled {
+                return None;
+            }
+            match answered {
                 None => error(id, INVALID_PARAMS, &format!("no tool {name}")),
                 Some(Ok(text)) => result(id, tool_result(text, false)),
                 Some(Err(e)) => result(id, tool_result(e, true)),
@@ -133,8 +209,32 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
 
+    fn answer(server: &mut Server, line: &[u8]) -> Option<String> {
+        super::answer(server, line, &mut Quiet)
+    }
+
     fn ask(server: &mut Server, line: &str) -> Value {
         serde_json::from_str(&answer(server, line.as_bytes()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn seen_meanwhile() {
+        let id = json!(4);
+        let cancel =
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#;
+        assert!(matches!(seen(cancel, &id), Seen::Cancel));
+        // Of another request: later (taken silently then).
+        assert!(matches!(seen(cancel, &json!(5)), Seen::Later));
+        let Seen::Answer(a) = seen(br#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, &id) else {
+            panic!("ping not answered");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&a).unwrap()["id"], "p");
+        assert!(matches!(seen(b"{", &id), Seen::Later));
+        let call = br#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#;
+        assert!(matches!(seen(call, &id), Seen::Later));
+        let p: Value = serde_json::from_str(&progress(&json!("t"), 3, 9)).unwrap();
+        assert_eq!(p["params"]["progress"], 3);
+        assert_eq!(p["params"]["progressToken"], "t");
     }
 
     #[test]

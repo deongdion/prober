@@ -25,6 +25,9 @@ const LISTED: usize = 1000;
 /// Hits one search gives unless asked for another number, and the most it gives.
 const HITS: usize = 100;
 const MOST_HITS: usize = 1000;
+/// Seconds one search runs unless asked for another number, and the most it may.
+const SECONDS: u64 = 50;
+const MOST_SECONDS: u64 = 600;
 
 /// The input open (if any) and how to find its classes.
 #[derive(Default)]
@@ -95,16 +98,20 @@ pub fn list() -> Value {
         {
             "name": "search_code",
             "description": "Finds text (or a regular expression) in the Java decompiled for the input open, \
-    every class's file in order of file name. Gives each hit's class, line (from 1), column (from 1) and \
-    line text; at most limit hits (100 unless asked, up to 1000), and whether it stopped at them. Each \
-    class is decompiled to search it, so a big app takes a while (tens of seconds).",
+    every class's file in order of file name. Gives each hit's class, line (from 1), column on that line \
+    (from 1) and the line's text (trimmed; of a long line, a part around the hit). Each class is decompiled \
+    to search it, so a big app takes a while (tens of seconds to minutes): it stops at limit hits (100 \
+    unless asked, up to 1000) or after seconds (50 unless asked, up to 600), giving what it found; stopped \
+    tells why (limit: more may be found after the hits given; time: classes_searched of classes_in_all \
+    were; cancelled), or is null when all were searched. Progress is notified when asked for.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Text to find, or a regular expression if regex is true" },
                     "regex": { "type": "boolean", "description": "query is a regular expression (Rust regex syntax)" },
                     "ignore_case": { "type": "boolean", "description": "Any case matches" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "seconds": { "type": "integer", "minimum": 1, "maximum": 600 }
                 },
                 "required": ["query"]
             }
@@ -114,7 +121,14 @@ pub fn list() -> Value {
 
 impl Server {
     /// Answers a call of tool `name`: its text or an error text; None for no such tool.
-    pub fn call(&mut self, name: &str, args: &Value) -> Option<Result<String, String>> {
+    /// A long one calls `meanwhile` with its progress (done, of in all) now and then,
+    /// and stops when it gives true (cancelled).
+    pub fn call(
+        &mut self,
+        name: &str,
+        args: &Value,
+        meanwhile: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Option<Result<String, String>> {
         Some(match name {
             "open_input" => match string(args, "path") {
                 Some(p) => self.open(PathBuf::from(p)),
@@ -123,7 +137,7 @@ impl Server {
             "list_packages" => self.input().map(|i| i.packages(string(args, "prefix"))),
             "list_classes" => self.input().map(|i| i.classes(args)),
             "class_source" => self.input().and_then(|i| i.source(args)),
-            "search_code" => self.input().and_then(|i| i.search(args)),
+            "search_code" => self.input().and_then(|i| i.search(args, meanwhile)),
             _ => return None,
         })
     }
@@ -272,11 +286,24 @@ impl Input {
 }
 
 impl Input {
-    fn search(&self, args: &Value) -> Result<String, String> {
+    fn search(
+        &self,
+        args: &Value,
+        meanwhile: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<String, String> {
         use engine::session::SearchEvent;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
         let text = string(args, "query").ok_or("query is needed")?;
         let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
         let limit = number(args, "limit").unwrap_or(HITS).clamp(1, MOST_HITS);
+        let seconds = args
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(SECONDS)
+            .clamp(1, MOST_SECONDS);
+        let until = Instant::now() + Duration::from_secs(seconds);
         let search = self
             .session
             .search(engine::search::Query {
@@ -287,7 +314,30 @@ impl Input {
             })
             .map_err(|e| engine::error_chain(&e))?;
         let mut hits = Vec::new();
-        for event in search.events() {
+        // Why it stopped short, if it did of itself or was cancelled.
+        let mut why: Option<&str> = None;
+        let mut checked = Instant::now();
+        loop {
+            let event = search.events().recv_timeout(Duration::from_millis(100));
+            if why.is_none() && checked.elapsed() >= Duration::from_millis(100) {
+                checked = Instant::now();
+                let p = &search.progress;
+                if meanwhile(p.done.load(Relaxed), p.total.load(Relaxed)) {
+                    why = Some("cancelled");
+                } else if Instant::now() >= until {
+                    why = Some("time");
+                }
+                if why.is_some() {
+                    search.cancel();
+                }
+            }
+            let event = match event {
+                Ok(e) => e,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("the search ended without an answer (the input was closed)".into());
+                }
+            };
             match event {
                 SearchEvent::Hit(h) => {
                     let class = self
@@ -299,22 +349,27 @@ impl Input {
                         "file": class.map(|c| c.file.to_string_lossy().replace('\\', "/")),
                         "line": h.line,
                         "column": h.start + 1,
-                        "text": h.text.trim(),
+                        "text": if h.text_start > 0 {
+                            format!("…{}", h.text.trim())
+                        } else {
+                            h.text.trim().to_string()
+                        },
                     }));
                 }
                 SearchEvent::Done(r) => {
                     let done = r.map_err(|e| engine::error_chain(&e))?;
+                    let stopped = why.or((done.stopped && done.hits >= limit).then_some("limit"));
                     return Ok(json!({
                         "hits": hits,
                         "classes_searched": done.classes,
+                        "classes_in_all": search.progress.total.load(Relaxed),
                         "classes_failed": done.failed,
-                        "stopped_at_limit": done.stopped && done.hits >= limit,
+                        "stopped": stopped,
                     })
                     .to_string());
                 }
             }
         }
-        Err("the search ended without an answer (the input was closed)".into())
     }
 }
 
@@ -347,8 +402,14 @@ mod tests {
     fn no_input_open() {
         let mut s = Server::default();
         let args = json!({ "name": "a.B" });
-        assert!(matches!(s.call("class_source", &args), Some(Err(e)) if e.contains("open_input")));
-        assert!(s.call("nope", &args).is_none());
-        assert!(matches!(s.call("open_input", &json!({})), Some(Err(_))));
+        let mut quiet = |_: usize, _: usize| false;
+        assert!(
+            matches!(s.call("class_source", &args, &mut quiet), Some(Err(e)) if e.contains("open_input"))
+        );
+        assert!(s.call("nope", &args, &mut quiet).is_none());
+        assert!(matches!(
+            s.call("open_input", &json!({}), &mut quiet),
+            Some(Err(_))
+        ));
     }
 }

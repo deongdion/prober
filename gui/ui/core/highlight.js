@@ -93,6 +93,15 @@ export function scan(text) {
     let list = -1; // the bracket depth of the declarations a comma goes on with
     let head = false; // a class declared, its body not yet open
     let inCase = false; // in a `case` label (`case A ->` is no lambda)
+    // Whether the type before the name at `k` follows `instanceof` (`p.Foo<?>[]` too).
+    const afterInstanceof = (k) => {
+      for (let m = k - 1; m >= 0 && m >= k - 24; m--) {
+        const x = sig[m];
+        if (x.s === "instanceof") return true;
+        if (!(isName(x) || x.s === "final" || ".<>?,[]".includes(x.s))) return false;
+      }
+      return false;
+    };
     const lambda = (k) => {
       const b = sig[k];
       if (isName(b)) {
@@ -178,7 +187,9 @@ export function scan(text) {
       }
       if (!next || !top) continue;
       const ends = next.s === ";" || next.s === "," || next.s === ")" || next.s === ":" ||
-        next.s === "&" || next.s === "|" || (next.s === "=" && sig[j + 2]?.s !== "=");
+        next.s === "&" || next.s === "|" || (next.s === "=" && sig[j + 2]?.s !== "=") ||
+        // A pattern of a case (`case Foo f ->`).
+        (inCase && next.s === "-" && sig[j + 2]?.s === ">" && adjacent(next, sig[j + 2]));
       if (!ends) continue;
       const typeBefore = prev && (isName(prev) || PRIMITIVES.has(prev.s) || prev.s === "var" ||
         (prev.s === ">" && prev.closes) || prev.s === "]" ||
@@ -186,7 +197,10 @@ export function scan(text) {
       // (A comma in type arguments goes on with no list.)
       if (!typeBefore && !(prev?.s === "," && paren === list && angle === 0)) continue;
       list = paren;
-      if (paren > base) t.decl = "param";
+      // A pattern's variable (`x instanceof Foo f`, also as `!(x instanceof Foo f)` before
+      // a `return`) and a case's: known to the end of the block it is in.
+      if (afterInstanceof(j) || inCase) t.decl = "local";
+      else if (paren > base) t.decl = "param";
       else if (top.cls) {
         t.decl = "field";
         if (!fieldsOf.has(top.at)) fieldsOf.set(top.at, []);

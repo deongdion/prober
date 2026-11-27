@@ -17,7 +17,7 @@ export const api = {
   classText: (raw) => invoke("class_text", { raw }),
   /**
    * Searches the input's code (the search before is cancelled); `onMessage` gets
-   * { kind: "hits", hits: [{ class, line, start, end, text }], done, total } as it runs,
+   * { kind: "hits", hits: [{ class, line, start, end, text, text_start }], done, total } as it runs,
    * then { kind: "done", classes, failed, hits, stopped, error, ms }.
    */
   search: (text, { regex = false, ignoreCase = false, limit = 1000 } = {}, onMessage) => {

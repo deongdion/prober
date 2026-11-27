@@ -128,7 +128,7 @@ impl Session {
                             match request {
                                 Request::Text(raw, answer) => {
                                     // A caller gone takes no answer.
-                                    let _ = answer.send(classes.text(&raw));
+                                    let _ = answer.send(classes.text_caught(&raw));
                                 }
                                 Request::Search(q, progress, events) => {
                                     running.retain(|p| p.strong_count() > 0);

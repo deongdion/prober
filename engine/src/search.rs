@@ -26,8 +26,11 @@ pub struct Hit {
     /// Where the match starts and ends on the line, in characters from 0.
     pub start: usize,
     pub end: usize,
-    /// The line (at most [`LINE_TEXT`] bytes of it, cut at a character).
+    /// The line, or of a long one (over [`LINE_TEXT`] bytes) a part around the match,
+    /// cut at characters.
     pub text: String,
+    /// Where `text` starts on the line, in characters from 0 (0 unless it is a part).
+    pub text_start: usize,
 }
 
 /// How a search went.
@@ -38,12 +41,15 @@ pub struct Searched {
     /// Top-level classes that could not be written (not searched).
     pub failed: usize,
     pub hits: usize,
-    /// Whether it stopped before the end: at its limit of hits, or cancelled.
+    /// Whether it stopped before the end: at its limit of hits (more may be found
+    /// after them; it stops when they are given and classes are left), or cancelled.
     pub stopped: bool,
 }
 
-/// Most bytes of a line given with a hit.
+/// Most bytes of a line given with a hit, and most of them before the match on a long
+/// line.
 pub const LINE_TEXT: usize = 400;
+const BEFORE: usize = 80;
 
 /// A search's state, shared by the threads doing it and whoever started it.
 #[derive(Debug, Default)]
@@ -78,6 +84,18 @@ pub fn matcher(q: &Query) -> Result<regex::Regex> {
 pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<Hit> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
+        // Characters counted from the last place asked for (on, or back a little to a
+        // part's start), so a line is counted about once.
+        let (mut at, mut count) = (0, 0);
+        let mut chars = |b: usize| {
+            if b >= at {
+                count += line.get(at..b).map_or(0, |s| s.chars().count());
+            } else {
+                count -= line.get(b..at).map_or(0, |s| s.chars().count());
+            }
+            at = b;
+            count
+        };
         for m in re.find_iter(line) {
             if m.start() == m.end() {
                 continue;
@@ -85,17 +103,29 @@ pub fn find_in(text: &str, re: &regex::Regex, class: &str, most: usize) -> Vec<H
             if out.len() >= most {
                 return out;
             }
-            let chars = |b: usize| line.get(..b).map_or(0, |s| s.chars().count());
-            let mut cut = line.len().min(LINE_TEXT);
-            while !line.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let floor = |mut b: usize| {
+                while !line.is_char_boundary(b) {
+                    b -= 1;
+                }
+                b
+            };
+            // The whole line, or a part of a long one from a little before the match.
+            let from = if line.len() <= LINE_TEXT {
+                0
+            } else {
+                floor(m.start().saturating_sub(BEFORE))
+            };
+            let to = floor(line.len().min(from + LINE_TEXT));
+            let text_start = chars(from);
+            let start = chars(m.start());
+            let end = chars(m.end());
             out.push(Hit {
                 class: class.to_string(),
                 line: n + 1,
-                start: chars(m.start()),
-                end: chars(m.end()),
-                text: line.get(..cut).unwrap_or_default().to_string(),
+                start,
+                end,
+                text: line.get(from..to).unwrap_or_default().to_string(),
+                text_start,
             });
         }
     }
@@ -141,5 +171,34 @@ mod tests {
         assert!(matcher(&query("", false, false, 1)).is_err());
         // Empty matches are no hits.
         assert!(hits(text, &query("x*", true, false, 10)).is_empty());
+    }
+
+    #[test]
+    fn long_lines() {
+        // A match far into a long line: a part around it, and where that part starts.
+        let line = format!(
+            "{}é{}needle{}",
+            "a".repeat(500),
+            "b".repeat(300),
+            "c".repeat(500)
+        );
+        let re = matcher(&query("needle", false, false, 10)).unwrap();
+        let h = find_in(&format!("x\n{line}"), &re, "a.B", 10);
+        assert_eq!((h[0].line, h[0].start, h[0].end), (2, 801, 807));
+        assert!(h[0].text.len() <= LINE_TEXT);
+        let part: Vec<char> = h[0].text.chars().collect();
+        let s = h[0].start - h[0].text_start;
+        assert_eq!(part[s..s + 6].iter().collect::<String>(), "needle");
+        assert_eq!(h[0].text_start, 801 - BEFORE);
+        // Two matches close on a long line: the second's part starts before the first's
+        // end, its columns still right.
+        let line = format!("{}needle é needle{}", "a".repeat(500), "c".repeat(500));
+        let h = find_in(&line, &re, "a.B", 10);
+        let cols: Vec<(usize, usize, usize)> =
+            h.iter().map(|h| (h.start, h.end, h.text_start)).collect();
+        assert_eq!(cols, [(500, 506, 420), (509, 515, 430)]);
+        // A short line whole.
+        let h = find_in("int needle;", &re, "a.B", 10);
+        assert_eq!((h[0].text.as_str(), h[0].text_start), ("int needle;", 0));
     }
 }

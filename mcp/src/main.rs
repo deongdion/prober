@@ -2,12 +2,66 @@
 //! input and reads its classes through the same session the desktop app uses.
 //!
 //! Messages are JSON-RPC 2.0, one per line on stdin and stdout; anything else this
-//! writes goes to stderr. `mcp [input]` opens `input` first.
+//! writes goes to stderr. `mcp [input]` opens `input` first. Lines are read on a thread
+//! of their own, so while a tool runs (a search) the server still takes its cancelling,
+//! answers pings and tells its progress; other requests wait for it, in order.
 
 mod protocol;
 mod tools;
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// Least time between two progress notifications of a request.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+/// The lines read (as bytes: one not UTF-8 is answered as unreadable), those put off
+/// while a tool ran, and where answers go.
+struct Io {
+    lines: mpsc::Receiver<Vec<u8>>,
+    held: VecDeque<Vec<u8>>,
+    out: std::io::Stdout,
+    progressed: Option<Instant>,
+}
+
+impl Io {
+    fn next(&mut self) -> Option<Vec<u8>> {
+        self.held.pop_front().or_else(|| self.lines.recv().ok())
+    }
+
+    fn write(&mut self, text: &str) -> std::io::Result<()> {
+        let mut out = self.out.lock();
+        writeln!(out, "{text}")?;
+        out.flush()
+    }
+}
+
+impl protocol::Meanwhile for Io {
+    fn check(&mut self, id: &Value, token: Option<&Value>, done: usize, total: usize) -> bool {
+        let mut cancelled = false;
+        while let Ok(line) = self.lines.try_recv() {
+            match protocol::seen(&line, id) {
+                protocol::Seen::Cancel => cancelled = true,
+                // Its writing failing, the client is gone: nothing to run for.
+                protocol::Seen::Answer(a) => cancelled |= self.write(&a).is_err(),
+                protocol::Seen::Later => self.held.push_back(line),
+            }
+        }
+        if let Some(token) = token
+            && self
+                .progressed
+                .is_none_or(|t| t.elapsed() >= PROGRESS_EVERY)
+        {
+            self.progressed = Some(Instant::now());
+            cancelled |= self.write(&protocol::progress(token, done, total)).is_err();
+        }
+        cancelled
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let mut server = tools::Server::default();
@@ -16,21 +70,38 @@ fn main() -> anyhow::Result<()> {
     {
         eprintln!("could not open the input named: {e}");
     }
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    // Lines as bytes: one not UTF-8 is answered as unreadable, the server going on.
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if stdin.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        if let Some(answer) = protocol::answer(&mut server, &line) {
-            writeln!(stdout, "{answer}")?;
-            stdout.flush()?;
+    let (send, lines) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("stdin".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                let mut line = Vec::new();
+                match stdin.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line.trim_ascii().is_empty() => {}
+                    Ok(_) => {
+                        if send.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("stdin could not be read: {e}");
+                        break;
+                    }
+                }
+            }
+        })?;
+    let mut io = Io {
+        lines,
+        held: VecDeque::new(),
+        out: std::io::stdout(),
+        progressed: None,
+    };
+    while let Some(line) = io.next() {
+        io.progressed = None;
+        if let Some(answer) = protocol::answer(&mut server, &line, &mut io) {
+            io.write(&answer)?;
         }
     }
     Ok(())

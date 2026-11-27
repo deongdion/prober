@@ -27,7 +27,9 @@ pub struct SearchHit {
     line: usize,
     start: usize,
     end: usize,
+    /// The line, or a part of a long one, and where that starts on it (in characters).
     text: String,
+    text_start: usize,
 }
 
 /// What a search sends the window while it runs.
@@ -206,23 +208,23 @@ pub async fn search(
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or("no input open")?;
-    let search = session
-        .search(engine::search::Query {
-            text,
-            regex,
-            ignore_case,
-            limit,
-        })
-        .map_err(|e| engine::error_chain(&e))?;
+    // Started and noted under one lock, so of two asked at once the later one runs.
+    let search = {
+        let mut running = state.search.lock().map_err(|e| e.to_string())?;
+        let search = session
+            .search(engine::search::Query {
+                text,
+                regex,
+                ignore_case,
+                limit,
+            })
+            .map_err(|e| engine::error_chain(&e))?;
+        if let Some(before) = running.replace(Arc::clone(&search.progress)) {
+            before.cancel.store(true, Relaxed);
+        }
+        search
+    };
     let progress = Arc::clone(&search.progress);
-    if let Some(before) = state
-        .search
-        .lock()
-        .map_err(|e| e.to_string())?
-        .replace(Arc::clone(&progress))
-    {
-        before.cancel.store(true, Relaxed);
-    }
     let t = std::time::Instant::now();
     tauri::async_runtime::spawn_blocking(move || {
         let mut hits = Vec::new();
@@ -232,6 +234,8 @@ pub async fn search(
                 .events()
                 .recv_timeout(std::time::Duration::from_millis(50));
             let end = match event {
+                // Hits sent before a cancel was seen are dropped: none shows after Stop.
+                Ok(engine::session::SearchEvent::Hit(_)) if progress.cancel.load(Relaxed) => None,
                 Ok(engine::session::SearchEvent::Hit(h)) => {
                     hits.push(SearchHit {
                         class: h.class,
@@ -239,6 +243,7 @@ pub async fn search(
                         start: h.start,
                         end: h.end,
                         text: h.text,
+                        text_start: h.text_start,
                     });
                     None
                 }

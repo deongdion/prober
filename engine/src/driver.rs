@@ -329,6 +329,8 @@ pub struct Classes<'p> {
     prog: Program<'p>,
     index: &'p [ClassIndex],
     jvm_files: &'p [(PathBuf, String)],
+    /// Of each class read from a class file (raw name), its file's place in `jvm_files`.
+    jvm_of: HashMap<&'p str, usize>,
     lookups: Option<u64>,
 }
 
@@ -359,11 +361,7 @@ impl Classes<'_> {
         }
         let Some(&(di, def)) = self.prog.first.get(top) else {
             // A class read from a class file: written when it was planned.
-            let e = self
-                .index
-                .iter()
-                .find(|c| c.raw == raw && c.dex.is_empty())?;
-            let (_, text) = self.jvm_files.iter().find(|(p, _)| *p == e.file)?;
+            let (_, text) = self.jvm_files.get(*self.jvm_of.get(raw)?)?;
             return Some(Ok(ClassText {
                 text: text.clone(),
                 failures: Vec::new(),
@@ -385,6 +383,13 @@ impl Classes<'_> {
             failures,
             lookups_out,
         }))
+    }
+
+    /// [`Classes::text`], a panic in writing caught and given as [`Error::Panicked`] (a
+    /// session answering many requests goes on after one class's bug).
+    pub fn text_caught(&self, raw: &str) -> Option<Result<ClassText>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.text(raw)))
+            .unwrap_or(Some(Err(Error::Panicked)))
     }
 
     /// Searches the files of all top-level classes, written one by one as by
@@ -419,7 +424,8 @@ impl Classes<'_> {
                     if progress.cancel.load(Relaxed) {
                         return None;
                     }
-                    let r = match self.text(&c.raw) {
+                    // A class that stops on a bug is one that could not be written.
+                    let r = match self.text_caught(&c.raw) {
                         Some(Ok(t)) => Some(crate::search::find_in(&t.text, &re, &c.raw, most)),
                         _ => None,
                     };
@@ -434,7 +440,8 @@ impl Classes<'_> {
                     continue;
                 };
                 for h in hits {
-                    if out.hits >= q.limit {
+                    // Cancelled: no more hits given, even of the classes written.
+                    if out.hits >= q.limit || progress.cancel.load(Relaxed) {
                         out.stopped = true;
                         break;
                     }
@@ -1425,10 +1432,21 @@ fn run(
         if let Some(serve) = serve {
             report.timings.run_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let index = std::mem::take(&mut report.index);
+            let file_at: HashMap<&std::path::Path, usize> = jvm_files
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| (p.as_path(), i))
+                .collect();
+            let jvm_of = index
+                .iter()
+                .filter(|c| c.dex.is_empty())
+                .filter_map(|c| Some((c.raw.as_str(), *file_at.get(c.file.as_path())?)))
+                .collect();
             let classes = Classes {
                 prog,
                 index: &index,
                 jvm_files: &jvm_files,
+                jvm_of,
                 lookups: opts.text_limits.lookups,
             };
             serve(&classes, std::mem::take(&mut report));
