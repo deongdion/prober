@@ -1080,11 +1080,19 @@ pub fn write_class(
                 })
                 .collect();
             let all = generic_supers.clone();
+            // The supertypes some method with a signature overrides through: each method's
+            // overrides found once, when first asked.
+            let signed = std::cell::OnceCell::new();
             let signed_through = |g: &str| {
                 all.contains(&g)
-                    && signed_overrides
-                        .iter()
-                        .any(|m| !bridged_supers(ctx, orig, m, &[g]).is_empty())
+                    && signed
+                        .get_or_init(|| {
+                            signed_overrides
+                                .iter()
+                                .flat_map(|m| bridged_supers(ctx, orig, m, &all))
+                                .collect::<Vec<&str>>()
+                        })
+                        .contains(&g)
             };
             // The bridges kept with `gens` written with type arguments.
             let kept = |gens: &[&str]| -> Vec<&EncodedMethod> {

@@ -243,8 +243,43 @@ pub struct Hierarchy {
     /// App classes declaring `finalize()`.
     finalizers: Box<[Box<str>]>,
     clsp: std::sync::Arc<Classpath>,
-    /// [`Ups`] of each class asked for, each walked once.
-    ups: std::sync::Mutex<HashMap<Box<str>, std::sync::Arc<Ups>>>,
+    /// [`Ups`] of each class asked for, each walked once while they fit.
+    ups: std::sync::RwLock<UpsCache>,
+}
+
+/// Most bytes the cached [`Ups`] hold (names and their boxes): past it, a class's is
+/// walked each time it is asked for, its work still bounded.
+const UPS_CACHED: usize = 1 << 26;
+
+/// The [`Ups`] cached, by class, and the bytes they hold.
+#[derive(Debug)]
+struct UpsCache {
+    by_class: HashMap<Box<str>, std::sync::Arc<Ups>>,
+    bytes: usize,
+    /// Most bytes they may hold.
+    cap: usize,
+}
+
+impl Default for UpsCache {
+    fn default() -> Self {
+        UpsCache {
+            by_class: HashMap::new(),
+            bytes: 0,
+            cap: UPS_CACHED,
+        }
+    }
+}
+
+impl Ups {
+    /// Bytes this holds cached for `class`.
+    fn bytes(&self, class: &str) -> usize {
+        let boxes = std::mem::size_of::<Box<str>>().saturating_mul(self.names.len() + 1);
+        self.names
+            .iter()
+            .fold(class.len().saturating_add(boxes), |n, c| {
+                n.saturating_add(c.len())
+            })
+    }
 }
 
 /// A class and its supertypes, as far as a walk over them goes.
@@ -519,16 +554,23 @@ impl Hierarchy {
 
     /// Class `class` and its supertypes (app and platform; superclasses and interfaces)
     /// breadth first: up to [`WALK_UP`] of them, those queued within [`WALK_BYTES`].
-    /// Walked once for each class, so that what asks it often does that work once.
+    /// Walked once for each class while those cached fit [`UpsCache::cap`], so that what
+    /// asks it often does that work once.
     fn ups(&self, class: &str) -> std::sync::Arc<Ups> {
-        if let Ok(m) = self.ups.lock()
-            && let Some(u) = m.get(class)
+        if let Ok(c) = self.ups.read()
+            && let Some(u) = c.by_class.get(class)
         {
             return u.clone();
         }
         let u = std::sync::Arc::new(self.walk_up(class));
-        if let Ok(mut m) = self.ups.lock() {
-            m.entry(class.into()).or_insert_with(|| u.clone());
+        if let Ok(mut c) = self.ups.write()
+            && !c.by_class.contains_key(class)
+        {
+            let n = u.bytes(class);
+            if let Some(b) = c.bytes.checked_add(n).filter(|&b| b <= c.cap) {
+                c.bytes = b;
+                c.by_class.insert(class.into(), u.clone());
+            }
         }
         u
     }
@@ -593,7 +635,19 @@ impl Hierarchy {
     /// [`Self::ups`]'s bounds.
     pub fn may_have_method_named_up(&self, class: &str, name: &str) -> bool {
         let u = self.ups(class);
-        u.unknown || self.has_method_named_up(class, name)
+        u.unknown || self.named_in(&u, name)
+    }
+
+    /// Whether `u` goes past its bounds or an app class in it declares a method called
+    /// `name`.
+    fn named_in(&self, u: &Ups, name: &str) -> bool {
+        let key = hash128(name);
+        !u.whole
+            || u.names.iter().any(|c| {
+                self.app
+                    .get(&**c)
+                    .is_some_and(|a| a.method_names.binary_search(&key).is_ok())
+            })
     }
 
     /// Whether constructor `key` (`<init>(params)`) of app class `class` calls one
@@ -812,14 +866,7 @@ impl Hierarchy {
     /// called `name` (one a method of `class` so named may clash with or hide).
     /// As far as [`Self::ups`] goes; past its bounds, true (one there may).
     pub fn has_method_named_up(&self, class: &str, name: &str) -> bool {
-        let key = hash128(name);
-        let u = self.ups(class);
-        !u.whole
-            || u.names.iter().any(|c| {
-                self.app
-                    .get(&**c)
-                    .is_some_and(|a| a.method_names.binary_search(&key).is_ok())
-            })
+        self.named_in(&self.ups(class), name)
     }
 
     /// `Some(true)` if `class` is `java.lang.Throwable` or extends it, `Some(false)` if its
@@ -1234,7 +1281,7 @@ impl Hierarchy {
     /// Classes whose method `key` is overridden by method (`flags`, `ret`) of class `class`,
     /// and the widest access among the overridden methods. Empty when nothing is overridden.
     /// Its supertypes as far as [`Self::ups`] goes (walked once for the class, whatever
-    /// its declarations).
+    /// its declarations; each call then looks each of them up, within [`WALK_BYTES`]).
     pub fn overridden_in(&self, class: &str, key: &str, ret: &str, flags: u32) -> Overrides {
         let mut found = Overrides::default();
         if flags & (F::STATIC | F::PRIVATE | F::CONSTRUCTOR) != 0
@@ -1524,7 +1571,20 @@ mod tests {
         assert!(g.is_subtype_up("a.G", &long));
         assert!(!g.is_subtype_up("a.G", "a.M"));
         // Each class walked once, then taken as it was.
-        assert_eq!(w.ups.lock().map(|m| m.len()).ok(), Some(3));
+        assert_eq!(w.ups.read().map(|c| c.by_class.len()).ok(), Some(3));
+        // Past the bytes the cache holds, walked again each time, the answers alike.
+        let held = w.ups.read().map(|c| c.bytes).unwrap_or(0);
+        assert!(held > 0);
+        if let Ok(mut c) = w.ups.write() {
+            c.cap = held;
+        }
+        assert!(w.has_method_named_up("a.D", "m"));
+        assert!(!w.has_method_named_up("a.B", "m"));
+        assert!(w.is_subtype_up("a.B", "a.B"));
+        assert_eq!(
+            w.ups.read().map(|c| (c.by_class.len(), c.bytes)).ok(),
+            Some((3, held))
+        );
         // A supertype neither knows: it may extend anything, any method so named.
         let mut odd = HashMap::new();
         odd.insert("a.F".into(), class(&["a.Gone"], &[]));
