@@ -1,12 +1,14 @@
 //! Desktop app: a window to browse an input's decompiled classes.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod api;
 
 fn main() -> anyhow::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(api::Open::default())
+        .manage(agent::Agent::default())
         .invoke_handler(tauri::generate_handler![
             api::about,
             api::startup_input,
@@ -17,7 +19,9 @@ fn main() -> anyhow::Result<()> {
             api::class_code,
             api::class_smali,
             api::search,
-            api::cancel_search
+            api::cancel_search,
+            agent::agent_ask,
+            agent::agent_cancel
         ])
         .run(tauri::generate_context!())?;
     Ok(())

@@ -36,4 +36,18 @@ export const api = {
   },
   /** Stops the search running. */
   cancelSearch: () => invoke("cancel_search"),
+  /**
+   * Asks the agent about the input open, going on with conversation `session` (null: a
+   * new one); `onEvent` gets, as it runs, { kind: "started", session }, { kind: "text",
+   * text }, { kind: "tool", id, name, input (JSON) }, { kind: "tool_result", id, text,
+   * is_error }, then { kind: "done", session, error, cost, ms } or { kind: "failed",
+   * message }. The agent asked before is stopped.
+   */
+  agentAsk: (prompt, session, onEvent) => {
+    const channel = new window.__TAURI__.core.Channel();
+    channel.onmessage = onEvent;
+    return invoke("agent_ask", { prompt, session, onEvent: channel });
+  },
+  /** Stops the agent running. */
+  agentCancel: () => invoke("agent_cancel"),
 };

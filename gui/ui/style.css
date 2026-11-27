@@ -220,3 +220,18 @@ input:focus { border-color: var(--accent); }
 .welcome { margin: auto; text-align: center; color: var(--muted); }
 .welcome h1 { color: var(--text); font-weight: 600; margin-bottom: 4px; }
 .notice { padding: 6px 12px; background: #3b2f1a; color: #ffd28a; border-bottom: 1px solid var(--line); }
+
+/* The agent panel. */
+.agent { display: flex; flex-direction: column; min-height: 0; gap: 6px; padding: 6px; }
+.agent-log { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.agent-msg { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; padding: 6px 8px; border-radius: 6px; }
+.agent-msg.user { background: var(--sel); align-self: flex-end; max-width: 90%; }
+.agent-msg.assistant { background: var(--panel); }
+.agent-msg.error { color: var(--reg); border: 1px solid var(--line); }
+.agent-link { color: var(--accent); cursor: pointer; font-family: var(--mono); }
+.agent-link:hover { text-decoration: underline; }
+.agent-tool { font-family: var(--mono); font-size: 12px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 6px; }
+.agent-tool.error summary { color: var(--reg); }
+.agent-tool pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; margin: 4px 0; color: var(--text); }
+.agent-bar { display: flex; align-items: center; gap: 6px; }
+.agent textarea { resize: vertical; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 6px; font: inherit; }

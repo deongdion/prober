@@ -20,6 +20,13 @@ pub struct Open {
     search: Mutex<Option<Arc<engine::search::Progress>>>,
 }
 
+impl Open {
+    /// The path of the input open, if any.
+    pub fn input_path(&self) -> Option<std::path::PathBuf> {
+        self.path.lock().ok()?.clone()
+    }
+}
+
 /// A place a search found.
 #[derive(Serialize)]
 pub struct SearchHit {

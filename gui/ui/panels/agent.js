@@ -1,0 +1,165 @@
+// The agent panel: questions about the input open, answered by an agent that reads it
+// through this app's tools (see gui/src/agent.rs); its text, with the classes it names
+// linked, and the tools it called (each with what it answered). One conversation an
+// input, gone on with until "New chat" or another input.
+
+import { api } from "../core/api.js";
+import { on, emit } from "../core/registry.js";
+import { linkify, toolLine } from "../core/agent.js";
+
+export function mountAgent(host) {
+  host.classList.add("agent");
+  host.innerHTML = `
+    <div class="agent-log" id="agent-log"></div>
+    <div class="agent-bar">
+      <span class="muted" id="agent-state">Open an input to ask about it.</span>
+      <span class="spacer"></span>
+      <button id="agent-new" title="Forget this conversation">New chat</button>
+    </div>
+    <textarea id="agent-prompt" rows="3" disabled
+      placeholder="Ask about this input (Enter sends, Shift+Enter a new line)"></textarea>
+    <div class="agent-bar">
+      <span class="spacer"></span>
+      <button id="agent-stop" hidden>Stop</button>
+      <button id="agent-send" disabled>Send</button>
+    </div>`;
+  const log = host.querySelector("#agent-log");
+  const state = host.querySelector("#agent-state");
+  const prompt = host.querySelector("#agent-prompt");
+  const send = host.querySelector("#agent-send");
+  const stop = host.querySelector("#agent-stop");
+
+  /** The conversation to go on with (none: a new one), and whether an answer is awaited. */
+  let session = null;
+  let running = false;
+  /** Each question asked counts: events of one asked before are dropped. */
+  let asked = 0;
+  /** Output name or raw name -> raw name, of the input's classes. */
+  let rawOf = new Map();
+  /** The calls of tools shown, by id: their element for what they answer. */
+  let tools = new Map();
+
+  on("input-opened", (input) => {
+    rawOf = new Map();
+    for (const c of input.classes) {
+      rawOf.set(c.display, c.raw);
+      rawOf.set(c.raw, c.raw);
+    }
+    if (running) api.agentCancel();
+    reset();
+    const open = !input.closed;
+    prompt.disabled = !open;
+    send.disabled = !open;
+    state.textContent = open ? "Ask about this input." : "Open an input to ask about it.";
+  });
+
+  function reset() {
+    asked++;
+    session = null;
+    setRunning(false);
+    tools = new Map();
+    log.textContent = "";
+  }
+
+  function setRunning(r) {
+    running = r;
+    stop.hidden = !r;
+    send.disabled = r || prompt.disabled;
+  }
+
+  /** Appends a message of kind `kind` holding `text` (classes named in it linked). */
+  function message(kind, text) {
+    const el = document.createElement("div");
+    el.className = `agent-msg ${kind}`;
+    for (const p of kind === "user" ? [{ text }] : linkify(text, (n) => rawOf.get(n))) {
+      if (p.raw === undefined) {
+        el.append(p.text);
+      } else {
+        const a = document.createElement("span");
+        a.className = "agent-link";
+        a.textContent = p.text;
+        a.title = `Open ${p.raw}`;
+        a.addEventListener("click", () => emit("open-class", p.raw));
+        el.append(a);
+      }
+    }
+    log.append(el);
+    log.scrollTop = log.scrollHeight;
+    return el;
+  }
+
+  function onEvent(e, mine) {
+    if (mine !== asked) return;
+    switch (e.kind) {
+      case "started":
+        session = e.session;
+        break;
+      case "text":
+        message("assistant", e.text);
+        break;
+      case "tool": {
+        const el = document.createElement("details");
+        el.className = "agent-tool";
+        const summary = document.createElement("summary");
+        summary.textContent = toolLine(e.name, e.input);
+        const out = document.createElement("pre");
+        out.textContent = "…";
+        el.append(summary, out);
+        log.append(el);
+        tools.set(e.id, { el, out });
+        state.textContent = `Running ${e.name}…`;
+        break;
+      }
+      case "tool_result": {
+        const t = tools.get(e.id);
+        if (t) {
+          t.out.textContent = e.text;
+          t.el.classList.toggle("error", e.is_error);
+        }
+        state.textContent = "Thinking…";
+        break;
+      }
+      case "done":
+        session = e.session || session;
+        setRunning(false);
+        if (e.error) message("error", e.error);
+        state.textContent = `Done · ${(e.ms / 1000).toFixed(1)} s${e.cost ? ` · $${e.cost.toFixed(3)}` : ""}`;
+        break;
+      case "failed":
+        setRunning(false);
+        message("error", e.message);
+        state.textContent = "Stopped.";
+        break;
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function ask() {
+    const text = prompt.value.trim();
+    if (!text || running || prompt.disabled) return;
+    prompt.value = "";
+    message("user", text);
+    setRunning(true);
+    state.textContent = "Thinking…";
+    const mine = ++asked;
+    try {
+      await api.agentAsk(text, session, (e) => onEvent(e, mine));
+    } catch (e) {
+      onEvent({ kind: "failed", message: String(e) }, mine);
+    }
+  }
+
+  send.addEventListener("click", ask);
+  prompt.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      ask();
+    }
+  });
+  stop.addEventListener("click", () => api.agentCancel());
+  host.querySelector("#agent-new").addEventListener("click", () => {
+    if (running) api.agentCancel();
+    reset();
+    state.textContent = prompt.disabled ? "Open an input to ask about it." : "Ask about this input.";
+  });
+}

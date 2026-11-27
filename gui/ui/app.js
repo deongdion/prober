@@ -6,6 +6,7 @@ import { registerPanel, registerCommand, run, mountAll, on, emit } from "./core/
 import { mountTree } from "./panels/tree.js";
 import { mountCode } from "./panels/code.js";
 import { mountSearch } from "./panels/search.js";
+import { mountAgent } from "./panels/agent.js";
 
 // Commands a panel offers (registered when it mounts), with their keys.
 const KEYS = { "focus-filter": "Ctrl+P", find: "Ctrl+F", "close-tab": "Ctrl+W", "toggle-smali": "Ctrl+Shift+S", "search-code": "Ctrl+Shift+F" };
@@ -13,6 +14,7 @@ on("command", ([name, fn]) => registerCommand(name, fn, KEYS[name]));
 
 registerPanel({ id: "tree", slot: "side", title: "Classes", mount: mountTree });
 registerPanel({ id: "search", slot: "side", title: "Search", mount: mountSearch });
+registerPanel({ id: "agent", slot: "side", title: "Agent", mount: mountAgent });
 registerPanel({ id: "code", slot: "center", mount: mountCode });
 
 const status = document.querySelector("#status");
