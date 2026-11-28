@@ -1055,7 +1055,7 @@ mod tests {
             session: None,
             ticket: 1,
         };
-        let base = std::env::temp_dir().join(format!("{}-agent-test", engine::brand::ID));
+        let base = test_dir("agent-test");
         run(&ask, &Dirs::under(&base), &shared, &send);
         let events = events.into_inner().unwrap();
         assert!(
@@ -1072,12 +1072,20 @@ mod tests {
             "{events:?}"
         );
         assert!(shared.kept.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A temporary folder of this test process's own (another running the tests at once
+    /// has its own).
+    fn test_dir(name: &str) -> PathBuf {
+        let id = std::process::id();
+        std::env::temp_dir().join(format!("{}-{name}-{id}", engine::brand::ID))
     }
 
     #[test]
     fn cli_found_on_the_path() {
         // The first directory having it: its `.exe`, else an npm install's script.
-        let root = std::env::temp_dir().join(format!("{}-find-cli", engine::brand::ID));
+        let root = test_dir("find-cli");
         let _ = std::fs::remove_dir_all(&root);
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         let js = b.join("node_modules/@anthropic-ai/claude-code/cli.js");
@@ -1116,7 +1124,7 @@ mod tests {
 
     #[test]
     fn config_files_new_and_removed() {
-        let dir = std::env::temp_dir().join(format!("{}-agent-lists-test", engine::brand::ID));
+        let dir = test_dir("agent-lists-test");
         // Begun empty (what a run failed before left, a folder below too, gone).
         let _ = std::fs::remove_dir_all(&dir);
         // One left long ago: removed when another is made; one of now: kept.
@@ -1277,7 +1285,7 @@ mod tests {
             session: None,
             ticket: 2,
         };
-        let base = std::env::temp_dir().join(format!("{}-agent-stop-test", engine::brand::ID));
+        let base = test_dir("agent-stop-test");
         run(&ask, &Dirs::under(&base), &shared, &send);
         assert_eq!(events.into_inner().unwrap(), [AgentEvent::Stopped]);
         // Stops only grow (one asked late does not undo a larger).
