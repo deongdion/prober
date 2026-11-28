@@ -592,13 +592,11 @@ struct TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         let mut live = self.files.lock();
-        // Listed still if it could not be removed (tried again as the app closes).
-        let gone = match std::fs::remove_file(&self.path) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        if gone {
-            live.paths.retain(|p| p != &self.path);
+        live.paths.retain(|p| p != &self.path);
+        // Kept to try again (as the next is made, and as the app closes) if it could not
+        // be removed.
+        if !removed(&self.path) {
+            live.stuck.push(self.path.clone());
         }
     }
 }
@@ -612,6 +610,23 @@ struct Files {
 struct Live {
     closing: bool,
     paths: Vec<PathBuf>,
+    /// Those dropped that could not be removed then.
+    stuck: Vec<PathBuf>,
+}
+
+impl Live {
+    /// Removes those that could not be removed before, if they can be now.
+    fn retry(&mut self) {
+        self.stuck.retain(|p| !removed(p));
+    }
+}
+
+/// Removes file `path`: whether it is gone (or was).
+fn removed(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The app's.
@@ -623,6 +638,7 @@ impl Files {
             live: Mutex::new(Live {
                 closing: false,
                 paths: Vec::new(),
+                stuck: Vec::new(),
             }),
         }
     }
@@ -649,6 +665,7 @@ impl Files {
         if live.closing {
             return Err("The app is closing".into());
         }
+        live.retry();
         for _ in 0..16 {
             let path = dir.join(format!(
                 "{prefix}{}-{}-{nanos:09}.json",
@@ -689,6 +706,7 @@ impl Files {
         for p in &live.paths {
             let _ = std::fs::remove_file(p);
         }
+        live.retry();
     }
 }
 
@@ -1166,6 +1184,21 @@ mod tests {
         assert!(MINE.make(&dir, AUTH, "{}").is_err());
         drop((b, c));
         assert!(MINE.lock().paths.is_empty());
+        // One that could not be removed as dropped (a folder in its place): kept, and
+        // removed as the next is made once it can be.
+        static STUCK: Files = Files::new();
+        let f = STUCK.make(&dir, "", "{}").unwrap();
+        let at = f.path.clone();
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        drop(f);
+        assert_eq!(STUCK.lock().stuck, std::slice::from_ref(&at));
+        assert!(STUCK.lock().paths.is_empty());
+        std::fs::remove_dir(&at).unwrap();
+        std::fs::write(&at, "").unwrap();
+        let g = STUCK.make(&dir, "", "{}").unwrap();
+        assert!(!at.exists() && STUCK.lock().stuck.is_empty());
+        drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
