@@ -592,8 +592,14 @@ struct TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         let mut live = self.files.lock();
-        let _ = std::fs::remove_file(&self.path);
-        live.paths.retain(|p| p != &self.path);
+        // Listed still if it could not be removed (tried again as the app closes).
+        let gone = match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone {
+            live.paths.retain(|p| p != &self.path);
+        }
     }
 }
 
@@ -621,7 +627,9 @@ impl Files {
         }
     }
 
-    /// Its list (kept through a thread's panic: no list is left half changed).
+    /// Its list (kept through a thread's panic: no list is left half changed). Held while
+    /// files are made and removed; no [`TempFile`] is dropped while it is held (its drop
+    /// takes it: a deadlock).
     fn lock(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live
             .lock()
@@ -1182,6 +1190,11 @@ mod tests {
             ("1152921504606846976", "1152921504606847000"),
             ("12345.678", "12345.678"),
             ("-2.5e-7", "-2.5e-7"),
+            ("5e-324", "5e-324"),
+            ("1.7976931348623157e308", "1.7976931348623157e+308"),
+            ("123456789012345678901234567890", "1.2345678901234568e+29"),
+            ("9007199254740993", "9007199254740992"),
+            ("9.999999999999999e-7", "0.000001"),
         ];
         for (text, want) in cases {
             let v: Value = serde_json::from_str(text).unwrap();
