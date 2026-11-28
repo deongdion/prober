@@ -1072,7 +1072,6 @@ mod tests {
             "{events:?}"
         );
         assert!(shared.kept.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A temporary folder of this test process's own (another running the tests at once
@@ -1109,7 +1108,6 @@ mod tests {
     fn cli_found_on_the_path() {
         // The first directory having it: its `.exe`, else an npm install's script.
         let root = test_dir("find-cli");
-        let _ = std::fs::remove_dir_all(&root);
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         let js = b.join("node_modules/@anthropic-ai/claude-code/cli.js");
         std::fs::create_dir_all(js.parent().unwrap()).unwrap();
@@ -1142,14 +1140,11 @@ mod tests {
         // A `.cmd` without its script: not that.
         std::fs::write(a.join("claude.cmd"), "").unwrap();
         assert_eq!(find_cli(&[a]), None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn config_files_new_and_removed() {
         let dir = test_dir("agent-lists-test");
-        // Begun empty (what a run failed before left, a folder below too, gone).
-        let _ = std::fs::remove_dir_all(&dir);
         // One left long ago: removed when another is made; one of now: kept.
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.json"), dir.join("new.json"));
@@ -1232,7 +1227,6 @@ mod tests {
         let g = STUCK.make(&dir, "", "{}").unwrap();
         assert!(!at.exists() && STUCK.lock().stuck.is_empty());
         drop(g);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
