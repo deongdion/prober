@@ -1117,6 +1117,8 @@ mod tests {
     #[test]
     fn config_files_new_and_removed() {
         let dir = std::env::temp_dir().join(format!("{}-agent-lists-test", engine::brand::ID));
+        // Begun empty (what a run failed before left, a folder below too, gone).
+        let _ = std::fs::remove_dir_all(&dir);
         // One left long ago: removed when another is made; one of now: kept.
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.json"), dir.join("new.json"));
