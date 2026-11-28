@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 anyhow.workspace = true
 engine = { path = "../engine" }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 

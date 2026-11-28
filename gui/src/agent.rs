@@ -76,8 +76,8 @@ impl Agent {
     pub fn stop(&self) {
         self.shared.cancel(u64::MAX);
         // The files made for agents removed now, those of one starting too (their threads
-        // may not come to it before the app ends).
-        remove_live();
+        // may not come to it before the app ends), and none made after.
+        FILES.close();
     }
 }
 
@@ -483,17 +483,51 @@ fn auth_settings(text: &str) -> Auth {
     Auth { env, settings }
 }
 
-/// Number `n` as JavaScript writes it (its settings' reader): a whole one without a
-/// fraction (`1.0` as `1`, `1e3` as `1000`).
+/// Number `n` as JavaScript writes it (its settings' reader; ECMAScript's
+/// Number::toString): as the nearest double, its shortest digits, plain from 1e-6 up to
+/// 1e21, else with an exponent (`1.0` as `1`, `1e3` as `1000`, `-0` as `0`, `1e21` as
+/// `1e+21`).
 fn number(n: &serde_json::Number) -> String {
-    if n.is_f64()
-        && let Some(f) = n.as_f64()
-        && f.fract() == 0.0
-        && f.abs() < 1e21
-    {
-        return format!("{f:.0}");
+    let Some(f) = n.as_f64() else {
+        return n.to_string();
+    };
+    if f == 0.0 {
+        return "0".into();
     }
-    n.to_string()
+    if !f.is_finite() {
+        return n.to_string();
+    }
+    // The shortest digits that read back as it, and where its point goes (`n` of the spec:
+    // the value is 0.digits * 10^n).
+    let e = format!("{:e}", f.abs());
+    let Some((mantissa, exp)) = e.split_once('e') else {
+        return n.to_string();
+    };
+    let Ok(exp) = exp.parse::<i64>() else {
+        return n.to_string();
+    };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    let point = exp + 1;
+    let zeros = |n: i64| "0".repeat(usize::try_from(n).unwrap_or(0));
+    let body = if k <= point && point <= 21 {
+        format!("{digits}{}", zeros(point - k))
+    } else if 0 < point && point <= 21 {
+        let (a, b) = digits.split_at(usize::try_from(point).unwrap_or(0).min(digits.len()));
+        format!("{a}.{b}")
+    } else if -6 < point && point <= 0 {
+        format!("0.{}{digits}", zeros(-point))
+    } else {
+        let (a, b) = digits.split_at(1.min(digits.len()));
+        let frac = if b.is_empty() {
+            String::new()
+        } else {
+            format!(".{b}")
+        };
+        let sign = if point > 0 { "+" } else { "-" };
+        format!("{a}{frac}e{sign}{}", (point - 1).abs())
+    };
+    if f < 0.0 { format!("-{body}") } else { body }
 }
 
 /// The name the tool server is given (its tools are `mcp__<name>__<tool>`).
@@ -549,39 +583,110 @@ fn args(config: &Path, ask: &Ask, settings: Option<&Path>) -> Vec<std::ffi::OsSt
     a
 }
 
-/// A file removed when dropped (or when the app closes: [`remove_live`]).
+/// A file removed when dropped (or as the app closes: [`Files::close`]).
 struct TempFile {
     path: PathBuf,
-}
-
-/// The files made and not yet removed.
-static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-impl TempFile {
-    fn new(path: PathBuf) -> TempFile {
-        if let Ok(mut live) = LIVE.lock() {
-            live.push(path.clone());
-        }
-        TempFile { path }
-    }
+    files: &'static Files,
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
+        let mut live = self.files.lock();
         let _ = std::fs::remove_file(&self.path);
-        if let Ok(mut live) = LIVE.lock() {
-            live.retain(|p| p != &self.path);
+        live.paths.retain(|p| p != &self.path);
+    }
+}
+
+/// The files made for agents and not yet removed, and whether the app is closing (none
+/// made then: one made after it closed would be left).
+struct Files {
+    live: Mutex<Live>,
+}
+
+struct Live {
+    closing: bool,
+    paths: Vec<PathBuf>,
+}
+
+/// The app's.
+static FILES: Files = Files::new();
+
+impl Files {
+    const fn new() -> Files {
+        Files {
+            live: Mutex::new(Live {
+                closing: false,
+                paths: Vec::new(),
+            }),
+        }
+    }
+
+    /// Its list (kept through a thread's panic: no list is left half changed).
+    fn lock(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A new file in `dir` holding `text`, its name starting `prefix`, removed when
+    /// dropped: made new (never one there already, of another's making), by a name not
+    /// taken, read by its user only (on Windows, as the user's app data is). Made and
+    /// listed at once (none made unlisted, nor after the app closed).
+    fn make(&'static self, dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let mut live = self.lock();
+        if live.closing {
+            return Err("The app is closing".into());
+        }
+        for _ in 0..16 {
+            let path = dir.join(format!(
+                "{prefix}{}-{}-{nanos:09}.json",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(text.as_bytes()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("Could not write {}: {e}", path.display()));
+                    }
+                    live.paths.push(path.clone());
+                    return Ok(TempFile { path, files: self });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Could not make {}: {e}", path.display())),
+            }
+        }
+        Err(format!(
+            "Could not make a file in {} (names taken)",
+            dir.display()
+        ))
+    }
+
+    /// Removes every file listed, none made after (the app closing).
+    fn close(&self) {
+        let mut live = self.lock();
+        live.closing = true;
+        for p in &live.paths {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
 
-/// Removes every file made and not yet removed.
-fn remove_live() {
-    if let Ok(live) = LIVE.lock() {
-        for p in live.iter() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
+/// A new file of the app's (see [`Files::make`]).
+fn new_file(dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
+    FILES.make(dir, prefix, text)
 }
 
 /// The CLI's server list: this app's tool server (the `mcp` binary beside this one, or
@@ -612,44 +717,6 @@ fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
         }
     });
     new_file(dir, "", &config.to_string())
-}
-
-/// A new file in `dir` holding `text`, its name starting `prefix`, removed when dropped:
-/// made new (never one there already, of another's making), by a name not taken, read by
-/// its user only (on Windows, as the user's app data is).
-fn new_file(dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    for _ in 0..16 {
-        let path = dir.join(format!(
-            "{prefix}{}-{}-{nanos:09}.json",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(mut f) => {
-                let file = TempFile::new(path);
-                f.write_all(text.as_bytes())
-                    .map_err(|e| format!("Could not write {}: {e}", file.path.display()))?;
-                return Ok(file);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Could not make {}: {e}", path.display())),
-        }
-    }
-    Err(format!(
-        "Could not make a file in {} (names taken)",
-        dir.display()
-    ))
 }
 
 /// Removes the files in `dir` an app ended before removing, older than [`LIST_KEPT`].
@@ -1028,7 +1095,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.json"), dir.join("new.json"));
         // A sign-in file as old: removed too; one an hour old (another app's run): kept.
-        let (auth, list) = (
+        let (auth, recent) = (
             dir.join(format!("{AUTH}1.json")),
             dir.join(format!("{AUTH}2.json")),
         );
@@ -1045,7 +1112,7 @@ mod tests {
         at(&old, now - LIST_KEPT - Duration::from_secs(60));
         at(&new, now);
         at(&auth, now - LIST_KEPT - Duration::from_secs(60));
-        at(&list, now - Duration::from_secs(2 * 60 * 60));
+        at(&recent, now - Duration::from_secs(2 * 60 * 60));
         // Two lists made at once: two files; each removed when dropped.
         let exe = std::env::current_exe().unwrap();
         // SAFETY: set before any thread of this test reads the environment.
@@ -1061,7 +1128,7 @@ mod tests {
         drop(x);
         assert!(!path.exists());
         assert!(!old.exists() && new.exists());
-        assert!(!auth.exists() && list.exists());
+        assert!(!auth.exists() && recent.exists());
         // A sign-in file's name, and (on Unix) only its user's.
         let a = new_file(&dir, AUTH, "{}").unwrap();
         assert!(
@@ -1077,14 +1144,52 @@ mod tests {
             let mode = std::fs::metadata(&a.path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        // Those not yet removed, removed at once (the app closing).
-        let (b, c) = (a.path.clone(), y.path.clone());
-        remove_live();
-        assert!(!b.exists() && !c.exists());
-        drop(a);
-        drop(y);
-        assert!(LIVE.lock().unwrap().iter().all(|p| p != &b && p != &c));
+        drop((a, y));
+        // Those not yet removed, removed at once as the app closes (a list of this test's
+        // own: the app's is not closed), and none made after.
+        static MINE: Files = Files::new();
+        let (b, c) = (
+            MINE.make(&dir, AUTH, "{}").unwrap(),
+            MINE.make(&dir, "", "{}").unwrap(),
+        );
+        let (pb, pc) = (b.path.clone(), c.path.clone());
+        MINE.close();
+        assert!(!pb.exists() && !pc.exists());
+        assert!(MINE.make(&dir, AUTH, "{}").is_err());
+        drop((b, c));
+        assert!(MINE.lock().paths.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbers_as_javascript_writes_them() {
+        // As node's `String(n)` gives them.
+        let cases = [
+            ("1.0", "1"),
+            ("1e3", "1000"),
+            ("1.5", "1.5"),
+            ("-3", "-3"),
+            ("-0", "0"),
+            ("-0.0", "0"),
+            ("0.000001", "0.000001"),
+            ("1.5e-6", "0.0000015"),
+            ("1e-7", "1e-7"),
+            ("123e-20", "1.23e-18"),
+            ("1e20", "100000000000000000000"),
+            ("1e21", "1e+21"),
+            ("1e300", "1e+300"),
+            ("1.2345678901234567e20", "123456789012345670000"),
+            ("1152921504606846976", "1152921504606847000"),
+            ("12345.678", "12345.678"),
+            ("-2.5e-7", "-2.5e-7"),
+        ];
+        for (text, want) in cases {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let Value::Number(n) = v else {
+                panic!("{text}")
+            };
+            assert_eq!(number(&n), want, "{text}");
+        }
     }
 
     #[test]
