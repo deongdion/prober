@@ -23,11 +23,10 @@ const RESULT_MAX: usize = 4000;
 /// How often an agent's process is looked at, once its output ended, until it exits.
 const WAIT_EVERY: Duration = Duration::from_millis(20);
 
-/// How old a server list left behind (by an app that ended at once) is when removed.
+/// How old a file left behind (by an app that ended at once, not closed) is when removed:
+/// older than any agent's run (another app's may be using it), as the app starts and as
+/// one is asked.
 const LIST_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// How old a sign-in file left behind is when removed (read by the CLI as it starts).
-const AUTH_KEPT: Duration = Duration::from_secs(60 * 60);
 
 /// The start of a sign-in file's name.
 const AUTH: &str = "auth-";
@@ -76,14 +75,17 @@ impl Agent {
     /// Stops the agent running, if any, and any asked after (the app closing).
     pub fn stop(&self) {
         self.shared.cancel(u64::MAX);
-        // Its files removed now (its thread may not come to it before the app ends).
-        if let Ok(kept) = self.shared.kept.lock()
-            && let Some(run) = kept.as_ref()
-        {
-            for f in &run.files {
-                let _ = std::fs::remove_file(f);
-            }
-        }
+        // The files made for agents removed now, those of one starting too (their threads
+        // may not come to it before the app ends).
+        remove_live();
+    }
+}
+
+/// Removes the files the agent's left in the app data (by an app that ended at once), as
+/// the app starts.
+pub fn tidy(app: &tauri::AppHandle) {
+    if let Ok(base) = app.path().app_local_data_dir() {
+        std::thread::spawn(move || remove_old(&Dirs::under(&base).lists));
     }
 }
 
@@ -142,8 +144,6 @@ impl Shared {
 struct Run {
     child: Mutex<Child>,
     ticket: u64,
-    /// The files made for it (removed when it ends).
-    files: Vec<PathBuf>,
     stopped: AtomicBool,
     /// Its process and those it starts (the tool server), ended together.
     #[cfg(windows)]
@@ -302,10 +302,6 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
     let run = Arc::new(Run {
         child: Mutex::new(child),
         ticket: ask.ticket,
-        files: std::iter::once(&config)
-            .chain(&settings)
-            .map(|f| f.path.clone())
-            .collect(),
         stopped: AtomicBool::new(false),
         #[cfg(windows)]
         job,
@@ -469,7 +465,8 @@ fn auth_settings(text: &str) -> Auth {
                     // either with NUL) left out, not failing every start.
                     let v = match v {
                         Value::String(s) => s.clone(),
-                        Value::Number(_) | Value::Bool(_) => v.to_string(),
+                        Value::Number(n) => number(n),
+                        Value::Bool(b) => b.to_string(),
                         _ => return None,
                     };
                     let bad = k.is_empty() || k.contains(['=', '\0']) || v.contains('\0');
@@ -484,6 +481,19 @@ fn auth_settings(text: &str) -> Auth {
         .collect();
     let settings = (!taken.is_empty()).then(|| Value::Object(taken).to_string());
     Auth { env, settings }
+}
+
+/// Number `n` as JavaScript writes it (its settings' reader): a whole one without a
+/// fraction (`1.0` as `1`, `1e3` as `1000`).
+fn number(n: &serde_json::Number) -> String {
+    if n.is_f64()
+        && let Some(f) = n.as_f64()
+        && f.fract() == 0.0
+        && f.abs() < 1e21
+    {
+        return format!("{f:.0}");
+    }
+    n.to_string()
 }
 
 /// The name the tool server is given (its tools are `mcp__<name>__<tool>`).
@@ -539,14 +549,38 @@ fn args(config: &Path, ask: &Ask, settings: Option<&Path>) -> Vec<std::ffi::OsSt
     a
 }
 
-/// A file removed when dropped.
+/// A file removed when dropped (or when the app closes: [`remove_live`]).
 struct TempFile {
     path: PathBuf,
+}
+
+/// The files made and not yet removed.
+static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl TempFile {
+    fn new(path: PathBuf) -> TempFile {
+        if let Ok(mut live) = LIVE.lock() {
+            live.push(path.clone());
+        }
+        TempFile { path }
+    }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        if let Ok(mut live) = LIVE.lock() {
+            live.retain(|p| p != &self.path);
+        }
+    }
+}
+
+/// Removes every file made and not yet removed.
+fn remove_live() {
+    if let Ok(live) = LIVE.lock() {
+        for p in live.iter() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -603,7 +637,7 @@ fn new_file(dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
         }
         match options.open(&path) {
             Ok(mut f) => {
-                let file = TempFile { path };
+                let file = TempFile::new(path);
                 f.write_all(text.as_bytes())
                     .map_err(|e| format!("Could not write {}: {e}", file.path.display()))?;
                 return Ok(file);
@@ -618,22 +652,19 @@ fn new_file(dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
     ))
 }
 
-/// Removes the files in `dir` an app ended before removing: the lists older than
-/// [`LIST_KEPT`], the sign-in files older than [`AUTH_KEPT`].
+/// Removes the files in `dir` an app ended before removing, older than [`LIST_KEPT`].
 fn remove_old(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let path = e.path();
-        let auth = e.file_name().to_string_lossy().starts_with(AUTH);
-        let kept = if auth { AUTH_KEPT } else { LIST_KEPT };
         let old = e
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > kept);
+            .is_some_and(|age| age > LIST_KEPT);
         if old && path.extension().is_some_and(|x| x == "json") {
             let _ = std::fs::remove_file(path);
         }
@@ -996,8 +1027,11 @@ mod tests {
         // One left long ago: removed when another is made; one of now: kept.
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.json"), dir.join("new.json"));
-        // A sign-in file: removed sooner (an hour and more), a list of that age kept.
-        let (auth, list) = (dir.join(format!("{AUTH}1.json")), dir.join("hour.json"));
+        // A sign-in file as old: removed too; one an hour old (another app's run): kept.
+        let (auth, list) = (
+            dir.join(format!("{AUTH}1.json")),
+            dir.join(format!("{AUTH}2.json")),
+        );
         let now = std::time::SystemTime::now();
         let at = |p: &Path, t| {
             std::fs::write(p, "").unwrap();
@@ -1010,8 +1044,8 @@ mod tests {
         };
         at(&old, now - LIST_KEPT - Duration::from_secs(60));
         at(&new, now);
-        at(&auth, now - AUTH_KEPT - Duration::from_secs(60));
-        at(&list, now - AUTH_KEPT - Duration::from_secs(60));
+        at(&auth, now - LIST_KEPT - Duration::from_secs(60));
+        at(&list, now - Duration::from_secs(2 * 60 * 60));
         // Two lists made at once: two files; each removed when dropped.
         let exe = std::env::current_exe().unwrap();
         // SAFETY: set before any thread of this test reads the environment.
@@ -1043,17 +1077,33 @@ mod tests {
             let mode = std::fs::metadata(&a.path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        // Those not yet removed, removed at once (the app closing).
+        let (b, c) = (a.path.clone(), y.path.clone());
+        remove_live();
+        assert!(!b.exists() && !c.exists());
         drop(a);
+        drop(y);
+        assert!(LIVE.lock().unwrap().iter().all(|p| p != &b && p != &c));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn only_how_it_signs_in_taken() {
         let text = r#"{"env":{"A":"1","N":2,"T":true,"U":null,"":"x","B=C":"y","D":"z\u0000",
-            "O":{}},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
+            "O":{},"E":1e3,"F":1.0,"H":1.5,"I":-3},
+            "apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
         let auth = auth_settings(text);
         let env: Vec<(&str, &str)> = auth.env.iter().map(|(k, v)| (&**k, &**v)).collect();
-        assert_eq!(env, [("A", "1"), ("N", "2"), ("T", "true")]);
+        // Numbers as JavaScript writes them.
+        let want = [
+            ("A", "1"),
+            ("E", "1000"),
+            ("F", "1"),
+            ("H", "1.5"),
+            ("I", "-3"),
+        ];
+        assert_eq!(env[..5], want);
+        assert_eq!(env[5..], [("N", "2"), ("T", "true")]);
         let v: Value = serde_json::from_str(auth.settings.as_deref().unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"apiKeyHelper": "k"}));
         assert_eq!(auth_settings(r#"{"hooks":{}}"#), Auth::default());

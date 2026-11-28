@@ -29,7 +29,10 @@ assert.deepEqual(linkify("no names", rawOf), [{ text: "no names" }]);
 
 assert.equal(toolLine("class_source", '{"name":"a.b.Main"}'), "class_source a.b.Main");
 assert.equal(toolLine("list_packages", "{}"), "list_packages");
-assert.equal(toolLine("search_code", `{"text":"${"x".repeat(80)}","regex":true}`), `search_code ${"x".repeat(57)}… true`);
+assert.equal(
+  toolLine("search_code", `{"text":"${"x".repeat(80)}","regex":true}`),
+  `search_code ${"x".repeat(57)}… true`,
+);
 assert.equal(toolLine("odd", "not json"), "odd not json");
 // Tickets: larger than the last (a floor above the clock's time wins), else the time.
 assert.equal(nextTicket(5, 3), 6);

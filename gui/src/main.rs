@@ -9,6 +9,10 @@ fn main() -> anyhow::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(api::Open::default())
         .manage(agent::Agent::default())
+        .setup(|app| {
+            agent::tidy(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             api::about,
             api::startup_input,
