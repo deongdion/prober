@@ -37,6 +37,13 @@ export function mountAgent(host) {
    * events of one asked before are dropped; a stop is of every question up to it.
    */
   let asked = Date.now();
+  /** Above those the app saw (from a window before this one, its clock set back since). */
+  const floor = api.agentFloor().then(
+    (f) => {
+      asked = Math.max(asked, f);
+    },
+    () => {},
+  );
   /** Whether the log follows its end (not when scrolled up to read). */
   let following = true;
   /** Output name or raw name -> raw name, of the input's classes. */
@@ -155,6 +162,7 @@ export function mountAgent(host) {
   }
 
   async function ask() {
+    await floor;
     const text = prompt.value.trim();
     if (!text || running || prompt.disabled) return;
     prompt.value = "";

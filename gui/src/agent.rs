@@ -81,6 +81,8 @@ struct Shared {
     kept: Mutex<Option<Arc<Run>>>,
     /// The largest ticket stopped.
     cancelled: AtomicU64,
+    /// The largest ticket a window asked or stopped (a window reloaded asks above it).
+    seen: AtomicU64,
 }
 
 impl Shared {
@@ -172,6 +174,7 @@ pub async fn agent_ask(
     ticket: u64,
     on_event: tauri::ipc::Channel<AgentEvent>,
 ) -> Result<(), String> {
+    agent.shared.seen.fetch_max(ticket, Ordering::SeqCst);
     agent.shared.cancel(ticket.saturating_sub(1));
     let input = open.input_path().ok_or("no input open")?;
     // The user's own (not a shared temporary folder another could have made first).
@@ -220,9 +223,20 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
             cli_var()
         ));
     };
-    let settings = user_dir()
-        .and_then(|d| auth_settings(&std::fs::read_to_string(d.join("settings.json")).ok()?));
-    cmd.args(args(&config.path, ask, settings.as_deref()))
+    // How the user signs in: its environment the process's (not on its command line, seen
+    // by any), the rest in a file of its own.
+    let auth = user_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .map(|t| auth_settings(&t))
+        .unwrap_or_default();
+    let settings = match auth.settings.as_deref().map(|s| new_file(&dirs.lists, s)) {
+        Some(Ok(f)) => Some(f),
+        Some(Err(message)) => return failed(message),
+        None => None,
+    };
+    let settings_path = settings.as_ref().map(|f| f.path.as_path());
+    cmd.args(args(&config.path, ask, settings_path))
+        .envs(auth.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&dirs.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -305,6 +319,7 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
     let errors = errors.join().unwrap_or_default();
     shared.forget(&run);
     drop(config);
+    drop(settings);
     if done {
         return;
     }
@@ -324,8 +339,16 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
 /// is still told.
 #[tauri::command]
 pub async fn agent_cancel(agent: State<'_, Agent>, upto: u64) -> Result<(), String> {
+    agent.shared.seen.fetch_max(upto, Ordering::SeqCst);
     agent.shared.cancel(upto);
     Ok(())
+}
+
+/// The largest ticket asked or stopped yet: a window's tickets are above it (its clock,
+/// which they are of, may have been set back since one before it asked).
+#[tauri::command]
+pub fn agent_floor(agent: State<'_, Agent>) -> u64 {
+    agent.shared.seen.load(Ordering::SeqCst)
 }
 
 /// The environment variable naming the CLI to run (else `claude`, on the path).
@@ -395,22 +418,39 @@ fn user_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".claude"))
 }
 
-/// Of the user's settings (`text`), those it signs in and reaches the model by (its
-/// environment, the commands giving its keys), as settings of their own (JSON); none
-/// when there are none. The rest (hooks, instructions, permissions) is not taken.
-fn auth_settings(text: &str) -> Option<String> {
-    const KEYS: [&str; 4] = [
-        "env",
-        "apiKeyHelper",
-        "awsAuthRefresh",
-        "awsCredentialExport",
-    ];
-    let all: Value = serde_json::from_str(text).ok()?;
+/// How the user signs in, of their settings: the environment it is run with, and the
+/// commands giving its keys (settings of their own, JSON; none when there are none).
+#[derive(Debug, Default, PartialEq)]
+struct Auth {
+    env: Vec<(String, String)>,
+    settings: Option<String>,
+}
+
+/// Of the user's settings (`text`), those it signs in and reaches the model by (see
+/// [`Auth`]). The rest (hooks, instructions, permissions) is not taken.
+fn auth_settings(text: &str) -> Auth {
+    const KEYS: [&str; 3] = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"];
+    let Ok(all) = serde_json::from_str::<Value>(text) else {
+        return Auth::default();
+    };
+    let env = all
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                    (k.clone(), v)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let taken: serde_json::Map<String, Value> = KEYS
         .iter()
         .filter_map(|k| Some((k.to_string(), all.get(k)?.clone())))
         .collect();
-    (!taken.is_empty()).then(|| Value::Object(taken).to_string())
+    let settings = (!taken.is_empty()).then(|| Value::Object(taken).to_string());
+    Auth { env, settings }
 }
 
 /// The name the tool server is given (its tools are `mcp__<name>__<tool>`).
@@ -420,9 +460,9 @@ fn server() -> &'static str {
 
 /// The CLI's arguments: print mode, JSON lines out, this app's server its only tools (no
 /// built-in ones: it reads the input through them only), no settings of the user's or a
-/// project's (their hooks, instructions, commands) but `settings` (how it signs in), told
-/// what the input is.
-fn args(config: &Path, ask: &Ask, settings: Option<&str>) -> Vec<std::ffi::OsString> {
+/// project's (their hooks, instructions, commands) but those in file `settings` (how it
+/// signs in), told what the input is.
+fn args(config: &Path, ask: &Ask, settings: Option<&Path>) -> Vec<std::ffi::OsString> {
     let system = format!(
         "You are the assistant of {name}, a desktop app for the static analysis of Android \
          apps (APK, dex, jar). The input open is {input}; it is open in the tools of server \
@@ -481,7 +521,6 @@ impl Drop for TempFile {
 /// named by `<ID>_MCP`) opening `input`, in a new file of its own in `dir` (those left
 /// there long ago removed).
 fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
     let var = format!("{}_MCP", engine::brand::ID.to_uppercase());
     let mcp = match std::env::var_os(&var) {
         Some(p) => PathBuf::from(p),
@@ -505,7 +544,13 @@ fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
             }
         }
     });
-    // Made new (never one there already, of another's making), by a name not taken.
+    new_file(dir, &config.to_string())
+}
+
+/// A new file in `dir` holding `text`, removed when dropped: made new (never one there
+/// already, of another's making), by a name not taken.
+fn new_file(dir: &Path, text: &str) -> Result<TempFile, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -522,15 +567,17 @@ fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
         {
             Ok(mut f) => {
                 let file = TempFile { path };
-                f.write_all(config.to_string().as_bytes())
-                    .map_err(|e| e.to_string())?;
+                f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
                 return Ok(file);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
     }
-    Err("Could not make the tool server's list (names taken)".into())
+    Err(format!(
+        "Could not make a file in {} (names taken)",
+        dir.display()
+    ))
 }
 
 /// Removes the lists in `dir` older than [`LIST_KEPT`] (an app ended before removing its).
@@ -937,14 +984,16 @@ mod tests {
 
     #[test]
     fn only_how_it_signs_in_taken() {
-        let text = r#"{"env":{"A":"1"},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
-        let v: Value = serde_json::from_str(&auth_settings(text).unwrap()).unwrap();
+        let text = r#"{"env":{"A":"1","N":2},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
+        let auth = auth_settings(text);
         assert_eq!(
-            v,
-            serde_json::json!({"env": {"A": "1"}, "apiKeyHelper": "k"})
+            auth.env,
+            [("A".into(), "1".into()), ("N".into(), "2".into())]
         );
-        assert_eq!(auth_settings(r#"{"hooks":{}}"#), None);
-        assert_eq!(auth_settings("not json"), None);
+        let v: Value = serde_json::from_str(auth.settings.as_deref().unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"apiKeyHelper": "k"}));
+        assert_eq!(auth_settings(r#"{"hooks":{}}"#), Auth::default());
+        assert_eq!(auth_settings("not json"), Auth::default());
     }
 
     #[test]
@@ -977,7 +1026,7 @@ mod tests {
             session: Some("s1"),
             ticket: 1,
         };
-        let a = args(Path::new("c.json"), &ask, Some("{}"));
+        let a = args(Path::new("c.json"), &ask, Some(Path::new("s.json")));
         let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let at = |k: &str| {
             a.iter()
@@ -992,7 +1041,7 @@ mod tests {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.contains(&"--disable-slash-commands".to_string()));
         assert_eq!(at("--setting-sources").as_deref(), Some(""));
-        assert_eq!(at("--settings").as_deref(), Some("{}"));
+        assert_eq!(at("--settings").as_deref(), Some("s.json"));
         assert!(!args(Path::new("c.json"), &ask, None).contains(&"--settings".into()));
         assert!(at("--append-system-prompt").is_some_and(|s| s.contains("in.apk")));
     }

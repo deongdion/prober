@@ -54,4 +54,6 @@ export const api = {
   },
   /** Stops the questions asked of tickets up to `upto` (the one running, or about to). */
   agentCancel: (upto) => invoke("agent_cancel", { upto }),
+  /** The largest ticket asked or stopped yet (a window's are above it). */
+  agentFloor: () => invoke("agent_floor"),
 };

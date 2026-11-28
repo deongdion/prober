@@ -21,7 +21,8 @@ fn main() -> anyhow::Result<()> {
             api::search,
             api::cancel_search,
             agent::agent_ask,
-            agent::agent_cancel
+            agent::agent_cancel,
+            agent::agent_floor
         ])
         .build(tauri::generate_context!())?
         .run(|app, event| {
