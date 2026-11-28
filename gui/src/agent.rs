@@ -1076,10 +1076,33 @@ mod tests {
     }
 
     /// A temporary folder of this test process's own (another running the tests at once
-    /// has its own).
-    fn test_dir(name: &str) -> PathBuf {
+    /// has its own), begun empty and removed when dropped (a test failing too).
+    fn test_dir(name: &str) -> TestDir {
         let id = std::process::id();
-        std::env::temp_dir().join(format!("{}-{name}-{id}", engine::brand::ID))
+        let path = std::env::temp_dir().join(format!("{}-{name}-{id}", engine::brand::ID));
+        let _ = std::fs::remove_dir_all(&path);
+        TestDir(path)
+    }
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
     }
 
     #[test]
