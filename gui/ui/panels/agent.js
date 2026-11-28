@@ -5,7 +5,7 @@
 
 import { api } from "../core/api.js";
 import { on, emit } from "../core/registry.js";
-import { linkify, toolLine } from "../core/agent.js";
+import { linkify, nextTicket, toolLine } from "../core/agent.js";
 
 export function mountAgent(host) {
   host.classList.add("agent");
@@ -169,7 +169,7 @@ export function mountAgent(host) {
     message("user", text);
     setRunning(true);
     state.textContent = "Thinking…";
-    asked = Math.max(asked + 1, Date.now());
+    asked = nextTicket(asked, Date.now());
     const mine = asked;
     try {
       await api.agentAsk(text, session, mine, (e) => onEvent(e, mine));

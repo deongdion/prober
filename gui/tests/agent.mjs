@@ -3,7 +3,7 @@
 // whole; a tool's line.
 
 import assert from "node:assert/strict";
-import { linkify, toolLine } from "../ui/core/agent.js";
+import { linkify, nextTicket, toolLine } from "../ui/core/agent.js";
 
 const classes = new Map([
   ["a.b.Main", "a.b.Main"],
@@ -31,4 +31,8 @@ assert.equal(toolLine("class_source", '{"name":"a.b.Main"}'), "class_source a.b.
 assert.equal(toolLine("list_packages", "{}"), "list_packages");
 assert.equal(toolLine("search_code", `{"text":"${"x".repeat(80)}","regex":true}`), `search_code ${"x".repeat(57)}… true`);
 assert.equal(toolLine("odd", "not json"), "odd not json");
+// Tickets: larger than the last (a floor above the clock's time wins), else the time.
+assert.equal(nextTicket(5, 3), 6);
+assert.equal(nextTicket(5, 100), 100);
+assert.equal(nextTicket(2000, 1000), 2001);
 console.log("agent: ok");

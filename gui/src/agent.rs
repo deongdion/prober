@@ -26,6 +26,12 @@ const WAIT_EVERY: Duration = Duration::from_millis(20);
 /// How old a server list left behind (by an app that ended at once) is when removed.
 const LIST_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How old a sign-in file left behind is when removed (read by the CLI as it starts).
+const AUTH_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// The start of a sign-in file's name.
+const AUTH: &str = "auth-";
+
 /// What the agent did, in order.
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -70,6 +76,14 @@ impl Agent {
     /// Stops the agent running, if any, and any asked after (the app closing).
     pub fn stop(&self) {
         self.shared.cancel(u64::MAX);
+        // Its files removed now (its thread may not come to it before the app ends).
+        if let Ok(kept) = self.shared.kept.lock()
+            && let Some(run) = kept.as_ref()
+        {
+            for f in &run.files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
     }
 }
 
@@ -128,6 +142,8 @@ impl Shared {
 struct Run {
     child: Mutex<Child>,
     ticket: u64,
+    /// The files made for it (removed when it ends).
+    files: Vec<PathBuf>,
     stopped: AtomicBool,
     /// Its process and those it starts (the tool server), ended together.
     #[cfg(windows)]
@@ -224,12 +240,17 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
         ));
     };
     // How the user signs in: its environment the process's (not on its command line, seen
-    // by any), the rest in a file of its own.
+    // by any; a `PATH` in it is then where the CLI is looked for too, as the user's
+    // settings would have it), the rest in a file of its own.
     let auth = user_dir()
         .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
         .map(|t| auth_settings(&t))
         .unwrap_or_default();
-    let settings = match auth.settings.as_deref().map(|s| new_file(&dirs.lists, s)) {
+    let settings = match auth
+        .settings
+        .as_deref()
+        .map(|s| new_file(&dirs.lists, AUTH, s))
+    {
         Some(Ok(f)) => Some(f),
         Some(Err(message)) => return failed(message),
         None => None,
@@ -281,6 +302,10 @@ fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
     let run = Arc::new(Run {
         child: Mutex::new(child),
         ticket: ask.ticket,
+        files: std::iter::once(&config)
+            .chain(&settings)
+            .map(|f| f.path.clone())
+            .collect(),
         stopped: AtomicBool::new(false),
         #[cfg(windows)]
         job,
@@ -438,9 +463,17 @@ fn auth_settings(text: &str) -> Auth {
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
-                .map(|(k, v)| {
-                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                    (k.clone(), v)
+                .filter_map(|(k, v)| {
+                    // A string as it is, a number or a truth as written; null (unset) and
+                    // what no process's environment can hold (a name empty or with `=`,
+                    // either with NUL) left out, not failing every start.
+                    let v = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(_) | Value::Bool(_) => v.to_string(),
+                        _ => return None,
+                    };
+                    let bad = k.is_empty() || k.contains(['=', '\0']) || v.contains('\0');
+                    (!bad).then(|| (k.clone(), v))
                 })
                 .collect()
         })
@@ -544,34 +577,39 @@ fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
             }
         }
     });
-    new_file(dir, &config.to_string())
+    new_file(dir, "", &config.to_string())
 }
 
-/// A new file in `dir` holding `text`, removed when dropped: made new (never one there
-/// already, of another's making), by a name not taken.
-fn new_file(dir: &Path, text: &str) -> Result<TempFile, String> {
+/// A new file in `dir` holding `text`, its name starting `prefix`, removed when dropped:
+/// made new (never one there already, of another's making), by a name not taken, read by
+/// its user only (on Windows, as the user's app data is).
+fn new_file(dir: &Path, prefix: &str, text: &str) -> Result<TempFile, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     for _ in 0..16 {
         let path = dir.join(format!(
-            "{}-{}-{nanos:09}.json",
+            "{prefix}{}-{}-{nanos:09}.json",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(mut f) => {
                 let file = TempFile { path };
-                f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                f.write_all(text.as_bytes())
+                    .map_err(|e| format!("Could not write {}: {e}", file.path.display()))?;
                 return Ok(file);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(format!("Could not make {}: {e}", path.display())),
         }
     }
     Err(format!(
@@ -580,19 +618,22 @@ fn new_file(dir: &Path, text: &str) -> Result<TempFile, String> {
     ))
 }
 
-/// Removes the lists in `dir` older than [`LIST_KEPT`] (an app ended before removing its).
+/// Removes the files in `dir` an app ended before removing: the lists older than
+/// [`LIST_KEPT`], the sign-in files older than [`AUTH_KEPT`].
 fn remove_old(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let path = e.path();
+        let auth = e.file_name().to_string_lossy().starts_with(AUTH);
+        let kept = if auth { AUTH_KEPT } else { LIST_KEPT };
         let old = e
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > LIST_KEPT);
+            .is_some_and(|age| age > kept);
         if old && path.extension().is_some_and(|x| x == "json") {
             let _ = std::fs::remove_file(path);
         }
@@ -955,15 +996,22 @@ mod tests {
         // One left long ago: removed when another is made; one of now: kept.
         std::fs::create_dir_all(&dir).unwrap();
         let (old, new) = (dir.join("old.json"), dir.join("new.json"));
-        std::fs::write(&old, "").unwrap();
-        std::fs::write(&new, "").unwrap();
-        let long_ago = std::time::SystemTime::now() - LIST_KEPT - Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
+        // A sign-in file: removed sooner (an hour and more), a list of that age kept.
+        let (auth, list) = (dir.join(format!("{AUTH}1.json")), dir.join("hour.json"));
+        let now = std::time::SystemTime::now();
+        let at = |p: &Path, t| {
+            std::fs::write(p, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        at(&old, now - LIST_KEPT - Duration::from_secs(60));
+        at(&new, now);
+        at(&auth, now - AUTH_KEPT - Duration::from_secs(60));
+        at(&list, now - AUTH_KEPT - Duration::from_secs(60));
         // Two lists made at once: two files; each removed when dropped.
         let exe = std::env::current_exe().unwrap();
         // SAFETY: set before any thread of this test reads the environment.
@@ -979,17 +1027,33 @@ mod tests {
         drop(x);
         assert!(!path.exists());
         assert!(!old.exists() && new.exists());
+        assert!(!auth.exists() && list.exists());
+        // A sign-in file's name, and (on Unix) only its user's.
+        let a = new_file(&dir, AUTH, "{}").unwrap();
+        assert!(
+            a.path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(AUTH)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(a);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn only_how_it_signs_in_taken() {
-        let text = r#"{"env":{"A":"1","N":2},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
+        let text = r#"{"env":{"A":"1","N":2,"T":true,"U":null,"":"x","B=C":"y","D":"z\u0000",
+            "O":{}},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
         let auth = auth_settings(text);
-        assert_eq!(
-            auth.env,
-            [("A".into(), "1".into()), ("N".into(), "2".into())]
-        );
+        let env: Vec<(&str, &str)> = auth.env.iter().map(|(k, v)| (&**k, &**v)).collect();
+        assert_eq!(env, [("A", "1"), ("N", "2"), ("T", "true")]);
         let v: Value = serde_json::from_str(auth.settings.as_deref().unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"apiKeyHelper": "k"}));
         assert_eq!(auth_settings(r#"{"hooks":{}}"#), Auth::default());

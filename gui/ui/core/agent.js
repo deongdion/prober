@@ -49,3 +49,11 @@ export function toolLine(name, input) {
   });
   return values.length ? `${name} ${values.join(" ")}` : name;
 }
+
+/**
+ * The ticket of a question asked after one of `last`, at `now` (ms): larger than any
+ * before, and of the time (so a window reloaded starts above, its floor given in `last`).
+ */
+export function nextTicket(last, now) {
+  return Math.max(last + 1, now);
+}
