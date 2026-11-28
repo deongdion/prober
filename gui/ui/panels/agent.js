@@ -32,8 +32,13 @@ export function mountAgent(host) {
   /** The conversation to go on with (none: a new one), and whether an answer is awaited. */
   let session = null;
   let running = false;
-  /** Each question asked counts: events of one asked before are dropped. */
-  let asked = 0;
+  /**
+   * Each question asked counts, larger than any before (of this window or one reloaded):
+   * events of one asked before are dropped; a stop is of every question up to it.
+   */
+  let asked = Date.now();
+  /** Whether the log follows its end (not when scrolled up to read). */
+  let following = true;
   /** Output name or raw name -> raw name, of the input's classes. */
   let rawOf = new Map();
   /** The calls of tools shown, by id: their element for what they answer. */
@@ -45,7 +50,7 @@ export function mountAgent(host) {
       rawOf.set(c.display, c.raw);
       rawOf.set(c.raw, c.raw);
     }
-    if (running) api.agentCancel();
+    if (running) api.agentCancel(asked);
     reset();
     const open = !input.closed;
     prompt.disabled = !open;
@@ -59,6 +64,7 @@ export function mountAgent(host) {
     setRunning(false);
     tools = new Map();
     log.textContent = "";
+    following = true;
   }
 
   function setRunning(r) {
@@ -83,20 +89,22 @@ export function mountAgent(host) {
         el.append(a);
       }
     }
-    const keep = kind === "user" || atEnd();
+    if (kind === "user") following = true;
     log.append(el);
-    if (keep) log.scrollTop = log.scrollHeight;
+    if (following) log.scrollTop = log.scrollHeight;
     return el;
   }
 
-  // Whether the log shows its end (followed as it grows; not when scrolled up to read).
-  function atEnd() {
-    return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
-  }
+  // Following the end once scrolled to it, not once scrolled up (looked at only while
+  // shown: a hidden log has no height).
+  log.addEventListener("scroll", () => {
+    if (log.clientHeight > 0) {
+      following = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    }
+  });
 
   function onEvent(e, mine) {
     if (mine !== asked) return;
-    const keep = atEnd();
     switch (e.kind) {
       case "started":
         session = e.session;
@@ -130,7 +138,8 @@ export function mountAgent(host) {
         session = e.session || session;
         setRunning(false);
         if (e.error) message("error", e.error);
-        state.textContent = `Done · ${(e.ms / 1000).toFixed(1)} s${e.cost ? ` · $${e.cost.toFixed(3)}` : ""}`;
+        state.textContent = `Done · ${(e.ms / 1000).toFixed(1)} s`;
+        if (e.cost) state.textContent += ` · $${e.cost.toFixed(3)}`;
         break;
       case "stopped":
         setRunning(false);
@@ -142,7 +151,7 @@ export function mountAgent(host) {
         state.textContent = "Failed.";
         break;
     }
-    if (keep) log.scrollTop = log.scrollHeight;
+    if (following) log.scrollTop = log.scrollHeight;
   }
 
   async function ask() {
@@ -152,9 +161,10 @@ export function mountAgent(host) {
     message("user", text);
     setRunning(true);
     state.textContent = "Thinking…";
-    const mine = ++asked;
+    asked = Math.max(asked + 1, Date.now());
+    const mine = asked;
     try {
-      await api.agentAsk(text, session, (e) => onEvent(e, mine));
+      await api.agentAsk(text, session, mine, (e) => onEvent(e, mine));
     } catch (e) {
       onEvent({ kind: "failed", message: String(e) }, mine);
     }
@@ -169,10 +179,12 @@ export function mountAgent(host) {
       ask();
     }
   });
-  stop.addEventListener("click", () => api.agentCancel());
+  stop.addEventListener("click", () => api.agentCancel(asked));
   host.querySelector("#agent-new").addEventListener("click", () => {
-    if (running) api.agentCancel();
+    if (running) api.agentCancel(asked);
     reset();
-    state.textContent = prompt.disabled ? "Open an input to ask about it." : "Ask about this input.";
+    state.textContent = prompt.disabled
+      ? "Open an input to ask about it."
+      : "Ask about this input.";
   });
 }

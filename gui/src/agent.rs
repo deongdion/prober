@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::api::Open;
 
@@ -22,6 +22,9 @@ const RESULT_MAX: usize = 4000;
 
 /// How often an agent's process is looked at, once its output ended, until it exits.
 const WAIT_EVERY: Duration = Duration::from_millis(20);
+
+/// How old a server list left behind (by an app that ended at once) is when removed.
+const LIST_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What the agent did, in order.
 #[derive(Serialize, Debug, PartialEq)]
@@ -60,60 +63,128 @@ pub enum AgentEvent {
 /// The agent running, if any (one at a time).
 #[derive(Default)]
 pub struct Agent {
-    child: Running,
+    shared: Arc<Shared>,
 }
 
 impl Agent {
-    /// Stops the agent running, if any, and what it started (the app closing).
+    /// Stops the agent running, if any, and any asked after (the app closing).
     pub fn stop(&self) {
-        if let Ok(kept) = self.child.lock()
+        self.shared.cancel(u64::MAX);
+    }
+}
+
+/// The agent running, and which questions are stopped. Each question has a ticket, larger
+/// than those asked before it; a stop is of every ticket up to one, so it holds whether it
+/// comes before the agent asked started, or after.
+#[derive(Default)]
+struct Shared {
+    kept: Mutex<Option<Arc<Run>>>,
+    /// The largest ticket stopped.
+    cancelled: AtomicU64,
+}
+
+impl Shared {
+    /// Stops the questions of tickets up to `upto`: the one running, and any to start.
+    fn cancel(&self, upto: u64) {
+        self.cancelled.fetch_max(upto, Ordering::SeqCst);
+        if let Ok(kept) = self.kept.lock()
             && let Some(run) = kept.as_ref()
+            && run.ticket <= upto
         {
             run.stop();
         }
     }
+
+    fn cancelled(&self, ticket: u64) -> bool {
+        ticket <= self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Keeps `run` as the agent running, unless it was stopped (then stopped now): one
+    /// kept before is of a smaller ticket (a larger one stops it), and stopped.
+    fn keep(&self, run: &Arc<Run>) {
+        match self.kept.lock() {
+            Ok(mut kept) if !self.cancelled(run.ticket) => {
+                if let Some(before) = kept.replace(Arc::clone(run)) {
+                    before.stop();
+                }
+            }
+            _ => run.stop(),
+        }
+    }
+
+    /// No longer keeps `run` (unless another took its place).
+    fn forget(&self, run: &Arc<Run>) {
+        if let Ok(mut kept) = self.kept.lock()
+            && kept.as_ref().is_some_and(|k| Arc::ptr_eq(k, run))
+        {
+            *kept = None;
+        }
+    }
 }
 
-/// Where the agent running is kept, to stop it.
-type Running = Arc<Mutex<Option<Arc<Run>>>>;
-
-/// An agent's process, and whether it was stopped.
+/// An agent's process, its question's ticket, and whether it was stopped.
 struct Run {
     child: Mutex<Child>,
+    ticket: u64,
     stopped: AtomicBool,
     /// Its process and those it starts (the tool server), ended together.
     #[cfg(windows)]
-    job: Option<job::Job>,
+    job: job::Job,
 }
 
 impl Run {
     fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Release);
         #[cfg(windows)]
-        if let Some(j) = &self.job {
-            j.terminate();
-        }
+        self.job.terminate();
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
         }
     }
 }
 
+/// Where the agent works: the folder it runs in (no files nor settings of a project's;
+/// the same each time, its conversations kept by it), and where its server lists go.
+struct Dirs {
+    home: PathBuf,
+    lists: PathBuf,
+}
+
+impl Dirs {
+    fn under(base: &Path) -> Dirs {
+        Dirs {
+            home: base.join("agent"),
+            lists: base.join("agent-lists"),
+        }
+    }
+}
+
 /// Asks the agent `prompt` about the input open, going on with conversation `session`
 /// when given; its events go to `on_event` as it runs, ending with `Done`, `Stopped` or
-/// `Failed`. The agent asked before is stopped.
+/// `Failed`. `ticket` is larger than any asked before; those are stopped.
 #[tauri::command]
 pub async fn agent_ask(
+    app: tauri::AppHandle,
     open: State<'_, Open>,
     agent: State<'_, Agent>,
     prompt: String,
     session: Option<String>,
+    ticket: u64,
     on_event: tauri::ipc::Channel<AgentEvent>,
 ) -> Result<(), String> {
+    agent.shared.cancel(ticket.saturating_sub(1));
     let input = open.input_path().ok_or("no input open")?;
-    let running = Arc::clone(&agent.child);
+    // The user's own (not a shared temporary folder another could have made first).
+    let dirs = Dirs::under(&app.path().app_local_data_dir().map_err(|e| e.to_string())?);
+    let shared = Arc::clone(&agent.shared);
     tauri::async_runtime::spawn_blocking(move || {
-        run(&input, &prompt, session.as_deref(), &running, &|e| {
+        let ask = Ask {
+            input: &input,
+            prompt: &prompt,
+            session: session.as_deref(),
+            ticket,
+        };
+        run(&ask, &dirs, &shared, &|e| {
             let _ = on_event.send(e);
         });
     })
@@ -121,24 +192,27 @@ pub async fn agent_ask(
     .map_err(|e| e.to_string())
 }
 
-/// Runs the agent on `prompt` about input `input` (see [`agent_ask`]) to its end, kept in
-/// `running` meanwhile (the one kept before stopped), each event given to `send`.
-fn run(
-    input: &Path,
-    prompt: &str,
-    session: Option<&str>,
-    running: &Running,
-    send: &dyn Fn(AgentEvent),
-) {
+/// A question: about input `input`, going on with conversation `session` if any.
+struct Ask<'a> {
+    input: &'a Path,
+    prompt: &'a str,
+    session: Option<&'a str>,
+    ticket: u64,
+}
+
+/// Runs the agent on `ask` (see [`agent_ask`]) to its end, kept in `shared` meanwhile,
+/// each event given to `send`.
+fn run(ask: &Ask, dirs: &Dirs, shared: &Shared, send: &dyn Fn(AgentEvent)) {
     let failed = |message: String| send(AgentEvent::Failed { message });
-    let config = match mcp_config(input) {
+    if shared.cancelled(ask.ticket) {
+        return send(AgentEvent::Stopped);
+    }
+    let config = match mcp_config(&dirs.lists, ask.input) {
         Ok(c) => c,
         Err(message) => return failed(message),
     };
-    // A directory of its own to run in (no project's settings, files or instructions).
-    let home = std::env::temp_dir().join(format!("{}-agent", engine::brand::ID));
-    if let Err(e) = std::fs::create_dir_all(&home) {
-        return failed(format!("Could not make {}: {e}", home.display()));
+    if let Err(e) = std::fs::create_dir_all(&dirs.home) {
+        return failed(format!("Could not make {}: {e}", dirs.home.display()));
     }
     let Some(mut cmd) = cli_command() else {
         return failed(format!(
@@ -146,16 +220,19 @@ fn run(
             cli_var()
         ));
     };
-    cmd.args(args(&config.path, input, session))
-        .current_dir(&home)
+    let settings = user_dir()
+        .and_then(|d| auth_settings(&std::fs::read_to_string(d.join("settings.json")).ok()?));
+    cmd.args(args(&config.path, ask, settings.as_deref()))
+        .current_dir(&dirs.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // No console window of its own.
-        cmd.creation_flags(0x0800_0000);
+        // No console window of its own; held until put in its job (nothing it starts
+        // outside it).
+        cmd.creation_flags(0x0800_0000 | job::SUSPENDED);
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -168,25 +245,33 @@ fn run(
         }
         Err(e) => return failed(format!("Could not start Claude Code: {e}")),
     };
+    let end = |mut child: Child, message: &str| {
+        let _ = child.kill();
+        let _ = child.wait();
+        failed(message.to_string());
+    };
+    #[cfg(windows)]
+    let job = match job::Job::of(&child) {
+        Some(j) if job::resume(child.id()) => j,
+        Some(j) => {
+            j.terminate();
+            return end(child, "Could not start Claude Code (its thread held)");
+        }
+        None => return end(child, "Could not hold Claude Code's processes together"),
+    };
     let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
-        let _ = child.kill();
-        return failed("Claude Code started without its pipes".into());
+        return end(child, "Claude Code started without its pipes");
     };
-    #[cfg(windows)]
-    let job = job::Job::of(&child);
     let run = Arc::new(Run {
         child: Mutex::new(child),
+        ticket: ask.ticket,
         stopped: AtomicBool::new(false),
         #[cfg(windows)]
         job,
     });
-    if let Ok(mut kept) = running.lock()
-        && let Some(before) = kept.replace(Arc::clone(&run))
-    {
-        before.stop();
-    }
+    shared.keep(&run);
     // Its error output read, and the question written then closed, beside its output
     // (none of the three blocking the others).
     let errors = std::thread::spawn(move || {
@@ -194,7 +279,7 @@ fn run(
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let question = prompt.to_string();
+    let question = ask.prompt.to_string();
     std::thread::spawn(move || {
         let _ = stdin.write_all(question.as_bytes());
     });
@@ -218,17 +303,12 @@ fn run(
         }
     };
     let errors = errors.join().unwrap_or_default();
-    // No longer kept (unless another took its place).
-    if let Ok(mut kept) = running.lock()
-        && kept.as_ref().is_some_and(|k| Arc::ptr_eq(k, &run))
-    {
-        *kept = None;
-    }
+    shared.forget(&run);
     drop(config);
     if done {
         return;
     }
-    if run.stopped.load(Ordering::Relaxed) {
+    if run.stopped.load(Ordering::Acquire) {
         return send(AgentEvent::Stopped);
     }
     let why = errors.trim();
@@ -240,10 +320,11 @@ fn run(
     });
 }
 
-/// Stops the agent running, if any (its end is still told).
+/// Stops the questions of tickets up to `upto` (the one running, or about to); their end
+/// is still told.
 #[tauri::command]
-pub async fn agent_cancel(agent: State<'_, Agent>) -> Result<(), String> {
-    agent.stop();
+pub async fn agent_cancel(agent: State<'_, Agent>, upto: u64) -> Result<(), String> {
+    agent.shared.cancel(upto);
     Ok(())
 }
 
@@ -266,8 +347,8 @@ fn cli_command() -> Option<Command> {
         .unwrap_or_default();
     match find_cli(&dirs)? {
         Cli::Exe(p) => Some(Command::new(p)),
-        Cli::Script(js) => {
-            let mut c = Command::new("node");
+        Cli::Script { node, js } => {
+            let mut c = Command::new(node);
             c.arg(js);
             Some(c)
         }
@@ -279,9 +360,9 @@ fn cli_command() -> Option<Command> {
 enum Cli {
     /// `claude.exe`.
     Exe(PathBuf),
-    /// The script an npm install's `claude.cmd` runs (run by `node`: a batch file's
-    /// arguments are not passed safely).
-    Script(PathBuf),
+    /// The script an npm install's `claude.cmd` runs, by the `node` it runs (the one
+    /// beside it, else that on the path): a batch file's arguments are not passed safely.
+    Script { node: PathBuf, js: PathBuf },
 }
 
 /// The CLI in the first of `dirs` that has it.
@@ -292,8 +373,44 @@ fn find_cli(dirs: &[PathBuf]) -> Option<Cli> {
             return Some(Cli::Exe(exe));
         }
         let js = d.join("node_modules/@anthropic-ai/claude-code/cli.js");
-        (d.join("claude.cmd").is_file() && js.is_file()).then_some(Cli::Script(js))
+        if !(d.join("claude.cmd").is_file() && js.is_file()) {
+            return None;
+        }
+        let node = d.join("node.exe");
+        let node = if node.is_file() {
+            node
+        } else {
+            PathBuf::from("node")
+        };
+        Some(Cli::Script { node, js })
     })
+}
+
+/// The CLI's folder of the user's: `CLAUDE_CONFIG_DIR`, else `.claude` in their home.
+fn user_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        return Some(d.into());
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join(".claude"))
+}
+
+/// Of the user's settings (`text`), those it signs in and reaches the model by (its
+/// environment, the commands giving its keys), as settings of their own (JSON); none
+/// when there are none. The rest (hooks, instructions, permissions) is not taken.
+fn auth_settings(text: &str) -> Option<String> {
+    const KEYS: [&str; 4] = [
+        "env",
+        "apiKeyHelper",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+    ];
+    let all: Value = serde_json::from_str(text).ok()?;
+    let taken: serde_json::Map<String, Value> = KEYS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), all.get(k)?.clone())))
+        .collect();
+    (!taken.is_empty()).then(|| Value::Object(taken).to_string())
 }
 
 /// The name the tool server is given (its tools are `mcp__<name>__<tool>`).
@@ -303,8 +420,9 @@ fn server() -> &'static str {
 
 /// The CLI's arguments: print mode, JSON lines out, this app's server its only tools (no
 /// built-in ones: it reads the input through them only), no settings of the user's or a
-/// project's (their hooks, instructions, commands), told what the input is.
-fn args(config: &Path, input: &Path, session: Option<&str>) -> Vec<std::ffi::OsString> {
+/// project's (their hooks, instructions, commands) but `settings` (how it signs in), told
+/// what the input is.
+fn args(config: &Path, ask: &Ask, settings: Option<&str>) -> Vec<std::ffi::OsString> {
     let system = format!(
         "You are the assistant of {name}, a desktop app for the static analysis of Android \
          apps (APK, dex, jar). The input open is {input}; it is open in the tools of server \
@@ -313,7 +431,7 @@ fn args(config: &Path, input: &Path, session: Option<&str>) -> Vec<std::ffi::OsS
          from what they show, in the language of the question. Name classes by their \
          whole names (as `a.b.C`).",
         name = engine::brand::NAME,
-        input = input.display(),
+        input = ask.input.display(),
         server = server(),
     );
     let mut a: Vec<std::ffi::OsString> = [
@@ -331,13 +449,17 @@ fn args(config: &Path, input: &Path, session: Option<&str>) -> Vec<std::ffi::OsS
     .map(Into::into)
     .collect();
     a.push(config.into());
+    if let Some(s) = settings {
+        a.push("--settings".into());
+        a.push(s.into());
+    }
     for s in ["--tools", "", "--allowedTools"] {
         a.push(s.into());
     }
     a.push(format!("mcp__{}", server()).into());
     a.push("--append-system-prompt".into());
     a.push(system.into());
-    if let Some(s) = session {
+    if let Some(s) = ask.session {
         a.push("--resume".into());
         a.push(s.into());
     }
@@ -356,8 +478,9 @@ impl Drop for TempFile {
 }
 
 /// The CLI's server list: this app's tool server (the `mcp` binary beside this one, or
-/// named by `<ID>_MCP`) opening `input`, in a new file of its own.
-fn mcp_config(input: &Path) -> Result<TempFile, String> {
+/// named by `<ID>_MCP`) opening `input`, in a new file of its own in `dir` (those left
+/// there long ago removed).
+fn mcp_config(dir: &Path, input: &Path) -> Result<TempFile, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     let var = format!("{}_MCP", engine::brand::ID.to_uppercase());
     let mcp = match std::env::var_os(&var) {
@@ -372,6 +495,8 @@ fn mcp_config(input: &Path) -> Result<TempFile, String> {
             mcp.display()
         ));
     }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
+    remove_old(dir);
     let config = serde_json::json!({
         "mcpServers": {
             server(): {
@@ -385,9 +510,8 @@ fn mcp_config(input: &Path) -> Result<TempFile, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     for _ in 0..16 {
-        let path = std::env::temp_dir().join(format!(
-            "{}-agent-{}-{}-{nanos:09}.json",
-            engine::brand::ID,
+        let path = dir.join(format!(
+            "{}-{}-{nanos:09}.json",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -409,18 +533,56 @@ fn mcp_config(input: &Path) -> Result<TempFile, String> {
     Err("Could not make the tool server's list (names taken)".into())
 }
 
+/// Removes the lists in `dir` older than [`LIST_KEPT`] (an app ended before removing its).
+fn remove_old(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > LIST_KEPT);
+        if old && path.extension().is_some_and(|x| x == "json") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// A Windows job: the processes put in it end when it is ended or closed.
 #[cfg(windows)]
 mod job {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
 
-    pub struct Job(HANDLE);
+    /// The flag starting a process held (its thread not running until resumed).
+    pub const SUSPENDED: u32 = CREATE_SUSPENDED;
+
+    /// A handle closed when dropped.
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: owned, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub struct Job(Owned);
 
     // SAFETY: a job's handle may be used from any thread.
     unsafe impl Send for Job {}
@@ -429,14 +591,14 @@ mod job {
 
     impl Job {
         /// A job holding `child` (and what it starts after), ended when closed; None
-        /// when one cannot be made (the process then ended alone).
+        /// when one cannot be made.
         pub fn of(child: &std::process::Child) -> Option<Job> {
             // SAFETY: no attributes nor name; the handle is checked and owned by `Job`.
             let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if h.is_null() {
                 return None;
             }
-            let job = Job(h);
+            let job = Job(Owned(h));
             // SAFETY: zeroed is a valid value of this plain C struct.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -444,30 +606,60 @@ mod job {
             // SAFETY: `info` lives through the call and `size` is its size.
             let set = unsafe {
                 SetInformationJobObject(
-                    job.0,
+                    job.0.0,
                     JobObjectExtendedLimitInformation,
                     (&raw const info).cast(),
                     size,
                 )
             };
             // SAFETY: the child's handle is open while `child` lives.
-            let put =
-                set != 0 && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            let put = set != 0
+                && unsafe { AssignProcessToJobObject(job.0.0, child.as_raw_handle()) } != 0;
             put.then_some(job)
         }
 
         /// Ends every process in it.
         pub fn terminate(&self) {
             // SAFETY: the handle is open while `self` lives.
-            unsafe { TerminateJobObject(self.0, 1) };
+            unsafe { TerminateJobObject(self.0.0, 1) };
         }
     }
 
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: owned, closed once (which ends what is left in it).
-            unsafe { CloseHandle(self.0) };
+    /// Resumes the threads of process `pid` (started held: its one); whether it had one
+    /// and each was resumed.
+    pub fn resume(pid: u32) -> bool {
+        // SAFETY: a snapshot of the system's threads; checked, then owned.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
         }
+        let snap = Owned(snap);
+        // SAFETY: zeroed is a valid value of this plain C struct; its size set as asked.
+        let mut t: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        let Ok(size) = u32::try_from(size_of::<THREADENTRY32>()) else {
+            return false;
+        };
+        t.dwSize = size;
+        let (mut any, mut all) = (false, true);
+        // SAFETY: `t` lives through the calls, its size set.
+        let mut more = unsafe { Thread32First(snap.0, &raw mut t) } != 0;
+        while more {
+            if t.th32OwnerProcessID == pid {
+                any = true;
+                // SAFETY: a thread's handle by its id, checked, then owned.
+                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) };
+                if h.is_null() {
+                    all = false;
+                } else {
+                    let h = Owned(h);
+                    // SAFETY: the handle is open, with the right to resume.
+                    all &= unsafe { ResumeThread(h.0) } != u32::MAX;
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snap.0, &raw mut t) } != 0;
+        }
+        any && all
     }
 }
 
@@ -642,16 +834,17 @@ mod tests {
         // SAFETY: set before any thread of this test reads the environment.
         unsafe { std::env::set_var(format!("{}_MCP", engine::brand::ID.to_uppercase()), mcp) };
         let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testapp/out/all.apk");
-        let running = Running::default();
+        let shared = Shared::default();
         let events = Mutex::new(Vec::new());
         let send = |e: AgentEvent| events.lock().unwrap().push(e);
-        run(
-            &input,
-            "How many top-level packages does the input have? One line.",
-            None,
-            &running,
-            &send,
-        );
+        let ask = Ask {
+            input: &input,
+            prompt: "How many top-level packages does the input have? One line.",
+            session: None,
+            ticket: 1,
+        };
+        let base = std::env::temp_dir().join(format!("{}-agent-test", engine::brand::ID));
+        run(&ask, &Dirs::under(&base), &shared, &send);
         let events = events.into_inner().unwrap();
         assert!(
             matches!(events.first(), Some(AgentEvent::Started { .. })),
@@ -666,7 +859,7 @@ mod tests {
             matches!(events.last(), Some(AgentEvent::Done { error: None, .. })),
             "{events:?}"
         );
-        assert!(running.lock().unwrap().is_none());
+        assert!(shared.kept.lock().unwrap().is_none());
     }
 
     #[test]
@@ -685,11 +878,23 @@ mod tests {
         assert_eq!(find_cli(std::slice::from_ref(&a)), None);
         assert_eq!(
             find_cli(&[a.clone(), b.clone(), c.clone()]),
-            Some(Cli::Script(js))
+            Some(Cli::Script {
+                node: "node".into(),
+                js: js.clone()
+            })
         );
         assert_eq!(
-            find_cli(&[c.clone(), b]),
+            find_cli(&[c.clone(), b.clone()]),
             Some(Cli::Exe(c.join("claude.exe")))
+        );
+        // The `node` beside it, when there.
+        std::fs::write(b.join("node.exe"), "").unwrap();
+        assert_eq!(
+            find_cli(std::slice::from_ref(&b)),
+            Some(Cli::Script {
+                node: b.join("node.exe"),
+                js
+            })
         );
         // A `.cmd` without its script: not that.
         std::fs::write(a.join("claude.cmd"), "").unwrap();
@@ -699,13 +904,26 @@ mod tests {
 
     #[test]
     fn config_files_new_and_removed() {
+        let dir = std::env::temp_dir().join(format!("{}-agent-lists-test", engine::brand::ID));
+        // One left long ago: removed when another is made; one of now: kept.
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.json"), dir.join("new.json"));
+        std::fs::write(&old, "").unwrap();
+        std::fs::write(&new, "").unwrap();
+        let long_ago = std::time::SystemTime::now() - LIST_KEPT - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
         // Two lists made at once: two files; each removed when dropped.
         let exe = std::env::current_exe().unwrap();
         // SAFETY: set before any thread of this test reads the environment.
         unsafe { std::env::set_var(format!("{}_MCP", engine::brand::ID.to_uppercase()), &exe) };
         let (x, y) = (
-            mcp_config(Path::new("in.apk")).unwrap(),
-            mcp_config(Path::new("in.apk")).unwrap(),
+            mcp_config(&dir, Path::new("in.apk")).unwrap(),
+            mcp_config(&dir, Path::new("in.apk")).unwrap(),
         );
         assert_ne!(x.path, y.path);
         let text = std::fs::read_to_string(&x.path).unwrap();
@@ -713,11 +931,53 @@ mod tests {
         let path = x.path.clone();
         drop(x);
         assert!(!path.exists());
+        assert!(!old.exists() && new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_how_it_signs_in_taken() {
+        let text = r#"{"env":{"A":"1"},"apiKeyHelper":"k","hooks":{"Stop":[]},"model":"m"}"#;
+        let v: Value = serde_json::from_str(&auth_settings(text).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"env": {"A": "1"}, "apiKeyHelper": "k"})
+        );
+        assert_eq!(auth_settings(r#"{"hooks":{}}"#), None);
+        assert_eq!(auth_settings("not json"), None);
+    }
+
+    #[test]
+    fn stops_before_and_after_start() {
+        // A stop of tickets up to 2 coming before 2 started: 2 stopped when it starts, 3 not.
+        let shared = Shared::default();
+        shared.cancel(2);
+        assert!(shared.cancelled(1) && shared.cancelled(2) && !shared.cancelled(3));
+        let events = Mutex::new(Vec::new());
+        let send = |e: AgentEvent| events.lock().unwrap().push(e);
+        let ask = Ask {
+            input: Path::new("in.apk"),
+            prompt: "",
+            session: None,
+            ticket: 2,
+        };
+        let base = std::env::temp_dir().join(format!("{}-agent-stop-test", engine::brand::ID));
+        run(&ask, &Dirs::under(&base), &shared, &send);
+        assert_eq!(events.into_inner().unwrap(), [AgentEvent::Stopped]);
+        // Stops only grow (one asked late does not undo a larger).
+        shared.cancel(1);
+        assert!(shared.cancelled(2));
     }
 
     #[test]
     fn resumed_and_only_its_tools() {
-        let a = args(Path::new("c.json"), Path::new("in.apk"), Some("s1"));
+        let ask = Ask {
+            input: Path::new("in.apk"),
+            prompt: "",
+            session: Some("s1"),
+            ticket: 1,
+        };
+        let a = args(Path::new("c.json"), &ask, Some("{}"));
         let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let at = |k: &str| {
             a.iter()
@@ -732,6 +992,8 @@ mod tests {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.contains(&"--disable-slash-commands".to_string()));
         assert_eq!(at("--setting-sources").as_deref(), Some(""));
+        assert_eq!(at("--settings").as_deref(), Some("{}"));
+        assert!(!args(Path::new("c.json"), &ask, None).contains(&"--settings".into()));
         assert!(at("--append-system-prompt").is_some_and(|s| s.contains("in.apk")));
     }
 }

@@ -11,7 +11,10 @@ export const api = {
   startupInput: () => invoke("startup_input"),
   /** Asks for an input file: its path, or null. */
   pickInput: () => invoke("pick_input"),
-  /** Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers, private_member }], warnings, failures, ms }. */
+  /**
+   * Opens an input: { path, classes: [{ raw, display, file, dex, top_class, supers,
+   * private_member }], warnings, failures, ms }.
+   */
   open: (path) => invoke("open", { path }),
   /** Whether an input is open (one opened again that failed to open is not). */
   isOpen: () => invoke("is_open"),
@@ -26,7 +29,8 @@ export const api = {
   classSmali: (raw) => invoke("class_smali", { raw }),
   /**
    * Searches the input's code (the search before is cancelled); `onMessage` gets
-   * { kind: "hits", hits: [{ class, line, start, end, text, text_start }], done, total } as it runs,
+   * { kind: "hits", hits: [{ class, line, start, end, text, text_start }], done, total }
+   * as it runs,
    * then { kind: "done", classes, failed, hits, stopped, error, ms }.
    */
   search: (text, { regex = false, ignoreCase = false, limit = 1000 } = {}, onMessage) => {
@@ -43,11 +47,11 @@ export const api = {
    * is_error }, then { kind: "done", session, error, cost, ms } or { kind: "failed",
    * message }. The agent asked before is stopped.
    */
-  agentAsk: (prompt, session, onEvent) => {
+  agentAsk: (prompt, session, ticket, onEvent) => {
     const channel = new window.__TAURI__.core.Channel();
     channel.onmessage = onEvent;
-    return invoke("agent_ask", { prompt, session, onEvent: channel });
+    return invoke("agent_ask", { prompt, session, ticket, onEvent: channel });
   },
-  /** Stops the agent running. */
-  agentCancel: () => invoke("agent_cancel"),
+  /** Stops the questions asked of tickets up to `upto` (the one running, or about to). */
+  agentCancel: (upto) => invoke("agent_cancel", { upto }),
 };
