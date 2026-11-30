@@ -2157,6 +2157,47 @@ pub fn switch_breaks(text: &str) -> String {
             }
         }
     }
+    // A case's `if (c) { ..; break; } ..; break;`: `if (c) { .. } else { .. } break;`, one
+    // a round.
+    for _ in steps(0..256) {
+        let Some(spans) = Spans::of(&lines) else {
+            break;
+        };
+        let Some((i, then_end, end)) = spans.common_break(&lines) else {
+            break;
+        };
+        let pad = " ".repeat(indent(lines.get(i).map_or("", |l| l.as_str())));
+        let rest: Vec<String> = lines.drain(then_end + 1..end).collect();
+        let code = rest
+            .iter()
+            .any(|l| code_of(l).is_none_or(|c| !c.trim().is_empty()));
+        let mut written = Vec::new();
+        if code {
+            if let Some(l) = lines.get_mut(then_end) {
+                *l = format!("{pad}}} else {{\n");
+            }
+            written.extend(rest.iter().map(|l| {
+                if l.trim().is_empty() {
+                    l.clone()
+                } else {
+                    format!("    {l}")
+                }
+            }));
+            written.push(format!("{pad}}}\n"));
+        } else {
+            written = rest;
+        }
+        lines.splice(then_end + 1..then_end + 1, written);
+        // The `break` ending the `if`'s own statements, last before its end.
+        let last = (i + 1..then_end).rev().find(|&k| {
+            lines
+                .get(k)
+                .is_some_and(|l| code_of(l).is_none_or(|c| !c.trim().is_empty()))
+        });
+        if let Some(k) = last {
+            lines.remove(k);
+        }
+    }
     // One block a round: the places of the others move.
     for _ in steps(0..256) {
         let Some(spans) = Spans::of(&lines) else {
@@ -2191,14 +2232,41 @@ fn ends_in_jump(t: &str) -> bool {
     .any(|j| t.starts_with(j))
 }
 
-/// Whether code `t` (a line's, see [`code_of`]) has a `break` to no label (`break;`).
+/// Whether code `t` (a line's, see [`code_of`]) has a `break` to no label (`break;`, or
+/// `break` ending the line: its `;` on another).
 fn bare_break(t: &str) -> bool {
     t.match_indices("break").any(|(at, _)| {
         let before = t.get(..at).and_then(|b| b.chars().next_back());
         let after = t.get(at + "break".len()..).unwrap_or_default();
         !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-            && after.trim_start().starts_with(';')
+            && (after.trim_start().starts_with(';') || after.trim().is_empty())
     })
+}
+
+/// Whether code `t` (a line's, see [`code_of`]) opens a case's block: `case K: {`.
+fn case_block(t: &str) -> bool {
+    t.strip_prefix("case ")
+        .and_then(|r| r.split_once(": "))
+        .is_some_and(|(_, rest)| rest == "{")
+}
+
+/// Whether declaration `t` (a line's code, trimmed) may declare more than one name: a
+/// `,` outside brackets after its first `=` (or, with none, after its type's arguments).
+fn several_names(t: &str) -> bool {
+    let tail = match t.split_once(" = ") {
+        Some((_, init)) => init,
+        None => t.rsplit_once('>').map_or(t, |(_, r)| r),
+    };
+    let mut depth = 0i32;
+    for c in tail.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether code `t` ends in jump `jump` as a statement of its own: after nothing, a
@@ -2333,110 +2401,194 @@ impl Spans {
     /// last (where not known, no `break` is written after them: as the last case, none is
     /// needed).
     fn defaulted(&self, lines: &[String]) -> Option<(usize, usize, usize, bool)> {
+        steps(0..lines.len()).find_map(|s| self.defaulted_at(lines, s))
+    }
+
+    /// [`Self::defaulted`] for the `switch` opened by line `s`, if it is one.
+    fn defaulted_at(&self, lines: &[String], s: usize) -> Option<(usize, usize, usize, bool)> {
         let code = |l: &str| code_of(l).map(|c| c.trim().to_string());
-        'switches: for (s, l) in steps(lines.iter().enumerate()) {
-            let (own, head) = labeled(l.trim());
-            if !own.is_empty() || !head.starts_with("switch (") {
+        let l = lines.get(s)?;
+        let (own, head) = labeled(l.trim());
+        if !own.is_empty() || !head.starts_with("switch (") {
+            return None;
+        }
+        let (Some(&c), Some(&b)) = (self.close.get(&s), self.within.get(s)?.last()) else {
+            return None;
+        };
+        let (labels, rest) = labeled(lines.get(b)?.trim());
+        let &e = self.close.get(&b)?;
+        if rest != "{" || labels.is_empty() || lines.get(e).is_none_or(|x| x.trim() != "}") {
+            return None;
+        }
+        // Labels of the blocks around the `switch`: a `break` to one leaves it past
+        // the statements after it.
+        let around: Vec<&str> = self
+            .within
+            .get(s)?
+            .iter()
+            .filter_map(|&o| lines.get(o))
+            .flat_map(|h| labeled(h.trim()).0)
+            .collect();
+        let case = indent(l) + 4;
+        let mut last = None;
+        for k in s + 1..c {
+            let x = lines.get(k)?;
+            let t = code(x)?;
+            if t.is_empty() {
                 continue;
             }
-            let (Some(&c), Some(&b)) = (self.close.get(&s), self.within.get(s)?.last()) else {
-                continue;
-            };
-            let (labels, rest) = labeled(lines.get(b)?.trim());
-            let Some(&e) = self.close.get(&b) else {
-                continue;
-            };
-            if rest != "{" || labels.is_empty() || lines.get(e).is_none_or(|x| x.trim() != "}") {
+            let label = t.starts_with("case ") || t.starts_with("default");
+            if indent(x) == case && label && (mentions(&t, "default") || t.contains("->")) {
+                return None;
+            }
+            // A `break;` anywhere: only one ending its line, of a loop or `switch` in this
+            // one.
+            if bare_break(&t) {
+                let inner = self.breaks_to(lines, k).is_some_and(|o| o != s);
+                if !(t.ends_with("break;") && inner && jump_alone(&t, "break;")) {
+                    return None;
+                }
+            }
+            last = Some(k);
+        }
+        // The last case's last statement, of the case's own: a jump past the statements
+        // after.
+        let lk = last?;
+        let t = code(lines.get(lk)?)?;
+        let last = if t == "}" {
+            // The end of the last case's block `case K: {`: the statement before it, right
+            // in that block.
+            let &o = self.within.get(lk)?.last()?;
+            let opener = lines.get(o)?;
+            if indent(opener) != case || !case_block(&code(opener)?) {
+                return None;
+            }
+            let before = (o + 1..lk).rev().find(|&k| {
+                code(lines.get(k).map_or("", |x| x.as_str())).is_some_and(|t| !t.is_empty())
+            })?;
+            if lines.get(before).is_none_or(|x| indent(x) != case + 4) {
+                return None;
+            }
+            code(lines.get(before)?)?
+        } else if indent(lines.get(lk)?) == case && t.starts_with("case ") {
+            // `case K: jump;`
+            t.rsplit_once(": ").map(|(_, j)| j.to_string())?
+        } else {
+            // A case's statements written after its label, the last of them.
+            if indent(lines.get(lk)?) != case + 4 || t.starts_with('}') {
+                return None;
+            }
+            t
+        };
+        let to_around = last
+            .strip_prefix("break ")
+            .and_then(|j| j.strip_suffix(';'))
+            .is_some_and(|x| around.contains(&x));
+        let leaves = (ends_in_jump(&last) && !last.starts_with("break ")) || to_around;
+        if !leaves || c + 1 >= e {
+            return None;
+        }
+        let post = lines.get(c + 1..e)?;
+        let codes: Vec<String> = post.iter().filter_map(|x| code(x)).collect();
+        if codes.len() != post.len() || codes.iter().any(|t| bare_break(t)) {
+            return None;
+        }
+        // What the `switch`'s block declares right in it (a case not in a block of its
+        // own): in its `default` block, not declared again or named for another.
+        let own: Vec<&str> = (s + 1..c)
+            .filter(|&k| self.within.get(k).and_then(|w| w.last()) == Some(&s))
+            .filter_map(|k| declared_name(lines.get(k)?.trim()))
+            .collect();
+        if codes
+            .iter()
+            .any(|t| line_names(t).iter().any(|n| own.contains(&n.as_str())))
+        {
+            return None;
+        }
+        // Surely completing normally: a statement of its line's own, last, after one
+        // ended (no line of it before), no jump, no block's end, no compound statement
+        // or label, its brackets its own.
+        let mut written = codes.iter().filter(|t| !t.is_empty()).rev();
+        let end = written.next()?;
+        let whole = written
+            .next()
+            .is_none_or(|t| t.ends_with(';') || t.ends_with('{') || t.ends_with('}'));
+        let compound = [
+            "if (",
+            "while (",
+            "for (",
+            "do ",
+            "switch (",
+            "synchronized (",
+            "try",
+        ]
+        .iter()
+        .any(|w| end.starts_with(w));
+        let plain = end.ends_with(';')
+            && !end.starts_with('}')
+            && !ends_in_jump(end)
+            && !compound
+            && labeled(end).0.is_empty()
+            && balanced_group(end);
+        Some((s, c, e, whole && plain))
+    }
+
+    /// In a case's block `case K: {` ending in `break;` (of the `switch`), the last
+    /// `if (c) { ..; break; }` right in it (no `else`, its own statements ending in that
+    /// `break`): the lines of the `if`, of its end and of the case's `break`. Both leave
+    /// the `switch`, so the `if` can take what follows it as its `else`, the one `break`
+    /// after (after the reference decompiler's `SwitchBreakVisitor.ExtractCommonBreak`).
+    fn common_break(&self, lines: &[String]) -> Option<(usize, usize, usize)> {
+        let code = |k: usize| {
+            lines
+                .get(k)
+                .and_then(|l| code_of(l))
+                .map(|c| c.trim().to_string())
+        };
+        for (o, l) in steps(lines.iter().enumerate()) {
+            if !code_of(l).is_some_and(|t| case_block(t.trim())) {
                 continue;
             }
-            // Labels of the blocks around the `switch`: a `break` to one leaves it past
-            // the statements after it.
-            let around: Vec<&str> = self
-                .within
-                .get(s)?
-                .iter()
-                .filter_map(|&o| lines.get(o))
-                .flat_map(|h| labeled(h.trim()).0)
-                .collect();
-            let case = indent(l) + 4;
-            let mut last = None;
-            for k in s + 1..c {
-                let x = lines.get(k)?;
-                let Some(t) = code(x) else {
-                    continue 'switches;
-                };
-                if t.is_empty() {
-                    continue;
-                }
-                let label = t.starts_with("case ") || t.starts_with("default");
-                if indent(x) == case && label && (mentions(&t, "default") || t.contains("->")) {
-                    continue 'switches;
-                }
-                // A `break;` anywhere: only one ending its line, of a loop or `switch` in this
-                // one.
-                if bare_break(&t) {
-                    let inner = self.breaks_to(lines, k).is_some_and(|o| o != s);
-                    if !(t.ends_with("break;") && inner && jump_alone(&t, "break;")) {
-                        continue 'switches;
-                    }
-                }
-                last = Some(k);
-            }
-            // The last case's last statement, of the case's own: a jump past the statements
-            // after.
-            let Some(lk) = last else {
+            let Some(&c) = self.close.get(&o) else {
                 continue;
             };
-            let t = code(lines.get(lk)?)?;
-            let last = if t == "}" {
-                // The end of the last case's block `case K: {`: the statement before it, right
-                // in that block.
-                let &o = self.within.get(lk)?.last()?;
-                let opener = lines.get(o)?;
-                if indent(opener) != case || !opener.trim().starts_with("case ") {
-                    continue;
-                }
-                let before = (o + 1..lk).rev().find(|&k| {
-                    code(lines.get(k).map_or("", |x| x.as_str())).is_some_and(|t| !t.is_empty())
-                })?;
-                if lines.get(before).is_none_or(|x| indent(x) != case + 4) {
-                    continue;
-                }
-                code(lines.get(before)?)?
-            } else if indent(lines.get(lk)?) == case && t.starts_with("case ") {
-                // `case K: jump;`
-                t.rsplit_once(": ").map(|(_, j)| j.to_string())?
-            } else {
-                // A case's statements written after its label, the last of them.
-                if indent(lines.get(lk)?) != case + 4 || t.starts_with('}') {
-                    continue;
-                }
-                t
-            };
-            let to_around = last
-                .strip_prefix("break ")
-                .and_then(|j| j.strip_suffix(';'))
-                .is_some_and(|x| around.contains(&x));
-            let leaves = (ends_in_jump(&last) && !last.starts_with("break ")) || to_around;
-            if !leaves || c + 1 >= e {
-                continue;
-            }
-            let post = lines.get(c + 1..e)?;
-            let codes: Vec<String> = post.iter().filter_map(|x| code(x)).collect();
-            if codes.len() != post.len() || codes.iter().any(|t| bare_break(t)) {
-                continue;
-            }
-            // Surely completing normally: a statement of its line's own, last, after one
-            // ended (no line of it before), no jump, no block's end.
-            let mut written = codes.iter().filter(|t| !t.is_empty()).rev();
-            let Some(end) = written.next() else {
+            let at = indent(l) + 4;
+            // The case's last statement: `break;`, of the `switch`.
+            let Some(end) = (o + 1..c)
+                .rev()
+                .find(|&k| code(k).is_none_or(|t| !t.is_empty()))
+            else {
                 continue;
             };
-            let whole = written
-                .next()
-                .is_none_or(|t| t.ends_with(';') || t.ends_with('{') || t.ends_with('}'));
-            let plain = end.ends_with(';') && !end.starts_with('}') && !ends_in_jump(end);
-            return Some((s, c, e, whole && plain));
+            let switch = self.within.get(o).and_then(|w| w.last()).copied();
+            let ends = code(end).as_deref() == Some("break;")
+                && lines.get(end).is_some_and(|x| indent(x) == at)
+                && switch.is_some()
+                && self.breaks_to(lines, end) == switch;
+            if !ends {
+                continue;
+            }
+            // The last `if` right in the block whose statements end in its own `break;`.
+            let found = (o + 1..end).rev().find_map(|i| {
+                let head = lines.get(i)?;
+                let h = code(i)?;
+                if indent(head) != at || !h.starts_with("if (") || !h.ends_with(") {") {
+                    return None;
+                }
+                let &e = self.close.get(&i)?;
+                if code(e)? != "}" || e >= end {
+                    return None;
+                }
+                let last = (i + 1..e)
+                    .rev()
+                    .find(|&k| code(k).is_none_or(|t| !t.is_empty()))?;
+                let broken = code(last).as_deref() == Some("break;")
+                    && lines.get(last).is_some_and(|x| indent(x) == at + 4);
+                broken.then_some((i, e, end))
+            });
+            if found.is_some() {
+                return found;
+            }
         }
         None
     }
@@ -2470,7 +2622,7 @@ impl Spans {
                 let t = x.trim();
                 indent(x) == pad + 4
                     && declared_name(t).is_some()
-                    && top_level_parts(t.strip_suffix(';').unwrap_or(t)).len() > 1
+                    && code_of(t).is_none_or(|c| several_names(c.trim()))
             });
             if several {
                 continue;
@@ -16300,11 +16452,85 @@ mod tests {
         let out = switch_breaks(&m(&declared));
         assert!(out.contains("        L0011: {\n"));
         assert!(out.contains("                    break;\n"));
+        // A `break` with its `;` on another line, a label's block in a case, a name the
+        // `switch` declares right in it, or a `default` not surely reached: as before.
+        let split = post.replace("case 2: break L0011;", "case 2: {\n                    if (b) {\n                        break\n                        ;\n                    }\n                    return;\n                }");
+        assert_ne!(split, post);
+        assert!(!switch_breaks(&m(&split)).contains("default: {"));
+        let block = post.replace(
+            "case 2: break L0011;",
+            "case 2: M: {\n                    return;\n                }",
+        );
+        assert_ne!(block, post);
+        assert!(!switch_breaks(&m(&block)).contains("default: {"));
+        let own = post.replace(
+            "case 2: break L0011;",
+            "case 2:\n                    int q = 1;\n                    return;",
+        );
+        assert_ne!(own, post);
+        assert!(!switch_breaks(&m(&own)).contains("default: {"));
+        for end in [
+            "if (c) return; else return;",
+            "while (true) x();",
+            "M: throw e;",
+        ] {
+            let l = post.replace("            q();\n", &format!("            {end}\n"));
+            let out = switch_breaks(&m(&l));
+            assert!(out.contains("default: {"), "{out}");
+            assert!(!out.contains("break;\n            }\n        }\n"), "{out}");
+        }
+        let thrown = post.replace(
+            "            q();\n",
+            "            throw f(() -> {\n                x();\n            }\n            );\n",
+        );
+        let out = switch_breaks(&m(&thrown));
+        assert!(!out.contains("break;\n            }\n        }\n"), "{out}");
+        // Several names in one declaration (a `<` in a value too): the block stays.
+        let less = src
+            .replace(
+                "            s = null;\n",
+                "            boolean a = x < y, t = true;\n",
+            )
+            .replace("        p(s);\n", "        int t = 3;\n");
+        assert!(switch_breaks(&m(&less)).contains("        L0011: {\n"));
         // Several names in one declaration: the block stays.
         let several = src
             .replace("            s = null;\n", "            int a, t;\n")
             .replace("        p(s);\n", "        int a = 3;\n");
         assert!(switch_breaks(&m(&several)).contains("        L0011: {\n"));
+    }
+
+    #[test]
+    fn one_break_after_an_if_leaving_a_case() {
+        use super::switch_breaks;
+        let m = |body: &str| format!("    void f() {{\n{body}    }}\n");
+        let src = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                    break;\n                }\n                y();\n                break;\n            }\n        }\n";
+        let want = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                } else {\n                    y();\n                }\n                break;\n            }\n        }\n";
+        assert_eq!(switch_breaks(&m(src)), m(want));
+        // Nothing between: no `else`.
+        let bare = src.replace("                y();\n", "");
+        let want = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                }\n                break;\n            }\n        }\n";
+        assert_eq!(switch_breaks(&m(&bare)), m(want));
+        // Two: the last first, then the one before around it.
+        let two = src.replace(
+            "                y();\n",
+            "                if (c) {\n                    z();\n                    break;\n                }\n                y();\n",
+        );
+        let out = switch_breaks(&m(&two));
+        assert!(out.contains("                } else {\n                    if (c) {\n                        z();\n                    } else {\n                        y();\n                    }\n                }\n                break;\n"), "{out}");
+        // Left: an `else`, a `break` of a loop, the case ending otherwise, a `break` not
+        // the `if`'s last, a case's label before another block.
+        let left = [
+            src.replace("                }\n                y();", "                } else {\n                    w();\n                }\n                y();"),
+            src.replace("        switch (i) {\n", "        while (i) {\n").replace("            case 0: {\n", "            {\n"),
+            src.replace("                y();\n                break;\n", "                y();\n                return;\n"),
+            src.replace("                    x();\n                    break;\n", "                    break;\n                    x();\n"),
+            src.replace("            case 0: {\n", "            case 0: M: {\n"),
+        ];
+        for l in left {
+            assert_ne!(l, src);
+            assert_eq!(switch_breaks(&m(&l)), m(&l), "{l}");
+        }
     }
 
     #[test]
