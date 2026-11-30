@@ -2921,14 +2921,14 @@ fn write_method(
                 let own = ctx.names.display(class.raw);
                 let none = std::collections::HashSet::new();
                 let m = simple::implicit_receivers(
-                    &simple::compound_assigns(&simple::unlabel_jumps(&simple::bare_values(
-                        &simple::logical_tests(
+                    &simple::for_loops(&simple::compound_assigns(&simple::unlabel_jumps(
+                        &simple::bare_values(&simple::logical_tests(
                             &simple::inline_single_use(
                                 &simple::declare_at_assign(&simple::fold_booleans(&m)),
                                 &kept,
                             ),
                             class.plain_fields,
-                        ),
+                        )),
                     ))),
                     &own,
                     class.static_names,

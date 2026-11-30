@@ -1952,6 +1952,198 @@ fn balanced_group(e: &str) -> bool {
     depth == 0
 }
 
+/// `text` (restructure mode, a method's) with each loop `while (c) { ..; u; }` that a
+/// declaration `T i = e;` comes right before (only comments between) written
+/// `for (T i = e; c; u) { .. }`, after the reference decompiler's
+/// `LoopRegionVisitor.checkForIndexedLoop`: `c` names `i`; `u`, the body's last statement,
+/// steps `i` (`i++`, `i--`, `i += v`, `i -= v`: `v` a number, or a name the body does not
+/// declare, as `u` is read outside it) and nothing else in the body changes it; nothing
+/// after the loop names `i` (its scope ends with the loop); and no `continue` in the body
+/// goes on with this loop (in a `for` it runs `u` first, in a `while` it does not).
+pub fn for_loops(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // From the last loop up: what is changed (the loop's lines, its declaration's) is at
+    // or after the declaration, so the places of the loops before stay.
+    for w in steps((0..lines.len()).rev()) {
+        let Some((decl, step, head)) = for_loop(&lines, w) else {
+            continue;
+        };
+        if !(decl < w && w < step && step < lines.len()) {
+            continue;
+        }
+        if let Some(h) = lines.get_mut(w) {
+            *h = head;
+        }
+        lines.remove(step);
+        lines.remove(decl);
+    }
+    lines.concat()
+}
+
+/// For the loop whose header is line `w` of `lines`, as [`for_loops`] writes it: the line
+/// of its declaration, that of its last statement, and its header written as a `for`.
+fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, String)> {
+    let line = lines.get(w)?;
+    let pad = indent(line);
+    let (labels, rest) = labeled(line.trim());
+    let cond = rest.strip_prefix("while (")?.strip_suffix(") {")?;
+    if cond == "true" || !balanced_group(cond) {
+        return None;
+    }
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    // The declaration: the statement before, at the loop's indent.
+    let decl = (0..w)
+        .rev()
+        .find(|&d| lines.get(d).is_some_and(|l| !comment(l)))?;
+    let d = lines.get(decl)?;
+    let s = d.trim();
+    let name = declared_name(s)?;
+    let (head, init) = s.strip_suffix(';')?.split_once(" = ")?;
+    let ty = head.strip_suffix(name)?.strip_suffix(' ')?;
+    let tested = line_names(cond).iter().any(|n| n == name);
+    if indent(d) != pad || ty.starts_with("final ") || !tested {
+        return None;
+    }
+    // The loop's end: the first line after its header indented no further, its `}`.
+    let end = (w + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    let close = lines.get(end)?;
+    if indent(close) != pad || close.trim() != "}" {
+        return None;
+    }
+    let body = lines.get(w + 1..end)?;
+    // Its last statement, at the body's own indent.
+    let at = (0..body.len())
+        .rev()
+        .find(|&q| body.get(q).is_some_and(|l| !comment(l)))?;
+    let last = body.get(at)?;
+    let update = last.trim().strip_suffix(';')?;
+    if indent(last) != pad + 4 || !steps_name(update, name, body) {
+        return None;
+    }
+    for (r, l) in body.iter().enumerate() {
+        if r == at || comment(l) {
+            continue;
+        }
+        if changes(l.trim(), name) || !continues_inner(body, r, &labels) {
+            return None;
+        }
+    }
+    // Nothing after the loop names `i`.
+    if lines
+        .get(end + 1..)?
+        .iter()
+        .any(|l| !comment(l) && line_names(l).iter().any(|n| n == name))
+    {
+        return None;
+    }
+    let eol = if line.ends_with('\n') { "\n" } else { "" };
+    let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
+    let head = format!(
+        "{}{labels}for ({ty} {name} = {init}; {cond}; {update}) {{{eol}",
+        " ".repeat(pad)
+    );
+    Some((decl, w + 1 + at, head))
+}
+
+/// Whether statement `u` (no `;`) steps variable `name` as a `for` header's update can:
+/// `i++`, `i--`, `++i`, `--i`, `i += v`, `i -= v`, `v` a number, or a name or a field
+/// path that no line of `body` (the loop's) declares.
+fn steps_name(u: &str, name: &str, body: &[String]) -> bool {
+    let bare = [
+        format!("{name}++"),
+        format!("{name}--"),
+        format!("++{name}"),
+        format!("--{name}"),
+    ];
+    if bare.iter().any(|b| b == u) {
+        return true;
+    }
+    let Some(v) = u
+        .strip_prefix(name)
+        .and_then(|r| r.strip_prefix(" += ").or_else(|| r.strip_prefix(" -= ")))
+    else {
+        return false;
+    };
+    let number = v.strip_suffix('L').unwrap_or(v);
+    if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let path = v.strip_prefix("this.").unwrap_or(v);
+    let first = path.split('.').next().unwrap_or(path);
+    path.split('.').all(is_name)
+        && !body
+            .iter()
+            .any(|l| declared_name(l.trim()).is_some_and(|n| n == first))
+}
+
+/// Whether statement `s` (a line, trimmed) changes variable `name`: assigns it
+/// (`i = ..`, `i op= ..`), steps it (`i++`, `--i`), or declares it again.
+fn changes(s: &str, name: &str) -> bool {
+    if declared_name(s).is_some_and(|n| n == name) {
+        return true;
+    }
+    let m = masked_literals(s);
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    m.match_indices(name).any(|(at, _)| {
+        let ahead = m.get(..at).unwrap_or_default();
+        let after = m.get(at + name.len()..).unwrap_or_default();
+        if ahead.ends_with(|c: char| word(c) || c == '.') || after.starts_with(word) {
+            return false;
+        }
+        let after = after.trim_start();
+        let assigned = (after.starts_with('=') && !after.starts_with("=="))
+            || [
+                "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+            ]
+            .iter()
+            .any(|o| after.starts_with(o))
+            || after.starts_with(">>>=");
+        assigned || ahead.ends_with("++") || ahead.ends_with("--")
+    })
+}
+
+/// Whether line `r` of `body` (a loop's, whose labels are `labels`) has no `continue`
+/// that goes on with that loop: none, one of another label, or a bare one within a loop
+/// nested in it.
+fn continues_inner(body: &[String], r: usize, labels: &[&str]) -> bool {
+    let Some(l) = body.get(r) else {
+        return false;
+    };
+    let t = l.trim();
+    if !mentions(&masked_literals(t), "continue") {
+        return true;
+    }
+    let Some(target) = t.strip_prefix("continue").and_then(|c| c.strip_suffix(';')) else {
+        // Elsewhere in a line than at its start: not read, so taken as going on.
+        return false;
+    };
+    if let Some(x) = target.strip_prefix(' ') {
+        return !labels.contains(&x);
+    }
+    if !target.is_empty() {
+        return false;
+    }
+    // A bare one: within a loop between it and the body?
+    let mut open = indent(l);
+    for h in body.get(..r).unwrap_or_default().iter().rev() {
+        let ht = h.trim();
+        if ht.is_empty() || indent(h) >= open {
+            continue;
+        }
+        open = indent(h);
+        let s = without_labels(ht);
+        let looped = s.starts_with("for (") || s.starts_with("while (") || s == "do {";
+        if s.ends_with('{') && looped {
+            return true;
+        }
+    }
+    false
+}
+
 /// `text` (restructure mode, a method's) with each `break X;` (`continue X;`) whose label
 /// `X` is the innermost loop's (with no `switch` between for a `break`) written bare, as
 /// Java reads a bare one so, and a loop's label no jump names any more taken away.
@@ -8585,15 +8777,25 @@ fn rewhile(
 /// `code` (a labeled block's, lines indented `ind`) with each line `{test} {brk}` right
 /// in it (a test in `guards`, by its opposite) made `{opposite} {` around the lines
 /// after it, or dropped with none (a test has no effect of its own); `None` unless
-/// every `brk` is such a line (and one is).
-fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -> Option<String> {
+/// every `brk` is such a line (and one is). With it, where each line kept starts in
+/// `code` and in the text written (see [`moved_loops`]).
+fn unguard(
+    code: &str,
+    guards: &HashMap<String, String>,
+    brk: &str,
+    ind: &str,
+) -> Option<(String, Vec<(usize, usize)>)> {
     let tail = format!(" {brk}");
     let mut out = String::with_capacity(code.len() + code.len() / 4);
     let mut level = 0usize;
     let mut tests = 0usize;
     // Where the innermost `if` opened, while nothing follows it.
     let mut bare: Vec<usize> = Vec::new();
+    let mut moves = Vec::new();
+    let mut from = 0;
     for line in code.split_inclusive('\n') {
+        let at = from;
+        from += line.len();
         let core = line.strip_suffix('\n').unwrap_or(line);
         let opposite = core
             .strip_prefix(ind)
@@ -8612,6 +8814,7 @@ fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -
             None if core.is_empty() => out.push_str(line),
             None => {
                 bare.clear();
+                moves.push((at, out.len()));
                 out.push_str(&"    ".repeat(level));
                 out.push_str(line);
             }
@@ -8624,6 +8827,7 @@ fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -
     if let Some(&at) = bare.first() {
         out.truncate(at);
         level -= bare.len();
+        moves.retain(|&(_, new)| new < at);
     }
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
@@ -8633,7 +8837,7 @@ fn unguard(code: &str, guards: &HashMap<String, String>, brk: &str, ind: &str) -
         out.push_str(&"    ".repeat(k));
         out.push_str("}\n");
     }
-    Some(out)
+    Some((out, moves))
 }
 
 /// `text` without the ranges `drop` (in order, not overlapping) that lie before `end`,
@@ -8727,29 +8931,44 @@ fn rewrite_at(
 
 /// Where loops (`loops`: by head, where each starts) written from `body` on in `code`
 /// (the text there) start once each line of it is written 4 spaces less, from `start`
-/// instead: each place moved back by the spaces taken off the lines before it.
+/// instead: each place moved back by the spaces taken off the lines before it. Places
+/// not at a line's start, or before `body`, are left out.
 fn flattened_loops(
     loops: &HashMap<u32, usize>,
     code: &str,
     body: usize,
     start: usize,
 ) -> Vec<(u32, usize)> {
-    // Each line's start in `code`, and the spaces taken off the lines before it.
-    let mut starts = Vec::new();
+    // Each line's start in `code`, and where it is written now.
+    let mut lines = Vec::new();
     let (mut at, mut off) = (0, 0);
     for line in code.split_inclusive('\n') {
-        starts.push((at, off));
+        lines.push((at, at - off));
         at += line.len();
         if line.starts_with("    ") {
             off += 4;
         }
     }
+    moved_loops(loops, body, &lines, start)
+}
+
+/// Where loops (`loops`: by head, where each starts) written from `body` on start once
+/// the text from there is written again from `to`, its lines moved as `lines` says (each
+/// a line's start in the text before, and in the text written; ascending). Places at no
+/// such line's start, or before `body`, are left out (their text gone).
+fn moved_loops(
+    loops: &HashMap<u32, usize>,
+    body: usize,
+    lines: &[(usize, usize)],
+    to: usize,
+) -> Vec<(u32, usize)> {
     loops
         .iter()
         .filter_map(|(&h, &place)| {
             let rel = place.checked_sub(body)?;
-            let &(_, off) = starts.iter().find(|(at, _)| *at == rel)?;
-            Some((h, start + rel - off))
+            let k = lines.binary_search_by_key(&rel, |&(old, _)| old).ok()?;
+            let &(_, new) = lines.get(k)?;
+            Some((h, to + new))
         })
         .collect()
 }
@@ -8930,13 +9149,16 @@ impl Render<'_> {
                         }
                     }
                     if let Some(code) = self.out.get(body..)
-                        && let Some(nested) = self
+                        && let Some((nested, lines)) = self
                             .guards
                             .remove(b)
                             .and_then(|g| unguard(code, &g, &brk, &ind))
                     {
+                        // Its loops where they are written now.
+                        let moved = moved_loops(&self.loops, body, &lines, body);
                         self.cut(body);
                         self.out.push_str(&nested);
+                        self.loops.extend(moved);
                         // The code after each test runs on to the end, as its `break`.
                         falls = true;
                     }
@@ -9054,6 +9276,7 @@ impl Render<'_> {
         written?;
         match self.last_try.take() {
             // The same catches just before, only code since: one `try` takes it all.
+            // (`plain`: no loop written since either, so no loop's place moves here.)
             Some((start, end, d, text))
                 if plain && d == depth && text == catches && end <= self.out.len() =>
             {
@@ -11563,7 +11786,7 @@ mod tests {
         names_word, object_super_first, outside_literals, prologue_call, prologue_method,
         quiet_super_first, raw_receivers, raw_type, raw_uses, record_once, redundant_try,
         rethrow_copy, rethrow_in_catch, rethrow_wrapped, rewhile, sneaky_method, sneaky_throws,
-        split_args, synchronized_block, this_alias, unguard, without_last_return, without_literals,
+        split_args, synchronized_block, this_alias, without_last_return, without_literals,
         without_vars,
     };
     use super::{
@@ -14425,6 +14648,36 @@ mod tests {
         assert_eq!(rewhile("x();\n", "C", "", None), None);
     }
 
+    /// [`super::unguard`]'s text.
+    fn unguard(
+        code: &str,
+        guards: &std::collections::HashMap<String, String>,
+        brk: &str,
+        ind: &str,
+    ) -> Option<String> {
+        super::unguard(code, guards, brk, ind).map(|(text, _)| text)
+    }
+
+    #[test]
+    fn unguarded_lines_moved() {
+        let code = "    x();\n    if (a == 0) break L;\n    C1: while (true) {\n    }\n";
+        let (text, lines) = super::unguard(code, &guards(), "break L;", "    ").unwrap();
+        // Each line kept where it starts before and now; the test's line not one.
+        let c1 = code.find("    C1").unwrap();
+        assert_eq!(lines.first(), Some(&(0, 0)));
+        let now = text.find("        C1").unwrap();
+        assert!(lines.contains(&(c1, now)));
+        let test = code.find("    if").unwrap();
+        assert!(lines.iter().all(|&(old, _)| old != test));
+        // A loop there recorded where it is now.
+        let loops = std::collections::HashMap::from([(1, 10 + c1), (2, 10 + test)]);
+        assert_eq!(super::moved_loops(&loops, 10, &lines, 10), [(1, 10 + now)]);
+        // Lines after the last test that go (nothing but blanks): none kept.
+        let code = "    x();\n    if (a == 0) break L;\n\n";
+        let (_, lines) = super::unguard(code, &guards(), "break L;", "    ").unwrap();
+        assert_eq!(lines, [(0, 0)]);
+    }
+
     fn guards() -> std::collections::HashMap<String, String> {
         [
             ("if (a == 0)", "if (a != 0)"),
@@ -15330,6 +15583,62 @@ mod tests {
     }
 
     #[test]
+    fn for_loops_from_indexed_whiles() {
+        use super::for_loops;
+        let m = |body: &str| format!("    void f() {{\n{body}    }}\n");
+        let src = "        int i = 0;\n        // line 3\n        while (i < n) {\n            x(i);\n            i++;\n            // line 5\n        }\n        y();\n";
+        let want = "        // line 3\n        for (int i = 0; i < n; i++) {\n            x(i);\n            // line 5\n        }\n        y();\n";
+        assert_eq!(for_loops(&m(src)), m(want));
+        // A label kept; a step by a number or a name from outside.
+        let labeled = src.replace("while (", "C1: while (");
+        assert!(for_loops(&m(&labeled)).contains("        C1: for (int i = 0; i < n; i++) {\n"));
+        let by = src.replace("i++;", "i += step;");
+        assert!(for_loops(&m(&by)).contains("for (int i = 0; i < n; i += step) {"));
+        let by = src.replace("i++;", "i -= 2;");
+        assert!(for_loops(&m(&by)).contains("for (int i = 0; i < n; i -= 2) {"));
+        // A `continue` of another loop: the same.
+        let inner = src.replace(
+            "            x(i);\n",
+            "            while (a) {\n                continue;\n            }\n            if (b) {\n                continue D;\n            }\n",
+        );
+        assert!(for_loops(&m(&inner)).contains("for (int i = 0;"));
+        // Left: `i` named after the loop, changed in it, or stepped by a name it
+        // declares; a `continue` of this loop; the step not last; no test of `i`.
+        let left = [
+            src.replace("        y();\n", "        y(i);\n"),
+            src.replace("            x(i);\n", "            i = 3;\n"),
+            src.replace("            x(i);\n", "            x(i--);\n"),
+            src.replace("            x(i);\n", "            int step = 2;\n")
+                .replace("i++;", "i += step;"),
+            src.replace(
+                "            x(i);\n",
+                "            if (a) {\n                continue;\n            }\n",
+            ),
+            labeled.replace(
+                "            x(i);\n",
+                "            if (a) {\n                continue C1;\n            }\n",
+            ),
+            src.replace(
+                "            i++;\n",
+                "            i++;\n            x(i);\n",
+            ),
+            src.replace("while (i < n)", "while (j < n)"),
+            src.replace("while (i < n)", "while (true)"),
+            src.replace("int i = 0;", "final int i = 0;"),
+            src.replace("i++;", "i *= 2;"),
+            src.replace("i++;", "i += k();"),
+            src.replace("        int i = 0;\n", "        int i = 0;\n        z();\n"),
+        ];
+        for l in left {
+            assert_eq!(for_loops(&m(&l)), m(&l), "{l}");
+        }
+        // Two loops: each by its own declaration.
+        let two = "        int i = 0;\n        while (i < n) {\n            i++;\n        }\n        int j = 0;\n        while (j < n) {\n            j++;\n        }\n";
+        let want = "        for (int i = 0; i < n; i++) {\n        }\n        for (int j = 0; j < n; j++) {\n        }\n";
+        assert_eq!(for_loops(&m(two)), m(want));
+    }
+
+    #[test]
     fn compound_assignments() {
         let f = |l: &str| compound_assigns(&format!("        {l}\n"));
         let w = |l: &str| format!("        {l}\n");
@@ -15563,10 +15872,13 @@ mod tests {
             "    }\n    D: while (true) {\n",
         );
         assert_eq!(last_loop_in(&two, &loops(at), 0, ind), None);
-        // A stale place before the live one passed over; of one place, the higher head
-        // (the same each run).
-        let both = vec![(1, "C1".to_string(), 0), (1, "C1".to_string(), at)];
+        // A stale place after the live one passed over (the latest looked at first); of
+        // one place, the higher head (the same each run).
+        let both = vec![(1, "C1".to_string(), at), (1, "C1".to_string(), at + 4)];
         assert_eq!(last_loop_in(out, &both, 0, ind), Some((1, at)));
+        let bare = out.replace("C1: ", "");
+        let same = vec![(3, "C3".to_string(), at), (5, "C5".to_string(), at)];
+        assert_eq!(last_loop_in(&bare, &same, 0, ind), Some((5, at)));
         // One line, no text, a label another's start, a place at a block's end.
         assert_eq!(
             last_loop_in("    C1: while (true) {\n", &loops(0), 0, ind),
