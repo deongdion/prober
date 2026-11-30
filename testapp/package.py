@@ -486,7 +486,8 @@ cases.append({"name": "-m restructure names", "input": "java-api26.apk", "ref": 
               "args": ["-m", "restructure", "--class", "t.code.Control"], "only": ["t.code.Control"], "skip_bodies": True,
               "files": {"sources/t/code/Control.java": [
                   "public static double arithmetic(int a /* v8 */, long b /* v9 */, float c /* v11 */, double d /* v12 */) {",
-                  ">double d2;" + chr(10) + "L0025: {",
+                  ">double d2;" + chr(10) + "// line 119",
+                  "if (!(x > 0.0d)) {",
                   "int i = ((a << 3) >>> 1) ^ (~a);",
                   "double x = ((((double) l) * d) + ((double) f)) - ((double) i);",
                   "d2 = -x;",

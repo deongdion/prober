@@ -3366,6 +3366,233 @@ fn continues_inner(body: &[String], r: usize, labels: &[&str]) -> bool {
     false
 }
 
+/// `text` (restructure mode, a method's) with each `if (c) { ..; break L; }` (no `else`)
+/// after which the code goes on to the end of block `L: {` (each block it is in, up to
+/// `L`'s, an `if`'s or `else`'s branch it is last in) written `if (c) { .. } else { R }`,
+/// `R` the statements after it in its block: the `break` goes to where `R` ends all the
+/// same. Then each `else { if .. }` holding one `if` chain and nothing else is written
+/// `else if ..`, as the reference decompiler marks an `else` holding one `if`
+/// (`IfRegionVisitor.markElseIfChains`). A block no jump names any more is then left to
+/// [`switch_breaks`] to write without its label. (Blocks indented 4 spaces a level.)
+pub fn else_chains(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // One `if` a round: the places of the others move.
+    for _ in steps(0..512) {
+        let Some((brk, close, end)) = broken_if(&lines) else {
+            break;
+        };
+        if !(brk < close && close < end && end <= lines.len()) {
+            break;
+        }
+        let pad = indent(lines.get(close).map_or("", |l| l.as_str()));
+        let eol = |l: &str| if l.ends_with('\n') { "\n" } else { "" };
+        let rest: Vec<String> = lines
+            .drain(close + 1..end)
+            .map(|l| {
+                if l.trim().is_empty() {
+                    l
+                } else {
+                    format!("    {l}")
+                }
+            })
+            .collect();
+        let nl = eol(lines.get(close).map_or("", |l| l.as_str())).to_string();
+        if let Some(l) = lines.get_mut(close) {
+            *l = format!("{}}} else {{{nl}", " ".repeat(pad));
+        }
+        let at = close + 1;
+        let count = rest.len();
+        lines.splice(at..at, rest);
+        lines.insert(at + count, format!("{}}}{nl}", " ".repeat(pad)));
+        lines.remove(brk);
+    }
+    // `} else {` round one `if` chain alone: `} else if`.
+    for _ in steps(0..512) {
+        let Some((k, f, z)) = lone_else_if(&lines) else {
+            break;
+        };
+        if !(k < f && f < z && z + 1 < lines.len()) {
+            break;
+        }
+        // Its comments before the `if`: at the end of the branch before (as indented).
+        let notes: Vec<String> = lines.drain(k + 1..f).collect();
+        let k = k + notes.len();
+        let before = k - notes.len();
+        lines.splice(before..before, notes);
+        let pad = indent(lines.get(k).map_or("", |l| l.as_str()));
+        let Some(head) = lines.get(k + 1).map(|l| l.trim_start().to_string()) else {
+            break;
+        };
+        if let Some(l) = lines.get_mut(k) {
+            *l = format!("{}}} else {head}", " ".repeat(pad));
+        }
+        lines.remove(z + 1);
+        lines.remove(k + 1);
+        // Its lines, a level out.
+        for l in lines.iter_mut().take(z).skip(k + 1) {
+            if let Some(t) = l.strip_prefix("    ") {
+                *l = t.to_string();
+            }
+        }
+    }
+    lines.concat()
+}
+
+/// The line after `i` of `lines` closing what `i` opens (the first one after it, not
+/// blank, indented no further), where it is indented as `i`.
+fn block_close(lines: &[String], i: usize) -> Option<usize> {
+    let pad = indent(lines.get(i)?);
+    let c = (i + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    (indent(lines.get(c)?) == pad).then_some(c)
+}
+
+/// For [`else_chains`]: the first `if` whose branch ends in a `break` of a block the code
+/// after it goes on to the end of: the line of that `break`, of the `if`'s `}`, and the
+/// end of the statements after it in its block (the line closing that block).
+fn broken_if(lines: &[String]) -> Option<(usize, usize, usize)> {
+    let bare = |l: &str| code_of(l).is_some_and(|c| c.trim() == l.trim());
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        // (The line is kept as it is: literals in it are no matter.)
+        if !(t.starts_with("if (") && t.ends_with(") {")) || code_of(line).is_none() {
+            continue;
+        }
+        let q = indent(line);
+        let Some(close) = block_close(lines, i) else {
+            continue;
+        };
+        if lines.get(close).map(|l| l.trim()) != Some("}") {
+            continue;
+        }
+        // Its last statement: `break L;`, with code before it in the branch.
+        let Some(brk) = (i + 1..close)
+            .rev()
+            .find(|&k| lines.get(k).is_some_and(|l| !comment(l)))
+        else {
+            continue;
+        };
+        let Some(b) = lines.get(brk) else {
+            continue;
+        };
+        let Some(label) = b
+            .trim()
+            .strip_prefix("break ")
+            .and_then(|r| r.strip_suffix(';'))
+        else {
+            continue;
+        };
+        let more = (i + 1..brk).any(|k| lines.get(k).is_some_and(|l| !comment(l)));
+        if !is_name(label) || indent(b) != q + 4 || !bare(b) || !more {
+            continue;
+        }
+        // Out from the `if`: each block it is in closes right after its statements (only
+        // `}` lines), up to `L`'s, each opened by an `if`'s or `else`'s branch.
+        let Some(end) = (close + 1..lines.len()).find(|&e| {
+            lines
+                .get(e)
+                .is_some_and(|l| !l.trim().is_empty() && indent(l) < q)
+        }) else {
+            continue;
+        };
+        let rest_code = (close + 1..end).any(|k| lines.get(k).is_some_and(|l| !comment(l)));
+        if !rest_code || reaches_end(lines, end, label) != Some(true) {
+            continue;
+        }
+        return Some((brk, close, end));
+    }
+    None
+}
+
+/// Whether the code at line `end` of `lines` (a `}` closing a block) goes on to the end
+/// of block `label: {`: it closes that block, or an `if`'s or `else`'s branch whose next
+/// line not blank does so in turn. (A loop's, a `try`'s, a `switch`'s or a case's
+/// closing goes elsewhere.)
+fn reaches_end(lines: &[String], end: usize, label: &str) -> Option<bool> {
+    let mut at = end;
+    for _ in steps(0..256) {
+        let l = lines.get(at)?;
+        if l.trim() != "}" {
+            return Some(false);
+        }
+        let pad = indent(l);
+        // The line opening it: the last before it at its indent ending with `{`.
+        let open = (0..at).rev().find(|&k| {
+            lines
+                .get(k)
+                .is_some_and(|x| !x.trim().is_empty() && indent(x) <= pad)
+        })?;
+        let o = lines.get(open)?;
+        let ot = o.trim();
+        if indent(o) != pad || !ot.ends_with('{') {
+            return Some(false);
+        }
+        if ot == format!("{label}: {{") {
+            return Some(true);
+        }
+        let branch = (ot.starts_with("if (") && ot.ends_with(") {"))
+            || ot == "} else {"
+            || (ot.starts_with("} else if (") && ot.ends_with(") {"));
+        if !branch {
+            return Some(false);
+        }
+        // An `if`'s branch with an `else` after: the `else` is not taken from it.
+        at = (at + 1..lines.len()).find(|&k| lines.get(k).is_some_and(|x| !x.trim().is_empty()))?;
+    }
+    None
+}
+
+/// For [`else_chains`]: the first `} else {` whose block holds one `if` chain and nothing
+/// else but line comments before it: its line, the `if`'s, and the line closing that
+/// chain (the `else`'s own closing right after it).
+fn lone_else_if(lines: &[String]) -> Option<(usize, usize, usize)> {
+    'next: for (k, line) in lines.iter().enumerate() {
+        if line.trim() != "} else {" {
+            continue;
+        }
+        let q = indent(line);
+        let note = |l: &str| indent(l) == q + 4 && l.trim().starts_with("//");
+        let Some(f) = (k + 1..lines.len()).find(|&x| lines.get(x).is_some_and(|l| !note(l))) else {
+            continue;
+        };
+        let Some(first) = lines.get(f) else {
+            continue;
+        };
+        let ft = first.trim();
+        if indent(first) != q + 4 || !(ft.starts_with("if (") && ft.ends_with(") {")) {
+            continue;
+        }
+        // The chain: from `if`, each closing line `} else if (..) {` or `} else {` going on,
+        // `}` ending it.
+        let mut at = f;
+        for _ in steps(0..4096) {
+            let Some(c) = block_close(lines, at) else {
+                continue 'next;
+            };
+            let ct = lines.get(c).map_or("", |l| l.trim());
+            if ct == "}" {
+                let after = lines.get(c + 1);
+                let closes = after.is_some_and(|l| indent(l) == q && l.trim() == "}");
+                if closes {
+                    return Some((k, f, c));
+                }
+                continue 'next;
+            }
+            let goes_on =
+                ct == "} else {" || (ct.starts_with("} else if (") && ct.ends_with(") {"));
+            if !goes_on {
+                continue 'next;
+            }
+            at = c;
+        }
+    }
+    None
+}
+
 /// `text` (restructure mode, a method's) with each `break X;` (`continue X;`) whose label
 /// `X` is the innermost loop's (with no `switch` between for a `break`) written bare, as
 /// Java reads a bare one so, and a loop's label no jump names any more taken away.
@@ -12375,6 +12602,7 @@ pub fn write_body(
                 .clone()
         })
         .collect();
+    // Written as blocks and loops (None where not), and whether that ran past its room.
     let render = |lines: &[Line], jumps: &HashMap<u32, Jump>, head: &str| match (flow, &failed) {
         (Some((cfg, nodes, plan)), None) if !copy_after_branch => {
             let mut r = Render {
@@ -12405,18 +12633,29 @@ pub fn write_body(
                 guards: HashMap::new(),
                 loops: HashMap::new(),
             };
-            r.nodes(nodes, 0).map(|()| without_last_return(r.out))
+            let done = r.nodes(nodes, 0);
+            let over = r.out.len() > r.limit;
+            (done.map(|()| without_last_return(r.out)), over)
         }
-        _ => None,
+        _ => (None, false),
     };
-    let mut written = render(&lines, &jumps, &head);
+    let (mut written, mut over) = render(&lines, &jumps, &head);
     if written.is_none()
         && let Some((l, j, h, t)) = before_inline.take()
     {
-        written = render(&l, &j, &h);
+        (written, over) = render(&l, &j, &h);
         lines = l;
         head = h;
         *thrown = t;
+    }
+    // Not written as blocks for want of the class's room (not the method's own): the body
+    // is too large for this attempt, so that the class is written again within a larger
+    // limit (written with `goto` here, it would be kept so where it fits).
+    if written.is_none() && over && failed.is_none() && room < ctx.method_limit {
+        failed = Some(crate::dex::reader::ReadError {
+            offset: code.insns.file_offset,
+            kind: crate::DexErrorKind::BodyTooLarge,
+        });
     }
     let mut body = match written {
         Some(text) => {
@@ -16883,6 +17122,62 @@ mod tests {
         ] {
             assert_eq!(iterable_for_each(&m(&left)), m(&left), "{left}");
         }
+    }
+
+    #[test]
+    fn else_chains_from_breaks_out_of_a_block() {
+        use super::{else_chains, switch_breaks};
+        let m = |body: &str| format!("    int f(String s) {{\n{body}    }}\n");
+        let src = "        int r;\n        L: {\n            if (s.equals(\"a\")) {\n                r = 1;\n                break L;\n            }\n            // line 3\n            if (b) {\n                r = 2;\n                // c\n                break L;\n            }\n            r = 3;\n        }\n        return r;\n";
+        let want = "        int r;\n        L: {\n            if (s.equals(\"a\")) {\n                r = 1;\n                // line 3\n            } else if (b) {\n                r = 2;\n                // c\n            } else {\n                r = 3;\n            }\n        }\n        return r;\n";
+        assert_eq!(else_chains(&m(src)), m(want));
+        // The label no jump names: gone after.
+        let bare = "        int r;\n        if (s.equals(\"a\")) {\n            r = 1;\n            // line 3\n        } else if (b) {\n            r = 2;\n            // c\n        } else {\n            r = 3;\n        }\n        return r;\n";
+        assert_eq!(switch_breaks(&else_chains(&m(src))), m(bare));
+        // Within an `if`'s branch that goes on to the end: as well.
+        let nested = src
+            .replace("            r = 3;\n", "            if (c) {\n                r = 3;\n                if (d) {\n                    r = 4;\n                    break L;\n                }\n                r = 5;\n            }\n");
+        let out = else_chains(&m(&nested));
+        assert!(!out.contains("break L;"), "{out}");
+        assert!(out.contains("                    r = 4;\n                } else {\n                    r = 5;\n                }\n"), "{out}");
+        // Left (the `break` kept): a loop's block, an `else` already, nothing else in the
+        // branch, a `break` of another label, a comment on its line, nothing after it.
+        let first = "                r = 1;\n                break L;\n            }\n";
+        for (left, kept) in [
+            (src.replace("        L: {\n", "        L: while (x) {\n"), first),
+            (
+                src.replace(
+                    "                break L;\n            }\n            // line 3\n",
+                    "                break L;\n            } else {\n                r = 0;\n            }\n            // line 3\n",
+                ),
+                "                r = 1;\n                break L;\n            } else {\n",
+            ),
+            (
+                src.replace("                r = 1;\n                break L;\n", "                break L;\n"),
+                "            if (s.equals(\"a\")) {\n                break L;\n            }\n",
+            ),
+            (
+                src.replace("                r = 1;\n                break L;\n", "                r = 1;\n                break M;\n"),
+                "                r = 1;\n                break M;\n            }\n",
+            ),
+            (
+                src.replace("                r = 1;\n                break L;\n", "                r = 1;\n                break L; // c\n"),
+                "                break L; // c\n            }\n",
+            ),
+            (
+                src.replace("            r = 3;\n", ""),
+                "                // c\n                break L;\n            }\n        }\n",
+            ),
+        ] {
+            let out = else_chains(&m(&left));
+            assert!(out.contains(kept), "{out}");
+        }
+        // Within a `try`: left (its `finally` comes between).
+        let tried = "        L: {\n            try {\n                if (a) {\n                    r = 1;\n                    break L;\n                }\n                r = 3;\n            } finally {\n                f();\n            }\n        }\n";
+        assert_eq!(else_chains(&m(tried)), m(tried));
+        // An `else` holding more than the `if` chain: no `else if`.
+        let more = "        if (a) {\n            x();\n        } else {\n            if (b) {\n                y();\n            }\n            z();\n        }\n";
+        assert_eq!(else_chains(&m(more)), m(more));
     }
 
     #[test]
