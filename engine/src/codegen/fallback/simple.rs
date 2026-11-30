@@ -2173,19 +2173,22 @@ pub fn switch_breaks(text: &str) -> String {
         let only = lines
             .get(i + 1..then_end)
             .is_some_and(|b| b.iter().filter(|l| has_code(l)).count() == 1);
+        // The test as written (its literals as they are: no comment is on its line).
+        let test = lines.get(i).and_then(|l| {
+            Some(
+                l.trim()
+                    .strip_prefix("if (")?
+                    .strip_suffix(") {")?
+                    .to_string(),
+            )
+        });
+        let test = match test {
+            Some(t) => t,
+            None if only => break,
+            None => String::new(),
+        };
         let rest: Vec<String> = lines.drain(then_end + 1..end).collect();
         if only {
-            let test = lines.get(i).and_then(|l| code_of(l)).and_then(|c| {
-                Some(
-                    c.trim()
-                        .strip_prefix("if (")?
-                        .strip_suffix(") {")?
-                        .to_string(),
-                )
-            });
-            let Some(test) = test else {
-                break;
-            };
             let head = format!("{pad}if ({}) {{\n", negated(&test));
             // The `if`'s comments, before it.
             let mut written: Vec<String> = lines
@@ -2541,11 +2544,13 @@ impl Spans {
             .filter(|&k| self.within.get(k).and_then(|w| w.last()) == Some(&s))
             .filter_map(|k| {
                 // After the case's labels on its line (`case 1: int x = f();`).
+                // (Where `: ` is found outside literals: a label's may hold one.)
                 let mut t = lines.get(k)?.trim();
-                while (t.starts_with("case ") || t.starts_with("default"))
-                    && let Some((_, r)) = t.split_once(": ")
-                {
-                    t = r.trim_start();
+                while t.starts_with("case ") || t.starts_with("default") {
+                    let Some(at) = masked_literals(t).find(": ") else {
+                        break;
+                    };
+                    t = t.get(at + 2..)?.trim_start();
                 }
                 declared_name(t)
             })
@@ -16539,6 +16544,12 @@ mod tests {
         );
         assert_ne!(own, post);
         assert!(!switch_breaks(&m(&own)).contains("default: {"));
+        let own = post.replace(
+            "case 2: break L0011;",
+            "case \"a: b\": int q = 1;\n                    return;",
+        );
+        assert_ne!(own, post);
+        assert!(!switch_breaks(&m(&own)).contains("default: {"));
         let ends = [
             "if (c) return; else return;",
             "while (true) x();",
@@ -16594,7 +16605,21 @@ mod tests {
         );
         let out = switch_breaks(&m(&two));
         assert!(out.contains("                } else {\n                    if (c) {\n                        z();\n                    } else {\n                        y();\n                    }\n                }\n                break;\n"), "{out}");
-        // Nothing but the `break` in it: the `if` negated, around what follows.
+        // Nothing but the `break` in it: the `if` negated, around what follows; its
+        // literals as written.
+        let lit = src
+            .replace("                    x();\n", "")
+            .replace("if (b) {", "if (s.equals(\"a: b\") || c == 'x') {");
+        let out = switch_breaks(&m(&lit));
+        assert!(
+            out.contains("                if (!(s.equals(\"a: b\") || c == 'x')) {\n"),
+            "{out}"
+        );
+        let eq = src
+            .replace("                    x();\n", "")
+            .replace("if (b) {", "if (c == 'x') {");
+        let out = switch_breaks(&m(&eq));
+        assert!(out.contains("                if (c != 'x') {\n"), "{out}");
         let empty = src.replace(
             "                    x();\n",
             "                    // line 4\n",
