@@ -2048,29 +2048,32 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
     }
     // Nothing after the loop names `i`, to the end of the block declaring it: the first
     // `}` closing a block not opened since (a case's label ends no block; a braced case
-    // after it opens and closes its own).
+    // after it opens and closes its own). Each brace counted, outside literals and
+    // comments; the line closing it read too (what is before its `}` is in the block).
     let mut depth = 0usize;
-    let after = lines.get(end + 1..)?.iter().take_while(|l| {
-        let t = masked_literals(l.trim());
-        if t.starts_with("//") {
-            return true;
+    for l in steps(lines.get(end + 1..)?) {
+        let masked = masked_literals(l);
+        let code = masked.split_once("//").map_or(masked.as_str(), |(c, _)| c);
+        if line_names(code).iter().any(|n| n == name) {
+            return None;
         }
-        if t.starts_with('}') {
-            let Some(d) = depth.checked_sub(1) else {
-                return false;
-            };
-            depth = d;
+        let mut closed = false;
+        for c in code.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => closed = true,
+                },
+                _ => {}
+            }
+            if closed {
+                break;
+            }
         }
-        if t.ends_with('{') {
-            depth += 1;
+        if closed {
+            break;
         }
-        true
-    });
-    if after
-        .filter(|l| !comment(l))
-        .any(|l| line_names(l).iter().any(|n| n == name))
-    {
-        return None;
     }
     // The step's line comments, right before it (where a variable's scope ends, it
     // stays in the body: `// end local`).
@@ -15668,6 +15671,29 @@ mod tests {
             "            case 2: {\n                y();\n            }\n            case 3:\n",
         );
         assert_eq!(for_loops(&m(&braced)), m(&braced));
+        // `} else {` ends the block; another declaration after it names another `i`.
+        let other = block.replace(
+            "        }\n        int i = 1;",
+            "        } else {\n            int i = 1;",
+        );
+        assert!(for_loops(&m(&other)).contains("            for (int i = 0; i < n; i++) {\n"));
+        // Each brace counted (not in literals or comments): `i` named after them, left.
+        let after = [
+            "        y(() -> {\n            w();\n        });\n        z(i);\n",
+            "        y(\"}\", '}');\n        z(i);\n",
+            "        if (a) { // }\n            w();\n        }\n        z(i);\n",
+            "        if (a) { if (b) {\n            w();\n        } }\n        z(i);\n",
+        ];
+        for a in after {
+            let l = src.replace("        y();\n", a);
+            assert_eq!(for_loops(&m(&l)), m(&l), "{a}");
+        }
+        // Named before the `}` closing the block, on its line: left.
+        let closing = block.replace(
+            "            y();\n        }\n",
+            "            y();\n        z(i); }\n",
+        );
+        assert_eq!(for_loops(&m(&closing)), m(&closing));
         // A label kept; a step by a number or a name from outside.
         let labeled = src.replace("while (", "C1: while (");
         assert!(for_loops(&m(&labeled)).contains("        C1: for (int i = 0; i < n; i++) {\n"));
