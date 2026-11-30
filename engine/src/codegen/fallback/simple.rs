@@ -5702,14 +5702,14 @@ fn static_type(t: &str) -> Option<String> {
     ok.then_some(t)
 }
 
-/// The type to cast `null` to when passed as parameter `k` of method `method` from class
-/// `from` (raw), so that Java picks that method among its overloads: the parameter's
-/// type as written, or where it is a type variable of the method's own with more than
-/// one bound, their intersection (as the declaration nearest the receiver's class has
-/// it, among its members `from` can access: an override may take the erasure). None
-/// when Java could not take that cast there: the receiver's class or a supertype declares the method taking there a type variable
-/// Java does not take the erasure of (the app's: [`super::var_params`]; the platform's:
-/// `ClspClass::var_params`); a type is one `from` cannot name (see [`nameable_from`]).
+/// The type to cast `null` to when passed as parameter `k` of method `method` from class `from`
+/// (raw), so that Java picks that method among its overloads: the parameter's type as written, or
+/// where it is a type variable of the method's own with more than one bound, their intersection (as
+/// the declaration nearest the receiver's class has it, among its members `from` can access: an
+/// override may take the erasure). None when Java could not take that cast there: the receiver's
+/// class or a supertype declares the method taking there a type variable Java does not take the
+/// erasure of (the app's: [`super::var_params`]; the platform's: `ClspClass::var_params`); a type
+/// is one `from` cannot name (see [`nameable_from`]).
 fn null_cast(ctx: &Ctx, from: &str, method: u32, k: usize) -> Option<String> {
     let m = ctx.dex.method(method).ok()?;
     let p = ctx.dex.proto(m.proto).ok()?;
@@ -5823,13 +5823,13 @@ fn other_overloads(
         .collect()
 }
 
-/// The arguments of a call of method `method` from class `from` (raw) to cast so that
-/// Java picks that method: none when, by the arguments' types (`args`, raw, per argument;
-/// None for `null`, "" where unknown), none of the other methods Java could take (`others`,
-/// their keys: [`other_overloads`]) fits them (as Java's first phase finds: no boxing, no
-/// variable arity) unless the called one is more specific than it; otherwise reference arguments of another type
-/// than their parameters', first to last, each with the type [`null_cast`] gives (where
-/// none, not cast), until none other fits.
+/// The arguments of a call of method `method` from class `from` (raw) to cast so that Java picks
+/// that method: none when, by the arguments' types (`args`, raw, per argument; None for `null`, ""
+/// where unknown), none of the other methods Java could take (`others`, their keys:
+/// [`other_overloads`]) fits them (as Java's first phase finds: no boxing, no variable arity)
+/// unless the called one is more specific than it; otherwise reference arguments of another type
+/// than their parameters', first to last, each with the type [`null_cast`] gives (where none, not
+/// cast), until none other fits.
 fn overload_casts(
     ctx: &Ctx,
     from: &str,
@@ -6757,12 +6757,13 @@ fn this_alias(body: &str, head: &str, own: &str) -> Option<(String, String)> {
     Some((out, name.to_string()))
 }
 
-/// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a
-/// `break` or `continue` of another label, and that only catches `catch (T x) { v = x; break L; }` leave (up to 8, the same `v`; the statements copied into each), followed by statements to the
-/// end of the enclosing block ending in `throw v;` (`v` read nowhere else, `x` not
-/// named there), written with those statements in the catch in place of the two, ending
-/// in `throw x;`: rethrowing the caught exception itself, a compiler sees it throws only
-/// what the `try` may (not any `Throwable`). The text and `v`; None when there is none.
+/// Text `text` with one labeled block `L: { ... }` that ends in `return`, `throw` or a `break` or
+/// `continue` of another label, and that only catches `catch (T x) { v = x; break L; }` leave (up
+/// to 8, the same `v`; the statements copied into each), followed by statements to the end of the
+/// enclosing block ending in `throw v;` (`v` read nowhere else, `x` not named there), written with
+/// those statements in the catch in place of the two, ending in `throw x;`: rethrowing the caught
+/// exception itself, a compiler sees it throws only what the `try` may (not any `Throwable`). The
+/// text and `v`; None when there is none.
 fn rethrow_in_catch(text: &str) -> Option<(String, String)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let ind = |l: &str| l.len() - l.trim_start_matches(' ').len();
@@ -8700,6 +8701,59 @@ fn loop_label(off: u32) -> String {
     format!("C{off:04x}")
 }
 
+/// `out` cut back to its first `at` bytes, the loops (`loops`: by head, where each
+/// starts in `out`) written from there on forgotten (their text gone or moved).
+fn cut_at(out: &mut String, loops: &mut HashMap<u32, usize>, at: usize) {
+    out.truncate(at);
+    loops.retain(|_, start| *start < at);
+}
+
+/// `out` from `at` on written `text` instead (see [`cut_at`]); loop `h`, when given,
+/// recorded at `at` again (where its text, or comments put before it, starts: what is
+/// there is read again before it is taken as the loop's).
+fn rewrite_at(
+    out: &mut String,
+    loops: &mut HashMap<u32, usize>,
+    at: usize,
+    text: &str,
+    h: Option<u32>,
+) {
+    cut_at(out, loops, at);
+    out.push_str(text);
+    if let Some(h) = h {
+        loops.insert(h, at);
+    }
+}
+
+/// Where loops (`loops`: by head, where each starts) written from `body` on in `code`
+/// (the text there) start once each line of it is written 4 spaces less, from `start`
+/// instead: each place moved back by the spaces taken off the lines before it.
+fn flattened_loops(
+    loops: &HashMap<u32, usize>,
+    code: &str,
+    body: usize,
+    start: usize,
+) -> Vec<(u32, usize)> {
+    // Each line's start in `code`, and the spaces taken off the lines before it.
+    let mut starts = Vec::new();
+    let (mut at, mut off) = (0, 0);
+    for line in code.split_inclusive('\n') {
+        starts.push((at, off));
+        at += line.len();
+        if line.starts_with("    ") {
+            off += 4;
+        }
+    }
+    loops
+        .iter()
+        .filter_map(|(&h, &place)| {
+            let rel = place.checked_sub(body)?;
+            let &(_, off) = starts.iter().find(|(at, _)| *at == rel)?;
+            Some((h, start + rel - off))
+        })
+        .collect()
+}
+
 /// Of `loops` (each a head, its label, where its text was written in `out`), the one
 /// starting last after `from` whose text is still there, at indent `ind`, running to
 /// the end of `out`: a line's start `{ind}[{label}: ]while (true) {`, each line after
@@ -8779,21 +8833,14 @@ struct Render<'a> {
 }
 
 impl Render<'_> {
-    /// `out` cut back to its first `at` bytes, the loops written from there on forgotten
-    /// (their text gone or moved).
+    /// `out` cut back to its first `at` bytes (see [`cut_at`]).
     fn cut(&mut self, at: usize) {
-        self.out.truncate(at);
-        self.loops.retain(|_, start| *start < at);
+        cut_at(&mut self.out, &mut self.loops, at);
     }
 
-    /// `out` from `at` on written `text` instead: the loop starting at `at` (`h`, when
-    /// one does) still starting there, those after it forgotten.
+    /// `out` from `at` on written `text` instead (see [`rewrite_at`]).
     fn rewrite(&mut self, at: usize, text: &str, h: Option<u32>) {
-        self.cut(at);
-        self.out.push_str(text);
-        if let Some(h) = h {
-            self.loops.insert(h, at);
-        }
+        rewrite_at(&mut self.out, &mut self.loops, at, text, h);
     }
 
     /// The loop written last in `out` after `from`, at indent `ind`, whose text runs to the
@@ -8900,8 +8947,11 @@ impl Render<'_> {
                             for line in code.split_inclusive('\n') {
                                 flat.push_str(line.strip_prefix("    ").unwrap_or(line));
                             }
+                            // Its loops where they are written now.
+                            let moved = flattened_loops(&self.loops, code, body, start);
                             self.cut(start);
                             self.out.push_str(&flat);
+                            self.loops.extend(moved);
                             self.plain = false;
                             // Nothing goes to the block's end (its code never runs off
                             // the end): the join's code after it, the rest here, is
@@ -10975,8 +11025,8 @@ pub fn write_body(
             }
             false
         };
-        // A lock taken last in a `try` whose checked catches cannot take what taking it throws: taken
-        // after the `try` (for a `synchronized` block below).
+        // A lock taken last in a `try` whose checked catches cannot take what taking it
+        // throws: taken after the `try` (for a `synchronized` block below).
         for _ in steps(0..256) {
             match enter_after_try(&body, &checked) {
                 Some(b) => body = b,
@@ -11505,7 +11555,6 @@ mod tests {
     use std::collections::HashMap;
 
     use super::compound_assigns;
-    use super::last_loop_in;
     use super::{
         Called, Prologue, VarSlots, argument_prologues, bool_expr, bool_int, bool_operand,
         calls_unqualified, cast_returns, cast_uses, catchable, checked_calls, ctor_call_split,
@@ -11527,6 +11576,7 @@ mod tests {
         name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
         renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
+    use super::{cut_at, flattened_loops, last_loop_in, rewrite_at};
     use std::collections::HashSet;
 
     #[test]
@@ -15467,6 +15517,30 @@ mod tests {
     }
 
     #[test]
+    fn loop_places() {
+        let mut out = "a\nb\nc\n".to_string();
+        let mut loops = HashMap::from([(1, 0), (2, 2), (3, 4)]);
+        // Cut: those from there on forgotten.
+        cut_at(&mut out, &mut loops, 2);
+        assert_eq!(out, "a\n");
+        assert_eq!(loops, HashMap::from([(1, 0)]));
+        // Rewritten: the loop given there again, the others after forgotten.
+        let mut out = "a\nb\nc\n".to_string();
+        let mut loops = HashMap::from([(1, 0), (2, 2), (3, 4)]);
+        rewrite_at(&mut out, &mut loops, 2, "B\n", Some(2));
+        assert_eq!(out, "a\nB\n");
+        assert_eq!(loops, HashMap::from([(1, 0), (2, 2)]));
+        // A block's lines written 4 spaces less: each loop moved back by the spaces
+        // taken off before it; one not at a line's start, or before the block, dropped.
+        let code = "    x();\n    C1: while (true) {\n        y();\n    }\n";
+        let body = 10;
+        let at = body + code.find("    C1").unwrap();
+        let loops = HashMap::from([(1, at), (2, at + 1), (3, 3)]);
+        let moved = flattened_loops(&loops, code, body, 4);
+        assert_eq!(moved, [(1, 4 + "x();\n".len())]);
+    }
+
+    #[test]
     fn last_loops() {
         let ind = "    ";
         let out = "L: {\n    x();\n    C1: while (true) {\n        if (a) break L;\n    }\n";
@@ -15489,7 +15563,8 @@ mod tests {
             "    }\n    D: while (true) {\n",
         );
         assert_eq!(last_loop_in(&two, &loops(at), 0, ind), None);
-        // Of two places, the later; of one place, the higher head (the same each run).
+        // A stale place before the live one passed over; of one place, the higher head
+        // (the same each run).
         let both = vec![(1, "C1".to_string(), 0), (1, "C1".to_string(), at)];
         assert_eq!(last_loop_in(out, &both, 0, ind), Some((1, at)));
         // One line, no text, a label another's start, a place at a block's end.
