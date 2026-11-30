@@ -2073,6 +2073,8 @@ fn head_of(lines: &[String], a: usize, through: bool) -> Option<usize> {
         if t.contains("->") {
             return None;
         }
+        // The statement after its labels (`L0: for (..) {`, `L0: {`).
+        let t = without_labels(t);
         // (An assignment outside brackets: a statement; inside, an annotation's value.)
         if !t.ends_with('{')
             || outside_brackets(t, " = ")
@@ -2088,6 +2090,19 @@ fn head_of(lines: &[String], a: usize, through: bool) -> Option<usize> {
         }
     }
     None
+}
+
+/// Statement `t` without the labels before it (`L0: `, `C0008: `); a case's label
+/// (`case 1:`) is no such label.
+fn without_labels(t: &str) -> &str {
+    let mut t = t;
+    for _ in steps(0..8) {
+        match t.split_once(": ") {
+            Some((label, rest)) if is_name(label) => t = rest,
+            _ => break,
+        }
+    }
+    t
 }
 
 /// `s` with the contents of its string and character literals each written `_` (as
@@ -11428,9 +11443,9 @@ mod tests {
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
         declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, known_type,
-        label_line, literal, logical_test, logical_tests, name_catches, name_for_call,
-        name_for_new, name_for_type, negated, param_name, rename_vars, renamed_keeping,
-        return_type, unique_name, unlabel_jumps, valid_name,
+        label_line, literal, logical_test, logical_tests, method_head_through, name_catches,
+        name_for_call, name_for_new, name_for_type, negated, param_name, rename_vars,
+        renamed_keeping, return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
 
@@ -15323,6 +15338,28 @@ mod tests {
                 ],
             ),
             ("long[] a", &["int x = 0;", "x = x + a[0];"]),
+            (
+                "int k",
+                &[
+                    "byte b = 0;",
+                    "L0: for (int i = 0; i < k; i++) {",
+                    "    b = b + 1;",
+                    "}",
+                ],
+            ),
+            (
+                "",
+                &[
+                    "byte b = 0;",
+                    "L0: while ((k = f()) > 0) {",
+                    "    b = b + 1;",
+                    "}",
+                ],
+            ),
+            (
+                "int k",
+                &["byte b = 0;", "L0: switch (k) {", "    b = b + 1;", "}"],
+            ),
             ("float f", &["int x = 0;", "x = x + (long) f;"]),
             (
                 "int k",
@@ -15562,6 +15599,21 @@ mod tests {
         .map(|l| l.to_string())
         .collect();
         assert_eq!(return_type(&lines, 2), Some("int"));
+        // Past a labeled loop's head, an annotation's value in the header; not past a
+        // label's block.
+        let lines: Vec<String> = [
+            "    long m(@A(x = 1) int k) {",
+            "        L0: for (int i = 0; i < k; i++) {",
+            "            x = 1;",
+            "            L1: {",
+            "                y = 2;",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        assert_eq!(return_type(&lines, 2), Some("long"));
+        assert_eq!(return_type(&lines, 4), None);
+        assert_eq!(method_head_through(&lines, 4), Some(0));
     }
 
     #[test]
