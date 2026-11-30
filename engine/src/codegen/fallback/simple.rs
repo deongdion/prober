@@ -8730,10 +8730,13 @@ fn last_loop_in(
                 .all(|l| l.trim().is_empty() || l.starts_with(&deeper))
             && lines.last().is_some_and(|l| *l == format!("{ind}}}\n"))
     };
-    loops
-        .iter()
-        .filter(|(_, label, at)| *at >= from && whole(label, *at))
-        .max_by_key(|(h, _, at)| (*at, *h))
+    // The latest first: the first whose text is the loop's (most often the first looked at).
+    let mut after: Vec<&(u32, String, usize)> =
+        loops.iter().filter(|(_, _, at)| *at >= from).collect();
+    after.sort_by_key(|(h, _, at)| std::cmp::Reverse((*at, *h)));
+    after
+        .into_iter()
+        .find(|(_, label, at)| whole(label, *at))
         .map(|(h, _, at)| (*h, *at))
 }
 
@@ -8776,6 +8779,23 @@ struct Render<'a> {
 }
 
 impl Render<'_> {
+    /// `out` cut back to its first `at` bytes, the loops written from there on forgotten
+    /// (their text gone or moved).
+    fn cut(&mut self, at: usize) {
+        self.out.truncate(at);
+        self.loops.retain(|_, start| *start < at);
+    }
+
+    /// `out` from `at` on written `text` instead: the loop starting at `at` (`h`, when
+    /// one does) still starting there, those after it forgotten.
+    fn rewrite(&mut self, at: usize, text: &str, h: Option<u32>) {
+        self.cut(at);
+        self.out.push_str(text);
+        if let Some(h) = h {
+            self.loops.insert(h, at);
+        }
+    }
+
     /// The loop written last in `out` after `from`, at indent `ind`, whose text runs to the
     /// end of `out` (see [`last_loop_in`]): its head and where it starts.
     fn last_loop(&self, from: usize, ind: &str) -> Option<(u32, usize)> {
@@ -8837,7 +8857,7 @@ impl Render<'_> {
                     let mut falls =
                         self.out.len() + 1 >= body + last.len() && self.out.ends_with(&last);
                     if falls {
-                        self.out.truncate(self.out.len() - last.len() + 1);
+                        self.cut(self.out.len() - last.len() + 1);
                     }
                     let ind = " ".repeat(8 + 4 * (depth + 1));
                     // A block ending with a loop: leaving it from the loop is leaving the
@@ -8858,8 +8878,7 @@ impl Render<'_> {
                         let c = loop_label(self.first(h)?);
                         let guards = self.guards.get(b);
                         if let Some(text) = rewhile(code, &c, &ind, Some((&brk, guards))) {
-                            self.out.truncate(at);
-                            self.out.push_str(&text);
+                            self.rewrite(at, &text, Some(h));
                             falls = true;
                         }
                     }
@@ -8869,7 +8888,7 @@ impl Render<'_> {
                             .remove(b)
                             .and_then(|g| unguard(code, &g, &brk, &ind))
                     {
-                        self.out.truncate(body);
+                        self.cut(body);
                         self.out.push_str(&nested);
                         // The code after each test runs on to the end, as its `break`.
                         falls = true;
@@ -8881,7 +8900,7 @@ impl Render<'_> {
                             for line in code.split_inclusive('\n') {
                                 flat.push_str(line.strip_prefix("    ").unwrap_or(line));
                             }
-                            self.out.truncate(start);
+                            self.cut(start);
                             self.out.push_str(&flat);
                             self.plain = false;
                             // Nothing goes to the block's end (its code never runs off
@@ -8905,8 +8924,7 @@ impl Render<'_> {
                     self.stmt(depth, "}");
                     let ind = " ".repeat(8 + 4 * depth);
                     if let Some(text) = rewhile(self.out.get(start..)?, &l, &ind, None) {
-                        self.out.truncate(start);
-                        self.out.push_str(&text);
+                        self.rewrite(start, &text, Some(*b));
                     }
                 }
                 Node::Block { block, exits } => self.block(*block, exits, depth)?,
@@ -8990,7 +9008,7 @@ impl Render<'_> {
                 if plain && d == depth && text == catches && end <= self.out.len() =>
             {
                 let since = self.out.split_off(end);
-                self.out.truncate(start);
+                self.cut(start);
                 // Already at `depth`: one level more.
                 self.put(1, &since);
             }
@@ -15474,6 +15492,16 @@ mod tests {
         // Of two places, the later; of one place, the higher head (the same each run).
         let both = vec![(1, "C1".to_string(), 0), (1, "C1".to_string(), at)];
         assert_eq!(last_loop_in(out, &both, 0, ind), Some((1, at)));
+        // One line, no text, a label another's start, a place at a block's end.
+        assert_eq!(
+            last_loop_in("    C1: while (true) {\n", &loops(0), 0, ind),
+            None
+        );
+        assert_eq!(last_loop_in("", &loops(0), 0, ind), None);
+        let ten = out.replace("C1: ", "C10: ");
+        assert_eq!(last_loop_in(&ten, &loops(at), 0, ind), None);
+        let end = out.rfind("    }").unwrap();
+        assert_eq!(last_loop_in(out, &loops(end), 0, ind), None);
         let bare = out.replace("C1: ", "");
         let same = vec![(3, "C3".to_string(), at), (5, "C5".to_string(), at)];
         assert_eq!(last_loop_in(&bare, &same, 0, ind), Some((5, at)));
