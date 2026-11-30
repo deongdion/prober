@@ -8734,9 +8734,37 @@ struct Render<'a> {
     /// opposite: when every `break` to it is one of them right in it, each becomes
     /// `if (opposite) {` around the rest instead, and the block goes.
     guards: HashMap<u32, HashMap<String, String>>,
+    /// Per loop written, by its head, where its text starts in `out`.
+    loops: HashMap<u32, usize>,
 }
 
 impl Render<'_> {
+    /// The loop written last in `out` after `from`, at indent `ind`, whose text runs to the
+    /// end of `out` (each line between its head and its end indented further): its head
+    /// and where it starts.
+    fn last_loop(&self, from: usize, ind: &str) -> Option<(u32, usize)> {
+        let (&h, &at) = self
+            .loops
+            .iter()
+            .filter(|&(_, &at)| at >= from)
+            .filter(|&(_, &at)| {
+                self.out
+                    .get(at..)
+                    .and_then(|t| t.strip_prefix(ind))
+                    .is_some_and(|t| !t.starts_with(' '))
+            })
+            .max_by_key(|&(_, &at)| at)?;
+        let text = self.out.get(at..)?;
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let inside = lines.get(1..lines.len().checked_sub(1)?)?;
+        let deeper = format!("{ind} ");
+        let whole = inside
+            .iter()
+            .all(|l| l.trim().is_empty() || l.starts_with(&deeper))
+            && lines.last().is_some_and(|l| *l == format!("{ind}}}\n"));
+        whole.then_some((h, at))
+    }
+
     fn first(&self, b: u32) -> Option<u32> {
         let blk = self.cfg.blocks.get(b as usize)?;
         Some(self.cfg.insns.get(blk.insns.start as usize)?.offset)
@@ -8790,16 +8818,25 @@ impl Render<'_> {
                         self.out.truncate(self.out.len() - last.len() + 1);
                     }
                     let ind = " ".repeat(8 + 4 * (depth + 1));
-                    // A block holding just a loop: leaving it is leaving the loop.
-                    if let [Node::Loop(h, _)] = inner.as_slice()
-                        && let Some(code) = self.out.get(body..)
+                    // A block ending with a loop: leaving it from the loop is leaving the
+                    // loop (nothing after it in the block).
+                    // (Past code before it, not where a lock is taken or a handler leaves:
+                    // what is written of those is read again by the `break` it names.)
+                    let whole = |at: usize| {
+                        at == body
+                            || self.out.get(body..).is_some_and(|t| {
+                                !t.contains("monitor_enter(") && !t.contains("} catch (")
+                            })
+                    };
+                    if let Some((h, at)) = self.last_loop(body, &ind)
+                        && whole(at)
+                        && let Some(code) = self.out.get(at..)
                         && code.contains(&brk)
                     {
-                        let c = loop_label(self.first(*h)?);
-                        if let Some(text) =
-                            rewhile(code, &c, &ind, Some((&brk, self.guards.get(b))))
-                        {
-                            self.out.truncate(body);
+                        let c = loop_label(self.first(h)?);
+                        let guards = self.guards.get(b);
+                        if let Some(text) = rewhile(code, &c, &ind, Some((&brk, guards))) {
+                            self.out.truncate(at);
                             self.out.push_str(&text);
                             falls = true;
                         }
@@ -8838,6 +8875,7 @@ impl Render<'_> {
                 Node::Loop(b, inner) => {
                     let l = loop_label(self.first(*b)?);
                     let start = self.out.len();
+                    self.loops.insert(*b, start);
                     self.stmt(depth, &format!("{l}: while (true) {{"));
                     self.open.push((true, *b));
                     self.nodes(inner, depth + 1)?;
@@ -10829,6 +10867,7 @@ pub fn write_body(
                 last_try: None,
                 plain: false,
                 guards: HashMap::new(),
+                loops: HashMap::new(),
             };
             r.nodes(nodes, 0).map(|()| without_last_return(r.out))
         }
@@ -15415,6 +15454,32 @@ mod tests {
                 "    }",
                 "    C0002: break;",
                 "}"
+            ])
+        );
+        // A loop with two labels (either named; the one no jump names any more gone), a
+        // break past a labeled switch kept named.
+        assert_eq!(
+            unlabel_jumps(&m(&[
+                "L0: C0001: do {",
+                "    if (a) continue L0;",
+                "    if (b) break C0001;",
+                "    S0: switch (k) {",
+                "        case 1: {",
+                "            break C0001;",
+                "        }",
+                "    }",
+                "} while (c);"
+            ])),
+            m(&[
+                "C0001: do {",
+                "    if (a) continue;",
+                "    if (b) break;",
+                "    S0: switch (k) {",
+                "        case 1: {",
+                "            break C0001;",
+                "        }",
+                "    }",
+                "} while (c);"
             ])
         );
         // An outer loop's, a block's, past a switch (for a break), or not ending the
