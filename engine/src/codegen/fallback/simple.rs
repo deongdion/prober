@@ -8700,6 +8700,43 @@ fn loop_label(off: u32) -> String {
     format!("C{off:04x}")
 }
 
+/// Of `loops` (each a head, its label, where its text was written in `out`), the one
+/// starting last after `from` whose text is still there, at indent `ind`, running to
+/// the end of `out`: a line's start `{ind}[{label}: ]while (true) {`, each line after
+/// it but the last indented further, the last `{ind}}`. (A place written before may be
+/// stale, the text since changed: what is there now is what is read.) Its head and where
+/// it starts.
+fn last_loop_in(
+    out: &str,
+    loops: &[(u32, String, usize)],
+    from: usize,
+    ind: &str,
+) -> Option<(u32, usize)> {
+    let whole = |label: &str, at: usize| {
+        let line_start = at == 0 || out.get(..at).is_some_and(|t| t.ends_with('\n'));
+        let Some(text) = out.get(at..).filter(|_| line_start) else {
+            return false;
+        };
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let head = lines.first().and_then(|l| l.strip_prefix(ind));
+        let head = head.map(|h| h.strip_prefix(&format!("{label}: ")).unwrap_or(h));
+        let Some(inside) = lines.len().checked_sub(1).and_then(|n| lines.get(1..n)) else {
+            return false;
+        };
+        let deeper = format!("{ind} ");
+        head == Some("while (true) {\n")
+            && inside
+                .iter()
+                .all(|l| l.trim().is_empty() || l.starts_with(&deeper))
+            && lines.last().is_some_and(|l| *l == format!("{ind}}}\n"))
+    };
+    loops
+        .iter()
+        .filter(|(_, label, at)| *at >= from && whole(label, *at))
+        .max_by_key(|(h, _, at)| (*at, *h))
+        .map(|(h, _, at)| (*h, *at))
+}
+
 /// Writes a body planned as labeled blocks and loops: each block's lines in plan order,
 /// its branches as `break` and `continue`, indented by nesting. `None` where the plan
 /// and the lines disagree (the caller then writes the lines as they are).
@@ -8740,29 +8777,14 @@ struct Render<'a> {
 
 impl Render<'_> {
     /// The loop written last in `out` after `from`, at indent `ind`, whose text runs to the
-    /// end of `out` (each line between its head and its end indented further): its head
-    /// and where it starts.
+    /// end of `out` (see [`last_loop_in`]): its head and where it starts.
     fn last_loop(&self, from: usize, ind: &str) -> Option<(u32, usize)> {
-        let (&h, &at) = self
+        let loops: Vec<(u32, String, usize)> = self
             .loops
             .iter()
-            .filter(|&(_, &at)| at >= from)
-            .filter(|&(_, &at)| {
-                self.out
-                    .get(at..)
-                    .and_then(|t| t.strip_prefix(ind))
-                    .is_some_and(|t| !t.starts_with(' '))
-            })
-            .max_by_key(|&(_, &at)| at)?;
-        let text = self.out.get(at..)?;
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let inside = lines.get(1..lines.len().checked_sub(1)?)?;
-        let deeper = format!("{ind} ");
-        let whole = inside
-            .iter()
-            .all(|l| l.trim().is_empty() || l.starts_with(&deeper))
-            && lines.last().is_some_and(|l| *l == format!("{ind}}}\n"));
-        whole.then_some((h, at))
+            .filter_map(|(&h, &at)| Some((h, loop_label(self.first(h)?), at)))
+            .collect();
+        last_loop_in(&self.out, &loops, from, ind)
     }
 
     fn first(&self, b: u32) -> Option<u32> {
@@ -11465,6 +11487,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::compound_assigns;
+    use super::last_loop_in;
     use super::{
         Called, Prologue, VarSlots, argument_prologues, bool_expr, bool_int, bool_operand,
         calls_unqualified, cast_returns, cast_uses, catchable, checked_calls, ctor_call_split,
@@ -15423,6 +15446,37 @@ mod tests {
             compound_assigns("    i = i + 2;\n    j = k;\n    j = j * 3;"),
             "    i += 2;\n    j = k;\n    j *= 3;"
         );
+    }
+
+    #[test]
+    fn last_loops() {
+        let ind = "    ";
+        let out = "L: {\n    x();\n    C1: while (true) {\n        if (a) break L;\n    }\n";
+        let at = out.find("    C1:").unwrap();
+        let loops = |at: usize| vec![(1, "C1".to_string(), at)];
+        // The loop ending the text, after other code.
+        assert_eq!(last_loop_in(out, &loops(at), 0, ind), Some((1, at)));
+        // Not from mid-line, not before `from`, not another label's head.
+        assert_eq!(last_loop_in(out, &loops(at + 4), 0, ind), None);
+        assert_eq!(last_loop_in(out, &loops(at), at + 1, ind), None);
+        assert_eq!(
+            last_loop_in(out, &[(2, "C2".to_string(), at)], 0, ind),
+            None
+        );
+        // Code after it, or a line of its own indent within: not the end.
+        let after = format!("{out}    y();\n");
+        assert_eq!(last_loop_in(&after, &loops(at), 0, ind), None);
+        let two = out.replace(
+            "        if (a) break L;\n",
+            "    }\n    D: while (true) {\n",
+        );
+        assert_eq!(last_loop_in(&two, &loops(at), 0, ind), None);
+        // Of two places, the later; of one place, the higher head (the same each run).
+        let both = vec![(1, "C1".to_string(), 0), (1, "C1".to_string(), at)];
+        assert_eq!(last_loop_in(out, &both, 0, ind), Some((1, at)));
+        let bare = out.replace("C1: ", "");
+        let same = vec![(3, "C3".to_string(), at), (5, "C5".to_string(), at)];
+        assert_eq!(last_loop_in(&bare, &same, 0, ind), Some((5, at)));
     }
 
     #[test]
