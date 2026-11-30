@@ -2437,6 +2437,24 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
     if element == it {
         return None;
     }
+    // The element kept in a variable of the code around the loop (`y = (T) x;` next,
+    // `y` not declared there): that variable is read past the loop as well, so the loop
+    // stays (as the reference keeps one whose element is used past it).
+    let copied = body
+        .get(first + 1..)?
+        .iter()
+        .find(|l| !comment(l))
+        .and_then(|l| l.trim().strip_suffix(';')?.split_once(" = "))
+        .is_some_and(|(y, v)| {
+            let v = match v.strip_prefix('(').and_then(|r| r.split_once(") ")) {
+                Some((t, rest)) if is_type_name(t) => rest,
+                _ => v,
+            };
+            is_name(y) && v == element
+        });
+    if copied {
+        return None;
+    }
     // `it` named nowhere else: in the body, or after the loop in its block.
     for (r, l) in body.iter().enumerate() {
         if r != first && code_of(l).is_none_or(|c| line_names(&c).iter().any(|n| n == it)) {
@@ -3520,11 +3538,11 @@ fn broken_branch(lines: &[String], i: usize) -> Option<(usize, usize, &str)> {
 /// after it goes on to the end of block `L: {`.
 fn broken_chain(lines: &[String], from: usize) -> Option<Chain> {
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
-    // Past a chain whose end does not reach its label's: the `if`s in it share that end
-    // and that label, so none of them starts one either.
-    let mut past = from;
+    // The `if`s of a chain whose end does not reach its label's: they share that end and
+    // that label, so none of them starts one either (those within their branches may).
+    let mut past = std::collections::HashSet::new();
     for i in steps(from..lines.len()) {
-        if i < past {
+        if past.contains(&i) {
             continue;
         }
         let Some((brk, close, label)) = broken_branch(lines, i) else {
@@ -3562,7 +3580,7 @@ fn broken_chain(lines: &[String], from: usize) -> Option<Chain> {
         if reaches_end(lines, end, label) == Some(true) {
             return Some(Chain { ifs, end });
         }
-        past = last + 1;
+        past.extend(ifs.iter().map(|&(f, _, _)| f));
     }
     None
 }
@@ -3662,6 +3680,10 @@ fn reaches_end(lines: &[String], end: usize, label: &str) -> Option<bool> {
 /// [`reaches_end`]): its line, the line closing its block, and `c`.
 fn break_skipping(lines: &[String], from: usize) -> Option<(usize, usize, String)> {
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    // The end of the block last found at each indent (the same for every line of it
+    // before that end), and whether an end reaches a label's: each found once.
+    let mut ends: HashMap<usize, usize> = HashMap::new();
+    let mut reached: HashMap<(usize, String), bool> = HashMap::new();
     for i in steps(from..lines.len()) {
         let Some(line) = lines.get(i) else {
             continue;
@@ -3681,15 +3703,30 @@ fn break_skipping(lines: &[String], from: usize) -> Option<(usize, usize, String
         if q > DEEPEST_ELSE {
             continue;
         }
-        let Some(end) = steps(i + 1..lines.len()).find(|&e| {
-            lines
-                .get(e)
-                .is_some_and(|l| !l.trim().is_empty() && indent(l) < q)
+        let known = ends.get(&q).copied().filter(|&e| e > i);
+        let Some(end) = known.or_else(|| {
+            steps(i + 1..lines.len()).find(|&e| {
+                lines
+                    .get(e)
+                    .is_some_and(|l| !l.trim().is_empty() && indent(l) < q)
+            })
         }) else {
             continue;
         };
+        ends.insert(q, end);
         let code = steps(i + 1..end).any(|k| lines.get(k).is_some_and(|l| !comment(l)));
-        if code && reaches_end(lines, end, label) == Some(true) {
+        if !code {
+            continue;
+        }
+        let reaches = match reached.get(&(end, label.to_string())) {
+            Some(&r) => r,
+            None => {
+                let r = reaches_end(lines, end, label) == Some(true);
+                reached.insert((end, label.to_string()), r);
+                r
+            }
+        };
+        if reaches {
             return Some((i, end, c.to_string()));
         }
     }
@@ -4568,7 +4605,7 @@ fn jump_if(t: &str) -> Option<(&str, &str)> {
             .is_some_and(|x| x.starts_with(';') || x.starts_with(' '))
     });
     // One statement: no `;` but its last outside literals.
-    let one = without_literals(s).is_some_and(|b| b.find(';') == Some(b.len() - 1));
+    let one = without_literals(s).is_some_and(|b| b.find(';') == b.len().checked_sub(1));
     (jump && one && balanced(s)).then_some((c, s))
 }
 
@@ -4974,6 +5011,10 @@ fn chose_value(
 /// from, `None` when none is left.
 fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
     let joined = lines.concat();
+    // Each round goes over all of the text: that is work as well.
+    if !spend_text(&joined) {
+        return None;
+    }
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for (_, w, member) in identifiers(&joined) {
         if !member {
@@ -5015,12 +5056,18 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                 return Some(k);
             }
         }
-        // A boolean tested against `true` or `false`: the boolean.
-        if let Some((head, c)) = test_head(text)
+        // A boolean tested against `true` or `false`: the boolean (a loop's label kept).
+        let (named, unnamed) = match text.split_once(": ") {
+            Some((l, rest)) if is_name(l) && rest.starts_with("while (") => {
+                (text.get(..l.len() + 2).unwrap_or(""), rest)
+            }
+            _ => ("", text),
+        };
+        if let Some((head, c)) = test_head(unnamed)
             && let Some(b) = bool_test(c)
         {
             if let Some(slot) = lines.get_mut(k) {
-                *slot = format!("{pad}{head}{b}) {{\n");
+                *slot = format!("{pad}{named}{head}{b}) {{\n");
             }
             return Some(k);
         }
@@ -11359,7 +11406,7 @@ pub(super) fn int_literal(ctx: &Ctx, x: i32) -> String {
         && let Some(rn) = ctx.resources.and_then(|n| n.r_field(as_id))
     {
         format!("{x:#x} {}", Note::Text(&super::comment_text(&rn)))
-    } else if !(-9..=9).contains(&x) {
+    } else if !ctx.inline && !(-9..=9).contains(&x) {
         format!("{x} {}", Note::Text(&format!("{x:#x}")))
     } else {
         format!("{x}")
@@ -17366,6 +17413,11 @@ mod tests {
         let src = "        java.util.Iterator it = a.iterator();\n        // line 2\n        while (it.hasNext()) {\n            // line 3\n            java.lang.Object next = it.next();\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
         let want = "        // line 2\n        for (java.lang.Object next : a) {\n            // line 3\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
         assert_eq!(iterable_for_each(&m(src)), m(want));
+        // The element kept in a variable declared before the loop (read past it): left.
+        let kept = src.replace("String s = (String) next;", "s = (String) next;");
+        assert_eq!(iterable_for_each(&m(&kept)), m(&kept));
+        let kept = src.replace("String s = (String) next;", "s = next;");
+        assert_eq!(iterable_for_each(&m(&kept)), m(&kept));
         // A type argument (the element still `Object`); a label; an iterable in brackets,
         // or with a literal.
         let own = src.replace("Iterator it", "Iterator<String> it");
@@ -17525,13 +17577,30 @@ mod tests {
         let looped: String = (0..2000)
             .map(|k| format!("                if (c{k}) {{\n                    s({k});\n                    break L;\n                }}\n"))
             .collect();
-        let looped =
-            format!("        L: {{\n            while (x) {{\n{looped}            }}\n        }}\n");
+        let looped = format!(
+            "        L: {{\n            while (x) {{\n{looped}            }}\n        }}\n"
+        );
         let before = super::tidy_begin(1 << 20);
         let out = else_chains(&m(&looped));
         assert!(!super::spent(), "out of work");
         super::tidy_end(before);
         assert_eq!(out, m(&looped));
+        // `if (c) break L;` lines in a loop (none reaching `L`'s end): looked at once.
+        let skipping: String = (0..2000)
+            .map(|k| format!("                if (c{k}) break L;\n                s({k});\n"))
+            .collect();
+        let skipping = format!(
+            "        L: {{\n            while (x) {{\n{skipping}            }}\n        }}\n"
+        );
+        let before = super::tidy_begin(1 << 20);
+        let out = else_chains(&m(&skipping));
+        assert!(!super::spent(), "out of work");
+        super::tidy_end(before);
+        assert_eq!(out, m(&skipping));
+        // A chain not reaching its label's end, a chain in a branch of it that does.
+        let inner = "        M: {\n            L: {\n                if (a) {\n                    if (b) {\n                        f();\n                        break L;\n                    }\n                    g();\n                    break M;\n                }\n            }\n            k();\n        }\n";
+        let out = else_chains(&m(inner));
+        assert!(out.contains("                        f();\n                    } else {\n                        g();\n"), "{out}");
         // `if (c) break L;` with code after it to the end of `L`: `if (!c) { .. }`, an
         // `else` holding it alone then `else if`.
         let skip = "        L: {\n            if (a) {\n                f(1);\n            } else {\n                // line 16\n                if (!s.equals(\"c\")) break L;\n                // line 17\n                f(3);\n            }\n        }\n";
@@ -17560,6 +17629,21 @@ mod tests {
             Some(("s.equals(\") \")", "break L;"))
         );
         assert_eq!(jump_if("if (a) f();"), None);
+        assert_eq!(jump_if("if (a) "), None);
+        // Each round's pass over the text taken from the work: out of it, the rest stay.
+        let many: String = (0..200)
+            .map(|k| format!("        if (c{k}) return false;\n"))
+            .collect();
+        let before = super::tidy_begin(1000);
+        let _ = fold_booleans(&m(&many));
+        assert!(super::spent());
+        super::tidy_end(before);
+        // A loop's test against a constant, the loop labeled: the boolean, the label kept.
+        let looped = "        C: while (a != false) {\n            if (b) break C;\n        }\n";
+        assert_eq!(
+            fold_booleans(&m(looped)),
+            m("        C: while (a) {\n            if (b) break C;\n        }\n")
+        );
         assert_eq!(jump_if("if (a) return x; g();"), None);
         assert_eq!(jump_if("if (a) returned();"), None);
         // `if (a) { if (b) jump; }` and then `if (c) jump;`: one test, the `&&` part in
