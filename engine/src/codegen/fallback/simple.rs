@@ -2516,8 +2516,8 @@ fn typed_loop(
     names: &[String],
     types: &[String],
 ) -> Option<(String, usize)> {
+    // Of `java.util` (`Iterable` is of `java.lang`).
     const COLLECTIONS: &[&str] = &[
-        "Iterable",
         "Collection",
         "List",
         "Set",
@@ -2556,11 +2556,12 @@ fn typed_loop(
     let at = names.iter().position(|n| n == over)?;
     let ty = types.get(at)?;
     let (base, arg) = ty.strip_suffix('>')?.split_once('<')?;
-    let short = base
-        .strip_prefix("java.util.")
-        .or_else(|| base.strip_prefix("java.lang.").filter(|b| *b == "Iterable"))?;
+    let known = base == "java.lang.Iterable"
+        || base
+            .strip_prefix("java.util.")
+            .is_some_and(|b| COLLECTIONS.contains(&b));
     let arg = arg.strip_prefix("? extends ").unwrap_or(arg);
-    if !COLLECTIONS.contains(&short) || arg.contains(['<', ',', '?']) {
+    if !known || arg.contains(['<', ',', '?']) {
         return None;
     }
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
@@ -16911,6 +16912,7 @@ mod tests {
             ),
             ("com.x.List<java.lang.String> a", src.to_string()),
             ("List<java.lang.String> a", src.to_string()),
+            ("java.util.Iterable<java.lang.String> a", src.to_string()),
             (
                 p,
                 src.replace(
