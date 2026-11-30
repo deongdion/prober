@@ -1958,31 +1958,45 @@ fn balanced_group(e: &str) -> bool {
 /// `LoopRegionVisitor.checkForIndexedLoop`: `c` names `i`; `u`, the body's last statement,
 /// steps `i` (`i++`, `i--`, `i += v`, `i -= v`: `v` a number, or a name the body does not
 /// declare, as `u` is read outside it) and nothing else in the body changes it; nothing
-/// after the loop names `i` (its scope ends with the loop); and no `continue` in the body
-/// goes on with this loop (in a `for` it runs `u` first, in a `while` it does not).
+/// after the loop, in the block declaring `i`, names it (its scope ends with the loop);
+/// and no `continue` in the body goes on with this loop (in a `for` it runs `u` first, in
+/// a `while` it does not). The line comments right before `u` go before the `for`, with
+/// it.
 pub fn for_loops(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     // From the last loop up: what is changed (the loop's lines, its declaration's) is at
     // or after the declaration, so the places of the loops before stay.
     for w in steps((0..lines.len()).rev()) {
-        let Some((decl, step, head)) = for_loop(&lines, w) else {
+        let Some((decl, notes, step, head)) = for_loop(&lines, w) else {
             continue;
         };
-        if !(decl < w && w < step && step < lines.len()) {
+        if !(decl < w && w < notes && notes <= step && step < lines.len()) {
             continue;
         }
+        // The comments before the step, a level out, and the step: taken out.
+        let mut moved: Vec<String> = lines
+            .drain(notes..=step)
+            .map(|l| {
+                l.strip_prefix("    ")
+                    .map_or_else(|| l.clone(), str::to_string)
+            })
+            .collect();
+        moved.pop();
         if let Some(h) = lines.get_mut(w) {
             *h = head;
         }
-        lines.remove(step);
         lines.remove(decl);
+        // Before the header (now at `w - 1`).
+        let at = (w - 1).min(lines.len());
+        lines.splice(at..at, moved);
     }
     lines.concat()
 }
 
 /// For the loop whose header is line `w` of `lines`, as [`for_loops`] writes it: the line
-/// of its declaration, that of its last statement, and its header written as a `for`.
-fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, String)> {
+/// of its declaration, the first of the line comments right before its last statement (that
+/// statement's own where none), that statement's, and its header written as a `for`.
+fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)> {
     let line = lines.get(w)?;
     let pad = indent(line);
     let (labels, rest) = labeled(line.trim());
@@ -2032,26 +2046,41 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, String)> {
             return None;
         }
     }
-    // Nothing after the loop names `i`.
-    if lines
+    // Nothing after the loop names `i`, to the end of the block declaring it: the first
+    // `}` indented less (a case's label, also indented less, ends no block).
+    let after = lines
         .get(end + 1..)?
         .iter()
-        .any(|l| !comment(l) && line_names(l).iter().any(|n| n == name))
+        .take_while(|l| !(indent(l) < pad && l.trim().starts_with('}')));
+    if after
+        .filter(|l| !comment(l))
+        .any(|l| line_names(l).iter().any(|n| n == name))
     {
         return None;
     }
+    // The step's line comments, right before it (where a variable's scope ends, it
+    // stays in the body: `// end local`).
+    let notes = (0..at)
+        .rev()
+        .take_while(|&q| {
+            body.get(q)
+                .is_some_and(|l| l.trim().starts_with("// line "))
+        })
+        .last()
+        .unwrap_or(at);
     let eol = if line.ends_with('\n') { "\n" } else { "" };
     let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
     let head = format!(
         "{}{labels}for ({ty} {name} = {init}; {cond}; {update}) {{{eol}",
         " ".repeat(pad)
     );
-    Some((decl, w + 1 + at, head))
+    Some((decl, w + 1 + notes, w + 1 + at, head))
 }
 
 /// Whether statement `u` (no `;`) steps variable `name` as a `for` header's update can:
 /// `i++`, `i--`, `++i`, `--i`, `i += v`, `i -= v`, `v` a number, or a name or a field
-/// path that no line of `body` (the loop's) declares.
+/// path that no line of `body` (the loop's) declares. (Declarations as the writer writes
+/// them: one name each, on a line of its own; no pattern variables.)
 fn steps_name(u: &str, name: &str, body: &[String]) -> bool {
     let bare = [
         format!("{name}++"),
@@ -2081,7 +2110,8 @@ fn steps_name(u: &str, name: &str, body: &[String]) -> bool {
 }
 
 /// Whether statement `s` (a line, trimmed) changes variable `name`: assigns it
-/// (`i = ..`, `i op= ..`), steps it (`i++`, `--i`), or declares it again.
+/// (`i = ..`, `i op= ..`), steps it (`i++`, `--i`), or declares it again. (As the writer
+/// writes them: no space between `++` and the name, no brackets round an assigned one.)
 fn changes(s: &str, name: &str) -> bool {
     if declared_name(s).is_some_and(|n| n == name) {
         return true;
@@ -8827,6 +8857,7 @@ fn unguard(
     if let Some(&at) = bare.first() {
         out.truncate(at);
         level -= bare.len();
+        // (No line kept after them, so none goes: kept as what the moves mean.)
         moves.retain(|&(_, new)| new < at);
     }
     if !out.is_empty() && !out.ends_with('\n') {
@@ -15589,6 +15620,41 @@ mod tests {
         let src = "        int i = 0;\n        // line 3\n        while (i < n) {\n            x(i);\n            i++;\n            // line 5\n        }\n        y();\n";
         let want = "        // line 3\n        for (int i = 0; i < n; i++) {\n            x(i);\n            // line 5\n        }\n        y();\n";
         assert_eq!(for_loops(&m(src)), m(want));
+        // Comments right before the step: before the `for`.
+        let noted = src.replace(
+            "            i++;\n",
+            "            // line 4\n            i++;\n",
+        );
+        let want = want.replace("        for (", "        // line 4\n        for (");
+        assert_eq!(for_loops(&m(&noted)), m(&want));
+        // A scope's end stays in the body.
+        let ends = src.replace(
+            "            i++;
+",
+            "            // end local v2
+            i++;
+",
+        );
+        assert!(for_loops(&m(&ends)).contains(
+            "            x(i);
+            // end local v2
+"
+        ));
+        // `i` named after the block declaring it, or in a later case: as before / left.
+        let block = format!(
+            "        if (a) {{\n{}        }}\n        int i = 1;\n        z(i);\n",
+            src.lines()
+                .map(|l| format!("    {l}\n"))
+                .collect::<String>()
+        );
+        assert!(for_loops(&m(&block)).contains("            for (int i = 0; i < n; i++) {\n"));
+        let cases = format!(
+            "        switch (k) {{\n            case 1:\n{}            case 2:\n                z(i);\n        }}\n",
+            src.lines()
+                .map(|l| format!("        {l}\n"))
+                .collect::<String>()
+        );
+        assert_eq!(for_loops(&m(&cases)), m(&cases));
         // A label kept; a step by a number or a name from outside.
         let labeled = src.replace("while (", "C1: while (");
         assert!(for_loops(&m(&labeled)).contains("        C1: for (int i = 0; i < n; i++) {\n"));
