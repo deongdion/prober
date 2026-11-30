@@ -64,6 +64,10 @@ pub struct Ctx<'a> {
     pub limit: usize,
     /// Most text of one method body; the rest of it is left out with a comment.
     pub method_limit: usize,
+    /// Whether the class is written again within a larger limit where it does not fit
+    /// this one (a body too large for the class's room fails it then, instead of being
+    /// written with `goto`).
+    pub larger_limit: bool,
     /// Most work of the passes tidying one method's text (see `simple::tidy_begin`).
     pub tidy_work: u64,
     /// Written as an enum constant's body: its members only, without its constructors

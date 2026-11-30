@@ -2167,6 +2167,7 @@ impl Program<'_> {
             let mut ctx = self.ctx(di, dex, &outer_scope, &outer_origin);
             ctx.hidden = &hidden;
             ctx.limit = limit;
+            ctx.larger_limit = limit < full;
             ctx.constant_body = body;
             if let Some(t) = &body_types {
                 ctx.types = t;
@@ -2225,6 +2226,7 @@ impl Program<'_> {
         Ctx {
             limit: 0,
             method_limit: self.limits.method,
+            larger_limit: false,
             tidy_work: self.limits.tidy,
             dex,
             types: &self.types[di],
