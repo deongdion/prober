@@ -2049,29 +2049,29 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
     // Nothing after the loop names `i`, to the end of the block declaring it: the first
     // `}` closing a block not opened since (a case's label ends no block; a braced case
     // after it opens and closes its own). Each brace counted, outside literals and
-    // comments; the line closing it read too (what is before its `}` is in the block).
+    // comments; the line closing it read up to its `}` (what is before it is in the block).
     let mut depth = 0usize;
     for l in steps(lines.get(end + 1..)?) {
-        let masked = masked_literals(l);
-        let code = masked.split_once("//").map_or(masked.as_str(), |(c, _)| c);
-        if line_names(code).iter().any(|n| n == name) {
-            return None;
-        }
-        let mut closed = false;
-        for c in code.chars() {
+        let code = code_of(l)?;
+        let mut closed = None;
+        for (k, c) in code.char_indices() {
             match c {
                 '{' => depth += 1,
                 '}' => match depth.checked_sub(1) {
                     Some(d) => depth = d,
-                    None => closed = true,
+                    None => {
+                        closed = Some(k);
+                        break;
+                    }
                 },
                 _ => {}
             }
-            if closed {
-                break;
-            }
         }
-        if closed {
+        let read = code.get(..closed.unwrap_or(code.len())).unwrap_or_default();
+        if line_names(read).iter().any(|n| n == name) {
+            return None;
+        }
+        if closed.is_some() {
             break;
         }
     }
@@ -2092,6 +2092,47 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
         " ".repeat(pad)
     );
     Some((decl, w + 1 + notes, w + 1 + at, head))
+}
+
+/// Line `l`'s code: its literals' contents each written `_` (the quotes kept), its
+/// comments left out (`/* .. */` as a space, `//` to the end). None where a literal or a
+/// block comment is not closed in the line (what follows is not read).
+fn code_of(l: &str) -> Option<String> {
+    let mut out = String::with_capacity(l.len());
+    let mut chars = l.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                out.push(c);
+                loop {
+                    match chars.next()? {
+                        '\\' => {
+                            chars.next()?;
+                            out.push_str("__");
+                        }
+                        e if e == c => break,
+                        _ => out.push('_'),
+                    }
+                }
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut star = false;
+                loop {
+                    let e = chars.next()?;
+                    if star && e == '/' {
+                        break;
+                    }
+                    star = e == '*';
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Whether statement `u` (no `;`) steps variable `name` as a `for` header's update can:
@@ -15676,24 +15717,38 @@ mod tests {
             "        }\n        int i = 1;",
             "        } else {\n            int i = 1;",
         );
+        assert_ne!(other, block);
         assert!(for_loops(&m(&other)).contains("            for (int i = 0; i < n; i++) {\n"));
-        // Each brace counted (not in literals or comments): `i` named after them, left.
+        // Each brace counted (not in literals or comments): `i` named after them, left;
+        // so too after a block comment not closed in its line.
         let after = [
             "        y(() -> {\n            w();\n        });\n        z(i);\n",
             "        y(\"}\", '}');\n        z(i);\n",
             "        if (a) { // }\n            w();\n        }\n        z(i);\n",
             "        if (a) { if (b) {\n            w();\n        } }\n        z(i);\n",
+            "        h(x /* it's */); z(i);\n",
+            "        /* http://x */ z(i);\n",
+            "        /* } */\n        z(i);\n",
+            "        /* x\n",
         ];
         for a in after {
             let l = src.replace("        y();\n", a);
+            assert_ne!(l, src);
             assert_eq!(for_loops(&m(&l)), m(&l), "{a}");
         }
-        // Named before the `}` closing the block, on its line: left.
+        // Named before the `}` closing the block, on its line: left; after it, as before.
         let closing = block.replace(
             "            y();\n        }\n",
             "            y();\n        z(i); }\n",
         );
+        assert_ne!(closing, block);
         assert_eq!(for_loops(&m(&closing)), m(&closing));
+        let past = block.replace(
+            "        }\n        int i = 1;\n        z(i);\n",
+            "        } else { int i = 1; z(i); }\n",
+        );
+        assert_ne!(past, block);
+        assert!(for_loops(&m(&past)).contains("            for (int i = 0; i < n; i++) {\n"));
         // A label kept; a step by a number or a name from outside.
         let labeled = src.replace("while (", "C1: while (");
         assert!(for_loops(&m(&labeled)).contains("        C1: for (int i = 0; i < n; i++) {\n"));
