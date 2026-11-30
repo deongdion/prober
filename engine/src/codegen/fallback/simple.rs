@@ -1717,14 +1717,23 @@ fn opened(t: &str) -> (Opened, Vec<&str>) {
 /// once rather than twice, with nothing run between the two reads. The text has no `+`
 /// joining strings (concatenation is written as the calls it is), so `x + 1` adds a
 /// number, and `x++` is the same.
+///
+/// Left where the statement could not be compiled as written, for a variable whose type
+/// the text tells (a `byte`, `short` or `char` takes no `int` operation's value; an
+/// `int` none of a `long`, `float` or `double`): `x op= e` would compile, narrowing, and
+/// hide what is wrong.
 pub fn compound_assigns(text: &str) -> String {
-    text.split_inclusive('\n')
-        .map(|line| compound_assign(line).unwrap_or_else(|| line.to_string()))
+    let lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(k, line)| compound_assign(&lines, k, line).unwrap_or_else(|| line.clone()))
         .collect()
 }
 
-/// Line `line` as [`compound_assigns`] writes it, `None` where it is left.
-fn compound_assign(line: &str) -> Option<String> {
+/// Line `line` (line `k` of `lines`) as [`compound_assigns`] writes it, `None` where it
+/// is left.
+fn compound_assign(lines: &[String], k: usize, line: &str) -> Option<String> {
     let (body, end) = match line.strip_suffix('\n') {
         Some(b) => (b, "\n"),
         None => (line, ""),
@@ -1765,6 +1774,26 @@ fn compound_assign(line: &str) -> Option<String> {
     };
     if operand.is_empty() {
         return None;
+    }
+    // The type of the operation, where the text tells it: the wider of its operands'
+    // (a shift's its left one's), at least an `int`.
+    if is_name(target)
+        && let Some(ty) = declared_type(lines, k, target)
+    {
+        const ORDER: [&str; 4] = ["int", "long", "float", "double"];
+        let rank = |t: &str| ORDER.iter().position(|&o| o == t);
+        let shift = matches!(op, "<<" | ">>" | ">>>");
+        let wide = match known_type(operand) {
+            Some(t) if !shift => rank(t).unwrap_or(0),
+            _ => 0,
+        };
+        let fits = match ty.as_str() {
+            "byte" | "short" | "char" => false,
+            t => rank(t).is_none_or(|r| r >= wide),
+        };
+        if !fits {
+            return None;
+        }
     }
     let lead = body.get(..pad)?;
     let written = match (op, operand) {
@@ -2357,13 +2386,14 @@ fn argument_at(
 }
 
 /// Value `e` cast to primitive `to`: a choice of two `int` constants with each constant
-/// so (`c ? (byte) 1 : (byte) 0`, `c ? 1L : 0L`), any other cast whole.
+/// so (`c ? (byte) 1 : (byte) 0`, `c ? 1L : 0L`; a hexadecimal one cast, as an `L` after
+/// it would read its bits as a `long`'s), any other cast whole.
 fn cast_value(e: &str, to: &str) -> String {
     let constant = |v: &str| -> Option<String> {
         let v = v.trim();
         let decimal = int_constant(v)?;
         Some(match to {
-            "long" => format!("{v}L"),
+            "long" if decimal => format!("{v}L"),
             "float" if decimal => format!("{v}.0f"),
             "double" if decimal => format!("{v}.0d"),
             "int" => v.to_string(),
@@ -2579,11 +2609,87 @@ fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
     }
     let (_, params) = lines.get(h)?.split_once('(')?;
     let (params, _) = params.rsplit_once(')')?;
-    params.split(", ").find_map(|p| {
+    top_level_parts(params).into_iter().find_map(|p| {
         let p = p.split_once(" /*").map_or(p, |(v, _)| v).trim();
         let (ty, n) = p.rsplit_once(' ')?;
         (n == z).then(|| bare(ty))
     })
+}
+
+/// The class value `x` is certainly of, from the whole of it: an object made (`new C(..)`,
+/// an array `new C[..]`, with nothing after) or a cast (`(C) y`, no operator after);
+/// `None` for any other value (a call on what is made, an operation on what is cast).
+fn made_of(x: &str) -> Option<&str> {
+    if let Some(rest) = x.strip_prefix("new ") {
+        let at = rest.find(['(', '['])?;
+        let (class, args) = rest.split_at(at);
+        if !is_type_name(class) || !brackets_only(args) {
+            return None;
+        }
+        // An array's class with its brackets (`int[]`, `C[2][3]`), its values after left.
+        return Some(if args.starts_with('[') {
+            rest.split('{').next().unwrap_or(rest)
+        } else {
+            class
+        });
+    }
+    let (class, _) = x.strip_prefix('(')?.split_once(") ")?;
+    (top_operators(x)?.is_empty() && is_type_name(class)).then_some(class)
+}
+
+/// Whether `t` is written as a type's name: a primitive one, or names joined by dots;
+/// type arguments and array brackets after.
+fn is_type_name(t: &str) -> bool {
+    let base = t.split('<').next().unwrap_or(t).trim_end_matches("[]");
+    let primitive = matches!(
+        base,
+        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double"
+    );
+    primitive || (!base.is_empty() && base.split('.').all(is_name))
+}
+
+/// Whether `s` is bracketed groups only, one after another (`(a, b)`, `[2][3]`,
+/// `[]{1, 2}`), nothing between or after them.
+fn brackets_only(s: &str) -> bool {
+    let Some(bare) = without_literals(s) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for c in bare.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    depth == 0 && !bare.is_empty()
+}
+
+/// `list` split at each `, ` outside type arguments (`<..>`) and brackets.
+fn top_level_parts(list: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut from = 0;
+    let bytes = list.as_bytes();
+    for (k, c) in list.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 && bytes.get(k + 1) == Some(&b' ') => {
+                out.push(list.get(from..k).unwrap_or_default());
+                from = k + 2;
+            }
+            _ => {}
+        }
+    }
+    out.push(list.get(from..).unwrap_or_default());
+    out
 }
 
 /// The choice `if (c) { z = a; break L; } z = b;` makes, for `z` of type `ty`, as code is
@@ -2658,13 +2764,9 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
             );
             // Of a class other than a boxed number's, certainly.
             let other = |x: &str| {
-                let class = x
-                    .strip_prefix("new ")
-                    .and_then(|r| r.split(['(', '[']).next())
-                    .or_else(|| x.strip_prefix('(')?.split_once(") ").map(|(t, _)| t));
                 matches!(x, "null" | "this")
-                    || x.starts_with('"')
-                    || class.is_some_and(|t| {
+                    || without_literals(x).is_some_and(|w| w == "\"\"")
+                    || made_of(x).is_some_and(|t| {
                         let n = simple(t);
                         let primitive = matches!(
                             n.as_str(),
@@ -2687,13 +2789,7 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
             // Of a boxed number's class, a value of the primitive type unboxes the other
             // (failing where it is `null`): one must be `null`, or each that class's.
             let name = simple(ty);
-            let boxed = |x: &str| {
-                x.strip_prefix("new ")
-                    .and_then(|r| r.split_once('('))
-                    .map(|(t, _)| t)
-                    .or_else(|| x.strip_prefix('(')?.split_once(") ").map(|(t, _)| t))
-                    .is_some_and(|t| simple(t) == name)
-            };
+            let boxed = |x: &str| made_of(x).is_some_and(|t| simple(t) == name);
             if BOXED.contains(&name.as_str())
                 && a != "null"
                 && b != "null"
@@ -14407,6 +14503,20 @@ mod tests {
             f("java.lang.Integer", "!q", "(Integer) x", "new Integer(1)"),
             folded("java.lang.Integer", "q ? new Integer(1) : (Integer) x")
         );
+        assert_eq!(
+            f("Object", "!q", "new int[2][3]", "(Long) o"),
+            folded("Object", "q ? (Long) o : new int[2][3]")
+        );
+        // A parameter after one of a type with arguments.
+        let generic = block("short", "q", "1", "2").replace(
+            "    void f() {\n        short z;\n",
+            "    void f(Map<K, V> m, short z) {\n",
+        );
+        assert_eq!(
+            fold_booleans(&generic),
+            "    void f(Map<K, V> m, short z) {\n        z = !q ? (short) 2 : (short) 1;\n        \
+             g(z);\n    }\n"
+        );
         // The type of the method's own variable: a parameter's, not one of the same name
         // in another method.
         let other = "    void e() {\n        byte z;\n        g(z);\n    }\n";
@@ -14433,6 +14543,11 @@ mod tests {
             block("double", "!q", "f", "(double) a + b"),
             block("Integer", "!q", "i", "o"),
             block("Integer", "!q", "(Integer) o", "i"),
+            block("Integer", "!q", "(Integer) p + q", "(Integer) o"),
+            block("Integer", "!q", "new Integer(1).hashCode()", "(Integer) o"),
+            block("Object", "!q", "new Foo().getI()", "(Long) o"),
+            block("Object", "!q", "\"a\".length()", "(Long) o"),
+            block("Object", "!q", "(Foo) a + b", "(Long) o"),
             block("Runnable", "!q", "() -> h()", "r"),
             block("boolean", "!q", "x", "true"),
             block("int", "a ? b : c", "1", "0"),
@@ -14523,6 +14638,10 @@ mod tests {
         assert_eq!(
             inlined("void", &["int i = c ? 010 : 0;", "write((float) i);"]),
             ["write((float) (c ? 010 : 0));"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 0xffffffff : 0;", "write((long) i);"]),
+            ["write(c ? (long) 0xffffffff : 0L);"]
         );
         // Kept: a call, a field or another object before it; a type not known to be the
         // variable's; not a whole argument.
@@ -14827,6 +14946,30 @@ mod tests {
             "n = n + ();",
         ] {
             assert_eq!(f(l), w(l), "{l}");
+        }
+        // Of a variable whose type the text tells, only an operation it takes as it is.
+        let method =
+            |decl: &str, l: &str| format!("    void m() {{\n        {decl}\n        {l}\n    }}\n");
+        for (decl, from, to) in [
+            ("long j = 0L;", "j = j + 1;", "j++;"),
+            ("int x = 0;", "x = x << 1L;", "x <<= 1L;"),
+            ("float v = 0.0f;", "v = v * 2;", "v *= 2;"),
+            ("Integer n = null;", "n = n + 1;", "n++;"),
+        ] {
+            assert_eq!(
+                compound_assigns(&method(decl, from)),
+                method(decl, to),
+                "{from}"
+            );
+        }
+        for (decl, l) in [
+            ("byte b = 0;", "b = b + 1;"),
+            ("char c = 'a';", "c = c + 1;"),
+            ("int x = 0;", "x = x + 1.5d;"),
+            ("int x = 0;", "x = x * 2L;"),
+            ("float v = 0.0f;", "v = v + 1.0d;"),
+        ] {
+            assert_eq!(compound_assigns(&method(decl, l)), method(decl, l), "{l}");
         }
         // Each line on its own, the last without a line end.
         assert_eq!(
