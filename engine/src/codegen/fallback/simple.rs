@@ -2438,21 +2438,23 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
         return None;
     }
     // The element kept in a variable of the code around the loop (`y = (T) x;` next,
-    // `y` not declared there): that variable is read past the loop as well, so the loop
-    // stays (as the reference keeps one whose element is used past it).
-    let copied = body
+    // `y` not declared there) read past the loop: the loop stays (as the reference keeps
+    // one whose element is used past it).
+    let copy = body
         .get(first + 1..)?
         .iter()
         .find(|l| !comment(l))
         .and_then(|l| l.trim().strip_suffix(';')?.split_once(" = "))
-        .is_some_and(|(y, v)| {
+        .and_then(|(y, v)| {
             let v = match v.strip_prefix('(').and_then(|r| r.split_once(") ")) {
                 Some((t, rest)) if is_type_name(t) => rest,
                 _ => v,
             };
-            is_name(y) && v == element
+            (is_name(y) && v == element).then_some(y)
         });
-    if copied {
+    if let Some(y) = copy
+        && named_in_block(lines.get(end + 1..)?, y) != Some(false)
+    {
         return None;
     }
     // `it` named nowhere else: in the body, or after the loop in its block.
@@ -3671,6 +3673,128 @@ fn reaches_end(lines: &[String], end: usize, label: &str) -> Option<bool> {
         // An `if`'s branch with an `else` after: the `else` is not taken from it.
         at = steps(at + 1..lines.len())
             .find(|&k| lines.get(k).is_some_and(|x| !x.trim().is_empty()))?;
+    }
+    None
+}
+
+/// `text` (restructure mode, a method's) with each loop body ending in `if (c) { S
+/// continue; } break;` written ending in `if (!c) break; S` (and `if (c) continue;
+/// break;` in `if (!c) break;`): where `c` holds the loop goes on after `S`, where it
+/// does not the loop ends, either way. The `continue` and the `break` are of that loop
+/// (no label, or one of its own). What is left at the body's end (an `i++`) may then
+/// make the loop a `for` ([`for_loops`]). (Blocks indented 4 spaces a level.)
+pub fn loop_tails(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut from = 0;
+    for _ in steps(0..lines.len() + 1) {
+        let Some((first, end, written)) = loop_tail(&lines, from) else {
+            break;
+        };
+        if !spend_text(&written.concat()) || end > lines.len() {
+            break;
+        }
+        lines.splice(first..end, written);
+        from = first + 1;
+    }
+    lines.concat()
+}
+
+/// For [`loop_tails`]: the first loop from line `from` on whose body ends so: the lines
+/// it rewrites (from the `if` to the `break`, inclusive: `first..end`) and what they
+/// become.
+fn loop_tail(lines: &[String], from: usize) -> Option<(usize, usize, Vec<String>)> {
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    for h in steps(from..lines.len()) {
+        let Some(head) = lines.get(h) else {
+            continue;
+        };
+        let (labels, rest) = labeled(head.trim());
+        let looped = (rest.starts_with("while (") || rest.starts_with("for ("))
+            && rest.ends_with(") {")
+            || rest == "do {";
+        if !looped || code_of(head).is_none() {
+            continue;
+        }
+        let q = indent(head);
+        let Some(e) = block_close(lines, h) else {
+            continue;
+        };
+        let own = |jump: &str, word: &str| {
+            jump.strip_prefix(word).is_some_and(|r| {
+                r == ";"
+                    || r.strip_prefix(' ')
+                        .and_then(|r| r.strip_suffix(';'))
+                        .is_some_and(|l| labels.contains(&l))
+            })
+        };
+        // The body's last statement: a `break` of this loop.
+        let Some(b) = steps((h + 1..e).rev()).find(|&k| lines.get(k).is_some_and(|l| !comment(l)))
+        else {
+            continue;
+        };
+        let bl = lines.get(b)?;
+        if indent(bl) != q + 4 || !own(bl.trim(), "break") {
+            continue;
+        }
+        let brk = bl.trim();
+        // The statement before it.
+        let Some(t) = steps((h + 1..b).rev()).find(|&k| lines.get(k).is_some_and(|l| !comment(l)))
+        else {
+            continue;
+        };
+        let tl = lines.get(t)?;
+        if indent(tl) != q + 4 || code_of(tl).is_none() {
+            continue;
+        }
+        let pad = " ".repeat(q + 4);
+        let nl = if bl.ends_with('\n') { "\n" } else { "" };
+        // `if (c) continue;`
+        if let Some((c, jump)) = jump_if(tl.trim())
+            && own(jump, "continue")
+        {
+            let mut written = vec![format!("{pad}if ({}) {brk}{nl}", negated(c))];
+            written.extend(lines.get(t + 1..b)?.iter().cloned());
+            return Some((t, b + 1, written));
+        }
+        // `if (c) { S continue; }`: its `}`, then the line opening it.
+        if tl.trim() != "}" {
+            continue;
+        }
+        let Some(o) = steps((h + 1..t).rev()).find(|&k| {
+            lines
+                .get(k)
+                .is_some_and(|l| !l.trim().is_empty() && indent(l) <= q + 4)
+        }) else {
+            continue;
+        };
+        let ol = lines.get(o)?;
+        let ot = ol.trim();
+        let Some(c) = ot.strip_prefix("if (").and_then(|r| r.strip_suffix(") {")) else {
+            continue;
+        };
+        if indent(ol) != q + 4 || !balanced(c) || code_of(ol).is_none() {
+            continue;
+        }
+        let Some(j) = steps((o + 1..t).rev()).find(|&k| lines.get(k).is_some_and(|l| !comment(l)))
+        else {
+            continue;
+        };
+        let jl = lines.get(j)?;
+        if indent(jl) != q + 8 || !own(jl.trim(), "continue") {
+            continue;
+        }
+        let out = |l: &String| {
+            if l.trim().is_empty() {
+                l.clone()
+            } else {
+                l.get(4..).unwrap_or("").to_string()
+            }
+        };
+        let mut written = vec![format!("{pad}if ({}) {brk}{nl}", negated(c))];
+        written.extend(lines.get(o + 1..j)?.iter().map(out));
+        written.extend(lines.get(j + 1..t)?.iter().map(out));
+        written.extend(lines.get(t + 1..b)?.iter().cloned());
+        return Some((o, b + 1, written));
     }
     None
 }
@@ -5011,7 +5135,8 @@ fn chose_value(
 /// from, `None` when none is left.
 fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
     let joined = lines.concat();
-    // Each round goes over all of the text: that is work as well.
+    // Each round goes over all of the text: that is work as well (out of it, the method
+    // keeps the text it had before the passes, as for any pass).
     if !spend_text(&joined) {
         return None;
     }
@@ -17414,10 +17539,14 @@ mod tests {
         let want = "        // line 2\n        for (java.lang.Object next : a) {\n            // line 3\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
         assert_eq!(iterable_for_each(&m(src)), m(want));
         // The element kept in a variable declared before the loop (read past it): left.
-        let kept = src.replace("String s = (String) next;", "s = (String) next;");
+        let read = src.replace("        y();\n", "        y(s);\n");
+        let kept = read.replace("String s = (String) next;", "s = (String) next;");
         assert_eq!(iterable_for_each(&m(&kept)), m(&kept));
-        let kept = src.replace("String s = (String) next;", "s = next;");
+        let kept = read.replace("String s = (String) next;", "s = next;");
         assert_eq!(iterable_for_each(&m(&kept)), m(&kept));
+        // Not read past the loop: a for-each.
+        let unread = src.replace("String s = (String) next;", "s = (String) next;");
+        assert!(iterable_for_each(&m(&unread)).contains("for (java.lang.Object next : a) {"));
         // A type argument (the element still `Object`); a label; an iterable in brackets,
         // or with a literal.
         let own = src.replace("Iterator it", "Iterator<String> it");
@@ -17614,6 +17743,37 @@ mod tests {
         ] {
             let out = else_chains(&m(kept));
             assert!(out.contains("if (a) break L;"), "{out}");
+        }
+    }
+
+    #[test]
+    fn loop_tails_ending_in_a_break() {
+        use super::loop_tails;
+        let m = |body: &str| format!("    void f(int n) {{\n{body}    }}\n");
+        // `if (c) { S continue; } break;` at a body's end: `if (!c) break; S`.
+        let src = "        int i = 0;\n        while (i < n) {\n            x = a[i];\n            if (!x.ok()) {\n                // line 4\n                i++;\n                continue;\n            }\n            // line 5\n            break;\n        }\n";
+        let want = "        int i = 0;\n        while (i < n) {\n            x = a[i];\n            if (x.ok()) break;\n            // line 4\n            i++;\n            // line 5\n        }\n";
+        assert_eq!(loop_tails(&m(src)), m(want));
+        // `if (c) continue; break;`, a `for`, a labeled `do` (jumps of its own label).
+        let one = "        for (;;) {\n            f();\n            if (a != null) continue;\n            break;\n        }\n";
+        let want_one =
+            "        for (;;) {\n            f();\n            if (a == null) break;\n        }\n";
+        assert_eq!(loop_tails(&m(one)), m(want_one));
+        let named = "        C: do {\n            if (g()) {\n                h();\n                continue C;\n            }\n            break C;\n        } while (b);\n";
+        let want_named = "        C: do {\n            if (!g()) break C;\n            h();\n        } while (b);\n";
+        assert_eq!(loop_tails(&m(named)), m(want_named));
+        // Left: jumps of another loop, an `else`, something after the `break`, a `break`
+        // of a block, an `if` chain, a `continue` not last in the branch.
+        for kept in [
+            "        C: while (b) {\n            while (c) {\n                if (a) continue C;\n                break;\n            }\n        }\n",
+            "        while (b) {\n            if (a) continue;\n            break L;\n        }\n",
+            "        while (b) {\n            if (a) {\n                continue;\n            } else {\n                f();\n            }\n            break;\n        }\n",
+            "        while (b) {\n            if (a) continue;\n            break;\n            // n\n            f();\n        }\n",
+            "        while (b) {\n            if (x) {\n                f();\n            } else if (a) {\n                continue;\n            }\n            break;\n        }\n",
+            "        while (b) {\n            if (a) {\n                continue;\n                // n\n                f();\n            }\n            break;\n        }\n",
+            "        if (b) {\n            if (a) continue;\n            break;\n        }\n",
+        ] {
+            assert_eq!(loop_tails(&m(kept)), m(kept));
         }
     }
 

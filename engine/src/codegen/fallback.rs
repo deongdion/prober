@@ -2932,7 +2932,7 @@ fn write_method(
                     class.plain_fields,
                 ));
                 let m = simple::for_loops(&simple::compound_assigns(&simple::switch_breaks(
-                    &simple::else_chains(&simple::unlabel_jumps(&m)),
+                    &simple::loop_tails(&simple::else_chains(&simple::unlabel_jumps(&m))),
                 )));
                 let m = simple::array_for_each(&m);
                 let m = if iterators_iterable(ctx, &code) {
