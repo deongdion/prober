@@ -2167,7 +2167,49 @@ pub fn switch_breaks(text: &str) -> String {
             break;
         };
         let pad = " ".repeat(indent(lines.get(i).map_or("", |l| l.as_str())));
+        let has_code = |l: &String| code_of(l).is_none_or(|c| !c.trim().is_empty());
+        // Nothing but the `break` in the `if`: it is written negated, around what follows
+        // (as the reference decompiler turns an `if` with nothing in its own branch).
+        let only = lines
+            .get(i + 1..then_end)
+            .is_some_and(|b| b.iter().filter(|l| has_code(l)).count() == 1);
         let rest: Vec<String> = lines.drain(then_end + 1..end).collect();
+        if only {
+            let test = lines.get(i).and_then(|l| code_of(l)).and_then(|c| {
+                Some(
+                    c.trim()
+                        .strip_prefix("if (")?
+                        .strip_suffix(") {")?
+                        .to_string(),
+                )
+            });
+            let Some(test) = test else {
+                break;
+            };
+            let head = format!("{pad}if ({}) {{\n", negated(&test));
+            // The `if`'s comments, before it.
+            let mut written: Vec<String> = lines
+                .get(i + 1..then_end)
+                .unwrap_or_default()
+                .iter()
+                .filter(|l| !has_code(l))
+                .map(|l| {
+                    l.strip_prefix("    ")
+                        .map_or_else(|| l.clone(), str::to_string)
+                })
+                .collect();
+            written.push(head);
+            written.extend(rest.iter().map(|l| {
+                if l.trim().is_empty() {
+                    l.clone()
+                } else {
+                    format!("    {l}")
+                }
+            }));
+            written.push(format!("{pad}}}\n"));
+            lines.splice(i..=then_end, written);
+            continue;
+        }
         let code = rest
             .iter()
             .any(|l| code_of(l).is_none_or(|c| !c.trim().is_empty()));
@@ -2497,7 +2539,16 @@ impl Spans {
         // own): in its `default` block, not declared again or named for another.
         let own: Vec<&str> = (s + 1..c)
             .filter(|&k| self.within.get(k).and_then(|w| w.last()) == Some(&s))
-            .filter_map(|k| declared_name(lines.get(k)?.trim()))
+            .filter_map(|k| {
+                // After the case's labels on its line (`case 1: int x = f();`).
+                let mut t = lines.get(k)?.trim();
+                while (t.starts_with("case ") || t.starts_with("default"))
+                    && let Some((_, r)) = t.split_once(": ")
+                {
+                    t = r.trim_start();
+                }
+                declared_name(t)
+            })
             .collect();
         if codes
             .iter()
@@ -2515,6 +2566,7 @@ impl Spans {
             .is_none_or(|t| t.ends_with(';') || t.ends_with('{') || t.ends_with('}'));
         let compound = [
             "if (",
+            "else",
             "while (",
             "for (",
             "do ",
@@ -2584,7 +2636,19 @@ impl Spans {
                     .find(|&k| code(k).is_none_or(|t| !t.is_empty()))?;
                 let broken = code(last).as_deref() == Some("break;")
                     && lines.get(last).is_some_and(|x| indent(x) == at + 4);
-                broken.then_some((i, e, end))
+                // No comment after code on the lines changed (it would go with them).
+                let bare = [i, last, e].iter().all(|&k| {
+                    lines.get(k).is_some_and(|x| {
+                        let m = masked_literals(x);
+                        !m.contains("//") && !m.contains("/*")
+                    })
+                });
+                // Something left in one branch or the other.
+                let lines_in = |r: std::ops::Range<usize>| {
+                    r.filter(|&k| code(k).is_none_or(|t| !t.is_empty())).count()
+                };
+                let some = lines_in(i + 1..e) > 1 || lines_in(e + 1..end) > 0;
+                (broken && bare && some).then_some((i, e, end))
             });
             if found.is_some() {
                 return found;
@@ -16469,11 +16533,19 @@ mod tests {
         );
         assert_ne!(own, post);
         assert!(!switch_breaks(&m(&own)).contains("default: {"));
-        for end in [
+        let own = post.replace(
+            "case 2: break L0011;",
+            "case 2: int q = 1;\n                    return;",
+        );
+        assert_ne!(own, post);
+        assert!(!switch_breaks(&m(&own)).contains("default: {"));
+        let ends = [
             "if (c) return; else return;",
             "while (true) x();",
             "M: throw e;",
-        ] {
+            "if (c) {\n                return;\n            }\n            else return;",
+        ];
+        for end in ends {
             let l = post.replace("            q();\n", &format!("            {end}\n"));
             let out = switch_breaks(&m(&l));
             assert!(out.contains("default: {"), "{out}");
@@ -16507,6 +16579,10 @@ mod tests {
         let src = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                    break;\n                }\n                y();\n                break;\n            }\n        }\n";
         let want = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                } else {\n                    y();\n                }\n                break;\n            }\n        }\n";
         assert_eq!(switch_breaks(&m(src)), m(want));
+        // A literal in its test, a comment's marks in it: the same.
+        let lit = src.replace("if (b) {", "if (s.equals(\"//\")) {");
+        assert_ne!(lit, src);
+        assert!(switch_breaks(&m(&lit)).contains("                } else {\n"));
         // Nothing between: no `else`.
         let bare = src.replace("                y();\n", "");
         let want = "        switch (i) {\n            case 0: {\n                if (b) {\n                    x();\n                }\n                break;\n            }\n        }\n";
@@ -16518,14 +16594,25 @@ mod tests {
         );
         let out = switch_breaks(&m(&two));
         assert!(out.contains("                } else {\n                    if (c) {\n                        z();\n                    } else {\n                        y();\n                    }\n                }\n                break;\n"), "{out}");
+        // Nothing but the `break` in it: the `if` negated, around what follows.
+        let empty = src.replace(
+            "                    x();\n",
+            "                    // line 4\n",
+        );
+        let want = "        switch (i) {\n            case 0: {\n                // line 4\n                if (!b) {\n                    y();\n                }\n                break;\n            }\n        }\n";
+        assert_eq!(switch_breaks(&m(&empty)), m(want));
         // Left: an `else`, a `break` of a loop, the case ending otherwise, a `break` not
-        // the `if`'s last, a case's label before another block.
+        // the `if`'s last, a case's label before another block, nothing in either branch,
+        // a comment after code on a line changed (not a literal on it).
         let left = [
             src.replace("                }\n                y();", "                } else {\n                    w();\n                }\n                y();"),
             src.replace("        switch (i) {\n", "        while (i) {\n").replace("            case 0: {\n", "            {\n"),
             src.replace("                y();\n                break;\n", "                y();\n                return;\n"),
             src.replace("                    x();\n                    break;\n", "                    break;\n                    x();\n"),
             src.replace("            case 0: {\n", "            case 0: M: {\n"),
+            src.replace("                    x();\n", "").replace("                y();\n", ""),
+            src.replace("                    break;\n                }\n", "                    break; // c\n                }\n"),
+            src.replace("                    break;\n                }\n", "                    break;\n                } // c\n"),
         ];
         for l in left {
             assert_ne!(l, src);
