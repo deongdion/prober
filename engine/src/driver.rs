@@ -2163,11 +2163,14 @@ impl Program<'_> {
             }
             t
         });
+        // Failed attempts' budget gone: the class written once more within this limit,
+        // its bodies too large for it in `goto`s, rather than not at all.
+        let mut budget_out = false;
         loop {
             let mut ctx = self.ctx(di, dex, &outer_scope, &outer_origin);
             ctx.hidden = &hidden;
             ctx.limit = limit;
-            ctx.larger_limit = limit < full;
+            ctx.larger_limit = limit < full && !budget_out;
             ctx.constant_body = body;
             if let Some(t) = &body_types {
                 ctx.types = t;
@@ -2204,7 +2207,12 @@ impl Program<'_> {
                     }
                     if limit < full {
                         if !again {
-                            return Err(Error::TextBudget);
+                            if budget_out {
+                                return Err(Error::TextBudget);
+                            }
+                            budget_out = true;
+                            out.truncate(start);
+                            continue;
                         }
                         out.truncate(start);
                         limit = full;

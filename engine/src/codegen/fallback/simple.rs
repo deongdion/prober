@@ -3392,8 +3392,38 @@ pub fn else_chains(text: &str) -> String {
         let (Some(&(first, _, _)), true) = (chain.ifs.first(), chain.end <= lines.len()) else {
             break;
         };
+        // What it writes is work as well (the statements after it go a level in).
+        if !spend_text(&written.concat()) {
+            break;
+        }
         lines.splice(first..chain.end, written);
         from = first + 1;
+    }
+    // `if (c) break L;` with code after it to the end of `L`: `if (!c) { .. }`.
+    let mut from = 0;
+    for _ in steps(0..lines.len() + 1) {
+        let Some((i, end, c)) = break_skipping(&lines, from) else {
+            break;
+        };
+        let Some(line) = lines.get(i) else {
+            break;
+        };
+        let pad = " ".repeat(indent(line));
+        let nl = if line.ends_with('\n') { "\n" } else { "" };
+        let mut written = vec![format!("{pad}if ({}) {{{nl}", negated(&c))];
+        written.extend(lines.get(i + 1..end).unwrap_or_default().iter().map(|l| {
+            if l.trim().is_empty() {
+                l.clone()
+            } else {
+                format!("    {l}")
+            }
+        }));
+        written.push(format!("{pad}}}{nl}"));
+        if !spend_text(&written.concat()) {
+            break;
+        }
+        lines.splice(i..end, written);
+        from = i + 1;
     }
     // `} else {` round one `if` chain alone: `} else if`.
     let mut from = 0;
@@ -3410,6 +3440,9 @@ pub fn else_chains(text: &str) -> String {
         };
         // `} else if (..) {`, the comments before the `if` going first in its branch, the
         // chain's lines a level out, without the `else`'s own closing.
+        if !spend_text(&lines.get(k..=z + 1).unwrap_or_default().concat()) {
+            break;
+        }
         let notes: Vec<String> = lines.drain(k + 1..f).collect();
         let f = f - notes.len();
         let z = z - notes.len();
@@ -3429,6 +3462,12 @@ pub fn else_chains(text: &str) -> String {
     }
     lines.concat()
 }
+
+/// For [`else_chains`]: the deepest indent an `if` it rewrites may have. Each rewrite
+/// takes the statements after the `if` a level in; past this, the `break`s stay, so `if`s
+/// and statements taking turns are not nested without end (each level costing a pass
+/// over all after it).
+const DEEPEST_ELSE: usize = 4 * 40;
 
 /// For [`else_chains`]: `if`s one after another in a block, each ending in `break L;`
 /// (its line, the `if`'s, and the `if`'s `}`), and the line closing their block.
@@ -3461,6 +3500,9 @@ fn broken_branch(lines: &[String], i: usize) -> Option<(usize, usize, &str)> {
         return None;
     }
     let q = indent(line);
+    if q > DEEPEST_ELSE {
+        return None;
+    }
     let close = block_close(lines, i)?;
     if lines.get(close).map(|l| l.trim()) != Some("}") {
         return None;
@@ -3478,7 +3520,13 @@ fn broken_branch(lines: &[String], i: usize) -> Option<(usize, usize, &str)> {
 /// after it goes on to the end of block `L: {`.
 fn broken_chain(lines: &[String], from: usize) -> Option<Chain> {
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    // Past a chain whose end does not reach its label's: the `if`s in it share that end
+    // and that label, so none of them starts one either.
+    let mut past = from;
     for i in steps(from..lines.len()) {
+        if i < past {
+            continue;
+        }
         let Some((brk, close, label)) = broken_branch(lines, i) else {
             continue;
         };
@@ -3514,6 +3562,7 @@ fn broken_chain(lines: &[String], from: usize) -> Option<Chain> {
         if reaches_end(lines, end, label) == Some(true) {
             return Some(Chain { ifs, end });
         }
+        past = last + 1;
     }
     None
 }
@@ -3604,6 +3653,45 @@ fn reaches_end(lines: &[String], end: usize, label: &str) -> Option<bool> {
         // An `if`'s branch with an `else` after: the `else` is not taken from it.
         at = steps(at + 1..lines.len())
             .find(|&k| lines.get(k).is_some_and(|x| !x.trim().is_empty()))?;
+    }
+    None
+}
+
+/// For [`else_chains`]: the first `if (c) break L;` (no braces) from line `from` on with
+/// code after it in its block, that block going on to the end of `L: {` (see
+/// [`reaches_end`]): its line, the line closing its block, and `c`.
+fn break_skipping(lines: &[String], from: usize) -> Option<(usize, usize, String)> {
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    for i in steps(from..lines.len()) {
+        let Some(line) = lines.get(i) else {
+            continue;
+        };
+        // (The test is kept as it is: literals in it are no matter.)
+        let Some((c, jump)) = jump_if(line.trim()).filter(|_| code_of(line).is_some()) else {
+            continue;
+        };
+        let Some(label) = jump
+            .strip_prefix("break ")
+            .and_then(|r| r.strip_suffix(';'))
+            .filter(|l| is_name(l))
+        else {
+            continue;
+        };
+        let q = indent(line);
+        if q > DEEPEST_ELSE {
+            continue;
+        }
+        let Some(end) = steps(i + 1..lines.len()).find(|&e| {
+            lines
+                .get(e)
+                .is_some_and(|l| !l.trim().is_empty() && indent(l) < q)
+        }) else {
+            continue;
+        };
+        let code = steps(i + 1..end).any(|k| lines.get(k).is_some_and(|l| !comment(l)));
+        if code && reaches_end(lines, end, label) == Some(true) {
+            return Some((i, end, c.to_string()));
+        }
     }
     None
 }
@@ -4465,6 +4553,41 @@ fn test_head(t: &str) -> Option<(&'static str, &str)> {
     balanced(c).then_some((head, c))
 }
 
+/// Line `t` (trimmed) an `if` with no braces whose statement is a jump (`if (c) break L;`,
+/// `continue`, `return`, `throw`): the test and the statement.
+fn jump_if(t: &str) -> Option<(&str, &str)> {
+    let r = t.strip_prefix("if (")?;
+    // The test ends at the first `) ` closing all it opened.
+    let k = r
+        .match_indices(") ")
+        .map(|(k, _)| k)
+        .find(|&k| r.get(..k).is_some_and(|c| !c.is_empty() && balanced(c)))?;
+    let (c, s) = (r.get(..k)?, r.get(k + 2..)?);
+    let jump = ["break", "continue", "return", "throw"].iter().any(|w| {
+        s.strip_prefix(w)
+            .is_some_and(|x| x.starts_with(';') || x.starts_with(' '))
+    });
+    // One statement: no `;` but its last outside literals.
+    let one = without_literals(s).is_some_and(|b| b.find(';') == Some(b.len() - 1));
+    (jump && one && balanced(s)).then_some((c, s))
+}
+
+/// Test `e` as an operand of `||`: in brackets unless only operators binding tighter
+/// than `&&`, or `||` itself, join it at the top (`a && b` is bracketed for the reader,
+/// as the reference writes it).
+fn or_operand(e: &str) -> String {
+    match top_operators(e) {
+        Some(ops)
+            if ops
+                .iter()
+                .all(|o| *o == "||" || binds(o).is_some_and(|b| b >= 5)) =>
+        {
+            e.to_string()
+        }
+        _ => format!("({e})"),
+    }
+}
+
 /// The line opening the block that holds line `k` (indented `ind`) of `lines`: the
 /// nearest one before it indented less (an empty line is no opening); 0 for none.
 fn holder(lines: &[String], k: usize, ind: usize) -> usize {
@@ -4781,6 +4904,72 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
     Some(format!("{} ? {b} : {a}", negated(c)))
 }
 
+/// Where [`fold_boolean`] looks on after joining two tests at line `k` (indented
+/// `ind`): the line before it, or the block opening two blocks out, the earlier.
+fn joined_from(lines: &[String], k: usize, ind: usize) -> usize {
+    let h1 = holder(lines, k, ind);
+    let i1 = lines
+        .get(h1)
+        .map_or(0, |l| l.len() - l.trim_start_matches(' ').len());
+    let h2 = holder(lines, h1, i1);
+    k.saturating_sub(1).min(h2)
+}
+
+/// Block `L: {` at line `k` of `lines` (indented `ind`) written `L: { M: { [comments]
+/// if (c) break M; z = a; break L; } z = b; }` (`L`, `M` named only there): the
+/// comments (outdented to `L`'s indent) and `z = c ? b : a;` as one line, the value
+/// written as [`fold_boolean`] writes one; the block ends `comments + 7` lines past `k`.
+fn chose_value(
+    lines: &[String],
+    k: usize,
+    ind: usize,
+    label: &str,
+    count: &dyn Fn(&str) -> usize,
+) -> Option<(Vec<String>, String)> {
+    let at = |j: usize, extra: usize| -> Option<String> {
+        let l = lines.get(j)?.trim_end_matches(['\n', '\r']);
+        let i = l.len() - l.trim_start_matches(' ').len();
+        (i == ind + extra).then(|| l.trim_start().to_string())
+    };
+    let inner = at(k + 1, 4)?;
+    let inner = inner
+        .strip_suffix(": {")
+        .filter(|l| is_name(l) && count(l) == 2)?;
+    let mut j = k + 2;
+    let mut notes = Vec::new();
+    for _ in steps(0..lines.len()) {
+        let t = at(j, 8)?;
+        if !t.starts_with("//") {
+            break;
+        }
+        notes.push(format!("{}{t}\n", " ".repeat(ind)));
+        j += 1;
+    }
+    let (c, jump) = jump_if(&at(j, 8)?).map(|(c, s)| (c.to_string(), s.to_string()))?;
+    let assigned = |t: String| -> Option<(String, String)> {
+        let (z, v) = t.strip_suffix(';')?.split_once(" = ")?;
+        Some((z.to_string(), v.to_string()))
+    };
+    let (z, a) = assigned(at(j + 1, 8)?)?;
+    let (z2, b) = assigned(at(j + 4, 4)?)?;
+    let fits = jump == format!("break {inner};")
+        && is_name(&z)
+        && z == z2
+        && at(j + 2, 8)? == format!("break {label};")
+        && at(j + 3, 4)? == "}"
+        && at(j + 5, 0)? == "}";
+    if !fits {
+        return None;
+    }
+    let c = bool_test(&c).unwrap_or(c);
+    let value = match (b.as_str(), a.as_str()) {
+        ("true", "false") => c,
+        ("false", "true") => negated(&c),
+        _ => chosen(&declared_type(lines, k, &z)?, &c, &b, &a)?,
+    };
+    Some((notes, format!("{}{z} = {value};\n", " ".repeat(ind))))
+}
+
 /// One fold of [`fold_booleans`] in `lines`, looking from line `from`; where to look on
 /// from, `None` when none is left.
 fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
@@ -4834,6 +5023,64 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                 *slot = format!("{pad}{head}{b}) {{\n");
             }
             return Some(k);
+        }
+        // The same in an `if` with no braces whose statement is a jump.
+        if let Some((c, jump)) = jump_if(text)
+            && let Some(b) = bool_test(c)
+        {
+            if let Some(slot) = lines.get_mut(k) {
+                *slot = format!("{pad}if ({b}) {jump}\n");
+            }
+            return Some(k);
+        }
+        // `if (a) jump; if (b) jump;` (the same jump): `if (a || b) jump;`, as the second
+        // test is looked at only where the first fails.
+        if let Some((a, jump)) = jump_if(text)
+            && let Some(next) = lines.get(k + 1).map(|l| body(l))
+            && indent(&next) == ind
+            && let Some((b, jump2)) = jump_if(next.trim_start())
+            && jump == jump2
+        {
+            let b = bool_test(b).unwrap_or_else(|| b.to_string());
+            let joined = format!("{pad}if ({} || {}) {jump}\n", or_operand(a), or_operand(&b));
+            lines.splice(k..=k + 1, [joined]);
+            // One just before, of the same jump, joins this one next; the two blocks
+            // holding it may now choose a value (see [`chose_value`]).
+            return Some(joined_from(lines, k, ind));
+        }
+        // `if (a) { if (b) jump; }` (nothing else in the first, no `else` to it):
+        // `if (a && b) jump;`.
+        if let Some(("if (", a)) = test_head(text)
+            && let Some(next) = lines.get(k + 1).map(|l| body(l))
+            && indent(&next) == ind + 4
+            && let Some((b, jump)) = jump_if(next.trim_start())
+            && lines
+                .get(k + 2)
+                .is_some_and(|l| body(l) == format!("{pad}}}"))
+        {
+            let b = bool_test(b).unwrap_or_else(|| b.to_string());
+            let joined = format!(
+                "{pad}if ({} && {}) {jump}\n",
+                and_operand(a),
+                and_operand(&b)
+            );
+            lines.splice(k..=k + 2, [joined]);
+            // One just before, of the same jump, joins this one next; the two blocks
+            // holding it may now choose a value (see [`chose_value`]).
+            return Some(joined_from(lines, k, ind));
+        }
+        // `L: { M: { if (c) break M; z = a; break L; } z = b; }` (`a`, `b` the two
+        // booleans; comments ahead of the test): `z = c ? b : a`, as the test chooses.
+        if let Some(label) = text.strip_suffix(": {").filter(|l| is_name(l))
+            && count(label) == 2
+            && let Some(f) = chose_value(lines.as_slice(), k, ind, label, &count)
+        {
+            let (notes, value_at) = f;
+            let mut new = notes;
+            new.push(value_at);
+            let end = k + new.len() + 6;
+            lines.splice(k..=end, new);
+            return Some(holder(lines, k, ind));
         }
         // `if (a) { if (b) { .. } }`: one test, both holding (nothing else in the first,
         // no `else` to either).
@@ -17260,6 +17507,94 @@ mod tests {
         // An `else` holding more than the `if` chain: no `else if`.
         let more = "        if (a) {\n            x();\n        } else {\n            if (b) {\n                y();\n            }\n            z();\n        }\n";
         assert_eq!(else_chains(&m(more)), m(more));
+
+        // `if`s and statements taking turns: nested no deeper than `DEEPEST_ELSE` (the
+        // `break`s past it stay), each round's text taken from the work.
+        let turns: String = (0..300)
+            .map(|k| format!("            if (c{k}) {{\n                s({k});\n                break L;\n            }}\n            t({k});\n"))
+            .collect();
+        let turns = format!("        L: {{\n{turns}        }}\n");
+        let out = else_chains(&m(&turns));
+        let deepest = out.lines().map(|l| l.len() - l.trim_start().len()).max();
+        assert!(
+            deepest.is_some_and(|d| d <= super::DEEPEST_ELSE + 8),
+            "{deepest:?}"
+        );
+        assert!(out.contains("break L;") && out.contains("} else {"));
+        // A long chain whose end does not reach its label's (in a loop): looked at once.
+        let looped: String = (0..2000)
+            .map(|k| format!("                if (c{k}) {{\n                    s({k});\n                    break L;\n                }}\n"))
+            .collect();
+        let looped =
+            format!("        L: {{\n            while (x) {{\n{looped}            }}\n        }}\n");
+        let before = super::tidy_begin(1 << 20);
+        let out = else_chains(&m(&looped));
+        assert!(!super::spent(), "out of work");
+        super::tidy_end(before);
+        assert_eq!(out, m(&looped));
+        // `if (c) break L;` with code after it to the end of `L`: `if (!c) { .. }`, an
+        // `else` holding it alone then `else if`.
+        let skip = "        L: {\n            if (a) {\n                f(1);\n            } else {\n                // line 16\n                if (!s.equals(\"c\")) break L;\n                // line 17\n                f(3);\n            }\n        }\n";
+        let want_skip = "        if (a) {\n            f(1);\n        } else if (s.equals(\"c\")) {\n            // line 16\n            // line 17\n            f(3);\n        }\n";
+        assert_eq!(switch_breaks(&else_chains(&m(skip))), m(want_skip));
+        // Left: nothing after it, a label whose end it does not reach, a loop's label.
+        for kept in [
+            "        L: {\n            f();\n            if (a) break L;\n            // n\n        }\n",
+            "        L: {\n            if (a) break L;\n            f();\n            g: while (b) {\n            }\n            h();\n        }\n        L2: {\n            if (a) break L;\n            f();\n        }\n",
+            "        L: while (b) {\n            if (a) break L;\n            f();\n        }\n",
+        ] {
+            let out = else_chains(&m(kept));
+            assert!(out.contains("if (a) break L;"), "{out}");
+        }
+    }
+
+    #[test]
+    fn jumps_joined_by_their_tests() {
+        use super::{fold_booleans, jump_if};
+        let m = |body: &str| {
+            format!("    boolean f(boolean a, boolean b, boolean c) {{\n{body}    }}\n")
+        };
+        // The test of an `if` with no braces jumping: up to the first `) ` closing it.
+        assert_eq!(
+            jump_if("if (s.equals(\") \")) break L;"),
+            Some(("s.equals(\") \")", "break L;"))
+        );
+        assert_eq!(jump_if("if (a) f();"), None);
+        assert_eq!(jump_if("if (a) return x; g();"), None);
+        assert_eq!(jump_if("if (a) returned();"), None);
+        // `if (a) { if (b) jump; }` and then `if (c) jump;`: one test, the `&&` part in
+        // brackets; tests against constants as the booleans.
+        let src = "        boolean z;\n        L1: {\n            L0: {\n                // line 10\n                if (a) {\n                    if (b != false) break L0;\n                }\n                if (c == true) break L0;\n                z = false;\n                break L1;\n            }\n            z = true;\n        }\n        return z;\n";
+        assert_eq!(
+            fold_booleans(&m(src)),
+            m("        // line 10\n        return (a && b) || c;\n")
+        );
+        // Values the other way round: the test negated.
+        let other = src
+            .replace("z = false;", "z = 2;")
+            .replace("z = true;", "z = 1;");
+        let other = other.replace("boolean z;", "int z;");
+        let out = fold_booleans(&m(&other));
+        assert!(
+            !out.contains("break") && out.contains("!((a && b) || c) ? 2 : 1"),
+            "{out}"
+        );
+        // `||` chains: no brackets but round `&&` parts; `return` jumps as well.
+        let ret = "        if (a) return x;\n        if (b < 1 || c) return x;\n        if (d) {\n            if (e) return x;\n        }\n        return y;\n";
+        assert_eq!(
+            fold_booleans(&m(ret)),
+            m("        if (a || b < 1 || c || (d && e)) return x;\n        return y;\n")
+        );
+        // Left: other jumps, a jump of another block, statements that are not jumps,
+        // something else in the first `if`, an `else`.
+        for kept in [
+            "        if (a) break L;\n        if (b) break M;\n",
+            "        if (a) f();\n        if (b) f();\n",
+            "        if (a) {\n            g();\n            if (b) break L;\n        }\n",
+            "        if (a) {\n            if (b) break L;\n        } else {\n            g();\n        }\n",
+        ] {
+            assert_eq!(fold_booleans(&m(kept)), m(kept));
+        }
     }
 
     #[test]
