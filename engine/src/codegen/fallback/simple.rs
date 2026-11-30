@@ -3413,7 +3413,7 @@ pub fn else_chains(text: &str) -> String {
             break;
         };
         // What it writes is work as well (the statements after it go a level in).
-        if !spend_text(&written.concat()) {
+        if !spend_text(&written.concat()) || !spend(lines.len().saturating_sub(chain.end)) {
             break;
         }
         lines.splice(first..chain.end, written);
@@ -3439,7 +3439,7 @@ pub fn else_chains(text: &str) -> String {
             }
         }));
         written.push(format!("{pad}}}{nl}"));
-        if !spend_text(&written.concat()) {
+        if !spend_text(&written.concat()) || !spend(lines.len().saturating_sub(end)) {
             break;
         }
         lines.splice(i..end, written);
@@ -3687,22 +3687,25 @@ pub fn loop_tails(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let mut from = 0;
     for _ in steps(0..lines.len() + 1) {
-        let Some((first, end, written)) = loop_tail(&lines, from) else {
+        let Some((h, first, end, written)) = loop_tail(&lines, from) else {
             break;
         };
-        if !spend_text(&written.concat()) || end > lines.len() {
+        // What it writes, and the lines after it moved, are work as well.
+        let moved = lines.len().saturating_sub(end);
+        if !spend_text(&written.concat()) || !spend(moved) || end > lines.len() {
             break;
         }
         lines.splice(first..end, written);
-        from = first + 1;
+        // Loops within this one (headed between it and the rewrite) are looked at next.
+        from = h + 1;
     }
     lines.concat()
 }
 
-/// For [`loop_tails`]: the first loop from line `from` on whose body ends so: the lines
-/// it rewrites (from the `if` to the `break`, inclusive: `first..end`) and what they
-/// become.
-fn loop_tail(lines: &[String], from: usize) -> Option<(usize, usize, Vec<String>)> {
+/// For [`loop_tails`]: the first loop from line `from` on whose body ends so: its
+/// header's line, the lines it rewrites (from the `if` to the `break`, inclusive:
+/// `first..end`) and what they become.
+fn loop_tail(lines: &[String], from: usize) -> Option<(usize, usize, usize, Vec<String>)> {
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
     for h in steps(from..lines.len()) {
         let Some(head) = lines.get(h) else {
@@ -3754,7 +3757,7 @@ fn loop_tail(lines: &[String], from: usize) -> Option<(usize, usize, Vec<String>
         {
             let mut written = vec![format!("{pad}if ({}) {brk}{nl}", negated(c))];
             written.extend(lines.get(t + 1..b)?.iter().cloned());
-            return Some((t, b + 1, written));
+            return Some((h, t, b + 1, written));
         }
         // `if (c) { S continue; }`: its `}`, then the line opening it.
         if tl.trim() != "}" {
@@ -3794,7 +3797,7 @@ fn loop_tail(lines: &[String], from: usize) -> Option<(usize, usize, Vec<String>
         written.extend(lines.get(o + 1..j)?.iter().map(out));
         written.extend(lines.get(j + 1..t)?.iter().map(out));
         written.extend(lines.get(t + 1..b)?.iter().cloned());
-        return Some((o, b + 1, written));
+        return Some((h, o, b + 1, written));
     }
     None
 }
@@ -17762,6 +17765,18 @@ mod tests {
         let named = "        C: do {\n            if (g()) {\n                h();\n                continue C;\n            }\n            break C;\n        } while (b);\n";
         let want_named = "        C: do {\n            if (!g()) break C;\n            h();\n        } while (b);\n";
         assert_eq!(loop_tails(&m(named)), m(want_named));
+        // A loop within one rewritten: rewritten as well.
+        let within = "        while (a) {\n            while (b) {\n                if (c) continue;\n                break;\n            }\n            if (d) {\n                f();\n                continue;\n            }\n            break;\n        }\n";
+        let out = loop_tails(&m(within));
+        assert!(!out.contains("continue"), "{out}");
+        // Many loops: each rewrite (the lines after it moved) taken from the work.
+        let many: String = (0..2000)
+            .map(|k| format!("        while (a{k}) {{\n            if (c) continue;\n            break;\n        }}\n"))
+            .collect();
+        let before = super::tidy_begin(1000);
+        let _ = loop_tails(&m(&many));
+        assert!(super::spent());
+        super::tidy_end(before);
         // Left: jumps of another loop, an `else`, something after the `break`, a `break`
         // of a block, an `if` chain, a `continue` not last in the branch.
         for kept in [
