@@ -1687,14 +1687,7 @@ enum Opened {
 
 /// What line `t` (trimmed, ending with `{`) opens, and the labels it gives that.
 fn opened(t: &str) -> (Opened, Vec<&str>) {
-    let mut labels = Vec::new();
-    let mut rest = t;
-    while let Some((l, r)) = rest.split_once(": ")
-        && is_name(l)
-    {
-        labels.push(l);
-        rest = r;
-    }
+    let (labels, rest) = labeled(t);
     let kind = if rest.starts_with("while (") || rest.starts_with("for (") || rest == "do {" {
         Opened::Loop
     } else if rest.starts_with("switch (") {
@@ -2095,14 +2088,21 @@ fn head_of(lines: &[String], a: usize, through: bool) -> Option<usize> {
 /// Statement `t` without the labels before it (`L0: `, `C0008: `); a case's label
 /// (`case 1:`) is no such label.
 fn without_labels(t: &str) -> &str {
-    let mut t = t;
-    for _ in steps(0..8) {
-        match t.split_once(": ") {
-            Some((label, rest)) if is_name(label) => t = rest,
-            _ => break,
-        }
+    labeled(t).1
+}
+
+/// The labels statement `t` starts with (`L0: L1: do {`: `L0`, `L1`), and the statement
+/// after them.
+fn labeled(t: &str) -> (Vec<&str>, &str) {
+    let mut labels = Vec::new();
+    let mut rest = t;
+    while let Some((l, r)) = rest.split_once(": ")
+        && is_name(l)
+    {
+        labels.push(l);
+        rest = r.trim_start();
     }
-    t
+    (labels, rest)
 }
 
 /// `s` with the contents of its string and character literals each written `_` (as
@@ -15614,6 +15614,35 @@ mod tests {
         assert_eq!(return_type(&lines, 2), Some("long"));
         assert_eq!(return_type(&lines, 4), None);
         assert_eq!(method_head_through(&lines, 4), Some(0));
+        // Past labeled heads of every kind; a case's block no statement's.
+        for head in [
+            "L0: synchronized (o) {",
+            "L0: L1: do {",
+            "L0:  try {",
+            "L0: while ((k = f()) > 0) {",
+        ] {
+            let lines: Vec<String> = [
+                "    int m() {",
+                &format!("        {head}"),
+                "            x = 1;",
+            ]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+            assert_eq!(return_type(&lines, 2), Some("int"), "{head}");
+        }
+        for head in ["default: {", "case 1: {", "L0: {"] {
+            let lines: Vec<String> = [
+                "    int m() {",
+                &format!("        {head}"),
+                "            x = 1;",
+            ]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+            assert_eq!(return_type(&lines, 2), None, "{head}");
+            assert_eq!(method_head_through(&lines, 2), Some(0), "{head}");
+        }
     }
 
     #[test]
