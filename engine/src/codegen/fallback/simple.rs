@@ -2140,7 +2140,154 @@ fn inlined_at(live: &Live, a: usize, kept: &HashSet<String>) -> Option<(usize, S
     } else {
         false
     };
-    fits.then(|| (b, format!("{before}{e}{after}")))
+    if fits {
+        return Some((b, format!("{before}{e}{after}")));
+    }
+    argument_at(lines, a, ty, e, before, after).map(|l| (b, l))
+}
+
+/// The type of value `e` where its text tells it: a literal's (`1` `int`, `1L` `long`,
+/// `1.0f` `float`, `1.0d` `double`, `'a'` `char`, `true` `boolean`; a note after it
+/// such as `/* 0x7f */` passed over), a primitive cast of one, a choice of two of one
+/// type.
+fn known_type(e: &str) -> Option<&'static str> {
+    let e = e.trim();
+    if let Some((c, rest)) = e.split_once(" ? ")
+        && e.matches(" ? ").count() == 1
+        && e.matches(" : ").count() == 1
+        && balanced(c)
+    {
+        let (t, f) = rest.split_once(" : ")?;
+        let (t, f) = (known_type(t)?, known_type(f)?);
+        return (t == f).then_some(t);
+    }
+    let e = match e.split_once(" /* ") {
+        Some((v, note)) if note.ends_with(" */") && !note.contains("*/ ") => v,
+        _ => e,
+    };
+    const PRIMITIVES: [&str; 8] = [
+        "int", "long", "short", "byte", "char", "boolean", "float", "double",
+    ];
+    if let Some(rest) = e.strip_prefix('(')
+        && let Some((to, v)) = rest.split_once(") ")
+        && let Some(&p) = PRIMITIVES.iter().find(|&&p| p == to)
+    {
+        return known_type(v).is_some().then_some(p);
+    }
+    if matches!(e, "true" | "false") {
+        return Some("boolean");
+    }
+    if e.len() >= 3 && e.starts_with('\'') && e.ends_with('\'') {
+        return Some("char");
+    }
+    let n = e.strip_prefix('-').unwrap_or(e);
+    if !n.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let hex = n.starts_with("0x") || n.starts_with("0X");
+    let body = |s: &str, more: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    if let Some(v) = n.strip_suffix(['L', 'l']) {
+        return body(v, "").then_some("long");
+    }
+    if !hex && let Some(v) = n.strip_suffix(['f', 'F']) {
+        return body(v, ".-+").then_some("float");
+    }
+    if !hex && let Some(v) = n.strip_suffix(['d', 'D']) {
+        return body(v, ".-+").then_some("double");
+    }
+    if !hex && (n.contains('.') || n.contains(['e', 'E'])) {
+        return body(n, ".-+").then_some("double");
+    }
+    body(n, "").then_some("int")
+}
+
+/// Value `e` of a variable of type `ty` declared at line `a` of `lines`, written where
+/// the next statement names it (`before` it, `after` it) when that is a whole argument
+/// of a call, or the operand of a primitive cast that is one: where `e`'s type is known
+/// to be `ty` (the call picks the same method) and only literals and the method's
+/// variables come before it in the statement (nothing its value could change or that
+/// could change it, run before it now). A choice of two constants cast is written with
+/// each constant cast, as the reference decompiler does (`c ? (char) 1 : (char) 0`).
+fn argument_at(
+    lines: &[String],
+    a: usize,
+    ty: &str,
+    e: &str,
+    before: &str,
+    after: &str,
+) -> Option<String> {
+    if known_type(e)? != ty || !(after.starts_with(", ") || after.starts_with(')')) {
+        return None;
+    }
+    let pad = indent(before);
+    let head = before.get(pad..)?;
+    let head = head.strip_prefix("return ").unwrap_or(head);
+    // A primitive cast it is the operand of.
+    let (head, cast) = match head.strip_suffix(") ").and_then(|h| h.rsplit_once('(')) {
+        Some((h, to))
+            if matches!(
+                to,
+                "int" | "long" | "short" | "byte" | "char" | "float" | "double"
+            ) =>
+        {
+            (h, Some(to))
+        }
+        _ => (head, None),
+    };
+    let (callee, args) = head.split_once('(')?;
+    let locals = locals_before(lines, a);
+    let local = |w: &str| is_name(w) && locals.contains(&w);
+    let parts: Vec<&str> = callee.split('.').collect();
+    let callee_fits = match parts.as_slice() {
+        [m] => is_name(m),
+        [r, m] => is_name(m) && (*r == "this" || local(r)),
+        _ => false,
+    };
+    let args_fit = args.is_empty()
+        || args
+            .strip_suffix(", ")
+            .is_some_and(|q| q.split(", ").all(|w| literal(w) || local(w)));
+    if !callee_fits || !args_fit {
+        return None;
+    }
+    let value = match cast {
+        None => e.to_string(),
+        Some(to) => cast_value(e, to),
+    };
+    let lead = before.get(..before.len() - head.len() - cast.map_or(0, |t| t.len() + 3))?;
+    Some(format!("{lead}{head}{value}{after}"))
+}
+
+/// Value `e` cast to primitive `to`: a choice of two `int` constants with each constant
+/// so (`c ? (byte) 1 : (byte) 0`, `c ? 1L : 0L`), any other cast whole.
+fn cast_value(e: &str, to: &str) -> String {
+    let constant = |v: &str| -> Option<String> {
+        let v = v.trim();
+        (known_type(v) == Some("int") && !v.contains(" /* ")).then(|| match to {
+            "long" => format!("{v}L"),
+            "float" if !v.starts_with("0x") => format!("{v}.0f"),
+            "double" if !v.starts_with("0x") => format!("{v}.0d"),
+            "int" => v.to_string(),
+            _ => format!("({to}) {v}"),
+        })
+    };
+    if let Some((c, rest)) = e.split_once(" ? ")
+        && e.matches(" ? ").count() == 1
+        && let Some((t, f)) = rest.split_once(" : ")
+        && let (Some(t), Some(f)) = (constant(t), constant(f))
+    {
+        return format!("{c} ? {t} : {f}");
+    }
+    let ops = top_operators(e).unwrap_or_default();
+    if ops.is_empty() && !e.contains(" ? ") {
+        format!("({to}) {e}")
+    } else {
+        format!("({to}) ({e})")
+    }
 }
 
 /// For the bare declaration at line `d` of `seen.lines`: the line of the assignment to
@@ -2292,6 +2439,135 @@ fn declares(s: &str) -> bool {
     is_name(name) && (primitive || class)
 }
 
+/// The type variable `z` is declared with in `lines` before line `before` (`T z;`,
+/// `T z = e;`; the nearest), without `final`.
+fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
+    lines.get(..before)?.iter().rev().find_map(|l| {
+        let t = l.trim();
+        if declared_name(t)? != z {
+            return None;
+        }
+        let head = t.strip_suffix(';')?;
+        let head = head.split_once(" = ").map_or(head, |(h, _)| h);
+        let ty = head.strip_suffix(z)?.strip_suffix(' ')?;
+        Some(ty.strip_prefix("final ").unwrap_or(ty).to_string())
+    })
+}
+
+/// The choice `if (c) { z = a; break L; } z = b;` makes, for `z` of type `ty`, as code is
+/// written (`!c ? b : a`: a compiler tests the negation to jump to the second value),
+/// after the reference decompiler's `TernaryMod`; `None` where Java would give the
+/// choice a type other than that each value takes as `z`'s, or a value is not a plain
+/// one (a choice itself, an assignment, a lambda, a boolean constant).
+///
+/// Two values of a primitive type are promoted to a common one before `z` takes it,
+/// which changes nothing (each is one `z` takes as it is) but for two: an `int` constant
+/// of a `byte`, `short` or `char` (the choice an `int`, which `z` does not take: the
+/// constant cast, as the reference decompiler writes it), and a `double` from an `int`
+/// or `long` and a `float` (the choice a `float`, rounding: one value must be a
+/// `double`). References are chosen as they are, but two boxed numbers of two types
+/// (for `Object`, `Number`, `Serializable`, `Comparable` and the like) are unboxed and
+/// promoted: one value must be no number (`null`, `this`, a string, an object or cast
+/// of another class).
+fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
+    let plain = |x: &str| {
+        !x.contains(" ? ")
+            && !x.contains("->")
+            && !x.contains(" = ")
+            && !matches!(x, "true" | "false")
+            && balanced(x)
+            && top_operators(x).is_some()
+    };
+    if !plain(a) || !plain(b) || c.contains(" ? ") || !balanced(c) {
+        return None;
+    }
+    let int_literal = |x: &str| {
+        let d = x.strip_prefix('-').unwrap_or(x);
+        d.strip_prefix("0x")
+            .or_else(|| d.strip_prefix("0X"))
+            .map_or_else(
+                || !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()),
+                |h| !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()),
+            )
+    };
+    const BOXED: [&str; 8] = [
+        "Integer",
+        "Long",
+        "Short",
+        "Byte",
+        "Character",
+        "Float",
+        "Double",
+        "Boolean",
+    ];
+    // A class's simple name, its type arguments left out.
+    let simple = |t: &str| {
+        let t = t.split('<').next().unwrap_or(t);
+        t.rsplit('.').next().unwrap_or(t).to_string()
+    };
+    let cast = |x: &str, to: &str| {
+        if int_literal(x) {
+            format!("({to}) {x}")
+        } else {
+            x.to_string()
+        }
+    };
+    let (a, b) = match ty {
+        "byte" | "short" | "char" => (cast(a, ty), cast(b, ty)),
+        "double" => {
+            let double = |x: &str| {
+                x.starts_with("(double) ")
+                    || (x.ends_with(['d', 'D'])
+                        && x.bytes()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit() || c == b'-'))
+            };
+            if !double(a) && !double(b) {
+                return None;
+            }
+            (a.to_string(), b.to_string())
+        }
+        "int" | "long" | "float" | "boolean" => (a.to_string(), b.to_string()),
+        _ if ty.ends_with(']') => (a.to_string(), b.to_string()),
+        _ => {
+            let wide = matches!(
+                simple(ty).as_str(),
+                "Object" | "Number" | "Serializable" | "Comparable" | "Constable" | "ConstantDesc"
+            );
+            // Of a class other than a boxed number's, certainly.
+            let other = |x: &str| {
+                let class = x
+                    .strip_prefix("new ")
+                    .and_then(|r| r.split(['(', '[']).next())
+                    .or_else(|| x.strip_prefix('(')?.split_once(") ").map(|(t, _)| t));
+                matches!(x, "null" | "this")
+                    || x.starts_with('"')
+                    || class.is_some_and(|t| {
+                        let n = simple(t);
+                        let primitive = matches!(
+                            n.as_str(),
+                            "int"
+                                | "long"
+                                | "short"
+                                | "byte"
+                                | "char"
+                                | "boolean"
+                                | "float"
+                                | "double"
+                        );
+                        is_name(&n) && !BOXED.contains(&n.as_str()) && !primitive
+                            || t.ends_with(']')
+                    })
+            };
+            if wide && !other(a) && !other(b) {
+                return None;
+            }
+            (a.to_string(), b.to_string())
+        }
+    };
+    Some(format!("{} ? {b} : {a}", negated(c)))
+}
+
 /// One fold of [`fold_booleans`] in `lines`, looking from line `from`; where to look on
 /// from, `None` when none is left.
 fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
@@ -2428,7 +2704,9 @@ fn fold_boolean(lines: &mut Vec<String>, from: usize) -> Option<usize> {
                 let value = match (a.as_str(), b.as_str()) {
                     ("true", "false") => c,
                     ("false", "true") => negated(&c),
-                    _ => return None,
+                    // Two values of another kind: the choice, where Java gives it the
+                    // variable's type.
+                    _ => chosen(&declared_type(lines.as_slice(), k, &z)?, &c, &a, &b)?,
                 };
                 fits.then(|| format!("{pad}{z} = {value};\n"))
             })();
@@ -4262,9 +4540,10 @@ pub fn bool_int(want: &str, have: Option<&str>, text: &str, store: bool) -> Opti
         format!("({text})")
     };
     if integral(want) && have == Some("boolean") {
+        // Narrower: each constant cast (the choice of the type), as the reference writes it.
         return Some(match want {
             "int" => format!("({operand} ? 1 : 0)"),
-            _ => format!("({want}) ({operand} ? 1 : 0)"),
+            _ => format!("({operand} ? ({want}) 1 : ({want}) 0)"),
         });
     }
     if want == "boolean" && have.is_some_and(integral) {
@@ -10656,10 +10935,10 @@ mod tests {
     };
     use super::{
         balanced, bare_between, bool_test, call, compared_test, debug_locals, declare_at_assign,
-        declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, label_line,
-        literal, logical_test, logical_tests, name_catches, name_for_call, name_for_new,
-        name_for_type, negated, param_name, rename_vars, renamed_keeping, return_type, unique_name,
-        unlabel_jumps, valid_name,
+        declares, fold_booleans, identifiers, implicit_receivers, inline_single_use, known_type,
+        label_line, literal, logical_test, logical_tests, name_catches, name_for_call,
+        name_for_new, name_for_type, negated, param_name, rename_vars, renamed_keeping,
+        return_type, unique_name, unlabel_jumps, valid_name,
     };
     use std::collections::HashSet;
 
@@ -12183,7 +12462,7 @@ mod tests {
         );
         assert_eq!(
             bool_int("byte", Some("boolean"), "a == b", false).as_deref(),
-            Some("(byte) ((a == b) ? 1 : 0)")
+            Some("((a == b) ? (byte) 1 : (byte) 0)")
         );
         assert_eq!(
             bool_int("boolean", Some("int"), "r1", false).as_deref(),
@@ -13911,6 +14190,158 @@ mod tests {
         .filter(|l| *l != "    }")
         .map(|l| l.strip_prefix("        ").unwrap_or(l).to_string())
         .collect()
+    }
+
+    #[test]
+    fn chosen_values() {
+        // `if (c) { z = a; break L; } z = b;` as `z = !c ? b : a`, where Java gives the
+        // choice `z`'s type.
+        let block = |ty: &str, c: &str, a: &str, b: &str| {
+            [
+                "    void f() {".to_string(),
+                format!("        {ty} z;"),
+                "        L0: {".to_string(),
+                format!("            if ({c}) {{"),
+                format!("                z = {a};"),
+                "                break L0;".to_string(),
+                "            }".to_string(),
+                format!("            z = {b};"),
+                "        }".to_string(),
+                "        g(z);".to_string(),
+                "    }\n".to_string(),
+            ]
+            .join("\n")
+        };
+        let folded = |ty: &str, v: &str| {
+            format!("    void f() {{\n        {ty} z;\n        z = {v};\n        g(z);\n    }}\n")
+        };
+        let f = |ty, c, a, b| fold_booleans(&block(ty, c, a, b));
+        assert_eq!(f("int", "!q", "8", "0"), folded("int", "q ? 0 : 8"));
+        assert_eq!(
+            f("Object", "s == null", "null", "s"),
+            folded("Object", "s != null ? s : null")
+        );
+        assert_eq!(f("String", "q", "s", "t"), folded("String", "!q ? t : s"));
+        // A constant of a narrower type cast; a double from a double only; of a wide
+        // class, one value no boxed number.
+        assert_eq!(
+            f("byte", "!q", "1", "0"),
+            folded("byte", "q ? (byte) 0 : (byte) 1")
+        );
+        assert_eq!(
+            f("char", "!q", "'a'", "65"),
+            folded("char", "q ? (char) 65 : 'a'")
+        );
+        assert_eq!(
+            f("double", "!q", "1.0d", "i"),
+            folded("double", "q ? i : 1.0d")
+        );
+        assert_eq!(
+            f("Object", "!q", "this", "h()"),
+            folded("Object", "q ? h() : this")
+        );
+        assert_eq!(
+            f("Number", "!q", "x", "new Big(1)"),
+            folded("Number", "q ? new Big(1) : x")
+        );
+        assert_eq!(
+            f("java.io.Serializable", "!q", "(String) x", "y"),
+            folded("java.io.Serializable", "q ? y : (String) x")
+        );
+        assert_eq!(f("int[]", "!q", "a", "b"), folded("int[]", "q ? b : a"));
+        // Kept: a choice Java would type otherwise, values not plain, no declaration.
+        for t in [
+            block("double", "!q", "i", "j"),
+            block("Object", "!q", "a", "b"),
+            block("Object", "!q", "(Integer) a", "(Long) b"),
+            block("Comparable<T>", "!q", "new Integer(1)", "x"),
+            block("int", "!q", "a ? 1 : 2", "0"),
+            block("int", "!q", "x = 1", "0"),
+            block("Runnable", "!q", "() -> h()", "r"),
+            block("boolean", "!q", "x", "true"),
+            block("int", "a ? b : c", "1", "0"),
+            block("int", "!q", "8", "0").replace("        int z;\n", ""),
+        ] {
+            assert_eq!(fold_booleans(&t), t);
+        }
+    }
+
+    #[test]
+    fn values_into_arguments() {
+        // Types the text tells.
+        for (e, t) in [
+            ("1", Some("int")),
+            ("-3", Some("int")),
+            ("0x7f", Some("int")),
+            ("127 /* 0x7f */", Some("int")),
+            ("1L", Some("long")),
+            ("1.0f", Some("float")),
+            ("1.5", Some("double")),
+            ("2.0d", Some("double")),
+            ("1e3", Some("double")),
+            ("'a'", Some("char")),
+            ("true", Some("boolean")),
+            ("(byte) 1", Some("byte")),
+            ("c ? 1 : 0", Some("int")),
+            ("c ? (byte) 1 : (byte) 0", Some("byte")),
+            ("c ? 1 : 1L", None),
+            ("x", None),
+            ("f()", None),
+            ("(Integer) x", None),
+        ] {
+            assert_eq!(known_type(e), t, "{e}");
+        }
+        // A whole argument, of a type known to be the variable's, after only literals and
+        // the method's variables; a constant choice cast written with each constant cast.
+        assert_eq!(
+            inlined("void", &["int i = z ? 0 : 8;", "useInt(i);"]),
+            ["useInt(z ? 0 : 8);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 1 : 0;", "write((char) i);"]),
+            ["write(c ? (char) 1 : (char) 0);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 1 : 0;", "write((long) i);"]),
+            ["write(c ? 1L : 0L);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 1 : 0;", "write((double) i);"]),
+            ["write(c ? 1.0d : 0.0d);"]
+        );
+        assert_eq!(
+            inlined(
+                "void",
+                &["int k = 2;", "int i = c ? 1 : 0;", "h(1, k, i, k);"]
+            ),
+            ["int k = 2;", "h(1, k, c ? 1 : 0, k);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 1 : 0;", "this.put(i);"]),
+            ["this.put(c ? 1 : 0);"]
+        );
+        assert_eq!(
+            inlined("int", &["int i = c ? 1 : 0;", "return f(i);"]),
+            ["return f(c ? 1 : 0);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = 5;", "write((byte) i);"]),
+            ["write((byte) 5);"]
+        );
+        // Kept: a call, a field or another object before it; a type not known to be the
+        // variable's; not a whole argument.
+        for body in [
+            &["int i = c ? 1 : 0;", "h(g(), i);"][..],
+            &["int i = c ? 1 : 0;", "h(this.f, i);"],
+            &["int i = c ? 1 : 0;", "o.h(i);"],
+            &["int i = f();", "h(i);"],
+            &["long j = c ? 1 : 0;", "h(j);"],
+            &["int i = c ? 1 : 0;", "h(i + 1);"],
+            &["int i = c ? 1 : 0;", "h((Object) i);"],
+        ] {
+            let kept: Vec<String> = body.iter().map(|l| l.to_string()).collect();
+            assert_eq!(inlined("void", body), kept);
+        }
     }
 
     #[test]
