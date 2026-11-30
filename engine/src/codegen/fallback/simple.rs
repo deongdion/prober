@@ -11402,9 +11402,9 @@ pub(super) fn spent() -> bool {
     TIDY_LEFT.with(|c| c.get() == 0)
 }
 
-/// `n` lines moved (by a rewrite before them): their share of the work, a line's being
-/// an eighth of a step (moving one takes about as long as eight steps of a scan);
-/// whether it was left.
+/// `n` lines moved (by a rewrite before them): their share of the work, eight lines a
+/// step (moving a line costs about as much as a scan's step, but many are moved at
+/// once); whether it was left.
 fn spend_moved(n: usize) -> bool {
     spend(n / 8 + 1)
 }
