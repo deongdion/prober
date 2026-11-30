@@ -2290,10 +2290,12 @@ fn bare_break(t: &str) -> bool {
 
 /// The name line `l` declares, read from its code (see [`code_of`]: no comment in the
 /// way), after any case's labels on it (`case 1: int x = f();`); None for a literal or
-/// block comment not closed in the line, or no declaration.
+/// block comment not closed in the line, or no declaration. Its spaces read as one each
+/// (a block comment leaves one where it was: `int x /* c */ = 0;`; a masked literal has
+/// none).
 fn declared_in(l: &str) -> Option<String> {
-    let code = code_of(l)?;
-    let mut t = code.trim();
+    let code = code_of(l)?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t = code.as_str();
     while t.starts_with("case ") || t.starts_with("default") {
         // (Its literals masked: a `: ` in a label's is not found.)
         let Some((_, r)) = t.split_once(": ") else {
@@ -2695,7 +2697,7 @@ impl Spans {
             let several = lines.get(o + 1..c)?.iter().any(|x| {
                 indent(x) == pad + 4
                     && declared_in(x).is_some()
-                    && code_of(x).is_none_or(|c| several_names(c.trim()))
+                    && code_of(x).is_some_and(|c| several_names(c.trim()))
             });
             if several {
                 continue;
@@ -16551,6 +16553,7 @@ mod tests {
         for case in [
             "case 2: int q = 1; // c\n                    return;",
             "case 2: /* c */ int q = 1;\n                    return;",
+            "case 2: int q /* c */ = 1;\n                    return;",
         ] {
             let own = post.replace("case 2: break L0011;", case);
             assert_ne!(own, post);
@@ -16591,6 +16594,14 @@ mod tests {
         // A declaration with a comment after it, named after: the block stays.
         let noted = src
             .replace("            s = null;\n", "            int t = 0; // c\n")
+            .replace("        p(s);\n", "        int t = 3;\n");
+        assert_ne!(noted, src);
+        assert!(switch_breaks(&m(&noted)).contains("        L0011: {\n"));
+        let noted = src
+            .replace(
+                "            s = null;\n",
+                "            int t /* c */ = 0;\n",
+            )
             .replace("        p(s);\n", "        int t = 3;\n");
         assert_ne!(noted, src);
         assert!(switch_breaks(&m(&noted)).contains("        L0011: {\n"));
