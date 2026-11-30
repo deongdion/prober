@@ -1705,6 +1705,98 @@ fn opened(t: &str) -> (Opened, Vec<&str>) {
     (kind, labels)
 }
 
+/// `text` (restructure mode, a method's) with each statement `x = x op e;` written
+/// `x op= e;` (`x++;`, `x--;` for `+ 1`, `- 1`), after the reference decompiler's
+/// `PrepareForCodeGen.modifyArith` and `SimplifyVisitor.convertFieldArith`: `x` a
+/// variable or a field (`this.f`, `o.f`, `C.f`: names joined by dots), `op` an
+/// arithmetic, shift or bit operator, and `e` what `op` takes as its right operand
+/// whole (brackets round all of it taken off: Java reads all after `op=` as one).
+///
+/// The same in Java where the statement compiles: `x op= e` is `x = (T) (x op e)`,
+/// the cast nothing where `x op e` is already one `x` takes, and `x`'s receivers read
+/// once rather than twice, with nothing run between the two reads. The text has no `+`
+/// joining strings (concatenation is written as the calls it is), so `x + 1` adds a
+/// number, and `x++` is the same.
+pub fn compound_assigns(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| compound_assign(line).unwrap_or_else(|| line.to_string()))
+        .collect()
+}
+
+/// Line `line` as [`compound_assigns`] writes it, `None` where it is left.
+fn compound_assign(line: &str) -> Option<String> {
+    let (body, end) = match line.strip_suffix('\n') {
+        Some(b) => (b, "\n"),
+        None => (line, ""),
+    };
+    let pad = indent(body);
+    let statement = body.get(pad..)?.strip_suffix(';')?;
+    let (target, value) = statement.split_once(" = ")?;
+    let names = target.strip_prefix("this.").unwrap_or(target);
+    if !names.split('.').all(is_name) {
+        return None;
+    }
+    let (op, operand) = value
+        .strip_prefix(target)?
+        .strip_prefix(' ')?
+        .split_once(' ')?;
+    if !matches!(
+        op,
+        "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | ">>>" | "&" | "|" | "^"
+    ) {
+        return None;
+    }
+    let strength = binds(op)?;
+    // Bound to `op` whole: each operator in it outside brackets binding tighter (an equal
+    // one groups leftward, taking `x op` with it), or one bracketed group.
+    let group = operand
+        .strip_prefix('(')
+        .and_then(|o| o.strip_suffix(')'))
+        .filter(|inner| balanced_group(inner));
+    let operand = match group {
+        Some(inner) => inner,
+        None if top_operators(operand)?
+            .iter()
+            .all(|o| binds(o).is_some_and(|b| b > strength)) =>
+        {
+            operand
+        }
+        None => return None,
+    };
+    if operand.is_empty() {
+        return None;
+    }
+    let lead = body.get(..pad)?;
+    let written = match (op, operand) {
+        ("+", "1" | "1L") => format!("{target}++"),
+        ("-", "1" | "1L") => format!("{target}--"),
+        _ => format!("{target} {op}= {operand}"),
+    };
+    Some(format!("{lead}{written};{end}"))
+}
+
+/// Whether `e` is whole in itself: no bracket in it closes one it did not open (so
+/// `a) + (b` is not, though its brackets pair).
+fn balanced_group(e: &str) -> bool {
+    let Some(bare) = without_literals(e) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for c in bare.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 /// `text` (restructure mode, a method's) with each `break X;` (`continue X;`) whose label
 /// `X` is the innermost loop's (with no `switch` between for a `break`) written bare, as
 /// Java reads a bare one so, and a loop's label no jump names any more taken away.
@@ -2177,7 +2269,7 @@ fn known_type(e: &str) -> Option<&'static str> {
     if matches!(e, "true" | "false") {
         return Some("boolean");
     }
-    if e.len() >= 3 && e.starts_with('\'') && e.ends_with('\'') {
+    if e.starts_with('\'') && without_literals(e).is_some_and(|w| w == "''") {
         return Some("char");
     }
     let n = e.strip_prefix('-').unwrap_or(e);
@@ -2220,7 +2312,8 @@ fn argument_at(
     before: &str,
     after: &str,
 ) -> Option<String> {
-    if known_type(e)? != ty || !(after.starts_with(", ") || after.starts_with(')')) {
+    // (No assignment in it: it could change a variable named before it.)
+    if known_type(e)? != ty || assigns(e) || !(after.starts_with(", ") || after.starts_with(')')) {
         return None;
     }
     let pad = indent(before);
@@ -2258,7 +2351,8 @@ fn argument_at(
         None => e.to_string(),
         Some(to) => cast_value(e, to),
     };
-    let lead = before.get(..before.len() - head.len() - cast.map_or(0, |t| t.len() + 3))?;
+    let cut = head.len().checked_add(cast.map_or(0, |t| t.len() + 3))?;
+    let lead = before.get(..before.len().checked_sub(cut)?)?;
     Some(format!("{lead}{head}{value}{after}"))
 }
 
@@ -2267,10 +2361,11 @@ fn argument_at(
 fn cast_value(e: &str, to: &str) -> String {
     let constant = |v: &str| -> Option<String> {
         let v = v.trim();
-        (known_type(v) == Some("int") && !v.contains(" /* ")).then(|| match to {
+        let decimal = int_constant(v)?;
+        Some(match to {
             "long" => format!("{v}L"),
-            "float" if !v.starts_with("0x") => format!("{v}.0f"),
-            "double" if !v.starts_with("0x") => format!("{v}.0d"),
+            "float" if decimal => format!("{v}.0f"),
+            "double" if decimal => format!("{v}.0d"),
             "int" => v.to_string(),
             _ => format!("({to}) {v}"),
         })
@@ -2288,6 +2383,31 @@ fn cast_value(e: &str, to: &str) -> String {
     } else {
         format!("({to}) ({e})")
     }
+}
+
+/// Whether `v` is an `int` constant written plainly (a sign, then digits, decimal or
+/// hexadecimal; not octal, cast or noted): whether decimal, `None` when it is not one.
+fn int_constant(v: &str) -> Option<bool> {
+    let d = v.strip_prefix('-').unwrap_or(v);
+    if let Some(h) = d.strip_prefix("0x").or_else(|| d.strip_prefix("0X")) {
+        return (!h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit())).then_some(false);
+    }
+    let digits = !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit());
+    (digits && (d == "0" || !d.starts_with('0'))).then_some(true)
+}
+
+/// Whether expression `e` assigns (`=`, `op=`, `++`, `--`) outside its literals.
+fn assigns(e: &str) -> bool {
+    let Some(bare) = without_literals(e) else {
+        return true;
+    };
+    bare.contains("++")
+        || bare.contains("--")
+        || [
+            " = ", "+= ", "-= ", "*= ", "/= ", "%= ", "&= ", "|= ", "^= ", "<<= ", ">>= ",
+        ]
+        .iter()
+        .any(|o| bare.contains(o))
 }
 
 /// For the bare declaration at line `d` of `seen.lines`: the line of the assignment to
@@ -2439,18 +2559,30 @@ fn declares(s: &str) -> bool {
     is_name(name) && (primitive || class)
 }
 
-/// The type variable `z` is declared with in `lines` before line `before` (`T z;`,
-/// `T z = e;`; the nearest), without `final`.
+/// The type variable `z` is declared with in the method holding line `before` of
+/// `lines`, before it (`T z;`, `T z = e;`, the nearest; else a parameter `T z`), `final`
+/// taken off; `None` when not found (a lambda between: its parameters are not read).
 fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
-    lines.get(..before)?.iter().rev().find_map(|l| {
+    let h = method_head(lines, before)?;
+    let bare = |ty: &str| ty.strip_prefix("final ").unwrap_or(ty).to_string();
+    let local = lines.get(h + 1..before)?.iter().rev().find_map(|l| {
         let t = l.trim();
         if declared_name(t)? != z {
             return None;
         }
         let head = t.strip_suffix(';')?;
         let head = head.split_once(" = ").map_or(head, |(h, _)| h);
-        let ty = head.strip_suffix(z)?.strip_suffix(' ')?;
-        Some(ty.strip_prefix("final ").unwrap_or(ty).to_string())
+        Some(bare(head.strip_suffix(z)?.strip_suffix(' ')?))
+    });
+    if local.is_some() {
+        return local;
+    }
+    let (_, params) = lines.get(h)?.split_once('(')?;
+    let (params, _) = params.rsplit_once(')')?;
+    params.split(", ").find_map(|p| {
+        let p = p.split_once(" /*").map_or(p, |(v, _)| v).trim();
+        let (ty, n) = p.rsplit_once(' ')?;
+        (n == z).then(|| bare(ty))
     })
 }
 
@@ -2473,7 +2605,7 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
     let plain = |x: &str| {
         !x.contains(" ? ")
             && !x.contains("->")
-            && !x.contains(" = ")
+            && !assigns(x)
             && !matches!(x, "true" | "false")
             && balanced(x)
             && top_operators(x).is_some()
@@ -2481,15 +2613,6 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
     if !plain(a) || !plain(b) || c.contains(" ? ") || !balanced(c) {
         return None;
     }
-    let int_literal = |x: &str| {
-        let d = x.strip_prefix('-').unwrap_or(x);
-        d.strip_prefix("0x")
-            .or_else(|| d.strip_prefix("0X"))
-            .map_or_else(
-                || !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()),
-                |h| !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()),
-            )
-    };
     const BOXED: [&str; 8] = [
         "Integer",
         "Long",
@@ -2505,22 +2628,21 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
         let t = t.split('<').next().unwrap_or(t);
         t.rsplit('.').next().unwrap_or(t).to_string()
     };
-    let cast = |x: &str, to: &str| {
-        if int_literal(x) {
-            format!("({to}) {x}")
-        } else {
-            x.to_string()
-        }
+    // A constant (its type known from its text) of another type than `to`, cast: of two
+    // `byte`, `short` and `char` values not one type, Java makes an `int` but of a
+    // constant that fits the other's type. (A value of no known type is one `z` takes as
+    // it is: of `z`'s type, or `byte` for a `short`, which makes a `short`.)
+    let cast = |x: &str, to: &str| match known_type(x) {
+        Some(t) if t != to => format!("({to}) {x}"),
+        _ => x.to_string(),
     };
     let (a, b) = match ty {
         "byte" | "short" | "char" => (cast(a, ty), cast(b, ty)),
         "double" => {
             let double = |x: &str| {
-                x.starts_with("(double) ")
-                    || (x.ends_with(['d', 'D'])
-                        && x.bytes()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit() || c == b'-'))
+                known_type(x) == Some("double")
+                    || (x.starts_with("(double) ")
+                        && top_operators(x).is_some_and(|o| o.is_empty()))
             };
             if !double(a) && !double(b) {
                 return None;
@@ -2560,6 +2682,23 @@ fn chosen(ty: &str, c: &str, a: &str, b: &str) -> Option<String> {
                     })
             };
             if wide && !other(a) && !other(b) {
+                return None;
+            }
+            // Of a boxed number's class, a value of the primitive type unboxes the other
+            // (failing where it is `null`): one must be `null`, or each that class's.
+            let name = simple(ty);
+            let boxed = |x: &str| {
+                x.strip_prefix("new ")
+                    .and_then(|r| r.split_once('('))
+                    .map(|(t, _)| t)
+                    .or_else(|| x.strip_prefix('(')?.split_once(") ").map(|(t, _)| t))
+                    .is_some_and(|t| simple(t) == name)
+            };
+            if BOXED.contains(&name.as_str())
+                && a != "null"
+                && b != "null"
+                && !(boxed(a) && boxed(b))
+            {
                 return None;
             }
             (a.to_string(), b.to_string())
@@ -10919,6 +11058,7 @@ pub(super) fn method_parts(
 mod tests {
     use std::collections::HashMap;
 
+    use super::compound_assigns;
     use super::{
         Called, Prologue, VarSlots, argument_prologues, bool_expr, bool_int, bool_operand,
         calls_unqualified, cast_returns, cast_uses, catchable, checked_calls, ctor_call_split,
@@ -14249,6 +14389,35 @@ mod tests {
             folded("java.io.Serializable", "q ? y : (String) x")
         );
         assert_eq!(f("int[]", "!q", "a", "b"), folded("int[]", "q ? b : a"));
+        // Constants of another type than a narrow `z`'s, noted or not, each cast.
+        assert_eq!(
+            f("short", "!q", "200 /* 0xc8 */", "bs[0]"),
+            folded("short", "q ? bs[0] : (short) 200 /* 0xc8 */")
+        );
+        assert_eq!(
+            f("short", "!q", "'a'", "s"),
+            folded("short", "q ? s : (short) 'a'")
+        );
+        // A boxed number from `null`, or from two of its class.
+        assert_eq!(
+            f("Integer", "!q", "null", "i"),
+            folded("Integer", "q ? i : null")
+        );
+        assert_eq!(
+            f("java.lang.Integer", "!q", "(Integer) x", "new Integer(1)"),
+            folded("java.lang.Integer", "q ? new Integer(1) : (Integer) x")
+        );
+        // The type of the method's own variable: a parameter's, not one of the same name
+        // in another method.
+        let other = "    void e() {\n        byte z;\n        g(z);\n    }\n";
+        let param = block("int", "q", "1000", "2")
+            .replace("    void f() {\n        int z;\n", "    void f(int z) {\n");
+        assert_eq!(
+            fold_booleans(&format!("{other}{param}")),
+            format!(
+                "{other}    void f(int z) {{\n        z = !q ? 2 : 1000;\n        g(z);\n    }}\n"
+            )
+        );
         // Kept: a choice Java would type otherwise, values not plain, no declaration.
         for t in [
             block("double", "!q", "i", "j"),
@@ -14257,6 +14426,13 @@ mod tests {
             block("Comparable<T>", "!q", "new Integer(1)", "x"),
             block("int", "!q", "a ? 1 : 2", "0"),
             block("int", "!q", "x = 1", "0"),
+            block("int", "!q", "x += 1", "0"),
+            block("int", "!q", "x++", "0"),
+            block("double", "!q", "f", "1 - id"),
+            block("double", "!q", "f", "0x7ffffffd"),
+            block("double", "!q", "f", "(double) a + b"),
+            block("Integer", "!q", "i", "o"),
+            block("Integer", "!q", "(Integer) o", "i"),
             block("Runnable", "!q", "() -> h()", "r"),
             block("boolean", "!q", "x", "true"),
             block("int", "a ? b : c", "1", "0"),
@@ -14288,6 +14464,8 @@ mod tests {
             ("x", None),
             ("f()", None),
             ("(Integer) x", None),
+            ("'a' + 'b'", None),
+            ("'\\''", Some("char")),
         ] {
             assert_eq!(known_type(e), t, "{e}");
         }
@@ -14328,6 +14506,24 @@ mod tests {
             inlined("void", &["int i = 5;", "write((byte) i);"]),
             ["write((byte) 5);"]
         );
+        // Only a plain constant takes a suffix or a cast of its own: not a cast one, an
+        // octal one; a hexadecimal one no `.0`.
+        assert_eq!(
+            inlined("void", &["int i = c ? (int) 1 : 0;", "write((long) i);"]),
+            ["write((long) (c ? (int) 1 : 0));"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? (int) 'a' : 0;", "write((long) i);"]),
+            ["write((long) (c ? (int) 'a' : 0));"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? -0x10 : 0;", "write((float) i);"]),
+            ["write(c ? (float) -0x10 : 0.0f);"]
+        );
+        assert_eq!(
+            inlined("void", &["int i = c ? 010 : 0;", "write((float) i);"]),
+            ["write((float) (c ? 010 : 0));"]
+        );
         // Kept: a call, a field or another object before it; a type not known to be the
         // variable's; not a whole argument.
         for body in [
@@ -14338,6 +14534,8 @@ mod tests {
             &["long j = c ? 1 : 0;", "h(j);"],
             &["int i = c ? 1 : 0;", "h(i + 1);"],
             &["int i = c ? 1 : 0;", "h((Object) i);"],
+            &["int k = 1;", "int i = (k = g()) > 0 ? 1 : 0;", "h(k, i);"],
+            &["char ch = 'a' + 'b';", "sb.append(ch);"],
         ] {
             let kept: Vec<String> = body.iter().map(|l| l.to_string()).collect();
             assert_eq!(inlined("void", body), kept);
@@ -14581,6 +14779,59 @@ mod tests {
         assert_eq!(
             implicit_receivers(text, "C", &fields, Some(&HashSet::new())),
             "C C = f(); C.h(); g();"
+        );
+    }
+
+    #[test]
+    fn compound_assignments() {
+        let f = |l: &str| compound_assigns(&format!("        {l}\n"));
+        let w = |l: &str| format!("        {l}\n");
+        for (from, to) in [
+            ("n = n + (len + 5);", "n += len + 5;"),
+            ("n = n + len * 5;", "n += len * 5;"),
+            ("i = i >>> 7;", "i >>>= 7;"),
+            ("a = a - 2;", "a -= 2;"),
+            ("a = a - -2;", "a -= -2;"),
+            ("z = z & a == b;", "z &= a == b;"),
+            ("x = x * (c ? 1 : 2);", "x *= c ? 1 : 2;"),
+            ("i = i + 1;", "i++;"),
+            ("j = j + 1L;", "j++;"),
+            ("i = i - 1;", "i--;"),
+            ("this.x = this.x + 1;", "this.x++;"),
+            ("this.a.f = this.a.f + n;", "this.a.f += n;"),
+            ("C.f = C.f | 4;", "C.f |= 4;"),
+            ("s = s + \"a = b\";", "s += \"a = b\";"),
+            ("d = d + 1.0d;", "d += 1.0d;"),
+            ("i = i + -1;", "i += -1;"),
+        ] {
+            assert_eq!(f(from), w(to), "{from}");
+        }
+        // Kept: what groups otherwise, another variable, no arithmetic, not a statement.
+        for l in [
+            "n = n + len + 5;",
+            "n = n - a - b;",
+            "n = n * a + b;",
+            "n = n << a + b == c;",
+            "n = n + (a) - (b);",
+            "n = n == m;",
+            "z = z && y;",
+            "n = m + n;",
+            "n = nm + 1;",
+            "this.x = this.x.y + 1;",
+            "a[i] = a[i] + 1;",
+            "o.g().f = o.g().f + 1;",
+            "int n = n + 1;",
+            "L: n = n + 1;",
+            "n = n + 1",
+            "n = n +;",
+            "n = n + ();",
+        ] {
+            assert_eq!(f(l), w(l), "{l}");
+        }
+        // Each line on its own, the last without a line end.
+        assert_eq!(
+            compound_assigns("    i = i + 2;\n    j = k;\n    j = j * 3;"),
+            "    i += 2;\n    j = k;\n    j *= 3;"
         );
     }
 

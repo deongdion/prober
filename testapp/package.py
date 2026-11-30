@@ -494,7 +494,7 @@ cases.append({"name": "-m restructure names", "input": "java-api26.apk", "ref": 
                   "public static long loops(int[] values /* v8 */) {",
                   # Locals the table starts right after the instruction writing them.
                   "long sum = 0L;",
-                  "sum = sum + ((long) values[i]);",
+                  "sum += (long) values[i];",
               ]}})
 cases.append({"name": "-m restructure names anonymous", "input": "java-api26.apk", "ref": None, **J26,
               "args": ["-m", "restructure", "--class", "t.code.Lambdas"], "only": ["t.code.Lambdas"],
@@ -848,7 +848,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   # its class: left out (sa, sb); kept on another class (sc) or a register
                   # written otherwise too (sd) or a parameter's (pa).
                   "sources/t/smali/OwnLock.java": [
-                      ">public synchronized void a() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "this.n = this.n + 1;" + chr(10) + "tick();" + chr(10) + "}",
+                      ">public synchronized void a() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "this.n++;" + chr(10) + "tick();" + chr(10) + "}",
                       ">public synchronized void i() {" + chr(10) + "/* registers: 3, ins: 1, outs: 0, this: v2 */" + chr(10) + "tick();" + chr(10) + "}",
                       "6*synchronized (this) {", "5*monitor_enter(this);",
                       ">public static synchronized void sa() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}", ">public static synchronized void sb() {" + chr(10) + "/* registers: 2, ins: 0, outs: 0 */" + chr(10) + "tick();" + chr(10) + "}",
@@ -911,7 +911,7 @@ cases.append({"name": "-m restructure smali", "input": "smali-code.apk", "ref": 
                   ">int iIdx = idx();" + chr(10) + "arr[idx()] = iIdx;",
                   # Read again in another block; a loop variable written between.
                   ">String obj2 = obj.toString();" + chr(10) + "take(obj2);",
-                  ">int i3 = i + 1;" + chr(10) + "i = i * 2;" + chr(10) + "i2 = i2 + i3;",
+                  ">int i3 = i + 1;" + chr(10) + "i *= 2;" + chr(10) + "i2 += i3;",
                   # Maybe a type variable: not where overloads choose.
                   ">Object obj = list.get(0);" + chr(10) + "pick(obj);",
                   # The later operand written first goes in; the earlier, written after it, not.
@@ -1253,7 +1253,7 @@ cases.append({"name": "-m simple smali", "input": "smali-code.apk", "ref": None,
                                            "static final class AnonymousClass4<R> extends t.smali.GsupLambda<R> implements t.smali.GsupF0<R> {"],
               # A checked catch around a call declaring nothing: a throw Java counts, never run.
               "sources/t/smali/ThrowerIn.java": ["super(v1);", "~$sneakyThrow"],
-              "sources/t/smali/BoolArgs.java": ["t.smali.BoolArgs.take((v0 ? 1 : 0));", "t.smali.BoolArgs.takeByte((byte) (v0 ? 1 : 0));",
+              "sources/t/smali/BoolArgs.java": ["t.smali.BoolArgs.take((v0 ? 1 : 0));", "t.smali.BoolArgs.takeByte((v0 ? (byte) 1 : (byte) 0));",
                                              "t.smali.BoolArgs.flag(v0 != 0);", "f = (v0 & 0xff) != 0;", "return (v0 ? 1 : 0);", "4*f = false;", "~false != 0", "f = (r0 & 0xff) != 0;", "n = 0;", "v1[0] = (v3 ? 1 : 0);", "v2[0] = (v4 & 0xff) != 0;"],
               "sources/t/smali/ThrowerInit.java": ["final class $Init {", "r0 = new java.io.FileInputStream(r1);",
                                                    "throw $sneakyThrow($e);", "1*static {"],
