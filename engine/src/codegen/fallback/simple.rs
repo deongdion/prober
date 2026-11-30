@@ -2094,9 +2094,10 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
     Some((decl, w + 1 + notes, w + 1 + at, head))
 }
 
-/// Line `l`'s code: its literals' contents each written `_` (the quotes kept), its
-/// comments left out (`/* .. */` as a space, `//` to the end). None where a literal or a
-/// block comment is not closed in the line (what follows is not read).
+/// Line `l`'s code: its literals' contents written `_` a character (an escape `__`; the
+/// quotes kept), its comments left out (`/* .. */` as a space, `//` to the end). None
+/// where a literal or a block comment is not closed in the line (what follows is not
+/// read). Not as long as `l` (unlike [`masked_literals`]): its places are its own.
 fn code_of(l: &str) -> Option<String> {
     let mut out = String::with_capacity(l.len());
     let mut chars = l.chars().peekable();
@@ -15729,6 +15730,8 @@ mod tests {
             "        h(x /* it's */); z(i);\n",
             "        /* http://x */ z(i);\n",
             "        /* } */\n        z(i);\n",
+            "        /*/ } */ z(i);\n",
+            "        y('\\'', \"}\\\"\"); z(i);\n",
             "        /* x\n",
         ];
         for a in after {
@@ -15796,6 +15799,28 @@ mod tests {
         let two = "        int i = 0;\n        while (i < n) {\n            i++;\n        }\n        int j = 0;\n        while (j < n) {\n            j++;\n        }\n";
         let want = "        for (int i = 0; i < n; i++) {\n        }\n        for (int j = 0; j < n; j++) {\n        }\n";
         assert_eq!(for_loops(&m(two)), m(want));
+    }
+
+    #[test]
+    fn code_without_literals_or_comments() {
+        use super::code_of;
+        let f = |l: &str| code_of(l);
+        // Escapes within literals: they close them not.
+        assert_eq!(f(r"x('\'', i)").as_deref(), Some("x('__', i)"));
+        assert_eq!(
+            f(r#"y("\\\"}"); z(i);"#).as_deref(),
+            Some(r#"y("_____"); z(i);"#)
+        );
+        // A block comment's end: `*/` after its `/*` (not `/*/`), stars before it too.
+        assert_eq!(f("a /*/ } */ b").as_deref(), Some("a   b"));
+        assert_eq!(f("a /* x **/ b").as_deref(), Some("a   b"));
+        assert_eq!(f("a /**/b").as_deref(), Some("a  b"));
+        assert_eq!(f("a / b // } c").as_deref(), Some("a / b "));
+        assert_eq!(f(r#"u("//", '}')"#).as_deref(), Some(r#"u("__", '_')"#));
+        // Not closed in the line.
+        assert_eq!(f("a /* b"), None);
+        assert_eq!(f("\"a"), None);
+        assert_eq!(f(r"'\"), None);
     }
 
     #[test]
