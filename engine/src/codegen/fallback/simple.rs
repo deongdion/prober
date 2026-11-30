@@ -1855,6 +1855,16 @@ fn widest_in(lines: &[String], k: usize, e: &str) -> usize {
         let start = at;
         while chars.get(at).is_some_and(|&c| word(c)) {
             at += 1;
+            // A number's exponent's sign (`1e-10f`) within it.
+            let digits = chars.get(start).is_some_and(|c| c.is_ascii_digit());
+            let hex = chars.get(start + 1).is_some_and(|c| *c == 'x' || *c == 'X');
+            if digits
+                && !hex
+                && chars.get(at - 1).is_some_and(|c| *c == 'e' || *c == 'E')
+                && chars.get(at).is_some_and(|c| *c == '-' || *c == '+')
+            {
+                at += 1;
+            }
         }
         let token: String = chars.get(start..at).unwrap_or_default().iter().collect();
         let before = start.checked_sub(1).and_then(|b| chars.get(b)).copied();
@@ -1866,15 +1876,65 @@ fn widest_in(lines: &[String], k: usize, e: &str) -> usize {
         let rank = if token.starts_with(|c: char| c.is_ascii_digit()) {
             known_type(&token).and_then(numeric_rank)
         } else if before == Some('(') && next == Some(&')') && numeric_rank(&token).is_some() {
+            // What it casts is of its type: passed over.
+            at = past_operand(&chars, at);
             numeric_rank(&token)
         } else if is_name(&token) && before != Some('.') && next != Some(&'(') {
-            declared_type(lines, k, &token).and_then(|t| numeric_rank(unboxed(&t)))
+            // An element's type, where it is read from an array.
+            let element = next == Some(&'[');
+            declared_type(lines, k, &token).and_then(|t| {
+                let t = if element {
+                    t.trim_end_matches("[]")
+                } else {
+                    &t
+                };
+                numeric_rank(unboxed(t))
+            })
         } else {
             None
         };
         widest = widest.max(rank.unwrap_or(0));
     }
     widest
+}
+
+/// In `chars`, where a cast's operand ends, from `at`, the cast's closing bracket: past a
+/// bracketed group, or a word with the elements, calls and members after it.
+fn past_operand(chars: &[char], at: usize) -> usize {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
+    let mut j = at + 1;
+    while chars.get(j) == Some(&' ') {
+        j += 1;
+    }
+    let group = |j: usize| -> usize {
+        let mut depth = 0i32;
+        for (n, c) in chars.iter().enumerate().skip(j) {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return n + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        chars.len()
+    };
+    if chars.get(j) == Some(&'(') {
+        return group(j);
+    }
+    while chars.get(j).is_some_and(|&c| word(c)) {
+        j += 1;
+    }
+    while matches!(chars.get(j), Some('[' | '(')) {
+        j = group(j);
+        while chars.get(j).is_some_and(|&c| word(c)) {
+            j += 1;
+        }
+    }
+    j
 }
 
 /// Whether `e` is whole in itself: no bracket in it closes one it did not open (so
@@ -1988,8 +2048,21 @@ const BLOCK_WORDS: &[&str] = &[
 ];
 
 /// The line of the header of the method holding line `a` of `lines`, `None` when that
-/// is not found or a lambda lies between.
+/// is not found or a lambda or a block that is no statement's (a label's, a case's, a
+/// bare one) lies between.
 fn method_head(lines: &[String], a: usize) -> Option<usize> {
+    head_of(lines, a, false)
+}
+
+/// The line of the header of the method holding line `a` of `lines`, as [`method_head`]
+/// but through blocks that are no statement's (`L0: {`, `case 1: {`, `{`), as for what
+/// is declared in the method.
+fn method_head_through(lines: &[String], a: usize) -> Option<usize> {
+    head_of(lines, a, true)
+}
+
+/// [`method_head`], through blocks that are no statement's where `through`.
+fn head_of(lines: &[String], a: usize, through: bool) -> Option<usize> {
     let mut k = indent(lines.get(a)?);
     for (h, l) in steps(lines.get(..a)?.iter().enumerate().rev()) {
         let t = l.trim();
@@ -2000,12 +2073,67 @@ fn method_head(lines: &[String], a: usize) -> Option<usize> {
         if t.contains("->") {
             return None;
         }
-        if !t.ends_with('{') || t.contains(" = ") || BLOCK_WORDS.iter().any(|w| t.starts_with(w)) {
+        // (An assignment outside brackets: a statement; inside, an annotation's value.)
+        if !t.ends_with('{')
+            || outside_brackets(t, " = ")
+            || BLOCK_WORDS.iter().any(|w| t.starts_with(w))
+        {
             continue;
         }
-        return t.contains('(').then_some(h);
+        if t.contains('(') {
+            return Some(h);
+        }
+        if !through {
+            return None;
+        }
     }
     None
+}
+
+/// `s` with the contents of its string and character literals each written `_` (as
+/// many bytes as they take), so that what is outside them keeps its place.
+fn masked_literals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if escaped || (c != q && c != '\\') => {
+                escaped = false;
+                out.extend(std::iter::repeat_n('_', c.len_utf8()));
+            }
+            Some(_) if c == '\\' => {
+                escaped = true;
+                out.push('_');
+            }
+            Some(_) => {
+                quote = None;
+                out.push(c);
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `pat` is in `s` outside its brackets and literals.
+fn outside_brackets(s: &str, pat: &str) -> bool {
+    let m = masked_literals(s);
+    let mut depth = 0i32;
+    for (k, c) in m.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if depth == 0 && m.get(k..).is_some_and(|r| r.starts_with(pat)) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The return type of the method holding line `a` of `lines` (as written, with what
@@ -2666,7 +2794,7 @@ fn declares(s: &str) -> bool {
 /// `lines`, before it (`T z;`, `T z = e;`, the nearest; else a parameter `T z`), `final`
 /// taken off; `None` when not found (a lambda between: its parameters are not read).
 fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
-    let h = method_head(lines, before)?;
+    let h = method_head_through(lines, before)?;
     let bare = |ty: &str| without_modifiers(ty).to_string();
     // Only a declaration in a block still open at `before` (one indented no further than
     // any line between: a block closed since is indented further than its `}`).
@@ -2677,7 +2805,12 @@ fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
             return None;
         }
         let within = indent(l) <= open;
-        open = open.min(indent(l));
+        // (A case's label (`case 1:`) closes no block: what the case before declared is
+        // in scope after it.)
+        let label = (t.starts_with("case ") || t.starts_with("default")) && t.ends_with(':');
+        if !label {
+            open = open.min(indent(l));
+        }
         if !within || declared_name(t)? != z {
             return None;
         }
@@ -2716,7 +2849,7 @@ fn without_modifiers(ty: &str) -> &str {
         if rest.starts_with('(') {
             let mut depth = 0i32;
             let mut end = None;
-            for (k, c) in rest.char_indices() {
+            for (k, c) in masked_literals(rest).char_indices() {
                 match c {
                     '(' => depth += 1,
                     ')' => {
@@ -2800,7 +2933,7 @@ fn top_level_parts(list: &str) -> Vec<&str> {
     let mut depth = 0i32;
     let mut from = 0;
     let bytes = list.as_bytes();
-    for (k, c) in list.char_indices() {
+    for (k, c) in masked_literals(list).char_indices() {
         match c {
             '<' | '(' | '[' => depth += 1,
             '>' | ')' | ']' => depth -= 1,
@@ -15136,6 +15269,22 @@ mod tests {
             ("String s", &["s = s + 1;"], &["s += 1;"]),
             ("Integer n", &["n = n - 1;"], &["n--;"]),
             (
+                "long y",
+                &["int x = 0;", "x = x + (int) y;"],
+                &["int x = 0;", "x += (int) y;"],
+            ),
+            (
+                "long y",
+                &["int x = 0;", "x = x ^ ((int) (y ^ (y >>> 32)));"],
+                &["int x = 0;", "x ^= (int) (y ^ (y >>> 32));"],
+            ),
+            ("float v", &["v = v * 1e-10f;"], &["v *= 1e-10f;"]),
+            (
+                "long y",
+                &["int x = 0;", "x = x + (int) a[(int) y];"],
+                &["int x = 0;", "x += (int) a[(int) y];"],
+            ),
+            (
                 "",
                 &["{", "    byte z = 0;", "}", "z = z + 1;"],
                 &["{", "    byte z = 0;", "}", "z++;"],
@@ -15158,6 +15307,34 @@ mod tests {
             ("int y", &["int x = 0;", "x = x + (y * 2L);"]),
             ("Long y", &["int x = 0;", "x = x + y;"]),
             ("double d", &["float v = 0.0f;", "v = v * d;"]),
+            ("@A(x = 1) byte z", &["z = z + 1;"]),
+            ("@A(\")\") byte z", &["z = z + 1;"]),
+            ("@A(\", \") int q, byte z", &["z = z + 1;"]),
+            ("long y", &["int x = 0;", "L0: {", "    x = x + y;", "}"]),
+            (
+                "",
+                &[
+                    "byte b = 0;",
+                    "case 1: {",
+                    "    {",
+                    "        b = b + 1;",
+                    "    }",
+                    "}",
+                ],
+            ),
+            ("long[] a", &["int x = 0;", "x = x + a[0];"]),
+            ("float f", &["int x = 0;", "x = x + (long) f;"]),
+            (
+                "int k",
+                &[
+                    "switch (k) {",
+                    "    case 1:",
+                    "        byte b = 0;",
+                    "    case 2:",
+                    "        b = b + 1;",
+                    "}",
+                ],
+            ),
         ] {
             assert_eq!(
                 compound_assigns(&in_method(head, body)),
