@@ -2288,6 +2288,22 @@ fn bare_break(t: &str) -> bool {
     })
 }
 
+/// The name line `l` declares, read from its code (see [`code_of`]: no comment in the
+/// way), after any case's labels on it (`case 1: int x = f();`); None for a literal or
+/// block comment not closed in the line, or no declaration.
+fn declared_in(l: &str) -> Option<String> {
+    let code = code_of(l)?;
+    let mut t = code.trim();
+    while t.starts_with("case ") || t.starts_with("default") {
+        // (Its literals masked: a `: ` in a label's is not found.)
+        let Some((_, r)) = t.split_once(": ") else {
+            break;
+        };
+        t = r.trim_start();
+    }
+    declared_name(t).map(str::to_string)
+}
+
 /// Whether code `t` (a line's, see [`code_of`]) opens a case's block: `case K: {`.
 fn case_block(t: &str) -> bool {
     t.strip_prefix("case ")
@@ -2540,24 +2556,13 @@ impl Spans {
         }
         // What the `switch`'s block declares right in it (a case not in a block of its
         // own): in its `default` block, not declared again or named for another.
-        let own: Vec<&str> = (s + 1..c)
+        let own: Vec<String> = (s + 1..c)
             .filter(|&k| self.within.get(k).and_then(|w| w.last()) == Some(&s))
-            .filter_map(|k| {
-                // After the case's labels on its line (`case 1: int x = f();`).
-                // (Where `: ` is found outside literals: a label's may hold one.)
-                let mut t = lines.get(k)?.trim();
-                while t.starts_with("case ") || t.starts_with("default") {
-                    let Some(at) = masked_literals(t).find(": ") else {
-                        break;
-                    };
-                    t = t.get(at + 2..)?.trim_start();
-                }
-                declared_name(t)
-            })
+            .filter_map(|k| declared_in(lines.get(k)?))
             .collect();
         if codes
             .iter()
-            .any(|t| line_names(t).iter().any(|n| own.contains(&n.as_str())))
+            .any(|t| line_names(t).iter().any(|n| own.contains(n)))
         {
             return None;
         }
@@ -2688,24 +2693,23 @@ impl Spans {
             let pad = indent(l);
             // (Several names in one declaration (`int a, b;`): not read, the block stays.)
             let several = lines.get(o + 1..c)?.iter().any(|x| {
-                let t = x.trim();
                 indent(x) == pad + 4
-                    && declared_name(t).is_some()
-                    && code_of(t).is_none_or(|c| several_names(c.trim()))
+                    && declared_in(x).is_some()
+                    && code_of(x).is_none_or(|c| several_names(c.trim()))
             });
             if several {
                 continue;
             }
-            let declared: Vec<&str> = lines
+            let declared: Vec<String> = lines
                 .get(o + 1..c)?
                 .iter()
                 .filter(|x| indent(x) == pad + 4)
-                .filter_map(|x| declared_name(x.trim()))
+                .filter_map(|x| declared_in(x))
                 .collect();
             let later = lines
                 .get(c + 1..)?
                 .iter()
-                .any(|x| names(x).is_none_or(|n| n.iter().any(|n| declared.contains(&n.as_str()))));
+                .any(|x| names(x).is_none_or(|n| n.iter().any(|n| declared.contains(n))));
             if !later {
                 return Some((o, c));
             }
@@ -16544,6 +16548,14 @@ mod tests {
         );
         assert_ne!(own, post);
         assert!(!switch_breaks(&m(&own)).contains("default: {"));
+        for case in [
+            "case 2: int q = 1; // c\n                    return;",
+            "case 2: /* c */ int q = 1;\n                    return;",
+        ] {
+            let own = post.replace("case 2: break L0011;", case);
+            assert_ne!(own, post);
+            assert!(!switch_breaks(&m(&own)).contains("default: {"), "{case}");
+        }
         let own = post.replace(
             "case 2: break L0011;",
             "case \"a: b\": int q = 1;\n                    return;",
@@ -16576,6 +16588,12 @@ mod tests {
             )
             .replace("        p(s);\n", "        int t = 3;\n");
         assert!(switch_breaks(&m(&less)).contains("        L0011: {\n"));
+        // A declaration with a comment after it, named after: the block stays.
+        let noted = src
+            .replace("            s = null;\n", "            int t = 0; // c\n")
+            .replace("        p(s);\n", "        int t = 3;\n");
+        assert_ne!(noted, src);
+        assert!(switch_breaks(&m(&noted)).contains("        L0011: {\n"));
         // Several names in one declaration: the block stays.
         let several = src
             .replace("            s = null;\n", "            int a, t;\n")
