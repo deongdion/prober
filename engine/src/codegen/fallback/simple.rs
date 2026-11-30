@@ -2307,10 +2307,10 @@ fn array_value(lines: &[String], w: usize) -> Option<(String, usize)> {
 /// next element first and names it nowhere else written as a `for` over what gave it, as
 /// the reference decompiler's `checkIterableForEach` writes one:
 /// `Iterator it = e.iterator(); while (it.hasNext()) { T x = it.next(); ..}` becomes
-/// `for (T x : e) { ..}` (`T` is `Object`, or the iterator's own type argument; names
-/// written whole or not, as at this stage they are whole). Where
-/// the declaration is the statement right before the loop (only comments between) and
-/// nothing after the loop in its block names `it`. For a method whose `iterator()` calls
+/// `for (Object x : e) { ..}` (names written whole or not, as at this stage they are
+/// whole), `e` the call's receiver, all of what comes before it. Where
+/// the declaration is the statement right before the loop (only comments and
+/// declarations of a literal between) and nothing after the loop in its block names `it`. For a method whose `iterator()` calls
 /// are each on an `Iterable` (the caller knows), so that `e` is one.
 pub fn iterable_for_each(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
@@ -2350,10 +2350,20 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
         return None;
     }
     let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
-    // The iterator's declaration, right before.
+    // The iterator's declaration, right before: but for comments and declarations of a
+    // literal at the loop's indent (`boolean z = false;`, which have no effect the
+    // iterator's call could see, before or after it; they stay where they are).
+    let of_literal = |l: &str| {
+        let t = l.trim();
+        indent(l) == pad
+            && declared_name(t).is_some()
+            && t.strip_suffix(';')
+                .and_then(|t| t.split_once(" = "))
+                .is_some_and(|(_, v)| literal(v))
+    };
     let decl = (0..w)
         .rev()
-        .find(|&d| lines.get(d).is_some_and(|l| !comment(l)))?;
+        .find(|&d| lines.get(d).is_some_and(|l| !comment(l) && !of_literal(l)))?;
     let dl = lines.get(decl)?;
     let dt = dl.trim();
     let commented = ["//", "/*"].iter().any(|c| masked_literals(dl).contains(c));
@@ -2363,21 +2373,30 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
     let (ty, value) = dt.strip_suffix(';')?.split_once(" = ")?;
     let ty = ty.strip_suffix(it)?.strip_suffix(' ')?;
     let ty = ty.strip_prefix("java.util.").unwrap_or(ty);
-    let own = match ty.strip_prefix("Iterator") {
-        Some("") => None,
-        Some(g) => Some(g.strip_prefix('<')?.strip_suffix('>')?),
-        None => return None,
-    };
+    if ty != "Iterator" && !ty.starts_with("Iterator<") {
+        return None;
+    }
     let iterable = value.strip_suffix(".iterator()")?;
     if iterable.is_empty() || iterable == "super" || !balanced_group(iterable) {
         return None;
     }
-    // Its outer brackets, where they hold all of it, left out.
-    let iterable = iterable
+    // The call's receiver, all of what comes before it: one postfix expression (no
+    // operator outside its brackets, none before it: not `(T) a`, `c ? a : b`, `x = a`),
+    // or one in brackets (which are left out).
+    let iterable = match iterable
         .strip_prefix('(')
         .and_then(|i| i.strip_suffix(')'))
         .filter(|i| balanced_group(i))
-        .unwrap_or(iterable);
+    {
+        Some(inner) => inner,
+        None => {
+            let prefixed = iterable.starts_with(['(', '!', '-', '~', '+']);
+            if prefixed || top_operators(iterable).is_none_or(|o| !o.is_empty()) {
+                return None;
+            }
+            iterable
+        }
+    };
     // The loop's end: the first line after its header indented no further, its `}`.
     let end = (w + 1..lines.len()).find(|&e| {
         lines
@@ -2396,9 +2415,9 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
     let element = declared_name(ft)?;
     let (head, init) = ft.strip_suffix(';')?.split_once(" = ")?;
     let et = head.strip_suffix(element)?.strip_suffix(' ')?;
+    // `Object` only: the iterable may be of a raw type, whatever the iterator's is.
     let object = et == "Object" || et == "java.lang.Object";
-    let typed = object || own.is_some_and(|g| g == et);
-    if indent(f) != pad + 4 || !bare(f) || init != format!("{it}.next()") || !typed {
+    if indent(f) != pad + 4 || !bare(f) || init != format!("{it}.next()") || !object {
         return None;
     }
     if element == it {
@@ -16634,11 +16653,14 @@ mod tests {
         let src = "        java.util.Iterator it = a.iterator();\n        // line 2\n        while (it.hasNext()) {\n            // line 3\n            java.lang.Object next = it.next();\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
         let want = "        // line 2\n        for (java.lang.Object next : a) {\n            // line 3\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
         assert_eq!(iterable_for_each(&m(src)), m(want));
-        // Its own type argument; a label; an iterable in brackets, or with a literal.
-        let own = src
-            .replace("Iterator it", "Iterator<String> it")
-            .replace("java.lang.Object next", "String next");
-        assert!(iterable_for_each(&m(&own)).contains("        for (String next : a) {\n"));
+        // A type argument (the element still `Object`); a label; an iterable in brackets,
+        // or with a literal.
+        let own = src.replace("Iterator it", "Iterator<String> it");
+        assert!(
+            iterable_for_each(&m(&own)).contains("        for (java.lang.Object next : a) {\n")
+        );
+        let brackets = src.replace("a.iterator()", "(c ? a : b).iterator()");
+        assert!(iterable_for_each(&m(&brackets)).contains(" next : c ? a : b) {\n"));
         let labeled = src.replace("        while (", "        L: while (");
         assert!(
             iterable_for_each(&m(&labeled))
@@ -16655,6 +16677,14 @@ mod tests {
             out.contains("        for (java.lang.Object next : m.get(\"; \")) {\n"),
             "{out}"
         );
+        // Declarations of a literal between: they stay before it.
+        let lits = src.replace(
+            "        // line 2\n",
+            "        boolean z = false;\n        String t = \"a\";\n",
+        );
+        let out = iterable_for_each(&m(&lits));
+        assert!(out.contains("        boolean z = false;\n        String t = \"a\";\n        for (java.lang.Object next : a) {\n"), "{out}");
+        assert!(!out.contains("iterator"), "{out}");
         let short = src.replace("java.lang.Object next", "Object next");
         assert!(iterable_for_each(&m(&short)).contains("        for (Object next : a) {\n"));
         // Left: `it` named again (in the body or after it), another element type, the read
@@ -16671,7 +16701,17 @@ mod tests {
             src.replace("it.next();", "it.next(); // c"),
             src.replace("a.iterator()", "super.iterator()"),
             src.replace("a.iterator()", "a.listIterator()"),
+            src.replace("Iterator it", "Iterator<String> it")
+                .replace("java.lang.Object next", "String next"),
+            src.replace("a.iterator()", "(java.util.Iterator) a.iterator()"),
+            src.replace("a.iterator()", "c ? a.iterator() : b.iterator()"),
+            src.replace("a.iterator()", "this.f = a.iterator()"),
+            src.replace("a.iterator()", "!a.iterator()"),
+            src.replace("a.iterator()", "-a.iterator()"),
             src.replace("        // line 2\n", "        z();\n"),
+            src.replace("        // line 2\n", "        int z = f();\n"),
+            src.replace("        // line 2\n", "        int z = 0; // c\n"),
+            src.replace("        // line 2\n", "            int z = 0;\n"),
         ] {
             assert_eq!(iterable_for_each(&m(&left)), m(&left), "{left}");
         }
