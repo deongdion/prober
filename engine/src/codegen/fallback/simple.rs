@@ -11403,9 +11403,10 @@ pub(super) fn spent() -> bool {
 }
 
 /// `n` lines moved (by a rewrite before them): their share of the work, a line's being
-/// less than going over its text; whether it was left.
+/// an eighth of a step (moving one takes about as long as eight steps of a scan);
+/// whether it was left.
 fn spend_moved(n: usize) -> bool {
-    spend(n / 32 + 1)
+    spend(n / 8 + 1)
 }
 
 /// Text `t` gone over whole: its share of the work, and whether it was left.
