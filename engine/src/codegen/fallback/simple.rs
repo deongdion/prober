@@ -2112,40 +2112,51 @@ fn named_in_block(lines: &[String], name: &str) -> Option<bool> {
 /// `for (T x : a) { ..}`. Where `i` is named nowhere else in the body and `a` (a variable)
 /// is changed nowhere in it; the element read first of the body's statements (as the
 /// loop reads it, each time round), nothing in it changing `n`. `n`'s declaration goes
-/// with it where nothing names `n` in the body or after it in its block; then the
-/// array's too, its value written in the header (read once there, as before the loop),
-/// where it is the statement right before (only comments between) and nothing else names
-/// `a` in the body or after it in its block.
+/// with it where nothing names `n` in the body or after it in its block.
+///
+/// Then, each loop over an array that its declaration `T[] a = e;` comes right before
+/// (only comments between) is written over `e` (read once there, as before the loop),
+/// where nothing else names `a` in the body or after it in its block and `e` is not
+/// `null` (a `for` over it is not Java). After every loop is written so: an outer loop
+/// is then over the array of the arrays its inner ones go over, as written.
 pub fn array_for_each(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     // From the last loop up: what changes is at or after the loop's length, so the places
     // of the loops before stay.
     for w in steps((0..lines.len()).rev()) {
-        let Some((head, read, length, array)) = array_loop(&lines, w) else {
+        let Some((head, read, length)) = array_loop(&lines, w) else {
             continue;
         };
-        let before = |d: Option<usize>, of: usize| d.is_none_or(|d| d < of);
-        if !(read > w && read < lines.len() && before(length, w))
-            || !before(array, length.unwrap_or(w))
-        {
+        if !(read > w && read < lines.len() && length.is_none_or(|d| d < w)) {
             continue;
         }
         lines.remove(read);
         if let Some(h) = lines.get_mut(w) {
             *h = head;
         }
-        for d in [length, array].into_iter().flatten() {
+        if let Some(d) = length {
             lines.remove(d);
         }
+    }
+    for w in steps((0..lines.len()).rev()) {
+        let Some((head, declared)) = array_value(&lines, w) else {
+            continue;
+        };
+        if declared >= w {
+            continue;
+        }
+        if let Some(h) = lines.get_mut(w) {
+            *h = head;
+        }
+        lines.remove(declared);
     }
     lines.concat()
 }
 
 /// For the loop whose header is line `w` of `lines`, as [`array_for_each`] writes it: its
-/// header written over the array, the line reading its element, and the lines declaring
-/// its length and the array where those go too.
-#[allow(clippy::type_complexity)]
-fn array_loop(lines: &[String], w: usize) -> Option<(String, usize, Option<usize>, Option<usize>)> {
+/// header written over the array, the line reading its element, and the line declaring
+/// its length where that goes too.
+fn array_loop(lines: &[String], w: usize) -> Option<(String, usize, Option<usize>)> {
     let line = lines.get(w)?;
     let pad = indent(line);
     // No comment or literal on the lines changed (their code is as written).
@@ -2225,44 +2236,190 @@ fn array_loop(lines: &[String], w: usize) -> Option<(String, usize, Option<usize
         Some(inside || named_in_block(after, n)?)
     };
     // The length's declaration goes where nothing else names it.
-    let (length, gone) = match length {
-        Some((d, n)) if !named(n)? => (Some(d), true),
-        Some(_) => (None, false),
-        None => (None, true),
+    let length = match length {
+        Some((d, n)) if !named(n)? => Some(d),
+        _ => None,
     };
-    // Then the array's, its value in the header.
-    let mut over = array.to_string();
-    let mut declared = None;
-    if gone && !named(array)? {
-        let from = length.unwrap_or(w);
-        let d = (0..from)
-            .rev()
-            .find(|&d| lines.get(d).is_some_and(|l| !comment(l)));
-        if let Some(d) = d
-            && let Some(dl) = lines.get(d)
-            && indent(dl) == pad
-            && code_of(dl).is_some()
-            && !["//", "/*"].iter().any(|c| masked_literals(dl).contains(c))
-            && declared_name(dl.trim()) == Some(array)
-            && let Some((head, value)) = dl
-                .trim()
-                .strip_suffix(';')
-                .and_then(|t| t.split_once(" = "))
-            && head
-                .strip_suffix(array)
-                .is_some_and(|t| t.trim_end().ends_with(']'))
-        {
-            over = value.to_string();
-            declared = Some(d);
-        }
+    let eol = if line.ends_with('\n') { "\n" } else { "" };
+    let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
+    let head = format!(
+        "{}{labels}for ({ty} {element} : {array}) {{{eol}",
+        " ".repeat(pad)
+    );
+    Some((head, w + 1 + first, length))
+}
+
+/// For the `for` over an array whose header is line `w` of `lines`, as [`array_for_each`]
+/// writes it over the array's value: its header so, and the line declaring the array.
+fn array_value(lines: &[String], w: usize) -> Option<(String, usize)> {
+    let line = lines.get(w)?;
+    let pad = indent(line);
+    if code_of(line).is_none_or(|c| c.trim() != line.trim()) {
+        return None;
+    }
+    let (labels, rest) = labeled(line.trim());
+    let inner = rest.strip_prefix("for (")?.strip_suffix(") {")?;
+    let (element, array) = inner.rsplit_once(" : ")?;
+    if !is_name(array) || array == "this" || element.contains(';') {
+        return None;
+    }
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    let end = (w + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    let close = lines.get(end)?;
+    if indent(close) != pad || close.trim() != "}" {
+        return None;
+    }
+    let body = lines.get(w + 1..end)?;
+    let inside = body
+        .iter()
+        .any(|l| code_of(l).is_none_or(|c| line_names(&c).iter().any(|x| x == array)));
+    if inside || named_in_block(lines.get(end + 1..)?, array)? {
+        return None;
+    }
+    let d = (0..w)
+        .rev()
+        .find(|&d| lines.get(d).is_some_and(|l| !comment(l)))?;
+    let dl = lines.get(d)?;
+    let commented = ["//", "/*"].iter().any(|c| masked_literals(dl).contains(c));
+    if indent(dl) != pad || code_of(dl).is_none() || commented {
+        return None;
+    }
+    let dt = dl.trim();
+    let (head, value) = dt.strip_suffix(';')?.split_once(" = ")?;
+    let ty = head.strip_suffix(array)?.trim_end();
+    if declared_name(dt) != Some(array) || !ty.ends_with(']') || value == "null" {
+        return None;
     }
     let eol = if line.ends_with('\n') { "\n" } else { "" };
     let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
     let head = format!(
-        "{}{labels}for ({ty} {element} : {over}) {{{eol}",
+        "{}{labels}for ({element} : {value}) {{{eol}",
         " ".repeat(pad)
     );
-    Some((head, w + 1 + first, length, declared))
+    Some((head, d))
+}
+
+/// `text` (restructure mode, a method's) with each loop over an iterator that reads its
+/// next element first and names it nowhere else written as a `for` over what gave it, as
+/// the reference decompiler's `checkIterableForEach` writes one:
+/// `Iterator it = e.iterator(); while (it.hasNext()) { T x = it.next(); ..}` becomes
+/// `for (T x : e) { ..}` (`T` is `Object`, or the iterator's own type argument; names
+/// written whole or not, as at this stage they are whole). Where
+/// the declaration is the statement right before the loop (only comments between) and
+/// nothing after the loop in its block names `it`. For a method whose `iterator()` calls
+/// are each on an `Iterable` (the caller knows), so that `e` is one.
+pub fn iterable_for_each(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // From the last loop up: what changes is at or after the loop's declaration.
+    for w in steps((0..lines.len()).rev()) {
+        let Some((head, read, decl)) = iterator_loop(&lines, w) else {
+            continue;
+        };
+        if !(decl < w && w < read && read < lines.len()) {
+            continue;
+        }
+        lines.remove(read);
+        if let Some(h) = lines.get_mut(w) {
+            *h = head;
+        }
+        lines.remove(decl);
+    }
+    lines.concat()
+}
+
+/// For the loop whose header is line `w` of `lines`, as [`iterable_for_each`] writes it:
+/// its header written over the iterable, the line reading its element, and the line
+/// declaring the iterator.
+fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
+    let line = lines.get(w)?;
+    let pad = indent(line);
+    // No comment on the lines changed; no literal either, but in the iterable.
+    let bare = |l: &str| code_of(l).is_some_and(|c| c.trim() == l.trim());
+    if !bare(line) {
+        return None;
+    }
+    let (labels, rest) = labeled(line.trim());
+    let it = rest
+        .strip_prefix("while (")?
+        .strip_suffix(".hasNext()) {")?;
+    if !is_name(it) {
+        return None;
+    }
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    // The iterator's declaration, right before.
+    let decl = (0..w)
+        .rev()
+        .find(|&d| lines.get(d).is_some_and(|l| !comment(l)))?;
+    let dl = lines.get(decl)?;
+    let dt = dl.trim();
+    let commented = ["//", "/*"].iter().any(|c| masked_literals(dl).contains(c));
+    if indent(dl) != pad || code_of(dl).is_none() || commented || declared_name(dt) != Some(it) {
+        return None;
+    }
+    let (ty, value) = dt.strip_suffix(';')?.split_once(" = ")?;
+    let ty = ty.strip_suffix(it)?.strip_suffix(' ')?;
+    let ty = ty.strip_prefix("java.util.").unwrap_or(ty);
+    let own = match ty.strip_prefix("Iterator") {
+        Some("") => None,
+        Some(g) => Some(g.strip_prefix('<')?.strip_suffix('>')?),
+        None => return None,
+    };
+    let iterable = value.strip_suffix(".iterator()")?;
+    if iterable.is_empty() || iterable == "super" || !balanced_group(iterable) {
+        return None;
+    }
+    // Its outer brackets, where they hold all of it, left out.
+    let iterable = iterable
+        .strip_prefix('(')
+        .and_then(|i| i.strip_suffix(')'))
+        .filter(|i| balanced_group(i))
+        .unwrap_or(iterable);
+    // The loop's end: the first line after its header indented no further, its `}`.
+    let end = (w + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    let close = lines.get(end)?;
+    if indent(close) != pad || close.trim() != "}" {
+        return None;
+    }
+    let body = lines.get(w + 1..end)?;
+    // The first statement: the element read.
+    let first = (0..body.len()).find(|&q| body.get(q).is_some_and(|l| !comment(l)))?;
+    let f = body.get(first)?;
+    let ft = f.trim();
+    let element = declared_name(ft)?;
+    let (head, init) = ft.strip_suffix(';')?.split_once(" = ")?;
+    let et = head.strip_suffix(element)?.strip_suffix(' ')?;
+    let object = et == "Object" || et == "java.lang.Object";
+    let typed = object || own.is_some_and(|g| g == et);
+    if indent(f) != pad + 4 || !bare(f) || init != format!("{it}.next()") || !typed {
+        return None;
+    }
+    if element == it {
+        return None;
+    }
+    // `it` named nowhere else: in the body, or after the loop in its block.
+    for (r, l) in body.iter().enumerate() {
+        if r != first && code_of(l).is_none_or(|c| line_names(&c).iter().any(|n| n == it)) {
+            return None;
+        }
+    }
+    if named_in_block(lines.get(end + 1..)?, it)? {
+        return None;
+    }
+    let eol = if line.ends_with('\n') { "\n" } else { "" };
+    let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
+    let head = format!(
+        "{}{labels}for ({et} {element} : {iterable}) {{{eol}",
+        " ".repeat(pad)
+    );
+    Some((head, w + 1 + first, decl))
 }
 
 /// `text` (restructure mode, a method's) with each `break L;` in a `switch` (no loop or
@@ -16471,6 +16628,56 @@ mod tests {
     }
 
     #[test]
+    fn iterable_for_each_from_iterator_loops() {
+        use super::iterable_for_each;
+        let m = |body: &str| format!("    void f(List a) {{\n{body}    }}\n");
+        let src = "        java.util.Iterator it = a.iterator();\n        // line 2\n        while (it.hasNext()) {\n            // line 3\n            java.lang.Object next = it.next();\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
+        let want = "        // line 2\n        for (java.lang.Object next : a) {\n            // line 3\n            String s = (String) next;\n            x(s);\n        }\n        y();\n";
+        assert_eq!(iterable_for_each(&m(src)), m(want));
+        // Its own type argument; a label; an iterable in brackets, or with a literal.
+        let own = src
+            .replace("Iterator it", "Iterator<String> it")
+            .replace("java.lang.Object next", "String next");
+        assert!(iterable_for_each(&m(&own)).contains("        for (String next : a) {\n"));
+        let labeled = src.replace("        while (", "        L: while (");
+        assert!(
+            iterable_for_each(&m(&labeled))
+                .contains("        L: for (java.lang.Object next : a) {\n")
+        );
+        let cast = src.replace("a.iterator()", "((List) a).iterator()");
+        assert!(
+            iterable_for_each(&m(&cast))
+                .contains("        for (java.lang.Object next : (List) a) {\n")
+        );
+        let lit = src.replace("a.iterator()", "m.get(\"; \").iterator()");
+        let out = iterable_for_each(&m(&lit));
+        assert!(
+            out.contains("        for (java.lang.Object next : m.get(\"; \")) {\n"),
+            "{out}"
+        );
+        let short = src.replace("java.lang.Object next", "Object next");
+        assert!(iterable_for_each(&m(&short)).contains("        for (Object next : a) {\n"));
+        // Left: `it` named again (in the body or after it), another element type, the read
+        // not first or of another iterator, another declaration, a comment on a line
+        // changed, `super`'s.
+        for left in [
+            src.replace("            x(s);\n", "            it.remove();\n"),
+            src.replace("        y();\n", "        y(it);\n"),
+            src.replace("java.lang.Object next", "String next"),
+            src.replace("            // line 3\n", "            z();\n"),
+            src.replace("= it.next();", "= other.next();"),
+            src.replace("Iterator it", "ListIterator it"),
+            src.replace("a.iterator();", "a.iterator(); // c"),
+            src.replace("it.next();", "it.next(); // c"),
+            src.replace("a.iterator()", "super.iterator()"),
+            src.replace("a.iterator()", "a.listIterator()"),
+            src.replace("        // line 2\n", "        z();\n"),
+        ] {
+            assert_eq!(iterable_for_each(&m(&left)), m(&left), "{left}");
+        }
+    }
+
+    #[test]
     fn array_for_each_from_indexed_loops() {
         use super::array_for_each;
         let m = |body: &str| format!("    void f(int[] a) {{\n{body}    }}\n");
@@ -16501,6 +16708,16 @@ mod tests {
             assert!(out.contains("        for (int n : a) {\n"), "{out}");
             assert!(out.contains(" a = s.split("), "{out}");
         }
+        // `null` as the array: it stays.
+        let null = format!("        int[] a = null;\n{src}");
+        assert!(
+            array_for_each(&m(&null))
+                .contains("        int[] a = null;\n        for (int n : a) {\n")
+        );
+        // Arrays of arrays: each loop over its own.
+        let rows = "        for (int i = 0; i < a.length; i++) {\n            int[] row = a[i];\n            for (int j = 0; j < row.length; j++) {\n                int v = row[j];\n                s += v;\n            }\n        }\n";
+        let want_rows = "        for (int[] row : a) {\n            for (int v : row) {\n                s += v;\n            }\n        }\n";
+        assert_eq!(array_for_each(&m(rows)), m(want_rows));
         // The length named after the loop: its declaration stays (and the array's).
         let named = src.replace("        y();\n", "        y(length);\n");
         let out = array_for_each(&m(&named));

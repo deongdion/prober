@@ -2931,6 +2931,11 @@ fn write_method(
                     &simple::unlabel_jumps(&m),
                 )));
                 let m = simple::array_for_each(&m);
+                let m = if iterators_iterable(ctx, &code) {
+                    simple::iterable_for_each(&m)
+                } else {
+                    m
+                };
                 let m = simple::implicit_receivers(
                     &m,
                     &own,
@@ -3070,6 +3075,41 @@ fn debug_event(ctx: &Ctx, ev: &crate::dex::debug::Event, line: &mut Option<u32>,
             let _ = writeln!(out, "        {}", Note::RestartLocal(reg));
         }
     }
+}
+
+/// Whether each call of an `iterator` method in `code` is an instance call (not of
+/// `super`) taking nothing and giving a `java.util.Iterator`, on a class known to be an
+/// `Iterable`: what lets a loop over its iterator be written as a `for` over its receiver
+/// (see [`simple::iterable_for_each`]). False where an instruction is not read.
+fn iterators_iterable(ctx: &Ctx, code: &crate::dex::CodeItem) -> bool {
+    for item in code.insns.iter() {
+        let insn = match item {
+            Ok(Item::Insn(i)) => i,
+            Ok(Item::Payload(..)) => continue,
+            Err(_) => return false,
+        };
+        if !matches!(insn.opcode, 0x6e..=0x72 | 0x74..=0x78) {
+            continue;
+        }
+        let Ok(callee) = ctx.dex.method(insn.index) else {
+            return false;
+        };
+        if ctx.dex.string(callee.name).ok().as_deref() != Some("iterator") {
+            continue;
+        }
+        let Ok(proto) = ctx.dex.proto(callee.proto) else {
+            return false;
+        };
+        let instance = matches!(insn.opcode, 0x6e | 0x72 | 0x74 | 0x78);
+        let iterable = ctx
+            .hierarchy
+            .assignable(ctx.raw_ty(callee.class), "java.lang.Iterable");
+        let gives = ctx.raw_ty(proto.return_type) == "java.util.Iterator";
+        if !instance || proto.parameters_off != 0 || !gives || iterable != Some(true) {
+            return false;
+        }
+    }
+    true
 }
 
 fn write_insn(ctx: &Ctx, insns: &crate::dex::insn::Insns, insn: &Insn, out: &mut String) {
