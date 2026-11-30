@@ -1776,32 +1776,105 @@ fn compound_assign(lines: &[String], k: usize, line: &str) -> Option<String> {
         return None;
     }
     // The type of the operation, where the text tells it: the wider of its operands'
-    // (a shift's its left one's), at least an `int`.
-    if is_name(target)
-        && let Some(ty) = declared_type(lines, k, target)
-    {
-        const ORDER: [&str; 4] = ["int", "long", "float", "double"];
-        let rank = |t: &str| ORDER.iter().position(|&o| o == t);
+    // (a shift's its left one's), at least an `int`; a boxed number's as its value's.
+    let ty = is_name(target)
+        .then(|| declared_type(lines, k, target))
+        .flatten()
+        .map(|t| unboxed(&t).to_string());
+    if let Some(ty) = &ty {
+        if matches!(ty.as_str(), "byte" | "short" | "char") {
+            return None;
+        }
         let shift = matches!(op, "<<" | ">>" | ">>>");
-        let wide = match known_type(operand) {
-            Some(t) if !shift => rank(t).unwrap_or(0),
-            _ => 0,
+        let wide = if shift {
+            0
+        } else {
+            widest_in(lines, k, operand)
         };
-        let fits = match ty.as_str() {
-            "byte" | "short" | "char" => false,
-            t => rank(t).is_none_or(|r| r >= wide),
-        };
-        if !fits {
+        if numeric_rank(ty).is_some_and(|r| r < wide) {
             return None;
         }
     }
+    // `++` of a number only (of a variable of another type, a string's, `+= 1`).
+    let number = ty.as_deref().is_none_or(|t| numeric_rank(t).is_some());
     let lead = body.get(..pad)?;
     let written = match (op, operand) {
-        ("+", "1" | "1L") => format!("{target}++"),
-        ("-", "1" | "1L") => format!("{target}--"),
+        ("+", "1" | "1L") if number => format!("{target}++"),
+        ("-", "1" | "1L") if number => format!("{target}--"),
         _ => format!("{target} {op}= {operand}"),
     };
     Some(format!("{lead}{written};{end}"))
+}
+
+/// How wide numeric type `t` is (`int` and narrower 0, `long` 1, `float` 2, `double`
+/// 3), `None` for no such type.
+fn numeric_rank(t: &str) -> Option<usize> {
+    match t {
+        "byte" | "short" | "char" | "int" => Some(0),
+        "long" => Some(1),
+        "float" => Some(2),
+        "double" => Some(3),
+        _ => None,
+    }
+}
+
+/// The primitive type a boxed number's class (`Integer`, `java.lang.Long`) holds, any
+/// other type as it is.
+fn unboxed(t: &str) -> &str {
+    match t.strip_prefix("java.lang.").unwrap_or(t) {
+        "Integer" => "int",
+        "Long" => "long",
+        "Short" => "short",
+        "Byte" => "byte",
+        "Character" => "char",
+        "Float" => "float",
+        "Double" => "double",
+        "Boolean" => "boolean",
+        _ => t,
+    }
+}
+
+/// The widest numeric type ([`numeric_rank`]) expression `e` (in line `k` of `lines`)
+/// names that the text tells: of its number literals, its primitive casts and its
+/// variables declared in the method; 0 where none. Wider than its type may be (a cast
+/// narrows what it is of, a call takes its own arguments), never narrower but for what
+/// the text does not tell (fields, calls, elements).
+fn widest_in(lines: &[String], k: usize, e: &str) -> usize {
+    let Some(bare) = without_literals(e) else {
+        return 0;
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
+    let chars: Vec<char> = bare.chars().collect();
+    let mut widest = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars.get(at).is_some_and(|&c| word(c)) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while chars.get(at).is_some_and(|&c| word(c)) {
+            at += 1;
+        }
+        let token: String = chars.get(start..at).unwrap_or_default().iter().collect();
+        let before = start.checked_sub(1).and_then(|b| chars.get(b)).copied();
+        let next = chars
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .find(|c| **c != ' ');
+        let rank = if token.starts_with(|c: char| c.is_ascii_digit()) {
+            known_type(&token).and_then(numeric_rank)
+        } else if before == Some('(') && next == Some(&')') && numeric_rank(&token).is_some() {
+            numeric_rank(&token)
+        } else if is_name(&token) && before != Some('.') && next != Some(&'(') {
+            declared_type(lines, k, &token).and_then(|t| numeric_rank(unboxed(&t)))
+        } else {
+            None
+        };
+        widest = widest.max(rank.unwrap_or(0));
+    }
+    widest
 }
 
 /// Whether `e` is whole in itself: no bracket in it closes one it did not open (so
@@ -2594,10 +2667,18 @@ fn declares(s: &str) -> bool {
 /// taken off; `None` when not found (a lambda between: its parameters are not read).
 fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
     let h = method_head(lines, before)?;
-    let bare = |ty: &str| ty.strip_prefix("final ").unwrap_or(ty).to_string();
+    let bare = |ty: &str| without_modifiers(ty).to_string();
+    // Only a declaration in a block still open at `before` (one indented no further than
+    // any line between: a block closed since is indented further than its `}`).
+    let mut open = lines.get(before).map_or(0, |l| indent(l));
     let local = lines.get(h + 1..before)?.iter().rev().find_map(|l| {
         let t = l.trim();
-        if declared_name(t)? != z {
+        if t.is_empty() {
+            return None;
+        }
+        let within = indent(l) <= open;
+        open = open.min(indent(l));
+        if !within || declared_name(t)? != z {
             return None;
         }
         let head = t.strip_suffix(';')?;
@@ -2614,6 +2695,45 @@ fn declared_type(lines: &[String], before: usize, z: &str) -> Option<String> {
         let (ty, n) = p.rsplit_once(' ')?;
         (n == z).then(|| bare(ty))
     })
+}
+
+/// Type `ty` as declared, without the modifiers and annotations before it (`final`,
+/// `@Nullable`, `@A(x = 1)`).
+fn without_modifiers(ty: &str) -> &str {
+    let mut t = ty.trim_start();
+    for _ in steps(0..16) {
+        if let Some(r) = t.strip_prefix("final ") {
+            t = r.trim_start();
+            continue;
+        }
+        let Some(r) = t.strip_prefix('@') else {
+            break;
+        };
+        let name_end = r
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+            .unwrap_or(r.len());
+        let (_, mut rest) = r.split_at(name_end);
+        if rest.starts_with('(') {
+            let mut depth = 0i32;
+            let mut end = None;
+            for (k, c) in rest.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(k + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = rest.get(end.unwrap_or(rest.len())..).unwrap_or_default();
+        }
+        t = rest.trim_start();
+    }
+    t
 }
 
 /// The class value `x` is certainly of, from the whole of it: an object made (`new C(..)`,
@@ -2633,8 +2753,11 @@ fn made_of(x: &str) -> Option<&str> {
             class
         });
     }
-    let (class, _) = x.strip_prefix('(')?.split_once(") ")?;
-    (top_operators(x)?.is_empty() && is_type_name(class)).then_some(class)
+    let (class, operand) = x.strip_prefix('(')?.split_once(") ")?;
+    // (`(C) -y` and `(C) +y` Java reads as `C` less or plus `y`, but of a primitive.)
+    let primitive = numeric_rank(class).is_some() || class == "boolean";
+    let signed = operand.starts_with(['-', '+']);
+    (top_operators(x)?.is_empty() && is_type_name(class) && (primitive || !signed)).then_some(class)
 }
 
 /// Whether `t` is written as a type's name: a primitive one, or names joined by dots;
@@ -14507,6 +14630,30 @@ mod tests {
             f("Object", "!q", "new int[2][3]", "(Long) o"),
             folded("Object", "q ? (Long) o : new int[2][3]")
         );
+        // An annotated parameter's type, the annotation off.
+        let annotated = block("Object", "q", "(String) x", "y").replace(
+            "    void f() {
+        Object z;
+",
+            "    void f(@Nullable Object z) {
+",
+        );
+        assert_eq!(
+            fold_booleans(&annotated),
+            "    void f(@Nullable Object z) {
+        z = !q ? y : (String) x;
+        g(z);
+    }
+"
+        );
+        let annotated = block("Object", "q", "(Integer) a", "(Long) o").replace(
+            "    void f() {
+        Object z;
+",
+            "    void f(@Nullable Object z) {
+",
+        );
+        assert_eq!(fold_booleans(&annotated), annotated);
         // A parameter after one of a type with arguments.
         let generic = block("short", "q", "1", "2").replace(
             "    void f() {\n        short z;\n",
@@ -14548,6 +14695,9 @@ mod tests {
             block("Object", "!q", "new Foo().getI()", "(Long) o"),
             block("Object", "!q", "\"a\".length()", "(Long) o"),
             block("Object", "!q", "(Foo) a + b", "(Long) o"),
+            block("Object", "!q", "(Foo) -a", "(Long) o"),
+            block("@Nullable Object", "!q", "(Integer) a", "(Long) o"),
+            block("@A(x = 1) final Integer", "!q", "o", "1"),
             block("Runnable", "!q", "() -> h()", "r"),
             block("boolean", "!q", "x", "true"),
             block("int", "a ? b : c", "1", "0"),
@@ -14970,6 +15120,50 @@ mod tests {
             ("float v = 0.0f;", "v = v + 1.0d;"),
         ] {
             assert_eq!(compound_assigns(&method(decl, l)), method(decl, l), "{l}");
+        }
+        // A parameter's type, its annotations off; a variable's, an operand's, a boxed
+        // number's; a declaration in a block closed since not one.
+        let in_method = |head: &str, body: &[&str]| {
+            let mut t = format!("    void m({head}) {{\n");
+            for l in body {
+                t.push_str(&format!("        {l}\n"));
+            }
+            t + "    }\n"
+        };
+        for (head, body, to) in [
+            ("int x, int y", &["x = x + y;"][..], &["x += y;"][..]),
+            ("int x, long y", &["y = y + x;"], &["y += x;"]),
+            ("String s", &["s = s + 1;"], &["s += 1;"]),
+            ("Integer n", &["n = n - 1;"], &["n--;"]),
+            (
+                "",
+                &["{", "    byte z = 0;", "}", "z = z + 1;"],
+                &["{", "    byte z = 0;", "}", "z++;"],
+            ),
+        ] {
+            assert_eq!(
+                compound_assigns(&in_method(head, body)),
+                in_method(head, to),
+                "{body:?}"
+            );
+        }
+        for (head, body) in [
+            ("@Nullable byte z", &["z = z + 1;"][..]),
+            ("Byte b", &["b = b + 1;"]),
+            ("Short s", &["s = s - 1;"]),
+            ("Character c", &["c = c + 1;"]),
+            ("long y", &["int x = 0;", "x = x | y;"]),
+            ("long y", &["int x = 0;", "x = x + (long) y;"]),
+            ("int y", &["int x = 0;", "x = x + 1L * y;"]),
+            ("int y", &["int x = 0;", "x = x + (y * 2L);"]),
+            ("Long y", &["int x = 0;", "x = x + y;"]),
+            ("double d", &["float v = 0.0f;", "v = v * d;"]),
+        ] {
+            assert_eq!(
+                compound_assigns(&in_method(head, body)),
+                in_method(head, body),
+                "{body:?}"
+            );
         }
         // Each line on its own, the last without a line end.
         assert_eq!(
