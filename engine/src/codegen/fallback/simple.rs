@@ -2046,34 +2046,9 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
             return None;
         }
     }
-    // Nothing after the loop names `i`, to the end of the block declaring it: the first
-    // `}` closing a block not opened since (a case's label ends no block; a braced case
-    // after it opens and closes its own). Each brace counted, outside literals and
-    // comments; the line closing it read up to its `}` (what is before it is in the block).
-    let mut depth = 0usize;
-    for l in steps(lines.get(end + 1..)?) {
-        let code = code_of(l)?;
-        let mut closed = None;
-        for (k, c) in code.char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => match depth.checked_sub(1) {
-                    Some(d) => depth = d,
-                    None => {
-                        closed = Some(k);
-                        break;
-                    }
-                },
-                _ => {}
-            }
-        }
-        let read = code.get(..closed.unwrap_or(code.len())).unwrap_or_default();
-        if line_names(read).iter().any(|n| n == name) {
-            return None;
-        }
-        if closed.is_some() {
-            break;
-        }
+    // Nothing after the loop names `i`, to the end of the block declaring it.
+    if named_in_block(lines.get(end + 1..)?, name)? {
+        return None;
     }
     // The step's line comments, right before it (where a variable's scope ends, it
     // stays in the body: `// end local`).
@@ -2092,6 +2067,202 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
         " ".repeat(pad)
     );
     Some((decl, w + 1 + notes, w + 1 + at, head))
+}
+
+/// Whether `lines` (the ones after a statement) name variable `name` before the end of
+/// the block they are in: the first `}` closing a block not opened in them (a case's
+/// label ends no block; a braced case after it opens and closes its own). Each brace
+/// counted, outside literals and comments; the line closing it read up to its `}` (what
+/// is before it is in the block). None where a line's literal or block comment is not
+/// closed in it (not read).
+fn named_in_block(lines: &[String], name: &str) -> Option<bool> {
+    let mut depth = 0usize;
+    for l in steps(lines) {
+        let code = code_of(l)?;
+        let mut closed = None;
+        for (k, c) in code.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => {
+                        closed = Some(k);
+                        break;
+                    }
+                },
+                _ => {}
+            }
+        }
+        let read = code.get(..closed.unwrap_or(code.len())).unwrap_or_default();
+        if line_names(read).iter().any(|n| n == name) {
+            return Some(true);
+        }
+        if closed.is_some() {
+            break;
+        }
+    }
+    Some(false)
+}
+
+/// `text` (restructure mode, a method's, its `for` headers as [`for_loops`] writes them)
+/// with each loop over an array's indexes that reads only its elements, in order, written
+/// as a `for` over the array, as the reference decompiler's `checkArrayForEach` writes
+/// one: `for (int i = 0; i < n; i++) { T x = a[i]; ..}` (`n` the array's `a.length`, the
+/// statement declaring it right before the loop, or `a.length` itself) becomes
+/// `for (T x : a) { ..}`. Where `i` is named nowhere else in the body and `a` (a variable)
+/// is changed nowhere in it; the element read first of the body's statements (as the
+/// loop reads it, each time round), nothing in it changing `n`. `n`'s declaration goes
+/// with it where nothing names `n` in the body or after it in its block; then the
+/// array's too, its value written in the header (read once there, as before the loop),
+/// where it is the statement right before (only comments between) and nothing else names
+/// `a` in the body or after it in its block.
+pub fn array_for_each(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // From the last loop up: what changes is at or after the loop's length, so the places
+    // of the loops before stay.
+    for w in steps((0..lines.len()).rev()) {
+        let Some((head, read, length, array)) = array_loop(&lines, w) else {
+            continue;
+        };
+        let before = |d: Option<usize>, of: usize| d.is_none_or(|d| d < of);
+        if !(read > w && read < lines.len() && before(length, w))
+            || !before(array, length.unwrap_or(w))
+        {
+            continue;
+        }
+        lines.remove(read);
+        if let Some(h) = lines.get_mut(w) {
+            *h = head;
+        }
+        for d in [length, array].into_iter().flatten() {
+            lines.remove(d);
+        }
+    }
+    lines.concat()
+}
+
+/// For the loop whose header is line `w` of `lines`, as [`array_for_each`] writes it: its
+/// header written over the array, the line reading its element, and the lines declaring
+/// its length and the array where those go too.
+#[allow(clippy::type_complexity)]
+fn array_loop(lines: &[String], w: usize) -> Option<(String, usize, Option<usize>, Option<usize>)> {
+    let line = lines.get(w)?;
+    let pad = indent(line);
+    // No comment or literal on the lines changed (their code is as written).
+    let bare = |l: &str| code_of(l).is_some_and(|c| c.trim() == l.trim());
+    if !bare(line) {
+        return None;
+    }
+    let (labels, rest) = labeled(line.trim());
+    let inner = rest.strip_prefix("for (int ")?.strip_suffix(") {")?;
+    let (index, rest) = inner.split_once(" = 0; ")?;
+    let bound = rest
+        .strip_prefix(index)?
+        .strip_prefix(" < ")?
+        .strip_suffix(&format!("; {index}++"))?;
+    if !is_name(index) {
+        return None;
+    }
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    // The loop's end: the first line after its header indented no further, its `}`.
+    let end = (w + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    let close = lines.get(end)?;
+    if indent(close) != pad || close.trim() != "}" {
+        return None;
+    }
+    let body = lines.get(w + 1..end)?;
+    // The first statement: the element read, at the body's indent.
+    let first = (0..body.len()).find(|&q| body.get(q).is_some_and(|l| !comment(l)))?;
+    let f = body.get(first)?;
+    let ft = f.trim();
+    let element = declared_name(ft)?;
+    let (decl, init) = ft.strip_suffix(';')?.split_once(" = ")?;
+    let ty = decl.strip_suffix(element)?.strip_suffix(' ')?;
+    let array = init.strip_suffix(&format!("[{index}]"))?;
+    if indent(f) != pad + 4 || !bare(f) || !is_name(array) || array == "this" {
+        return None;
+    }
+    // The length: `a.length`, or a variable the statement right before declares so.
+    let length = if bound == format!("{array}.length") {
+        None
+    } else {
+        let d = (0..w)
+            .rev()
+            .find(|&d| lines.get(d).is_some_and(|l| !comment(l)))?;
+        let dl = lines.get(d)?;
+        let want = format!("int {bound} = {array}.length;");
+        if !is_name(bound) || indent(dl) != pad || dl.trim() != want || !bare(dl) {
+            return None;
+        }
+        Some((d, bound))
+    };
+    let names = [index, array, element];
+    if length.is_some_and(|(_, n)| names.contains(&n)) || index == array || index == element {
+        return None;
+    }
+    // `i` named nowhere else in the body, `a` and `n` changed nowhere in it.
+    let bound_changed = |t: &str| length.is_some_and(|(_, n)| changes(t, n));
+    for (r, l) in body.iter().enumerate() {
+        if r == first {
+            continue;
+        }
+        let code = code_of(l)?;
+        let t = l.trim();
+        if line_names(&code).iter().any(|n| n == index) || changes(t, array) || bound_changed(t) {
+            return None;
+        }
+    }
+    // A name the body (but its element read) or the rest of the block names.
+    let after = lines.get(end + 1..)?;
+    let named = |n: &str| -> Option<bool> {
+        let inside = body.iter().enumerate().any(|(r, l)| {
+            r != first && code_of(l).is_none_or(|c| line_names(&c).iter().any(|x| x == n))
+        });
+        Some(inside || named_in_block(after, n)?)
+    };
+    // The length's declaration goes where nothing else names it.
+    let (length, gone) = match length {
+        Some((d, n)) if !named(n)? => (Some(d), true),
+        Some(_) => (None, false),
+        None => (None, true),
+    };
+    // Then the array's, its value in the header.
+    let mut over = array.to_string();
+    let mut declared = None;
+    if gone && !named(array)? {
+        let from = length.unwrap_or(w);
+        let d = (0..from)
+            .rev()
+            .find(|&d| lines.get(d).is_some_and(|l| !comment(l)));
+        if let Some(d) = d
+            && let Some(dl) = lines.get(d)
+            && indent(dl) == pad
+            && code_of(dl).is_some()
+            && !["//", "/*"].iter().any(|c| masked_literals(dl).contains(c))
+            && declared_name(dl.trim()) == Some(array)
+            && let Some((head, value)) = dl
+                .trim()
+                .strip_suffix(';')
+                .and_then(|t| t.split_once(" = "))
+            && head
+                .strip_suffix(array)
+                .is_some_and(|t| t.trim_end().ends_with(']'))
+        {
+            over = value.to_string();
+            declared = Some(d);
+        }
+    }
+    let eol = if line.ends_with('\n') { "\n" } else { "" };
+    let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
+    let head = format!(
+        "{}{labels}for ({ty} {element} : {over}) {{{eol}",
+        " ".repeat(pad)
+    );
+    Some((head, w + 1 + first, length, declared))
 }
 
 /// `text` (restructure mode, a method's) with each `break L;` in a `switch` (no loop or
@@ -16297,6 +16468,65 @@ mod tests {
             implicit_receivers(text, "C", &fields, Some(&HashSet::new())),
             "C C = f(); C.h(); g();"
         );
+    }
+
+    #[test]
+    fn array_for_each_from_indexed_loops() {
+        use super::array_for_each;
+        let m = |body: &str| format!("    void f(int[] a) {{\n{body}    }}\n");
+        let src = "        int length = a.length;\n        for (int i = 0; i < length; i++) {\n            // line 3\n            int n = a[i];\n            s += n;\n        }\n        y();\n";
+        let want = "        for (int n : a) {\n            // line 3\n            s += n;\n        }\n        y();\n";
+        assert_eq!(array_for_each(&m(src)), m(want));
+        // The bound as `a.length`; a label.
+        let direct = "        L: for (int i = 0; i < a.length; i++) {\n            int n = a[i];\n            s += n;\n        }\n";
+        let want_direct = "        L: for (int n : a) {\n            s += n;\n        }\n";
+        assert_eq!(array_for_each(&m(direct)), m(want_direct));
+        // The array's declaration right before: its value in the header (a literal in it
+        // too).
+        let declared = format!(
+            "        // line 1\n        String[] a = s.split(\"; \");\n        // line 2\n{src}"
+        );
+        let want_declared = format!(
+            "        // line 1\n        // line 2\n{}",
+            want.replace(": a)", ": s.split(\"; \"))")
+        );
+        assert_eq!(array_for_each(&m(&declared)), m(&want_declared));
+        // Named after the loop, or with a comment on its line: the array stays.
+        for kept in [
+            declared.replace("        y();\n", "        y(a);\n"),
+            declared.replace("(\"; \");\n", "(\"; \"); // c\n"),
+            declared.replace("            s += n;\n", "            s += n + a[0];\n"),
+        ] {
+            let out = array_for_each(&m(&kept));
+            assert!(out.contains("        for (int n : a) {\n"), "{out}");
+            assert!(out.contains(" a = s.split("), "{out}");
+        }
+        // The length named after the loop: its declaration stays (and the array's).
+        let named = src.replace("        y();\n", "        y(length);\n");
+        let out = array_for_each(&m(&named));
+        assert!(out.contains("        int length = a.length;\n        for (int n : a) {\n"));
+        // Left: `i` named again, the array or the length changed in the body, the read not
+        // the first statement or of another index, another bound or step, a comment on a
+        // line changed.
+        for left in [
+            src.replace("            s += n;\n", "            s += n + i;\n"),
+            src.replace("            s += n;\n", "            a = b;\n"),
+            src.replace("            s += n;\n", "            length--;\n"),
+            src.replace("            // line 3\n", "            x();\n"),
+            src.replace("a[i];", "a[i + 1];"),
+            src.replace("a[i];", "b[i];"),
+            src.replace("int length = a.length;", "int length = b.length;"),
+            src.replace("i < length", "i <= length"),
+            src.replace("; i++)", "; i += 2)"),
+            src.replace("a[i];", "a[i]; // c"),
+            src.replace("i++) {", "i++) { // c"),
+            src.replace(
+                "            s += n;\n",
+                "            s += n; /* i\n            */\n",
+            ),
+        ] {
+            assert_eq!(array_for_each(&m(&left)), m(&left), "{left}");
+        }
     }
 
     #[test]

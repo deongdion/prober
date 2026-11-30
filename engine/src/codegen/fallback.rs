@@ -2930,6 +2930,7 @@ fn write_method(
                 let m = simple::for_loops(&simple::compound_assigns(&simple::switch_breaks(
                     &simple::unlabel_jumps(&m),
                 )));
+                let m = simple::array_for_each(&m);
                 let m = simple::implicit_receivers(
                     &m,
                     &own,
