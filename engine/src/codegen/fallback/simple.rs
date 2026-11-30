@@ -2308,10 +2308,11 @@ fn array_value(lines: &[String], w: usize) -> Option<(String, usize)> {
 /// the reference decompiler's `checkIterableForEach` writes one:
 /// `Iterator it = e.iterator(); while (it.hasNext()) { T x = it.next(); ..}` becomes
 /// `for (Object x : e) { ..}` (names written whole or not, as at this stage they are
-/// whole), `e` the call's receiver, all of what comes before it. Where
-/// the declaration is the statement right before the loop (only comments and
-/// declarations of a literal between) and nothing after the loop in its block names `it`. For a method whose `iterator()` calls
-/// are each on an `Iterable` (the caller knows), so that `e` is one.
+/// whole), `e` the call's receiver, all of what comes before it. Where the declaration
+/// is the statement right before the loop (only comments and declarations of a literal
+/// between, of names `e` does not name) and nothing after the loop in its block names
+/// `it`. For a method whose `iterator()` calls are each on an `Iterable` (the caller
+/// knows), so that `e` is one.
 pub fn iterable_for_each(text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     // From the last loop up: what changes is at or after the loop's declaration.
@@ -2381,8 +2382,9 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
         return None;
     }
     // The call's receiver, all of what comes before it: one postfix expression (no
-    // operator outside its brackets, none before it: not `(T) a`, `c ? a : b`, `x = a`),
-    // or one in brackets (which are left out).
+    // operator outside its brackets, none before it: not `(T) a`, `c ? a : b`, `x = a`;
+    // a group in brackets first only where a member or an element of it is taken,
+    // `((Map) m).keySet()`), or one in brackets (which are left out).
     let iterable = match iterable
         .strip_prefix('(')
         .and_then(|i| i.strip_suffix(')'))
@@ -2390,13 +2392,25 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
     {
         Some(inner) => inner,
         None => {
-            let prefixed = iterable.starts_with(['(', '!', '-', '~', '+']);
+            let prefixed = iterable.starts_with(['!', '-', '~', '+'])
+                || (iterable.starts_with('(') && !group_taken_from(iterable));
             if prefixed || top_operators(iterable).is_none_or(|o| !o.is_empty()) {
                 return None;
             }
             iterable
         }
     };
+    // The declarations of a literal between: none of a name `e` names (`p` in
+    // `p.Foo.items`, read as the variable once declared before the loop).
+    let named = line_names(&code_of(iterable)?);
+    let between = lines.get(decl + 1..w)?;
+    if between
+        .iter()
+        .filter_map(|l| declared_name(l.trim()))
+        .any(|n| named.iter().any(|x| x == n))
+    {
+        return None;
+    }
     // The loop's end: the first line after its header indented no further, its `}`.
     let end = (w + 1..lines.len()).find(|&e| {
         lines
@@ -2439,6 +2453,150 @@ fn iterator_loop(lines: &[String], w: usize) -> Option<(String, usize, usize)> {
         " ".repeat(pad)
     );
     Some((head, w + 1 + first, decl))
+}
+
+/// Whether expression `e`, which starts with a bracket, goes on after the group it opens
+/// with `.` or `[` (a member or an element of what is in it: `((Map) m).keySet()`), not
+/// with what a cast `(T) a` casts. (Its brackets read outside literals.)
+fn group_taken_from(e: &str) -> bool {
+    let m = masked_literals(e);
+    let mut depth = 0usize;
+    for (k, c) in m.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return m.get(k + 1..).is_some_and(|r| r.starts_with(['.', '[']));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `text` (restructure mode, a method's, its loops as [`iterable_for_each`] writes them)
+/// with each `for (Object x : a) { T y = (T) x; ..}` written `for (T y : a) { ..}`, as the
+/// reference decompiler writes a loop over a collection of `T`: where `a` is a parameter
+/// whose declared type is one of the standard collections of one type argument (its
+/// name written whole, as at this stage names are), `T` (or
+/// `? extends T`), and nothing else in the body names `x`. (Its elements are cast to `T`
+/// so all the same.)
+pub fn typed_for_each(text: &str) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    // The method's parameters, from its header (the first line opening a block).
+    let Some(h) = lines.iter().position(|l| l.trim_end().ends_with('{')) else {
+        return text.to_string();
+    };
+    let head: String = lines.get(..=h).unwrap_or_default().concat();
+    let Some((names, types, _)) = named_params(&head) else {
+        return text.to_string();
+    };
+    for w in steps((0..lines.len()).rev()) {
+        let Some((header, cast)) = typed_loop(&lines, w, &names, &types) else {
+            continue;
+        };
+        if cast <= w || cast >= lines.len() {
+            continue;
+        }
+        lines.remove(cast);
+        if let Some(l) = lines.get_mut(w) {
+            *l = header;
+        }
+    }
+    lines.concat()
+}
+
+/// For the loop whose header is line `w` of `lines`, as [`typed_for_each`] writes it: its
+/// header over the cast elements, and the line casting them.
+fn typed_loop(
+    lines: &[String],
+    w: usize,
+    names: &[String],
+    types: &[String],
+) -> Option<(String, usize)> {
+    const COLLECTIONS: &[&str] = &[
+        "Iterable",
+        "Collection",
+        "List",
+        "Set",
+        "SortedSet",
+        "NavigableSet",
+        "Queue",
+        "Deque",
+        "ArrayList",
+        "LinkedList",
+        "HashSet",
+        "LinkedHashSet",
+        "TreeSet",
+        "ArrayDeque",
+        "PriorityQueue",
+        "Vector",
+        "Stack",
+    ];
+    let line = lines.get(w)?;
+    let pad = indent(line);
+    let bare = |l: &str| code_of(l).is_some_and(|c| c.trim() == l.trim());
+    if !bare(line) {
+        return None;
+    }
+    let (labels, rest) = labeled(line.trim());
+    let (element, over) = rest
+        .strip_prefix("for (")?
+        .strip_suffix(") {")?
+        .split_once(" : ")?;
+    let x = element
+        .strip_prefix("java.lang.Object ")
+        .or_else(|| element.strip_prefix("Object "))?;
+    if !is_name(x) {
+        return None;
+    }
+    // The parameter's element type.
+    let at = names.iter().position(|n| n == over)?;
+    let ty = types.get(at)?;
+    let (base, arg) = ty.strip_suffix('>')?.split_once('<')?;
+    let short = base
+        .strip_prefix("java.util.")
+        .or_else(|| base.strip_prefix("java.lang.").filter(|b| *b == "Iterable"))?;
+    let arg = arg.strip_prefix("? extends ").unwrap_or(arg);
+    if !COLLECTIONS.contains(&short) || arg.contains(['<', ',', '?']) {
+        return None;
+    }
+    let comment = |l: &str| l.trim().is_empty() || l.trim().starts_with("//");
+    let end = (w + 1..lines.len()).find(|&e| {
+        lines
+            .get(e)
+            .is_some_and(|l| !l.trim().is_empty() && indent(l) <= pad)
+    })?;
+    let close = lines.get(end)?;
+    if indent(close) != pad || close.trim() != "}" {
+        return None;
+    }
+    let body = lines.get(w + 1..end)?;
+    // The first statement: `T y = (T) x;`.
+    let first = (0..body.len()).find(|&q| body.get(q).is_some_and(|l| !comment(l)))?;
+    let f = body.get(first)?;
+    let ft = f.trim();
+    let y = declared_name(ft)?;
+    let (decl, init) = ft.strip_suffix(';')?.split_once(" = ")?;
+    let yt = decl.strip_suffix(y)?.strip_suffix(' ')?;
+    if indent(f) != pad + 4 || !bare(f) || yt != arg || init != format!("({arg}) {x}") || y == x {
+        return None;
+    }
+    // `x` named nowhere else in the body.
+    for (r, l) in body.iter().enumerate() {
+        if r != first && code_of(l).is_none_or(|c| line_names(&c).iter().any(|n| n == x)) {
+            return None;
+        }
+    }
+    let eol = if line.ends_with('\n') { "\n" } else { "" };
+    let labels: String = labels.iter().map(|l| format!("{l}: ")).collect();
+    let header = format!(
+        "{}{labels}for ({arg} {y} : {over}) {{{eol}",
+        " ".repeat(pad)
+    );
+    Some((header, w + 1 + first))
 }
 
 /// `text` (restructure mode, a method's) with each `break L;` in a `switch` (no loop or
@@ -16659,6 +16817,12 @@ mod tests {
         assert!(
             iterable_for_each(&m(&own)).contains("        for (java.lang.Object next : a) {\n")
         );
+        let taken = src.replace("a.iterator()", "((java.util.Map) a).keySet().iterator()");
+        let out = iterable_for_each(&m(&taken));
+        assert!(
+            out.contains(" next : ((java.util.Map) a).keySet()) {\n"),
+            "{out}"
+        );
         let brackets = src.replace("a.iterator()", "(c ? a : b).iterator()");
         assert!(iterable_for_each(&m(&brackets)).contains(" next : c ? a : b) {\n"));
         let labeled = src.replace("        while (", "        L: while (");
@@ -16708,12 +16872,64 @@ mod tests {
             src.replace("a.iterator()", "this.f = a.iterator()"),
             src.replace("a.iterator()", "!a.iterator()"),
             src.replace("a.iterator()", "-a.iterator()"),
+            src.replace("a.iterator()", "(java.util.List) a.b().iterator()"),
+            src.replace("a.iterator()", "p.Foo.a.iterator()")
+                .replace("        // line 2\n", "        boolean p = false;\n"),
             src.replace("        // line 2\n", "        z();\n"),
             src.replace("        // line 2\n", "        int z = f();\n"),
             src.replace("        // line 2\n", "        int z = 0; // c\n"),
             src.replace("        // line 2\n", "            int z = 0;\n"),
         ] {
             assert_eq!(iterable_for_each(&m(&left)), m(&left), "{left}");
+        }
+    }
+
+    #[test]
+    fn typed_for_each_over_generic_parameters() {
+        use super::typed_for_each;
+        let m = |p: &str, body: &str| format!("    void f({p}) {{\n{body}    }}\n");
+        let p = "java.lang.Iterable<java.lang.String> a /* v1 */";
+        let src = "        for (java.lang.Object next : a) {\n            // line 2\n            java.lang.String s = (java.lang.String) next;\n            x(s);\n        }\n";
+        let want = "        for (java.lang.String s : a) {\n            // line 2\n            x(s);\n        }\n";
+        assert_eq!(typed_for_each(&m(p, src)), m(p, want));
+        for p in [
+            "java.util.List<java.lang.String> a",
+            "int k, java.util.Set<? extends java.lang.String> a",
+        ] {
+            assert!(
+                typed_for_each(&m(p, src)).contains("for (java.lang.String s : a) {"),
+                "{p}"
+            );
+        }
+        // Left: a raw or other type, another cast, `next` named again, not a parameter.
+        for (p, b) in [
+            ("java.lang.Iterable a", src.to_string()),
+            ("java.util.Map<java.lang.String> a", src.to_string()),
+            (
+                "java.util.List<? super java.lang.String> a",
+                src.to_string(),
+            ),
+            ("com.x.List<java.lang.String> a", src.to_string()),
+            ("List<java.lang.String> a", src.to_string()),
+            (
+                p,
+                src.replace(
+                    "java.lang.String s = (java.lang.String)",
+                    "java.lang.Object s = (java.lang.String)",
+                ),
+            ),
+            (
+                p,
+                src.replace("(java.lang.String) next", "(java.lang.Integer) next"),
+            ),
+            (p, src.replace("x(s);", "x(next);")),
+            (p, src.replace(": a)", ": b)")),
+            (
+                p,
+                src.replace("            // line 2\n", "            z();\n"),
+            ),
+        ] {
+            assert_eq!(typed_for_each(&m(p, &b)), m(p, &b), "{p} {b}");
         }
     }
 

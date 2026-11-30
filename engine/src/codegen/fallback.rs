@@ -2932,7 +2932,7 @@ fn write_method(
                 )));
                 let m = simple::array_for_each(&m);
                 let m = if iterators_iterable(ctx, &code) {
-                    simple::iterable_for_each(&m)
+                    simple::typed_for_each(&simple::iterable_for_each(&m))
                 } else {
                     m
                 };
