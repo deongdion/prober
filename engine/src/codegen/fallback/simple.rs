@@ -3413,7 +3413,7 @@ pub fn else_chains(text: &str) -> String {
             break;
         };
         // What it writes is work as well (the statements after it go a level in).
-        if !spend_text(&written.concat()) || !spend(lines.len().saturating_sub(chain.end)) {
+        if !spend_text(&written.concat()) || !spend_moved(lines.len().saturating_sub(chain.end)) {
             break;
         }
         lines.splice(first..chain.end, written);
@@ -3439,7 +3439,7 @@ pub fn else_chains(text: &str) -> String {
             }
         }));
         written.push(format!("{pad}}}{nl}"));
-        if !spend_text(&written.concat()) || !spend(lines.len().saturating_sub(end)) {
+        if !spend_text(&written.concat()) || !spend_moved(lines.len().saturating_sub(end)) {
             break;
         }
         lines.splice(i..end, written);
@@ -3692,7 +3692,7 @@ pub fn loop_tails(text: &str) -> String {
         };
         // What it writes, and the lines after it moved, are work as well.
         let moved = lines.len().saturating_sub(end);
-        if !spend_text(&written.concat()) || !spend(moved) || end > lines.len() {
+        if !spend_text(&written.concat()) || !spend_moved(moved) || end > lines.len() {
             break;
         }
         lines.splice(first..end, written);
@@ -11402,6 +11402,12 @@ pub(super) fn spent() -> bool {
     TIDY_LEFT.with(|c| c.get() == 0)
 }
 
+/// `n` lines moved (by a rewrite before them): their share of the work, a line's being
+/// less than going over its text; whether it was left.
+fn spend_moved(n: usize) -> bool {
+    spend(n / 32 + 1)
+}
+
 /// Text `t` gone over whole: its share of the work, and whether it was left.
 fn spend_text(t: &str) -> bool {
     spend(t.len() / 32 + 1)
@@ -11451,6 +11457,15 @@ pub(crate) fn tidy_reset() {
 /// out of work (and so what they made is not to be used).
 pub(super) fn tidy_end(before: u64) -> bool {
     TIDY_LEFT.with(|c| c.replace(before)) == 0
+}
+
+/// The work `f` takes from the text passes' (with as much as it may want).
+#[cfg(test)]
+fn work_of<T>(f: impl FnOnce() -> T) -> u64 {
+    let all = u64::MAX / 2;
+    let before = tidy_begin(all);
+    let _ = f();
+    all - tidy_begin(before)
 }
 
 /// A search's steps, each taking one from the work left: it ends where none is.
@@ -17729,6 +17744,28 @@ mod tests {
         assert!(!super::spent(), "out of work");
         super::tidy_end(before);
         assert_eq!(out, m(&skipping));
+        // Many blocks rewritten: the lines after each, moved, taken from the work (beyond
+        // what the same blocks not rewritten take), for chains and for `if (c) break L;`.
+        for block in [
+            "        L{k}: {\n            if (a) {\n                x();\n                break {l};\n            }\n            y();\n        }\n",
+            "        L{k}: {\n            if (a) break {l};\n            y();\n        }\n",
+        ] {
+            let many = |own: bool| -> String {
+                (0..4000)
+                    .map(|k| {
+                        let l = if own {
+                            format!("L{k}")
+                        } else {
+                            "M".to_string()
+                        };
+                        block.replace("{k}", &k.to_string()).replace("{l}", &l)
+                    })
+                    .collect()
+            };
+            let moved = super::work_of(|| else_chains(&m(&many(true))));
+            let left = super::work_of(|| else_chains(&m(&many(false))));
+            assert!(moved > left + 500_000, "{moved} {left}");
+        }
         // A chain not reaching its label's end, a chain in a branch of it that does.
         let inner = "        M: {\n            L: {\n                if (a) {\n                    if (b) {\n                        f();\n                        break L;\n                    }\n                    g();\n                    break M;\n                }\n            }\n            k();\n        }\n";
         let out = else_chains(&m(inner));
@@ -17769,14 +17806,16 @@ mod tests {
         let within = "        while (a) {\n            while (b) {\n                if (c) continue;\n                break;\n            }\n            if (d) {\n                f();\n                continue;\n            }\n            break;\n        }\n";
         let out = loop_tails(&m(within));
         assert!(!out.contains("continue"), "{out}");
-        // Many loops: each rewrite (the lines after it moved) taken from the work.
-        let many: String = (0..2000)
-            .map(|k| format!("        while (a{k}) {{\n            if (c) continue;\n            break;\n        }}\n"))
-            .collect();
-        let before = super::tidy_begin(1000);
-        let _ = loop_tails(&m(&many));
-        assert!(super::spent());
-        super::tidy_end(before);
+        // Many loops: the lines after each rewrite, moved, taken from the work (beyond what
+        // the same loops not rewritten take).
+        let many = |jump: &str| -> String {
+            (0..4000)
+                .map(|k| format!("        while (a{k}) {{\n            if (c) {jump};\n            break;\n        }}\n"))
+                .collect()
+        };
+        let moved = super::work_of(|| loop_tails(&m(&many("continue"))));
+        let left = super::work_of(|| loop_tails(&m(&many("continue X"))));
+        assert!(moved > left + 500_000, "{moved} {left}");
         // Left: jumps of another loop, an `else`, something after the `break`, a `break`
         // of a block, an `if` chain, a `continue` not last in the branch.
         for kept in [
