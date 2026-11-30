@@ -2047,11 +2047,25 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
         }
     }
     // Nothing after the loop names `i`, to the end of the block declaring it: the first
-    // `}` indented less (a case's label, also indented less, ends no block).
-    let after = lines
-        .get(end + 1..)?
-        .iter()
-        .take_while(|l| !(indent(l) < pad && l.trim().starts_with('}')));
+    // `}` closing a block not opened since (a case's label ends no block; a braced case
+    // after it opens and closes its own).
+    let mut depth = 0usize;
+    let after = lines.get(end + 1..)?.iter().take_while(|l| {
+        let t = masked_literals(l.trim());
+        if t.starts_with("//") {
+            return true;
+        }
+        if t.starts_with('}') {
+            let Some(d) = depth.checked_sub(1) else {
+                return false;
+            };
+            depth = d;
+        }
+        if t.ends_with('{') {
+            depth += 1;
+        }
+        true
+    });
     if after
         .filter(|l| !comment(l))
         .any(|l| line_names(l).iter().any(|n| n == name))
@@ -2064,7 +2078,7 @@ fn for_loop(lines: &[String], w: usize) -> Option<(usize, usize, usize, String)>
         .rev()
         .take_while(|&q| {
             body.get(q)
-                .is_some_and(|l| l.trim().starts_with("// line "))
+                .is_some_and(|l| indent(l) == pad + 4 && l.trim().starts_with("// line "))
         })
         .last()
         .unwrap_or(at);
@@ -15629,17 +15643,11 @@ mod tests {
         assert_eq!(for_loops(&m(&noted)), m(&want));
         // A scope's end stays in the body.
         let ends = src.replace(
-            "            i++;
-",
-            "            // end local v2
-            i++;
-",
+            "            i++;\n",
+            "            // end local v2\n            i++;\n",
         );
-        assert!(for_loops(&m(&ends)).contains(
-            "            x(i);
-            // end local v2
-"
-        ));
+        let kept = "            x(i);\n            // end local v2\n";
+        assert!(for_loops(&m(&ends)).contains(kept));
         // `i` named after the block declaring it, or in a later case: as before / left.
         let block = format!(
             "        if (a) {{\n{}        }}\n        int i = 1;\n        z(i);\n",
@@ -15655,6 +15663,11 @@ mod tests {
                 .collect::<String>()
         );
         assert_eq!(for_loops(&m(&cases)), m(&cases));
+        let braced = cases.replace(
+            "            case 2:\n",
+            "            case 2: {\n                y();\n            }\n            case 3:\n",
+        );
+        assert_eq!(for_loops(&m(&braced)), m(&braced));
         // A label kept; a step by a number or a name from outside.
         let labeled = src.replace("while (", "C1: while (");
         assert!(for_loops(&m(&labeled)).contains("        C1: for (int i = 0; i < n; i++) {\n"));
